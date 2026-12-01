@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+### Fixed
+- A one-token prompt of a Qwen3.5 speculative request goes through the padded prefill rows, so the MTP inputs have the
+  same row count.
+- Speculation accepts a request that exactly fills the cache (`prompt + max_new + k - 1 == max_seq`).
+
 ## 0.1.3
 ### Fixed
 - The greedy reference steps transformers' model on its KV cache and takes each token from its own logits row, so an
