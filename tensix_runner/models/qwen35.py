@@ -603,7 +603,7 @@ class Mtp:
         n = len(tokens)
         prompt = pos == 0
         e = m.embed(m.ids(tokens), rows=None if prompt else n)
-        # the hidden rows after the model's final norm, as vLLM and q8 feed the MTP (KL against
+        # the hidden rows after the model's final norm, as vLLM feeds the MTP (KL against
         # the model's next row 0.65 with it, 0.82 without, in transformers on a 69-token text); a
         # chained step's rows are the MTP's own, already normed
         hn = hidden if chained else ops.rms_norm(hidden, m.final_norm, c.eps)
