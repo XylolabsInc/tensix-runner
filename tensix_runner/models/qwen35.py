@@ -601,7 +601,7 @@ class Mtp:
 
         m, c = self.model, self.model.cfg
         n = len(tokens)
-        prompt = pos == 0 and n > 1
+        prompt = pos == 0
         e = m.embed(m.ids(tokens), rows=None if prompt else n)
         # the hidden rows after the model's final norm, as vLLM and q8 feed the MTP (KL against
         # the model's next row 0.65 with it, 0.82 without, in transformers on a 69-token text); a
