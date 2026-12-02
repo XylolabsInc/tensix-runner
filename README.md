@@ -33,8 +33,8 @@ code bases.
 | Qwen3.5 (with MTP drafting) | Qwen3.5-4B, Qwen3.5-9B | Blackhole |
 | Gemma 4 | gemma-4-E2B, gemma-4-E4B | Blackhole, Wormhole |
 
-The checks run in [ttsim](https://github.com/tenstorrent/ttsim) v1.16.0, Tenstorrent's simulator; card runs are
-not part of this release. `--trace` (decode replayed from a trace) needs a card and has not run yet.
+None of these has run on a card; the checks run in [ttsim](https://github.com/tenstorrent/ttsim) v1.16.0,
+Tenstorrent's simulator. `--trace` (decode replayed from a trace) needs a card and has not run yet.
 
 ## Install
 
