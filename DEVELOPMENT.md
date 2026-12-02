@@ -24,8 +24,8 @@ points, not measurements of a particular device.
 1. A specification is written and reviewed for third-party content.
 2. A developer who works only from the specification and the public stack implements it in a clean checkout that
    holds this repository, the pinned upstream release and ttsim, and nothing else.
-3. The change is tested on ttsim with the checks named in [AGENTS.md](AGENTS.md) and [README.md](README.md); correctness is checked against
-   float64 or bf16 references with the tolerances the specification fixes.
+3. The change runs on ttsim through the checks named in [AGENTS.md](AGENTS.md) and [README.md](README.md); its results
+   are compared with float64 or bf16 references at the tolerances the specification fixes.
 4. Every file's origin is recorded in ORIGINS.md (and NOTICE for files that follow tt-metal), with SPDX headers.
 5. Each commit is reviewed for third-party content, including a token comparison against code we may not use, before
    it is pushed; commits are signed.
@@ -33,8 +33,8 @@ points, not measurements of a particular device.
 ## Releases before this process
 
 v0.1.0 (2026-11-16) predates it. It was written by Xylolabs from upstream tt-metal, TT-NN and ttsim only (see
-ORIGINS.md), and before release it was checked by token comparison against code we may not use, with no match beyond
-upstream code. Releases after v0.1.0 follow the process above.
+ORIGINS.md), and before release a token comparison against code we may not use found no match beyond upstream
+code. Releases after v0.1.0 follow the process above.
 
 ## Log
 

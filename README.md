@@ -22,7 +22,8 @@ v0.81.1. The embedding lookup, the LM head and its argmax, and the drafter of mo
 prediction run on the device; the host tokenizes and schedules.
 
 tensix-runner is developed from Tenstorrent's open software stack only ([DEVELOPMENT.md](DEVELOPMENT.md)).
-[ORIGINS.md](ORIGINS.md) lists where every file comes from and how that was checked.
+[ORIGINS.md](ORIGINS.md) lists where every file comes from and how the files were compared with tt-metal and other
+code bases.
 
 ## Models
 
@@ -32,8 +33,8 @@ tensix-runner is developed from Tenstorrent's open software stack only ([DEVELOP
 | Qwen3.5 (with MTP drafting) | Qwen3.5-4B, Qwen3.5-9B | Blackhole |
 | Gemma 4 | gemma-4-E2B, gemma-4-E4B | Blackhole, Wormhole |
 
-Tested on [ttsim](https://github.com/tenstorrent/ttsim) v1.16.0, Tenstorrent's simulator, not yet on
-a card. `--trace` (decode replayed from a trace) needs a card and has not run yet.
+The checks run in [ttsim](https://github.com/tenstorrent/ttsim) v1.16.0, Tenstorrent's simulator; card runs are
+not part of this release. `--trace` (decode replayed from a trace) needs a card and has not run yet.
 
 ## Install
 
@@ -145,8 +146,8 @@ there), and the sequence length covers the prompt plus N. `pcc` with none of `--
 `--greedy`, `--verify`, `--spec`, `--drift` and `--mtp` checks nothing and stops with a usage
 error before it opens a device; `--k` for `--spec` is an integer of at least 1, and at most 7 with
 `--kernels` (a round sends k + 1 rows, and the kernels' head takes 8 rows a call).
-`--mtp` checks Qwen3.5 MTP outputs against reference rows; `--spec N` compares N drafted
-and verified tokens with plain greedy generation. `--verify N` compares teacher-forced verification
+`--mtp` checks Qwen3.5 MTP outputs against reference rows; `--spec N` generates N tokens with
+MTP drafting and compares them with plain greedy generation. `--verify N` compares teacher-forced verification
 with decode steps.
 
 transformers runs the export in float32 on the CPU. The weights alone need about twice the bf16
@@ -162,9 +163,8 @@ tensix-runner check exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --device   # and th
 
 Each matrix is transposed to `[in, out]`, packed at its format and
 unpacked again; the check passes when every value comes back bit for bit. The matrices include the
-LM head (the tensor `lm_head_tensor` or the tie rules pick) at the format `quant4.json` gives it. A
-bf16 matrix, head or projection, is checked with `--host` only. `--layers 0,1` limits the layers;
-the head is always checked.
+LM head (the tensor `lm_head_tensor` or the tie rules pick) at the format `quant4.json` gives it. Only
+`--host` checks a bf16 matrix, head or projection. `--layers 0,1` limits the layers, not the head.
 
 ## Command options
 
@@ -180,8 +180,8 @@ All commands accept `-h` for help. `EXPORT` is an export directory; `NAME` ident
 | `chat EXPORT` | `--system TEXT` (none), `--think`, `--trace` (off), `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--kernels PATH` |
 | `bench EXPORT` | `--pp 512`, `--tg 128`, `--depth 0`, `--repeat 3`, `--max-seq 4096`, `--trace` (off), `--trace-mb 64`, `--device-id 0`, `--kernels PATH` |
 
-For `pcc`, `--greedy`, `--spec`, and `--window` are nonnegative. `--verify` is zero or 2–32
-(2–8 with kernels); `--mtp` requires `--prefill` 2–32 (2–8 with kernels). For `bench`,
+For `pcc`, `--greedy`, `--spec`, and `--window` are nonnegative. `--verify` is zero or 2 to 32
+(2 to 8 with kernels); `--mtp` requires `--prefill` 2 to 32 (2 to 8 with kernels). For `bench`,
 `--pp`, `--tg` and `--repeat` are positive, and `--depth` is nonnegative; `--pp`
 and `--depth` accept comma-separated values. `--kernels` and `--trace` have the same defaults
 across the commands that accept them.

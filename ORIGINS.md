@@ -16,10 +16,10 @@ calls the public APIs of ttnn, torch, safetensors, tokenizers, huggingface_hub a
 
 One row per tracked file, except `LICENSE` (the text of the Apache License, Version 2.0), `NOTICE`, this file and
 `DEVELOPMENT.md`; `tests/test_origins.py` checks that each appears exactly once. "Source" names the file a row follows
-or is adapted from. "Lines checked" counts the lines of 30 or more characters (whitespace-normalized), every line
+or is adapted from. "Lines compared" counts the lines of 30 or more characters (whitespace-normalized), every line
 counted, duplicates included; "Lines in tt-metal" counts those also found in the tt-metal tree described below.
 
-| File | Class | Source | Lines checked | Lines in tt-metal | Notes |
+| File | Class | Source | Lines compared | Lines in tt-metal | Notes |
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
@@ -49,7 +49,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/weights.py` | ours |  | 17 | 2 | Weights packed for TT-NN exactly as the export stores them |
 | `tests/conftest.py` | ours |  | 40 | 5 | Shared fixtures |
 | `tests/test_bfp.py` | ours |  | 21 | 2 | The torch grid check: bfp() on hand-computed blocks and on_grid() on rounded and raw weights |
-| `tests/test_bounds.py` | ours |  | 223 | 1 | Counts and lengths are checked before the runner runs: speculation's k, the greedy check's lengths and allocation, the benchmark's lengths, zero and negative generation counts, and a pcc command line that checks nothing |
+| `tests/test_bounds.py` | ours |  | 223 | 1 | Count and length checks before the runner runs: speculation's k, the greedy check's lengths and allocation, the benchmark's lengths, zero and negative generation counts, and a pcc command line that checks nothing |
 | `tests/test_conftest_env.py` | ours |  | 10 | 1 | The conftest rule that turns off the instruction the simulator does not support |
 | `tests/test_device.py` | ours |  | 18 | 2 |  |
 | `tests/test_download.py` | ours |  | 59 | 3 | Download layout and CLI checks with Hugging Face calls stubbed |
@@ -66,7 +66,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_qwen35.py` | ours |  | 42 | 4 |  |
 | `tests/test_review_fixes.py` | ours |  | 165 | 6 | Regression tests for the 2026-11-28 review fixes, mostly on the host with stand-ins for the device; the decode sharding and compute-config tests use ttnn (and ttsim) |
 
-## How it was checked
+## Method
 
 All counts are from a run on 2026-11-25 over the files of this tree (on `40f9086` with this change), against the version
 this repository pins, tt-metal v0.81.1. The four files the `download --variant` change touched (`README.md`,
@@ -75,7 +75,7 @@ same trees. The files the 0.1.2 fixes and release touched (`CHANGELOG.md`, `pypr
 `tensix_runner/__init__.py`, `tensix_runner/cli.py`, `tensix_runner/generate.py`, `tensix_runner/models/gemma4.py`,
 `tensix_runner/models/qwen3.py`, `tensix_runner/models/qwen35.py`, `tensix_runner/ops.py`, `tests/test_review_fixes.py`)
 were counted again on 2026-11-28 against the same trees.
-For the 0.1.3 fixes, the "Lines checked" column of every row was recounted on 2026-11-28 (`git ls-files`, lines of
+For the 0.1.3 fixes, the "Lines compared" column of every row was recounted on 2026-11-28 (`git ls-files`, lines of
 30 or more characters after whitespace normalization); the "Lines in tt-metal" column and the token comparison below
 were not rerun, so they still describe the 2026-11-25 to 2026-11-28 runs above.
 
@@ -86,13 +86,13 @@ were not rerun, so they still describe the 2026-11-25 to 2026-11-28 runs above.
    [IST-DASLab/gptq](https://github.com/IST-DASLab/gptq) (commit `2d65066`, 41),
    [AutoGPTQ](https://github.com/AutoGPTQ/AutoGPTQ) (commit `9f7d370`, 172) and
    [llama.cpp](https://github.com/ggml-org/llama.cpp) (commit `d3c3e24`, 4,152). Of 2,854 lines
-   checked, 152 are found in tt-metal's tree and 6 only in one of the other four trees. The lines found
+   compared, 152 are found in tt-metal's tree and 6 only in one of the other four trees. The lines found
    are license headers, import lines, calls of public APIs and common idioms.
 2. **Tokens.** Each of the 38 `.py`, `.cpp`, `.h` and `.sh` files was compared with every Python, C, C++, CUDA and
    shell file of the same trees as a set of distinct 10-token sequences (comments dropped, and docstrings for Python):
    at most 16.67 % of a file's distinct sequences occur in any one upstream file (the highest is `tensix_runner/__main__.py`, closest
-   to `tt-metal/.github/bug_checker/run_bug_checker.py`; a file of 1 lines checked); 16 files reach 2.5 % or more. Among
-   the files of class "ours" with 50 or more lines checked, the highest is 5.82 % (`tensix_runner/kv.py`).
+   to `tt-metal/.github/bug_checker/run_bug_checker.py`; a file of 1 line compared); 16 files reach 2.5 % or more. Among
+   the files of class "ours" with 50 or more lines compared, the highest is 5.82 % (`tensix_runner/kv.py`).
 
 ## Third-party model code and configs
 
