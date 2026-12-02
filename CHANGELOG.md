@@ -23,6 +23,6 @@
   that prefill already completed.
 - Decode rows are sharded over the device's compute grid, not a single row of cores.
 - `pcc` refuses combinations of primary checks, sizes its cache without an unused `--k`; `bench` warms every prompt
-  length and a decode step before timing; the token count must be a non-negative integer.
+  length and a decode step before timing; `max_new` must be a non-negative integer.
 ### Changed
 - Streamed text is decoded incrementally; compute configs are built once.

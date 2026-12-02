@@ -14,14 +14,15 @@
 
 </div>
 
-Runs Xylolabs' Hugging Face exports of LLMs, quantized with GPTQ to TT-NN's block floating point
+tensix-runner runs Xylolabs' Hugging Face exports of LLMs, quantized with GPTQ to TT-NN's block floating point
 formats `ttnn.bfloat4_b` (BFP4) and `ttnn.bfloat8_b` (BFP8) by
 [tensix-bfp-gptq](https://github.com/XylolabsInc/tensix-bfp-gptq), on a Tenstorrent Wormhole or
 Blackhole chip through the public ttnn API of [tt-metal](https://github.com/tenstorrent/tt-metal)
 v0.81.1. The embedding lookup, the LM head and its argmax, and the drafter of models with multi-token
 prediction run on the device; the host tokenizes and schedules.
 
-[DEVELOPMENT.md](DEVELOPMENT.md) says how this repository is developed, from Tenstorrent's open software stack only; [ORIGINS.md](ORIGINS.md) says where every file comes from and how that was checked.
+tensix-runner is developed from Tenstorrent's open software stack only ([DEVELOPMENT.md](DEVELOPMENT.md)).
+[ORIGINS.md](ORIGINS.md) lists where every file comes from and how that was checked.
 
 ## Models
 
@@ -54,7 +55,7 @@ the `python3.12-venv` package). The installer includes the `ref` and `test` extr
 `runtime` directory; `python -m ttnn.download_sfpi` does not work in 0.81.1. A card also needs Tenstorrent's driver and firmware
 ([tt-installer](https://github.com/tenstorrent/tt-installer)).
 
-**Without a card,** ttsim stands in for one:
+Without a card, ttsim stands in for one:
 
 ```
 scripts/install.sh --ttsim bh      # or wh: libttsim and its SoC descriptor under ttsim/<arch>/
@@ -160,8 +161,8 @@ tensix-runner check exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --device   # and th
 ```
 
 Each matrix is transposed to `[in, out]`, packed at its format and
-unpacked again; the check passes when every value comes back bit for bit. Every matrix includes the
-LM head, the tensor `lm_head_tensor` or the tie rules pick, at the format `quant4.json` gives it. A
+unpacked again; the check passes when every value comes back bit for bit. The matrices include the
+LM head (the tensor `lm_head_tensor` or the tie rules pick) at the format `quant4.json` gives it. A
 bf16 matrix, head or projection, is checked with `--host` only. `--layers 0,1` limits the layers;
 the head is always checked.
 
@@ -181,7 +182,7 @@ All commands accept `-h` for help. `EXPORT` is an export directory; `NAME` ident
 
 For `pcc`, `--greedy`, `--spec`, and `--window` are nonnegative. `--verify` is zero or 2–32
 (2–8 with kernels); `--mtp` requires `--prefill` 2–32 (2–8 with kernels). For `bench`,
-`--pp` and `--repeat` are positive, `--tg` is positive, and `--depth` is nonnegative; `--pp`
+`--pp`, `--tg` and `--repeat` are positive, and `--depth` is nonnegative; `--pp`
 and `--depth` accept comma-separated values. `--kernels` and `--trace` have the same defaults
 across the commands that accept them.
 

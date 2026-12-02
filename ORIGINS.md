@@ -1,7 +1,5 @@
 # Origins
 
-Where every file of this repository comes from, and how that was checked.
-
 ## Classes
 
 - **ours**: written for this repository.
@@ -12,7 +10,7 @@ Where every file of this repository comes from, and how that was checked.
   "Source" and "Notes" columns and in the last section); it keeps that source's copyright line beside ours.
 
 One file is adapted, from Xylolabs' own tensix-bfp-gptq (Apache-2.0). No file follows a tt-metal file. The code
-calls the public APIs of ttnn, torch, safetensors, tokenizers, huggingface_hub, jinja2 and numpy.
+calls the public APIs of ttnn, torch, safetensors, tokenizers, huggingface_hub and jinja2.
 
 ## Files
 
