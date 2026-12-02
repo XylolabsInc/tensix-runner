@@ -545,7 +545,7 @@ def main(argv=None):
         help="fetch an export from Hugging Face",
         description="Root exports land in DIR and folder exports land in DIR/FOLDER.",
     )
-    p.add_argument("name", help="the export's name, e.g. Qwen3-4B-Tenstorrent-Tensix-BFP4")
+    p.add_argument("name", help="the export's name, e.g. Qwen3-4B-Tenstorrent-Tensix")
     p.add_argument("--repo", help=f"the full repo id (default {HF_NAMESPACE}/NAME)")
     p.add_argument("--dir", help="base download directory (default exports/<repo name>)")
     p.add_argument("--variant", metavar="FOLDER", help="the export folder to download")

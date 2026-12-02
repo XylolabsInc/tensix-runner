@@ -69,7 +69,7 @@ tensix-runner info                 # e.g. "blackhole (simulated): compute grid .
 ## Get an export
 
 ```
-tensix-runner download Qwen3-4B-Tenstorrent-Tensix-BFP4  # from Xylolabs/Qwen3-4B-Tenstorrent-Tensix-BFP4 into exports/
+tensix-runner download Qwen3-4B-Tenstorrent-Tensix --variant bfp4   # Xylolabs/Qwen3-4B-Tenstorrent-Tensix, into exports/Qwen3-4B-Tenstorrent-Tensix/bfp4
 tensix-runner download NAME --repo ORG/NAME --dir DIR
 tensix-runner download NAME --variant bfp4               # one folder of a repo with one export per format
 ```
@@ -94,9 +94,9 @@ tensor that does not say it ties its embedding fails with an error.
 ## Run
 
 ```
-tensix-runner run exports/Qwen3-4B-Tenstorrent-Tensix-BFP4 "What is the capital of France?"
-tensix-runner chat exports/Qwen3-4B-Tenstorrent-Tensix-BFP4 --system "You are concise."
-tensix-runner bench exports/Qwen3-4B-Tenstorrent-Tensix-BFP4 --pp 512 --tg 128 --depth 0
+tensix-runner run exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 "What is the capital of France?"
+tensix-runner chat exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --system "You are concise."
+tensix-runner bench exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --pp 512 --tg 128 --depth 0
 ```
 
 `run` and `chat` render the checkpoint's own chat template (`--think` turns on thinking where the
@@ -115,7 +115,7 @@ prefilled.
 ## Kernels (optional)
 
 ```
-tensix-runner run exports/gemma-4-E2B-it-Tenstorrent-Tensix-BFP4-MLP "Hello" --kernels ../tensix-kernels
+tensix-runner run exports/gemma-4-E2B-it-Tenstorrent-Tensix/bfp4-mlp "Hello" --kernels ../tensix-kernels
 export TENSIX_KERNELS=../tensix-kernels      # applies to pcc, run, chat and bench
 ```
 
@@ -126,10 +126,10 @@ device. `--trace` does not take the kernels' head yet.
 ## Compare with transformers
 
 ```
-tensix-runner pcc exports/Qwen3-4B-Tenstorrent-Tensix-BFP4 --layers 0,17,35 --prefill 32 --decode 2
-tensix-runner pcc exports/Qwen3-4B-Tenstorrent-Tensix-BFP4 --greedy 8
-tensix-runner pcc exports/gemma-4-E2B-it-Tenstorrent-Tensix-BFP4-MLP --drift
-tensix-runner pcc exports/Qwen3.5-4B-Tenstorrent-Tensix-BFP4 --spec 8
+tensix-runner pcc exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --layers 0,17,35 --prefill 32 --decode 2
+tensix-runner pcc exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --greedy 8
+tensix-runner pcc exports/gemma-4-E2B-it-Tenstorrent-Tensix/bfp4-mlp --drift
+tensix-runner pcc exports/Qwen3.5-4B-Tenstorrent-Tensix/bfp4 --spec 8
 ```
 
 `--layers` runs each listed layer on transformers' own inputs and prints its PCC and largest
@@ -154,9 +154,9 @@ export size, with additional memory for loading and recorded activations.
 ## Check an export
 
 ```
-tensix-runner check exports/Qwen3-4B-Tenstorrent-Tensix-BFP4 --host     # torch alone: every matrix on its grid
-tensix-runner check exports/Qwen3-4B-Tenstorrent-Tensix-BFP4            # through ttnn's packer
-tensix-runner check exports/Qwen3-4B-Tenstorrent-Tensix-BFP4 --device   # and through device DRAM and back
+tensix-runner check exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --host     # torch alone: every matrix on its grid
+tensix-runner check exports/Qwen3-4B-Tenstorrent-Tensix/bfp4            # through ttnn's packer
+tensix-runner check exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --device   # and through device DRAM and back
 ```
 
 Each matrix is transposed to `[in, out]`, packed at its format and
@@ -189,7 +189,7 @@ across the commands that accept them.
 
 ```
 pytest                               # host tests; the device tests need ttnn and a card or ttsim
-TENSIX_RUNNER_EXPORT=exports/Qwen3-4B-Tenstorrent-Tensix-BFP4 TENSIX_RUNNER_LAYERS=all pytest -m export
+TENSIX_RUNNER_EXPORT=exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 TENSIX_RUNNER_LAYERS=all pytest -m export
 ```
 
 `TENSIX_RUNNER_LAYERS` selects comma-separated layers for the real-export device test, or `all`;
