@@ -7,12 +7,14 @@ import json
 import logging
 import os
 import resource
+import signal
 import threading
 import time
-from contextlib import suppress
 from importlib.metadata import version
 from itertools import chain
 from queue import SimpleQueue
+
+from . import __version__
 
 _LOG = logging.getLogger(__name__)
 _MAX_PAYLOAD = 16 * 2**20
@@ -26,7 +28,11 @@ class _ReplyClosed(Exception):
     """The parent process closed the reply stream."""
 
 
-class _Cancelled(Exception):
+class _ReplyTooLarge(Exception):
+    """A reply cannot fit in one frame."""
+
+
+class _Canceled(Exception):
     """Stop the greedy loop at a token boundary."""
 
 
@@ -56,15 +62,14 @@ def _write_frame(fd, reply):
     text = json.dumps(reply, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     payload = text.encode("utf-8", errors="backslashreplace")
     if len(payload) > _MAX_PAYLOAD:
-        raise _FrameError("reply too big")
+        raise _ReplyTooLarge(f"reply is {len(payload)} bytes; limit is {_MAX_PAYLOAD} bytes")
+    remaining = memoryview(len(payload).to_bytes(4, "little") + payload)
     try:
-        for part in (len(payload).to_bytes(4, "little"), payload):
-            remaining = memoryview(part)
-            while remaining:
-                written = os.write(fd, remaining)
-                if not written:
-                    raise _ReplyClosed
-                remaining = remaining[written:]
+        while remaining:
+            written = os.write(fd, remaining)
+            if not written:
+                raise _ReplyClosed
+            remaining = remaining[written:]
     except OSError as exc:
         raise _ReplyClosed from exc
 
@@ -190,6 +195,13 @@ def _cpu_seconds():
     return usage.ru_utime + usage.ru_stime
 
 
+def _version(package, fallback):
+    try:
+        return version(package) or fallback
+    except Exception:  # noqa: BLE001 - Installed metadata may be unavailable or unreadable.
+        return fallback
+
+
 class _Worker:
     def __init__(self, reply_fd):
         self.reply_fd = reply_fd
@@ -198,7 +210,7 @@ class _Worker:
         self.queued_ids = {}
         self.pending_cancels = set()
         self.running_id = None
-        self.cancelled = False
+        self.canceled = False
         self.export = self.device_handle = self.model = self.device_info = self.tokenizer = None
         self.vocab_size = None
 
@@ -210,7 +222,7 @@ class _Worker:
                     if request["type"] == "cancel":
                         with self.cancel_lock:
                             if request["id"] == self.running_id:
-                                self.cancelled = True
+                                self.canceled = True
                             elif request["id"] in self.queued_ids:
                                 self.pending_cancels.add(request["id"])
                         continue
@@ -224,6 +236,9 @@ class _Worker:
                         continue
                 self.requests.put((action, request))
         except _FrameError as exc:
+            with self.cancel_lock:
+                if self.running_id is not None:
+                    self.canceled = True
             self.requests.put(("fatal", _error("protocol", str(exc))))
         except Exception as exc:  # noqa: BLE001 - Wake the main thread if the reader fails.
             self.requests.put(("fatal", _exception_reply("internal", exc)))
@@ -246,6 +261,8 @@ class _Worker:
         self._unload()
         export = device_handle = model = None
         try:
+            if request["trace"] and request["kernels"]:
+                raise ValueError("trace and kernels cannot be used together")
             if request["kernels"] and not kernels.enable(os.environ.get("TENSIX_KERNELS")):
                 raise FileNotFoundError("TENSIX_KERNELS names no checkout")
             export = Export(request["dir"])
@@ -304,7 +321,7 @@ class _Worker:
                     "cpu_s": 0.0,
                 }
             self.running_id = request_id
-            self.cancelled = False
+            self.canceled = False
 
         t1 = t2 = None
         try:
@@ -334,18 +351,18 @@ class _Worker:
                 self._send({"type": "token", "id": request_id, "t": token})
                 n_new += 1
                 with self.cancel_lock:
-                    if self.cancelled:
+                    if self.canceled:
                         t2 = time.perf_counter()
-                        raise _Cancelled
+                        raise _Canceled
 
             failure = None
             cpu_start = _cpu_seconds()
             t0 = time.perf_counter()
             try:
                 out, prefill_s, decode_s = generate(self.model, tokens, max_new, stop, on_token)
-            except _Cancelled:
+            except _Canceled:
                 pass
-            except (_FrameError, _ReplyClosed):
+            except (_ReplyClosed, _ReplyTooLarge):
                 raise
             except Exception as exc:  # noqa: BLE001 - Backend failures end this generation.
                 failure = _exception_reply("generate", exc, request_id)
@@ -353,16 +370,16 @@ class _Worker:
                 cpu_s = _cpu_seconds() - cpu_start
         finally:
             with self.cancel_lock:
-                cancelled = self.cancelled
+                canceled = self.canceled
                 self.running_id = None
-                self.cancelled = False
-                if cancelled and t2 is None:
+                self.canceled = False
+                if canceled and t2 is None:
                     t2 = time.perf_counter()
         if failure is not None:
             if max_new and fits:
                 _recover(self._unload)
             return failure
-        if cancelled:
+        if canceled:
             reason = "cancel"
             prefill_s, decode_s = (t1 - t0, t2 - t1) if t1 is not None else (0.0, 0.0)
         else:
@@ -386,8 +403,8 @@ class _Worker:
             return {
                 "type": "hello",
                 "proto": 1,
-                "tensix_runner": version("tensix-runner"),
-                "ttnn": version("ttnn"),
+                "tensix_runner": _version("tensix-runner", __version__),
+                "ttnn": _version("ttnn", None),
                 "device": self.device_info,
             }
         if kind == "load":
@@ -417,28 +434,32 @@ class _Worker:
                     return 0
                 request_id = request.get("id") if action == "error" else _generation_id(request)
                 try:
-                    reply = self._dispatch(request) if action == "request" else request
+                    try:
+                        reply = self._dispatch(request) if action == "request" else request
+                    except (_ReplyClosed, _ReplyTooLarge):
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - Keep the worker available.
+                        reply = _exception_reply("internal", exc, request_id)
                     self._send(reply)
-                except (_FrameError, _ReplyClosed):
-                    raise
-                except Exception as exc:  # noqa: BLE001 - Keep the worker available after errors.
-                    self._send(_exception_reply("internal", exc, request_id))
+                except _ReplyTooLarge as exc:
+                    try:
+                        self._send(_error("internal", str(exc), request_id))
+                    except _ReplyTooLarge:
+                        self._send(_error("internal", str(exc)))
                 if action == "fatal":
                     return 1
-        except _FrameError as exc:
-            with suppress(_ReplyClosed):
-                try:
-                    self._send(_error("protocol", str(exc), request_id))
-                except _FrameError:
-                    self._send(_error("protocol", str(exc)))
-            return 1
         except _ReplyClosed:
             return 1
         finally:
             _recover(self._unload)
 
 
+def _terminate(_signum, _frame):
+    raise SystemExit
+
+
 def main():
+    signal.signal(signal.SIGTERM, _terminate)
     reply_fd = os.dup(1)
     try:
         os.dup2(2, 1)
