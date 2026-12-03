@@ -33,7 +33,7 @@ string that the client supplies.
 |---|---|---|---|
 | `hello` | Integer `proto` equal to `1` | `hello` | Integer `proto` equal to `1`, installed version strings `tensix_runner` and `ttnn`, and `device` as an object or `null` |
 | `load` | String `dir`, integers `max_seq`, `trace_mb`, and `device_id`, and booleans `trace` and `kernels` | `loaded` | String `family`, integer `max_seq` from the model, number `seconds`, and object `device` |
-| `generate` | String `id`, integer arrays `tokens` and `stop_ids`, and integer `max_new` | `token` for each new token, then `done` | Each `token` has string `id` and integer `t`. The `done` fields are listed below. |
+| `generate` | String `id`, integer arrays `tokens` and `stop_ids` with IDs below the loaded model's vocabulary size, and integer `max_new` | `token` for each new token, then `done` | Each `token` has string `id` and integer `t`. The `done` fields are listed below. |
 | `cancel` | String `id` | None | |
 | `encode` | String `text` | `encoded` | Integer array `ids` |
 | `render` | Array `messages` of objects with string `role` and `content`, and boolean `think` | `rendered` | String `text` |
@@ -76,14 +76,17 @@ counts the token frames sent.
 | `stop` | The last token is in `stop_ids`, including when it uses the last available slot. |
 | `length` | The request used its token budget without ending on a stop token. |
 
-The worker accepts a `cancel` only for the active generation's `id`. A step in flight can finish
-and emit its token before the worker stops. A canceled generation leaves the model loaded. A later
+The worker accepts a `cancel` for a queued or running generation's `id`. A canceled queued
+generation ends with `done`, reason `cancel`, no tokens, and zero timings. If IDs repeat, a running
+generation takes the cancel first; otherwise it applies to the first queued generation with that ID.
+A cancel for an ID that is neither queued nor running is ignored. A step in flight can finish and
+emit its token before the worker stops. A canceled generation leaves the model loaded. A later
 generation starts with its own prefill.
 
 On normal completion, `prefill_s` and `decode_s` are the greedy loop's elapsed times. On
-cancellation, `prefill_s` runs from the start of the loop to the first token callback, and
-`decode_s` from that callback to the cancellation boundary. `cpu_s` is the worker process's user
-plus system CPU time spent in the generation call up to return or cancellation.
+cancellation after a token, `prefill_s` runs from the start of the loop to the first token callback,
+and `decode_s` from that callback to the cancellation boundary. `cpu_s` is the worker process's
+user plus system CPU time spent in the generation call up to return or cancellation.
 
 ## Errors and recovery
 
@@ -93,10 +96,10 @@ request includes a valid string `id`, it includes that `id` and serves as the te
 | Kind | Condition |
 |---|---|
 | `protocol` | Invalid frame or field, unknown request type, or unsupported `hello.proto`. |
-| `state` | `generate`, `encode`, or `render` before a successful load or after unload. |
+| `state` | `generate`, `encode`, or `render` before a successful load or after unload, unless a queued `generate` was canceled. |
 | `oom` | `MemoryError`, an `OSError` with `ENOMEM`, or a backend `RuntimeError` with an allocation diagnostic containing `out of memory`, case-insensitively. This takes precedence over the operation's error kind. |
 | `load` | Other export, kernel setup, device initialization or inspection, or model loading errors. |
-| `generate` | The greedy loop rejects the prompt, or prefill or decode fails. |
+| `generate` | A prompt or stop ID is outside the vocabulary, the greedy loop rejects the prompt, or prefill or decode fails. |
 | `internal` | A tokenizer, template, or cleanup failure, or another unexpected worker exception. |
 
 A failed load closes any device and export it opened. A failed generation that reaches device

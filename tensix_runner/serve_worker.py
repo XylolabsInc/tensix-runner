@@ -11,6 +11,7 @@ import threading
 import time
 from contextlib import suppress
 from importlib.metadata import version
+from itertools import chain
 from queue import SimpleQueue
 
 _LOG = logging.getLogger(__name__)
@@ -194,9 +195,12 @@ class _Worker:
         self.reply_fd = reply_fd
         self.requests = SimpleQueue()
         self.cancel_lock = threading.Lock()
+        self.queued_ids = {}
+        self.pending_cancels = set()
         self.running_id = None
         self.cancelled = False
         self.export = self.device_handle = self.model = self.device_info = self.tokenizer = None
+        self.vocab_size = None
 
     def _read_requests(self):
         try:
@@ -207,9 +211,17 @@ class _Worker:
                         with self.cancel_lock:
                             if request["id"] == self.running_id:
                                 self.cancelled = True
+                            elif request["id"] in self.queued_ids:
+                                self.pending_cancels.add(request["id"])
                         continue
                     if request["type"] == "exit":
                         break
+                    if request["type"] == "generate":
+                        with self.cancel_lock:
+                            request_id = request["id"]
+                            self.queued_ids[request_id] = self.queued_ids.get(request_id, 0) + 1
+                            self.requests.put((action, request))
+                        continue
                 self.requests.put((action, request))
         except _FrameError as exc:
             self.requests.put(("fatal", _error("protocol", str(exc))))
@@ -222,7 +234,7 @@ class _Worker:
         _write_frame(self.reply_fd, reply)
 
     def _unload(self):
-        self.model = self.tokenizer = self.device_info = None
+        self.model = self.tokenizer = self.device_info = self.vocab_size = None
         export, device_handle = self.export, self.device_handle
         self.export = self.device_handle = None
         _close(export, device_handle)
@@ -237,6 +249,7 @@ class _Worker:
             if request["kernels"] and not kernels.enable(os.environ.get("TENSIX_KERNELS")):
                 raise FileNotFoundError("TENSIX_KERNELS names no checkout")
             export = Export(request["dir"])
+            vocab_size = export.text_config["vocab_size"]
             trace = request["trace"]
             trace_bytes = request["trace_mb"] * 2**20 if trace else 0
             device_handle = device.open_device(request["device_id"], trace_region_size=trace_bytes)
@@ -263,6 +276,7 @@ class _Worker:
         else:
             self.export, self.device_handle, self.model = export, device_handle, model
             self.device_info = device_info
+            self.vocab_size = vocab_size
         finally:
             if self.model is None:
                 model = None
@@ -270,33 +284,61 @@ class _Worker:
         return reply
 
     def _generate(self, request):
-        from .generate import generate
-
         request_id = request["id"]
-        tokens, max_new, stop = request["tokens"], request["max_new"], set(request["stop_ids"])
+        tokens = request["tokens"]
         n_prompt = len(tokens)
-        fits = 0 < n_prompt <= self.model.max_seq
-        if max_new and fits:
-            max_new = min(max_new, self.model.max_seq - n_prompt + 1)
-        n_new = 0
-        t1 = t2 = None
-
-        def on_token(token):
-            nonlocal n_new, t1, t2
-            if n_new == 0:
-                t1 = time.perf_counter()
-            self._send({"type": "token", "id": request_id, "t": token})
-            n_new += 1
-            with self.cancel_lock:
-                if self.cancelled:
-                    t2 = time.perf_counter()
-                    raise _Cancelled
-
         with self.cancel_lock:
-            self.running_id = request_id if max_new else None
+            self.queued_ids[request_id] -= 1
+            if not self.queued_ids[request_id]:
+                del self.queued_ids[request_id]
+            if request_id in self.pending_cancels:
+                self.pending_cancels.remove(request_id)
+                return {
+                    "type": "done",
+                    "id": request_id,
+                    "reason": "cancel",
+                    "n_prompt": n_prompt,
+                    "n_new": 0,
+                    "prefill_s": 0.0,
+                    "decode_s": 0.0,
+                    "cpu_s": 0.0,
+                }
+            self.running_id = request_id
             self.cancelled = False
-        failure = None
+
+        t1 = t2 = None
         try:
+            if self.model is None:
+                return _error("state", "no model is loaded", request_id)
+            for token in chain(tokens, request["stop_ids"]):
+                if token >= self.vocab_size:
+                    return {
+                        "type": "error",
+                        "kind": "generate",
+                        "id": request_id,
+                        "msg": f"token id {token} is not below vocabulary size {self.vocab_size}",
+                    }
+
+            from .generate import generate
+
+            max_new, stop = request["max_new"], set(request["stop_ids"])
+            fits = 0 < n_prompt <= self.model.max_seq
+            if max_new and fits:
+                max_new = min(max_new, self.model.max_seq - n_prompt + 1)
+            n_new = 0
+
+            def on_token(token):
+                nonlocal n_new, t1, t2
+                if n_new == 0:
+                    t1 = time.perf_counter()
+                self._send({"type": "token", "id": request_id, "t": token})
+                n_new += 1
+                with self.cancel_lock:
+                    if self.cancelled:
+                        t2 = time.perf_counter()
+                        raise _Cancelled
+
+            failure = None
             cpu_start = _cpu_seconds()
             t0 = time.perf_counter()
             try:
@@ -322,7 +364,7 @@ class _Worker:
             return failure
         if cancelled:
             reason = "cancel"
-            prefill_s, decode_s = t1 - t0, t2 - t1
+            prefill_s, decode_s = (t1 - t0, t2 - t1) if t1 is not None else (0.0, 0.0)
         else:
             reason = "stop" if out and out[-1] in stop else "length"
         return {
@@ -353,6 +395,8 @@ class _Worker:
         if kind == "unload":
             self._unload()
             return {"type": "unloaded"}
+        if kind == "generate":
+            return self._generate(request)
         if self.model is None:
             return _error("state", "no model is loaded", _generation_id(request))
         if kind == "encode":
@@ -360,10 +404,8 @@ class _Worker:
                 self.tokenizer = generate.tokenizer(self.export)
             ids = self.tokenizer.encode(request["text"], add_special_tokens=False).ids
             return {"type": "encoded", "ids": ids}
-        if kind == "render":
-            text = generate.chat_prompt(self.export, request["messages"], thinking=request["think"])
-            return {"type": "rendered", "text": text}
-        return self._generate(request)
+        text = generate.chat_prompt(self.export, request["messages"], thinking=request["think"])
+        return {"type": "rendered", "text": text}
 
     def run(self):
         threading.Thread(target=self._read_requests, daemon=True).start()
