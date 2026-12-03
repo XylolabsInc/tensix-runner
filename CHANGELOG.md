@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+### Added
+- Added a stdin/stdout worker (protocol 1) with model loading, token streaming, and cancellation.
+
 ### Fixed
 - A one-token prompt of a Qwen3.5 speculative request goes through the padded prefill rows, so the MTP inputs have the
   same row count.

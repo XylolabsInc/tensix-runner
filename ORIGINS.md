@@ -23,9 +23,10 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 14 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 17 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 115 | 0 | documentation |
+| `README.md` | ours |  | 118 | 0 | documentation |
+| `docs/worker-protocol.md` | ours |  | 68 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 20 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
 | `scripts/install.sh` | ours |  | 37 | 1 |  |
@@ -37,7 +38,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/device.py` | ours |  | 25 | 3 |  |
 | `tensix_runner/export.py` | ours |  | 74 | 3 |  |
 | `tensix_runner/generate.py` | ours |  | 83 | 2 | Prompts, stop tokens and the greedy loop |
-| `tensix_runner/kernels.py` | ours |  | 50 | 1 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
+| `tensix_runner/kernels.py` | ours |  | 52 | 1 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 55 | 7 | A layer's paged KV cache for one sequence |
 | `tensix_runner/models/__init__.py` | ours |  | 8 | 1 | The model families, by the checkpoint's model_type |
 | `tensix_runner/models/gemma4.py` | ours |  | 213 | 15 | Gemma 4's text models with per-layer inputs (gemma-4-E2B, gemma-4-E4B) on one chip |
@@ -46,6 +47,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/ops.py` | ours |  | 75 | 9 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
 | `tensix_runner/pcc.py` | ours |  | 165 | 6 | Layer and model checks against transformers on the same export (the `ref` extra) |
 | `tensix_runner/rope.py` | ours |  | 36 | 2 | Rotary position embedding in Hugging Face's layout (rotate_half: the first and second halves of each head pair up), for ttnn.experimental.rotary_embedding_hf |
+| `tensix_runner/serve_worker.py` | ours |  | 123 | 2 | stdin/stdout worker, protocol 1 |
 | `tensix_runner/weights.py` | ours |  | 17 | 2 | Weights packed for TT-NN exactly as the export stores them |
 | `tests/conftest.py` | ours |  | 40 | 5 | Shared fixtures |
 | `tests/test_bfp.py` | ours |  | 21 | 2 | The torch grid check: bfp() on hand-computed blocks and on_grid() on rounded and raw weights |
@@ -78,6 +80,8 @@ were counted again on 2026-11-28 against the same trees.
 For the 0.1.3 fixes, the "Lines compared" column of every row was recounted on 2026-11-28 (`git ls-files`, lines of
 30 or more characters after whitespace normalization); the "Lines in tt-metal" column and the token comparison below
 were not rerun, so they still describe the 2026-11-25 to 2026-11-28 runs above.
+The protocol 1 worker and the four other files it adds or changes in the table were compared on 2026-12-03 against
+tt-metal v0.81.1 and the TT-NN 0.81.1 runtime tree.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

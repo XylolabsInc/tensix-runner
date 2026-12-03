@@ -1,0 +1,106 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright 2026 Xylolabs -->
+
+# Worker protocol 1
+
+Start the worker with `python -m tensix_runner.serve_worker` and no arguments. The worker inherits
+the environment. Send requests on stdin and read replies on stdout. Logs, warnings, and native
+output go to stderr.
+
+## Frames and request order
+
+Each frame starts with a four-byte unsigned little-endian payload length, followed by exactly that
+many bytes of UTF-8 JSON. Each payload is an object with a string `type`. The payload limit is
+16 MiB (16,777,216 bytes), inclusive, in both directions. The worker writes each reply immediately.
+
+The worker dispatches requests in arrival order. A reader thread handles valid `cancel` requests
+while the main thread runs generation. Other requests wait for generation to finish. The main
+thread owns the export, model, device, and reply stream.
+
+A complete frame with invalid UTF-8, JSON, or fields gets a recoverable `protocol` error. If a
+frame exceeds the limit or stdin ends inside a frame, the worker sends a `protocol` error if the
+reply pipe is open, closes the device, and exits with a nonzero status. A broken reply pipe also
+triggers shutdown and cleanup. EOF between frames acts as `exit` after queued requests.
+
+## Requests and replies
+
+All listed request fields are required. The worker ignores extra fields. Integer fields reject
+JSON booleans. A `max_seq` must be a positive multiple of 32. `device_id`, `trace_mb`, `max_new`,
+and token IDs must be nonnegative integers. `dir` must be a nonempty string. `id` is an opaque
+string that the client supplies.
+
+| Request | Fields | Reply | Fields |
+|---|---|---|---|
+| `hello` | Integer `proto` equal to `1` | `hello` | Integer `proto` equal to `1`, installed version strings `tensix_runner` and `ttnn`, and `device` as an object or `null` |
+| `load` | String `dir`, integers `max_seq`, `trace_mb`, and `device_id`, and booleans `trace` and `kernels` | `loaded` | String `family`, integer `max_seq` from the model, number `seconds`, and object `device` |
+| `generate` | String `id`, integer arrays `tokens` and `stop_ids`, and integer `max_new` | `token` for each new token, then `done` | Each `token` has string `id` and integer `t`. The `done` fields are listed below. |
+| `cancel` | String `id` | None | |
+| `encode` | String `text` | `encoded` | Integer array `ids` |
+| `render` | Array `messages` of objects with string `role` and `content`, and boolean `think` | `rendered` | String `text` |
+| `unload` | | `unloaded` | |
+| `exit` | | None | |
+
+The `device` object holds `arch` (string), `grid` (two integers in `[x, y]` order), `dram_banks`
+and `l1_bytes` (integers), and `simulator` (boolean). `hello` returns `null` for `device` until a
+model has loaded and after it is unloaded.
+
+### Model and tokenizer
+
+A valid `load` first unloads any resident model. `dir` points to the export directory. When
+`trace` is true, the worker reserves `trace_mb * 2**20` bytes for traces. Otherwise it reserves
+zero bytes. When `kernels` is true, `TENSIX_KERNELS` must name a usable optional kernels checkout.
+`family` is the runner's family for the export's model type. `seconds` measures model loading
+with a monotonic clock, excluding device opening and inspection.
+
+`render` applies the loaded export's chat template to `messages`, using `think` for the template's
+thinking option. `encode` encodes `text` with the loaded export's tokenizer with special tokens
+disabled. `unload` releases the model, tokenizer, device, and export, and is safe to repeat.
+`exit` and clean EOF release the same resources and return status zero.
+
+### Generation and cancellation
+
+`generate` takes prompt IDs in `tokens` and uses `stop_ids` as its stop set. For a positive
+`max_new` and a nonempty prompt that fits, the worker caps the budget at
+`max_seq - len(tokens) + 1`. Prefill produces the first token, so a prompt that fills the cache
+can still produce one token. With a positive budget, an empty or overfull prompt is a `generate`
+error. A zero budget returns `length` with zero new tokens and zero prefill and decode seconds.
+
+Every selected token, including the prefill token and any stop token, is sent as a `token` frame.
+The `done` frame has the request's string `id`, a string `reason`, integer `n_prompt` and `n_new`,
+and numeric `prefill_s`, `decode_s`, and `cpu_s`. `n_prompt` counts the input tokens and `n_new`
+counts the token frames sent.
+
+| Reason | Condition |
+|---|---|
+| `cancel` | The worker accepted a matching cancel before committing completion. |
+| `stop` | The last token is in `stop_ids`, including when it uses the last available slot. |
+| `length` | The request used its token budget without ending on a stop token. |
+
+The worker accepts a `cancel` only for the active generation's `id`. A step in flight can finish
+and emit its token before the worker stops. A canceled generation leaves the model loaded. A later
+generation starts with its own prefill.
+
+On normal completion, `prefill_s` and `decode_s` are the greedy loop's elapsed times. On
+cancellation, `prefill_s` runs from the start of the loop to the first token callback, and
+`decode_s` from that callback to the cancellation boundary. `cpu_s` is the worker process's user
+plus system CPU time spent in the generation call up to return or cancellation.
+
+## Errors and recovery
+
+An `error` reply contains string `kind` and short string `msg`. When it ends a generation whose
+request includes a valid string `id`, it includes that `id` and serves as the terminal frame.
+
+| Kind | Condition |
+|---|---|
+| `protocol` | Invalid frame or field, unknown request type, or unsupported `hello.proto`. |
+| `state` | `generate`, `encode`, or `render` before a successful load or after unload. |
+| `oom` | `MemoryError`, an `OSError` with `ENOMEM`, or a backend `RuntimeError` with an allocation diagnostic containing `out of memory`, case-insensitively. This takes precedence over the operation's error kind. |
+| `load` | Other export, kernel setup, device initialization or inspection, or model loading errors. |
+| `generate` | The greedy loop rejects the prompt, or prefill or decode fails. |
+| `internal` | A tokenizer, template, or cleanup failure, or another unexpected worker exception. |
+
+A failed load closes any device and export it opened. A failed generation that reaches device
+execution unloads the model so the client can load again. Prompt validation failures and
+cancellation keep the model loaded. The worker stays available after recoverable request errors.
+It logs cleanup failures during recovery to stderr and replies with the error that triggered
+recovery.

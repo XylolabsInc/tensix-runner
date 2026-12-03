@@ -114,6 +114,9 @@ prompt tokens it has, and `--pp`, and `--depth` (at least 1) plus `--tg`, must f
 else it stops with a message naming the value and the limit. Its rates count the tokens actually
 prefilled.
 
+Run `python -m tensix_runner.serve_worker` to start a worker that serves protocol 1 frames over stdin and stdout.
+See the [worker protocol](docs/worker-protocol.md).
+
 ## Kernels (optional)
 
 ```

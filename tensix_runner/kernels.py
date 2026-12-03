@@ -41,6 +41,11 @@ def enable(path=None):
     return True
 
 
+def disable():
+    """Restore the disabled kernel selector."""
+    _STATE.update(dr=None, path=None)
+
+
 def enabled():
     return _STATE["dr"] is not None
 

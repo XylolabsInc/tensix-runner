@@ -1,0 +1,409 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+"""Serve protocol 1 frames over stdin and stdout for a parent process."""
+
+import errno
+import json
+import logging
+import os
+import resource
+import threading
+import time
+from contextlib import suppress
+from importlib.metadata import version
+from queue import SimpleQueue
+
+_LOG = logging.getLogger(__name__)
+_MAX_PAYLOAD = 16 * 2**20
+
+
+class _FrameError(Exception):
+    """A framing error that ends the session."""
+
+
+class _ReplyClosed(Exception):
+    """The parent process closed the reply stream."""
+
+
+class _Cancelled(Exception):
+    """Stop the greedy loop at a token boundary."""
+
+
+def _read_exact(size, *, between_frames=False):
+    data = bytearray()
+    while len(data) < size:
+        chunk = os.read(0, size - len(data))
+        if not chunk:
+            if between_frames and not data:
+                return None
+            raise _FrameError("EOF inside a frame")
+        data.extend(chunk)
+    return data
+
+
+def _read_frame():
+    header = _read_exact(4, between_frames=True)
+    if header is None:
+        return None
+    size = int.from_bytes(header, "little")
+    if size > _MAX_PAYLOAD:
+        raise _FrameError("request exceeds 16 MiB")
+    return _read_exact(size)
+
+
+def _write_frame(fd, reply):
+    text = json.dumps(reply, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    payload = text.encode("utf-8", errors="backslashreplace")
+    if len(payload) > _MAX_PAYLOAD:
+        raise _FrameError("reply too big")
+    try:
+        for part in (len(payload).to_bytes(4, "little"), payload):
+            remaining = memoryview(part)
+            while remaining:
+                written = os.write(fd, remaining)
+                if not written:
+                    raise _ReplyClosed
+                remaining = remaining[written:]
+    except OSError as exc:
+        raise _ReplyClosed from exc
+
+
+def _error(kind, message, request_id=None):
+    reply = {"type": "error", "kind": kind, "msg": message.strip().partition("\n")[0][:240]}
+    if request_id is not None:
+        reply["id"] = request_id
+    return reply
+
+
+def _exception_reply(kind, exc, request_id=None):
+    message = str(exc) or type(exc).__name__
+    if (
+        isinstance(exc, MemoryError)
+        or (isinstance(exc, OSError) and exc.errno == errno.ENOMEM)
+        or (isinstance(exc, RuntimeError) and "out of memory" in message.casefold())
+    ):
+        kind = "oom"
+    return _error(kind, message, request_id)
+
+
+def _string(value):
+    return isinstance(value, str)
+
+
+def _nonnegative(value):
+    return type(value) is int and value >= 0
+
+
+def _token_ids(value):
+    return isinstance(value, list) and all(_nonnegative(token) for token in value)
+
+
+def _messages(value):
+    return isinstance(value, list) and all(
+        isinstance(message, dict)
+        and _string(message.get("role"))
+        and _string(message.get("content"))
+        for message in value
+    )
+
+
+_FIELDS = {
+    "hello": {"proto": lambda value: type(value) is int and value == 1},
+    "load": {
+        "dir": lambda value: _string(value) and bool(value),
+        "max_seq": lambda value: _nonnegative(value) and value > 0 and value % 32 == 0,
+        "trace": lambda value: isinstance(value, bool),
+        "trace_mb": _nonnegative,
+        "device_id": _nonnegative,
+        "kernels": lambda value: isinstance(value, bool),
+    },
+    "generate": {
+        "id": _string,
+        "tokens": _token_ids,
+        "max_new": _nonnegative,
+        "stop_ids": _token_ids,
+    },
+    "cancel": {"id": _string},
+    "encode": {"text": _string},
+    "render": {"messages": _messages, "think": lambda value: isinstance(value, bool)},
+    "unload": {},
+    "exit": {},
+}
+
+
+def _generation_id(request):
+    if request.get("type") == "generate" and _string(request.get("id")):
+        return request["id"]
+    return None
+
+
+def _reject_constant(value):
+    raise ValueError(f"{value} is not a JSON value")
+
+
+def _parse_request(payload):
+    try:
+        request = json.loads(payload.decode("utf-8"), parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return "error", _error("protocol", "invalid UTF-8 or JSON")
+    except MemoryError as exc:
+        return "error", _exception_reply("internal", exc)
+    if not isinstance(request, dict) or not _string(request.get("type")):
+        return "error", _error("protocol", "expected an object with a string type")
+    fields = _FIELDS.get(request["type"])
+    if fields is None:
+        return "error", _error("protocol", "unknown request type")
+    for name, valid in fields.items():
+        if not valid(request.get(name)):
+            return "error", _error(
+                "protocol", f"invalid or missing {name}", _generation_id(request)
+            )
+    return "request", request
+
+
+def _close(export, device_handle):
+    from . import kernels
+
+    try:
+        if device_handle is not None:
+            import ttnn
+
+            ttnn.close_device(device_handle)
+    finally:
+        try:
+            if export is not None:
+                export.close()
+        finally:
+            kernels.disable()
+
+
+def _recover(cleanup, *args):
+    try:
+        cleanup(*args)
+    except Exception:  # noqa: BLE001 - Preserve the original error during recovery.
+        _LOG.exception("worker cleanup failed")
+
+
+def _cpu_seconds():
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    return usage.ru_utime + usage.ru_stime
+
+
+class _Worker:
+    def __init__(self, reply_fd):
+        self.reply_fd = reply_fd
+        self.requests = SimpleQueue()
+        self.cancel_lock = threading.Lock()
+        self.running_id = None
+        self.cancelled = False
+        self.export = self.device_handle = self.model = self.device_info = self.tokenizer = None
+
+    def _read_requests(self):
+        try:
+            while (payload := _read_frame()) is not None:
+                action, request = _parse_request(payload)
+                if action == "request":
+                    if request["type"] == "cancel":
+                        with self.cancel_lock:
+                            if request["id"] == self.running_id:
+                                self.cancelled = True
+                        continue
+                    if request["type"] == "exit":
+                        break
+                self.requests.put((action, request))
+        except _FrameError as exc:
+            self.requests.put(("fatal", _error("protocol", str(exc))))
+        except Exception as exc:  # noqa: BLE001 - Wake the main thread if the reader fails.
+            self.requests.put(("fatal", _exception_reply("internal", exc)))
+        else:
+            self.requests.put(("exit", None))
+
+    def _send(self, reply):
+        _write_frame(self.reply_fd, reply)
+
+    def _unload(self):
+        self.model = self.tokenizer = self.device_info = None
+        export, device_handle = self.export, self.device_handle
+        self.export = self.device_handle = None
+        _close(export, device_handle)
+
+    def _load(self, request):
+        from . import device, kernels, models
+        from .export import Export
+
+        self._unload()
+        export = device_handle = model = None
+        try:
+            if request["kernels"] and not kernels.enable(os.environ.get("TENSIX_KERNELS")):
+                raise FileNotFoundError("TENSIX_KERNELS names no checkout")
+            export = Export(request["dir"])
+            trace = request["trace"]
+            trace_bytes = request["trace_mb"] * 2**20 if trace else 0
+            device_handle = device.open_device(request["device_id"], trace_region_size=trace_bytes)
+            info = device.info(device_handle)
+            device_info = {
+                "arch": info.arch,
+                "grid": list(info.grid),
+                "dram_banks": info.dram_banks,
+                "l1_bytes": info.l1_bytes,
+                "simulator": info.simulator,
+            }
+            start = time.monotonic()
+            model = models.load(export, device_handle, max_seq=request["max_seq"], trace=trace)
+            seconds = time.monotonic() - start
+            reply = {
+                "type": "loaded",
+                "family": models.FAMILIES[export.model_type],
+                "max_seq": model.max_seq,
+                "seconds": seconds,
+                "device": device_info,
+            }
+        except Exception as exc:  # noqa: BLE001 - A failed load is a request error.
+            reply = _exception_reply("load", exc)
+        else:
+            self.export, self.device_handle, self.model = export, device_handle, model
+            self.device_info = device_info
+        finally:
+            if self.model is None:
+                model = None
+                _recover(_close, export, device_handle)
+        return reply
+
+    def _generate(self, request):
+        from .generate import generate
+
+        request_id = request["id"]
+        tokens, max_new, stop = request["tokens"], request["max_new"], set(request["stop_ids"])
+        n_prompt = len(tokens)
+        fits = 0 < n_prompt <= self.model.max_seq
+        if max_new and fits:
+            max_new = min(max_new, self.model.max_seq - n_prompt + 1)
+        n_new = 0
+        t1 = t2 = None
+
+        def on_token(token):
+            nonlocal n_new, t1, t2
+            if n_new == 0:
+                t1 = time.perf_counter()
+            self._send({"type": "token", "id": request_id, "t": token})
+            n_new += 1
+            with self.cancel_lock:
+                if self.cancelled:
+                    t2 = time.perf_counter()
+                    raise _Cancelled
+
+        with self.cancel_lock:
+            self.running_id = request_id if max_new else None
+            self.cancelled = False
+        failure = None
+        try:
+            cpu_start = _cpu_seconds()
+            t0 = time.perf_counter()
+            try:
+                out, prefill_s, decode_s = generate(self.model, tokens, max_new, stop, on_token)
+            except _Cancelled:
+                pass
+            except (_FrameError, _ReplyClosed):
+                raise
+            except Exception as exc:  # noqa: BLE001 - Backend failures end this generation.
+                failure = _exception_reply("generate", exc, request_id)
+            if failure is None:
+                cpu_s = _cpu_seconds() - cpu_start
+        finally:
+            with self.cancel_lock:
+                cancelled = self.cancelled
+                self.running_id = None
+                self.cancelled = False
+                if cancelled and t2 is None:
+                    t2 = time.perf_counter()
+        if failure is not None:
+            if max_new and fits:
+                _recover(self._unload)
+            return failure
+        if cancelled:
+            reason = "cancel"
+            prefill_s, decode_s = t1 - t0, t2 - t1
+        else:
+            reason = "stop" if out and out[-1] in stop else "length"
+        return {
+            "type": "done",
+            "id": request_id,
+            "reason": reason,
+            "n_prompt": n_prompt,
+            "n_new": n_new,
+            "prefill_s": prefill_s,
+            "decode_s": decode_s,
+            "cpu_s": cpu_s,
+        }
+
+    def _dispatch(self, request):
+        from . import generate
+
+        kind = request["type"]
+        if kind == "hello":
+            return {
+                "type": "hello",
+                "proto": 1,
+                "tensix_runner": version("tensix-runner"),
+                "ttnn": version("ttnn"),
+                "device": self.device_info,
+            }
+        if kind == "load":
+            return self._load(request)
+        if kind == "unload":
+            self._unload()
+            return {"type": "unloaded"}
+        if self.model is None:
+            return _error("state", "no model is loaded", _generation_id(request))
+        if kind == "encode":
+            if self.tokenizer is None:
+                self.tokenizer = generate.tokenizer(self.export)
+            ids = self.tokenizer.encode(request["text"], add_special_tokens=False).ids
+            return {"type": "encoded", "ids": ids}
+        if kind == "render":
+            text = generate.chat_prompt(self.export, request["messages"], thinking=request["think"])
+            return {"type": "rendered", "text": text}
+        return self._generate(request)
+
+    def run(self):
+        threading.Thread(target=self._read_requests, daemon=True).start()
+        request_id = None
+        try:
+            while True:
+                action, request = self.requests.get()
+                if action == "exit":
+                    return 0
+                request_id = request.get("id") if action == "error" else _generation_id(request)
+                try:
+                    reply = self._dispatch(request) if action == "request" else request
+                    self._send(reply)
+                except (_FrameError, _ReplyClosed):
+                    raise
+                except Exception as exc:  # noqa: BLE001 - Keep the worker available after errors.
+                    self._send(_exception_reply("internal", exc, request_id))
+                if action == "fatal":
+                    return 1
+        except _FrameError as exc:
+            with suppress(_ReplyClosed):
+                try:
+                    self._send(_error("protocol", str(exc), request_id))
+                except _FrameError:
+                    self._send(_error("protocol", str(exc)))
+            return 1
+        except _ReplyClosed:
+            return 1
+        finally:
+            _recover(self._unload)
+
+
+def main():
+    reply_fd = os.dup(1)
+    try:
+        os.dup2(2, 1)
+        return _Worker(reply_fd).run()
+    finally:
+        os.close(reply_fd)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
