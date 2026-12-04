@@ -66,10 +66,27 @@ class Weight:
         self.n = w.shape[0]
         self.t, _ = _STATE["dr"].native_weight(device, w.float(), dtype)
 
-    def __call__(self, x, fidelity, mc):
+    @classmethod
+    def from_packed(cls, device, packed):
+        """Upload a checked host TT-NN pack [in, out] in the dense reader's bank layout."""
+        import ttnn
+        from common.device import sharded_memcfg
+
+        rows, cols = packed.shape
+        weight = cls.__new__(cls)
+        weight.n = cols
+        weight.t = ttnn.to_device(
+            ttnn.reshape(packed, (1, 1, rows, cols)),
+            device,
+            memory_config=sharded_memcfg(device, rows, cols),
+        )
+        return weight
+
+    def __call__(self, x, fidelity, mc, *, out32=False):
         import ttnn
 
-        y = _STATE["dr"].matmul(x, self.t, None, fidelity=fidelity, memory_config=mc)
+        options = {"out32": True} if out32 else {}
+        y = _STATE["dr"].matmul(x, self.t, None, fidelity=fidelity, memory_config=mc, **options)
         if y.shape[-1] != self.n:  # padding columns of a bank count that does not divide out
             z = ttnn.slice(y, [0, 0, 0, 0], [1, 1, y.shape[-2], self.n], memory_config=mc)
             ttnn.deallocate(y)

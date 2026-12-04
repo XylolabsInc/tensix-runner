@@ -23,9 +23,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 24 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 25 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 98 | 0 | documentation |
+| `README.md` | ours |  | 99 | 0 | documentation |
 | `docs/worker-protocol.md` | ours |  | 76 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 20 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
@@ -34,21 +34,24 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/__init__.py` | ours |  | 3 | 1 | tensix-runner: Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices through ttnn |
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
-| `tensix_runner/cli.py` | ours |  | 250 | 3 | tensix-runner's command line |
+| `tensix_runner/cli.py` | ours |  | 261 | 3 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 25 | 3 |  |
-| `tensix_runner/export.py` | ours |  | 74 | 3 |  |
-| `tensix_runner/generate.py` | ours |  | 87 | 2 | Prompts, stop tokens and the greedy loop |
-| `tensix_runner/kernels.py` | ours |  | 52 | 1 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
+| `tensix_runner/export.py` | ours |  | 85 | 3 |  |
+| `tensix_runner/generate.py` | ours |  | 89 | 2 | Prompts, stop tokens and the greedy loop |
+| `tensix_runner/kernels.py` | ours |  | 58 | 1 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 55 | 7 | A layer's paged KV cache for one sequence |
-| `tensix_runner/models/__init__.py` | ours |  | 11 | 1 | The model families, by the checkpoint's model_type |
+| `tensix_runner/models/__init__.py` | ours |  | 12 | 1 | The model families, by the checkpoint's model_type |
 | `tensix_runner/models/gemma4.py` | ours |  | 225 | 15 | Gemma 4's text models (gemma-4-E2B, gemma-4-E4B with per-layer inputs; gemma-4-12B) on one chip |
+| `tensix_runner/models/glm47.py` | ours |  | 149 | 12 | GLM-4.7-Flash decoder, latent attention and paged cache |
+| `tensix_runner/models/glm47_export.py` | ours |  | 186 | 3 | GLM tensor layout, weight packing and DRAM fit checks |
+| `tensix_runner/models/glm47_moe.py` | ours |  | 126 | 6 | GLM shared and routed experts with optional kernels |
 | `tensix_runner/models/qwen2.py` | ours |  | 108 | 5 | Qwen2.5 dense on one chip: the Qwen3 decoder with a biased qkv projection |
 | `tensix_runner/models/qwen3.py` | ours |  | 226 | 18 | Qwen3 dense (Qwen3-0.6B to Qwen3-32B) and the Llama family (Llama 3.x, Mistral) on one chip |
 | `tensix_runner/models/qwen35.py` | ours |  | 346 | 11 | Qwen3.5 (Qwen3.5-0.8B to Qwen3.5-27B) on one chip: Gated DeltaNet and gated attention layers |
 | `tensix_runner/ops.py` | ours |  | 75 | 9 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
-| `tensix_runner/pcc.py` | ours |  | 165 | 6 | Layer and model checks against transformers on the same export (the `ref` extra) |
+| `tensix_runner/pcc.py` | ours |  | 199 | 7 | Layer and model checks against transformers on the same export (the `ref` extra) |
 | `tensix_runner/rope.py` | ours |  | 36 | 2 | Rotary position embedding in Hugging Face's layout (rotate_half: the first and second halves of each head pair up), for ttnn.experimental.rotary_embedding_hf |
-| `tensix_runner/serve_worker.py` | ours |  | 146 | 2 | stdin/stdout worker, protocol 1 |
+| `tensix_runner/serve_worker.py` | ours |  | 148 | 2 | stdin/stdout worker, protocol 1 |
 | `tensix_runner/weights.py` | ours |  | 17 | 2 | Weights packed for TT-NN exactly as the export stores them |
 | `tests/conftest.py` | ours |  | 40 | 5 | Shared fixtures |
 | `tests/test_bfp.py` | ours |  | 21 | 2 | The torch grid check: bfp() on hand-computed blocks and on_grid() on rounded and raw weights |
@@ -60,6 +63,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_export_device.py` | ours |  | 13 | 1 |  |
 | `tests/test_gemma4.py` | ours |  | 110 | 15 | Gemma 4 on the host: which layer's KV cache each layer reads, the RoPE frequencies of both layer types (against transformers where it is installed), and gemma-4-12B's KV heads, keys as values and loading without per-layer inputs |
 | `tests/test_generate.py` | ours |  | 48 | 2 | The chat template, the stop tokens and the greedy loop's bookkeeping, on the host |
+| `tests/test_glm47_attention.py` | ours |  | 107 | 4 | Latent attention, cache and expert conversion tests |
+| `tests/test_glm47_export.py` | ours |  | 135 | 7 | GLM export layout, packing and prompt tests |
+| `tests/test_glm47_moe.py` | ours |  | 121 | 3 | Expert routing and kernel packing tests |
 | `tests/test_kernels.py` | ours |  | 33 | 2 |  |
 | `tests/test_kv.py` | ours |  | 57 | 10 |  |
 | `tests/test_ops.py` | ours |  | 10 | 2 | compute_config's matmul accumulation: bf16 on ttsim's Wormhole only, fp32 everywhere else (needs the ttnn package, no device) |
@@ -100,6 +106,7 @@ The files the Qwen2.5 change adds or touches (`AGENTS.md`, `CHANGELOG.md`, `READ
 `tests/test_qwen2.py`) were counted on 2026-12-05 against the same trees.
 The four files the raw-prompt BOS fix touches (`CHANGELOG.md`, `README.md`, `tensix_runner/generate.py`,
 `tests/test_generate.py`) were counted again on 2026-12-05 against the same trees.
+The files the GLM-4.7-Flash change adds or touches (`CHANGELOG.md`, `README.md`, `tensix_runner/cli.py`, `tensix_runner/export.py`, `tensix_runner/generate.py`, `tensix_runner/kernels.py`, `tensix_runner/models/__init__.py`, `tensix_runner/models/glm47.py`, `tensix_runner/models/glm47_export.py`, `tensix_runner/models/glm47_moe.py`, `tensix_runner/pcc.py`, `tensix_runner/serve_worker.py`, `tests/test_glm47_attention.py`, `tests/test_glm47_export.py`, `tests/test_glm47_moe.py`) were counted on 2026-12-05 using the tt-metal v0.81.1 line index.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

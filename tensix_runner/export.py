@@ -18,6 +18,16 @@ class ExportError(ValueError):
     """The directory is not an export this runner can load."""
 
 
+def _unique_records(pairs):
+    """Keep duplicate JSON keys visible while reading the GLM manifest and physical index."""
+    records = {}
+    for name, value in pairs:
+        if name in records:
+            raise ExportError(f"{name}: duplicate record")
+        records[name] = value
+    return records
+
+
 class Export:
     def __init__(self, root):
         self.root = Path(root).expanduser()
@@ -27,11 +37,13 @@ class Export:
                 raise ExportError(f"{self.root}: no {f.name} (not a Xylolabs Tensix export)")
         self.config = json.loads(cfg.read_text())
         raw = man.read_bytes()
-        self.manifest = json.loads(raw)
+        glm = self.model_type == "glm4_moe_lite"
+        read_options = {"object_pairs_hook": _unique_records} if glm else {}
+        self.manifest = json.loads(raw, **read_options)
         self.sha1 = hashlib.sha1(raw).hexdigest()  # names the weight cache
         index = self.root / "model.safetensors.index.json"
         if index.exists():
-            self.weight_map = json.loads(index.read_text())["weight_map"]
+            self.weight_map = json.loads(index.read_text(), **read_options)["weight_map"]
         elif (self.root / "model.safetensors").exists():
             from safetensors import safe_open
 
@@ -41,7 +53,13 @@ class Export:
             raise ExportError(f"{self.root}: no model.safetensors.index.json or model.safetensors")
         self._handles = {}
         self.formats = self._formats()
-        self.prefix = self._prefix()
+        if glm:
+            from .models.glm47_export import Layout
+
+            self.prefix = "model."
+            self.glm47 = Layout(self)
+        else:
+            self.prefix = self._prefix()
 
     @property
     def text_config(self):
@@ -64,6 +82,8 @@ class Export:
                         f"layer {layer} {proj}: format {fmt!r} is not one of {FORMATS}"
                     )
                 if info.get("online"):
+                    if self.model_type == "glm4_moe_lite":
+                        raise NotImplementedError(f"layer {layer} {proj}: online rotation")
                     raise ExportError(
                         f"layer {layer} {proj}: an online rotation, which this runner does not apply"
                     )
@@ -133,6 +153,13 @@ class Export:
 
     def matrices(self, layers=None):
         """(layer, projection, format, tensor name) of every projection quant4.json lists, in order."""
+        if self.model_type == "glm4_moe_lite":
+            ids = range(self.glm47.cfg.layers) if layers is None else sorted(layers)
+            for layer in ids:
+                for key, spec in self.glm47.layer(layer).items():
+                    if spec.fmt == "bfp4":
+                        yield layer, key.removesuffix(".weight"), spec.fmt, spec.name
+            return
         for (layer, proj), fmt in sorted(self.formats.items()):
             if layers is None or layer in layers:
                 yield layer, proj, fmt, self.name(layer, proj)

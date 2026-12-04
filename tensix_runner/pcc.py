@@ -51,9 +51,73 @@ def _hf_model(export, overrides=None):
     return AutoModelForCausalLM.from_pretrained(str(export.root), dtype=torch.float32, **kw)
 
 
+def _glm_reference(export, tokens, layers):
+    """Run the FP32 Transformers blocks through the last comparison, loading one block at a time.
+    Its sparse parameters group all gates before all ups for each expert, in numeric ID order.
+    """
+    from transformers import AutoConfig, Glm4MoeLiteModel
+    from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteRotaryEmbedding
+
+    from .export import ExportError
+
+    cfg = AutoConfig.from_pretrained(str(export.root), local_files_only=True)
+    types = cfg.mlp_layer_types
+    cfg._attn_implementation = "eager"
+    cfg._experts_implementation = "eager"
+    embedding = export.get(export.embed_name)[tokens]
+    x = embedding.float().unsqueeze(0)
+    pos = torch.arange(len(tokens))[None]
+    rope = Glm4MoeLiteRotaryEmbedding(cfg)(x, pos)
+    mask = torch.full((len(tokens), len(tokens)), float("-inf")).triu(1)[None, None]
+    # Use the native model class so Transformers dispatches its registered checkpoint converter.
+    # The forward below calls only its decoder block. The embedding can be limited to this prompt.
+    cfg.num_hidden_layers, cfg.vocab_size, cfg.pad_token_id = 1, len(tokens), None
+    norm = export.get("model.norm.weight")
+
+    def load_block(i):
+        cfg.mlp_layer_types = [types[i]]
+        state = {
+            "layers.0." + key: export.get(spec.name) for key, spec in export.glm47.layer(i).items()
+        }
+        state.update({"embed_tokens.weight": embedding, "norm.weight": norm})
+        model, info = Glm4MoeLiteModel.from_pretrained(
+            None,
+            config=cfg,
+            state_dict=state,
+            dtype=torch.float32,
+            local_files_only=True,
+            output_loading_info=True,
+        )
+        if any(info.values()):
+            raise ExportError(f"model.layers.{i}: Transformers weight conversion: {info}")
+        block = model.layers[0]
+        if i:
+            experts = block.mlp.experts
+            gates, ups = experts.gate_up_proj.chunk(2, dim=1)
+            for e in range(cfg.n_routed_experts):
+                for proj, fused in (("gate", gates), ("up", ups), ("down", experts.down_proj)):
+                    key = f"mlp.experts.{e}.{proj}_proj.weight"
+                    if not torch.equal(fused[e], state["layers.0." + key]):
+                        raise ExportError(
+                            f"model.layers.{i}.{key}: Transformers expert conversion differs"
+                        )
+        return block
+
+    result = {}
+    with torch.no_grad():
+        for i in range(max(layers) + 1):
+            y = load_block(i)(x, attention_mask=mask, position_embeddings=rope, position_ids=pos)
+            if i in layers:
+                result[i] = (x[0], y[0], None)
+            x = y
+    return result
+
+
 def reference(export, tokens, layers, overrides=None):
     """{layer: (input [n, dim], output [n, dim], per-layer input [n, d] or None)} from
     transformers in float32 on the CPU. overrides: text config values to change (pcc's --window)."""
+    if getattr(export, "model_type", None) == "glm4_moe_lite":
+        return _glm_reference(export, tokens, layers)
     m = _hf_model(export, overrides)
     m.eval()
     rec = {}

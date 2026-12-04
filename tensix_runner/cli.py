@@ -36,6 +36,8 @@ def _check_layers(ex, layers):
         raise SystemExit("--layers requires at least one layer number")
     count = ex.text_config["num_hidden_layers"]
     for layer in sorted(layers):
+        if getattr(ex, "model_type", None) == "glm4_moe_lite" and layer == count:
+            raise NotImplementedError(f"model.layers.{layer}: prediction is unsupported")
         if not 0 <= layer < count:
             raise SystemExit(f"layer {layer} is outside 0..{count - 1}")
         if not any(i == layer for i, _ in ex.formats):
@@ -126,6 +128,11 @@ def cmd_check(a):
 
     t0, n, bad = time.monotonic(), 0, []
     try:
+        if ex.model_type == "glm4_moe_lite":
+            ids = range(ex.glm47.cfg.layers) if layers is None else sorted(layers)
+            n = ex.glm47.check(ids, a.host, dev)
+            print(f"{ex.root.name}: {n} of {n} matrices exact", flush=True)
+            return 0
         items = [
             (f"layer {layer} {proj}", fmt, name) for layer, proj, fmt, name in ex.matrices(layers)
         ]
@@ -210,6 +217,13 @@ def cmd_pcc(a):
     dev = None
     bad = []
     try:
+        if getattr(ex, "model_type", None) == "glm4_moe_lite" and (
+            a.mtp or a.verify or a.spec or a.window
+        ):
+            raise NotImplementedError(
+                "glm4_moe_lite: prediction, speculative verification and sliding attention "
+                "are unsupported"
+            )
         layers = sorted(ints(a.layers)) if a.layers else None
         if a.window and ex.model_type == "qwen2":
             raise NotImplementedError("Qwen2 does not support pcc --window")
@@ -357,6 +371,8 @@ def _open_model(a, ex=None):
     trace = getattr(a, "trace", False)
     dev = None
     try:
+        if trace and getattr(ex, "model_type", None) == "glm4_moe_lite":
+            raise NotImplementedError("glm4_moe_lite: traced decode is unsupported")
         dev = open_device(a.device_id, trace_region_size=a.trace_mb << 20 if trace else 0)
         print(f"device: {info(dev)}", flush=True)
         t0 = time.monotonic()

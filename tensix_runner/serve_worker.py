@@ -268,6 +268,8 @@ class _Worker:
             export = Export(request["dir"])
             vocab_size = export.text_config["vocab_size"]
             trace = request["trace"]
+            if trace and getattr(export, "model_type", None) == "glm4_moe_lite":
+                raise NotImplementedError("glm4_moe_lite: traced decode is unsupported")
             trace_bytes = request["trace_mb"] * 2**20 if trace else 0
             device_handle = device.open_device(request["device_id"], trace_region_size=trace_bytes)
             info = device.info(device_handle)

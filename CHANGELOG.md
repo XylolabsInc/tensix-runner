@@ -9,6 +9,7 @@
   needs Blackhole.
 - gemma-4-12B (Gemma 4's unified text model): keys as values and one KV head on its full-attention layers, no
   per-layer inputs.
+- GLM-4.7-Flash exports with latent attention and routed experts.
 
 ### Fixed
 - `run --raw` and the `pcc` prompt start with BOS for an export without a chat template when its tokenizer's

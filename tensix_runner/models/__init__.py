@@ -13,6 +13,7 @@ FAMILIES = {
     "gemma4": "gemma4",
     "gemma4_unified_text": "gemma4",
     "gemma4_unified": "gemma4",
+    "glm4_moe_lite": "glm47",
 }
 
 
@@ -38,4 +39,8 @@ def load(export, device, **kw):
         from .gemma4 import Gemma4
 
         return Gemma4(export, device, **kw)
+    if family == "glm47":
+        from .glm47 import Glm47
+
+        return Glm47(export, device, **kw)
     raise AssertionError(mt)

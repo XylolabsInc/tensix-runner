@@ -41,6 +41,7 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | Llama | Llama-3.1-8B-Instruct | Blackhole, Wormhole | layers |
 | Mistral | Mistral-7B-Instruct-v0.3 | Blackhole, Wormhole | layers |
 | Qwen2.5 | Qwen2.5-7B-Instruct | Blackhole | layers |
+| GLM-4.7-Flash | GLM-4.7-Flash (BFP4) | Blackhole | layers |
 
 ## Install
 
