@@ -6,6 +6,7 @@ The chat template is the checkpoint's own (chat_template.jinja, or tokenizer_con
 chat_template), rendered with Jinja2 as transformers renders it. Decoding is greedy: the argmax runs
 on the device and only the chosen token id comes back."""
 
+import datetime
 import json
 import time
 from pathlib import Path
@@ -38,11 +39,16 @@ def chat_prompt(export, messages, thinking=False):
     def raise_exception(msg):
         raise ValueError(msg)
 
+    def strftime_now(fmt):
+        """Format the current local time for the chat template."""
+        return datetime.datetime.now().strftime(fmt)
+
     env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
     env.filters["tojson"] = lambda x, indent=None, **kw: json.dumps(
         x, ensure_ascii=False, indent=indent
     )
     env.globals["raise_exception"] = raise_exception
+    env.globals["strftime_now"] = strftime_now
     cfg = json.loads((Path(export.root) / "tokenizer_config.json").read_text())
     return env.from_string(chat_template(export)).render(
         messages=messages,

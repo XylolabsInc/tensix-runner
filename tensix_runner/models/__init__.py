@@ -7,6 +7,7 @@ FAMILIES = {
     "qwen3": "qwen3",
     "llama": "llama",
     "mistral": "llama",
+    "granite": "granite",
     "qwen3_5_text": "qwen35",
     "qwen3_5": "qwen35",
     "gemma4_text": "gemma4",
@@ -31,6 +32,10 @@ def load(export, device, **kw):
         from .qwen3 import Qwen3
 
         return Qwen3(export, device, llama=family == "llama", **kw)
+    if family == "granite":
+        from .granite import Granite
+
+        return Granite(export, device, **kw)
     if family == "qwen35":
         from .qwen35 import Qwen35
 

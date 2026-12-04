@@ -192,3 +192,15 @@ def rows(t, n):
 
     c = t.shape[-1]
     return ttnn.reshape(t, (1, 1, n, c), (1, 1, -(-n // TILE) * TILE, c))
+
+
+def scale(x, multiplier):
+    """Scale an activation on the device, releasing the input if a new tensor is needed."""
+    if multiplier == 1.0:
+        return x
+
+    import ttnn
+
+    out = ttnn.multiply(x, multiplier)
+    ttnn.deallocate(x)
+    return out

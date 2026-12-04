@@ -2,8 +2,10 @@
 # Copyright 2026 Xylolabs
 """The chat template, the stop tokens and the greedy loop's bookkeeping, on the host."""
 
+import datetime
 import json
 import types
+from types import SimpleNamespace
 
 import pytest
 
@@ -31,6 +33,15 @@ def test_chat_prompt(tiny_export):
     # a template file beside the config wins
     (tiny_export / "chat_template.jinja").write_text("{{ messages[0].content }}!")
     assert g.chat_prompt(ex, [{"role": "user", "content": "hi"}]) == "hi!"
+
+
+def test_chat_prompt_strftime_now(tiny_export, monkeypatch):
+    now = datetime.datetime(2026, 12, 5, 6, 7, 8)
+    monkeypatch.setattr(g, "datetime", SimpleNamespace(datetime=SimpleNamespace(now=lambda: now)))
+    (tiny_export / "tokenizer_config.json").write_text(
+        json.dumps({"chat_template": "{{ strftime_now('%Y-%m-%d %H:%M:%S') }}"})
+    )
+    assert g.chat_prompt(Export(tiny_export), []) == "2026-12-05 06:07:08"
 
 
 class Tok:

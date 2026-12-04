@@ -109,7 +109,7 @@ class Qwen3Layer:
             k,
             v,
             is_causal=True,
-            scale=1.0 / math.sqrt(c.head_dim),
+            scale=c.attention_scale,
             compute_kernel_config=ops.compute_config("hifi4"),
             program_config=ops.sdpa_config(self.model.device),
         )
@@ -141,7 +141,7 @@ class Qwen3Layer:
         self.kv.update(k, v, pos, users)
         ttnn.deallocate(k)
         ttnn.deallocate(v)
-        a = self.kv.attend(q, pos, 1.0 / math.sqrt(c.head_dim), ops.compute_config("hifi4"), users)
+        a = self.kv.attend(q, pos, c.attention_scale, ops.compute_config("hifi4"), users)
         ttnn.deallocate(q)
         a = ttnn.to_memory_config(a, mcs["sdpa_out"])
         o = ttnn.experimental.nlp_concat_heads_decode(a, num_heads=c.heads)
@@ -155,13 +155,14 @@ class Qwen3Layer:
 
         c = self.model.cfg
         n = x.shape[-2]  # both sides of each add at x's rows
-        y = ops.rows(ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt)), n)
+        y = ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt))
+        y = ops.rows(ops.scale(y, c.residual_multiplier), n)
         ttnn.deallocate(o)
         s = ttnn.add(x, y)
         ttnn.deallocate(y)
         ttnn.deallocate(x)  # the layer's input, made by the step before it
         h = ops.rms_norm(s, self.mlp_norm, c.eps)
-        m = ops.rows(self.mlp(h), n)
+        m = ops.rows(ops.scale(self.mlp(h), c.residual_multiplier), n)
         ttnn.deallocate(h)
         out = ttnn.add(s, m)
         ttnn.deallocate(m)
@@ -169,17 +170,22 @@ class Qwen3Layer:
         return out
 
 
-def _llama_rope(tc):
-    """The Llama family's RoPE base and scaling parameters, after checking the decoder config."""
+def _checked_rope(tc, family):
+    """Merge the RoPE parameters after checking the shared dense decoder's config."""
     if tc.get("sliding_window") is not None:
-        raise NotImplementedError("the Llama family does not support sliding_window")
+        raise NotImplementedError(f"{family} does not support sliding_window")
     for key in ("attention_bias", "mlp_bias"):
         if tc.get(key):
-            raise NotImplementedError(f"the Llama family does not support {key}")
+            raise NotImplementedError(f"{family} does not support {key}")
     act = tc.get("hidden_act", "silu")
     if act != "silu":
-        raise NotImplementedError(f"the Llama family's hidden_act must be silu, got {act!r}")
-    rope = {**(tc.get("rope_scaling") or {}), **(tc.get("rope_parameters") or {})}
+        raise NotImplementedError(f"{family}'s hidden_act must be silu, got {act!r}")
+    return {**(tc.get("rope_scaling") or {}), **(tc.get("rope_parameters") or {})}
+
+
+def _llama_rope(tc):
+    """The Llama family's RoPE base and scaling parameters, after checking the decoder config."""
+    rope = _checked_rope(tc, "the Llama family")
     kind = rope.get("rope_type", "default")
     if kind not in ("default", "llama3"):
         raise NotImplementedError(f"the Llama family does not support rope_type {kind!r}")
@@ -187,6 +193,9 @@ def _llama_rope(tc):
 
 
 class Config:
+    attention_multiplier = None
+    residual_multiplier = 1.0
+
     def __init__(self, tc, *, llama=False):
         self.dim = tc["hidden_size"]
         self.layers = tc["num_hidden_layers"]
@@ -197,6 +206,13 @@ class Config:
         self.vocab = tc["vocab_size"]
         self.qk_norm = not llama
         self.theta, self.rope_scaling = self._rope_config(tc, llama)
+
+    @property
+    def attention_scale(self):
+        """The configured score scale, or the usual inverse square root of the head width."""
+        if self.attention_multiplier is None:
+            return 1.0 / math.sqrt(self.head_dim)
+        return self.attention_multiplier
 
     def _rope_config(self, tc, llama):
         if llama:
@@ -225,6 +241,11 @@ def head_for(model, ex, device):
         return ops.matrix(device, w, ex.head_format, kernel=False), None
     tied = ex.head_name == ex.embed_name or torch.equal(w, ex.get(ex.embed_name))
     return None, kernels.Head(device, w, model.embedding if tied else None)
+
+
+def head_logits(model, h):
+    """The raw logits of normed rows on the device."""
+    return ops.linear(h, model.head, ops.fidelity_for(model.export.head_format))
 
 
 class Qwen3:
@@ -315,12 +336,15 @@ class Qwen3:
             device=self.device if device else None,
         )
 
-    def embed(self, ids, rows=None):
-        """Rows [1, 1, n, dim] gathered on the device; with rows=1 (decode) one logical row in its
-        tile of 32."""
+    def embed(self, ids, rows=None, *, multiplier=1.0):
+        """Gather and scale [1, 1, n, dim] embedding rows on the device.
+
+        With rows=1 (decode), reshape to one logical row in its tile of 32.
+        """
         import ttnn
 
         x = ttnn.embedding(ids, self.embedding, layout=ttnn.TILE_LAYOUT)
+        x = ops.scale(x, multiplier)
         n, d = x.shape[-2], x.shape[-1]
         if rows is None:
             return ttnn.reshape(x, (1, 1, n, d))
@@ -378,7 +402,7 @@ class Qwen3:
         """The argmax ids of h's rows (normed) on the device: the head and argmax there."""
         import ttnn
 
-        logits = ops.linear(h, self.head, ops.fidelity_for(self.export.head_format))
+        logits = head_logits(self, h)
         rm = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(logits)
         top = ttnn.argmax(rm, dim=3)
