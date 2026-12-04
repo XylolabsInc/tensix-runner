@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
-"""Qwen3.5 (Qwen3.5-4B, Qwen3.5-9B) on one chip: Gated DeltaNet layers and gated attention layers.
+"""Qwen3.5 (Qwen3.5-0.8B to Qwen3.5-27B) on one chip: Gated DeltaNet and gated attention layers.
 
 Gated attention: q_proj's rows hold each head's q and its output gate in turn; at load they are
 split by whole heads into q and gate matrices (exact). Only the first quarter of each head
@@ -110,6 +110,20 @@ class Qwen35Rope(HfRope):
         self.cos_rows = put(cos, ttnn.ROW_MAJOR_LAYOUT, (max_seq, d))
         self.sin_rows = put(sin, ttnn.ROW_MAJOR_LAYOUT, (max_seq, d))
 
+    def decode(self, pos, shard_mc):
+        """cos and sin [1, users, 1 (32), head_dim] for the positions pos, left in DRAM: a gated
+        attention layer shards them into shard_mc's layout only for its rotations, so that the
+        step's RMSNorms keep the L1 they need (unused here; the shared decode helpers pass it)."""
+        import ttnn
+
+        out = []
+        for table in (self.cos_rows, self.sin_rows):
+            r = ttnn.embedding(
+                pos, table, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+            out.append(ttnn.transpose(ttnn.unsqueeze_to_4D(r), 1, 2))
+        return out
+
 
 class GatedAttention:
     def __init__(self, model, i, prefix=None, fmt=None):
@@ -205,12 +219,14 @@ class GatedAttention:
             qkv, num_heads=c.heads, num_kv_heads=c.kv_heads, memory_config=mcs["heads"]
         )
         ttnn.deallocate(qkv)
-        q = ttnn.experimental.rotary_embedding_hf(
-            self._head_norm(q, self.q_norm, True), cos, sin, is_decode_mode=True
-        )
-        k = ttnn.experimental.rotary_embedding_hf(
-            self._head_norm(k, self.k_norm, True), cos, sin, is_decode_mode=True
-        )
+        q = self._head_norm(q, self.q_norm, True)
+        k = self._head_norm(k, self.k_norm, True)
+        cos_l1 = ttnn.interleaved_to_sharded(cos, mcs["rope"])
+        sin_l1 = ttnn.interleaved_to_sharded(sin, mcs["rope"])
+        q = ttnn.experimental.rotary_embedding_hf(q, cos_l1, sin_l1, is_decode_mode=True)
+        k = ttnn.experimental.rotary_embedding_hf(k, cos_l1, sin_l1, is_decode_mode=True)
+        ttnn.deallocate(cos_l1)
+        ttnn.deallocate(sin_l1)
         self.kv.update(k, v, pos, users)
         ttnn.deallocate(k)
         ttnn.deallocate(v)
@@ -627,6 +643,8 @@ class Mtp:
             )
             cos, sin = m.rope.decode(idx, mcs["rope"])
             y = self.layer.decode(x, cos, sin, cur, mcs)
+            ttnn.deallocate(cos)
+            ttnn.deallocate(sin)
         y = ops.rms_norm(y, self.norm, c.eps)
         # the MTP's own norm, then the shared head (not the model's final norm)
         draft = m.greedy_normed(ttnn.slice(y, [0, 0, n - 1, 0], [1, 1, n, c.dim]), 1)[0]

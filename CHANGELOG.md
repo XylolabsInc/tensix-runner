@@ -7,6 +7,8 @@
   per-layer inputs.
 
 ### Fixed
+- Qwen3.5 decode keeps the step's RoPE rows in DRAM and shards them only inside attention layers, so the
+  5120-wide RMSNorm of Qwen3.5-27B has the L1 it needs.
 - A one-token prompt of a Qwen3.5 speculative request goes through the padded prefill rows, so the MTP inputs have the
   same row count.
 - Speculation accepts a request that exactly fills the cache (`prompt + max_new + k - 1 == max_seq`).

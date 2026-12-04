@@ -23,7 +23,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 18 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 20 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 106 | 0 | documentation |
 | `docs/worker-protocol.md` | ours |  | 76 | 1 | the worker's wire contract, protocol 1 |
@@ -43,7 +43,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/__init__.py` | ours |  | 9 | 1 | The model families, by the checkpoint's model_type |
 | `tensix_runner/models/gemma4.py` | ours |  | 225 | 15 | Gemma 4's text models (gemma-4-E2B, gemma-4-E4B with per-layer inputs; gemma-4-12B) on one chip |
 | `tensix_runner/models/qwen3.py` | ours |  | 191 | 18 | Qwen3 dense (Qwen3-4B, Qwen3-8B) on one chip |
-| `tensix_runner/models/qwen35.py` | ours |  | 337 | 11 | Qwen3.5 (Qwen3.5-4B, Qwen3.5-9B) on one chip: Gated DeltaNet layers and gated attention layers |
+| `tensix_runner/models/qwen35.py` | ours |  | 346 | 11 | Qwen3.5 (Qwen3.5-0.8B to Qwen3.5-27B) on one chip: Gated DeltaNet and gated attention layers |
 | `tensix_runner/ops.py` | ours |  | 75 | 9 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
 | `tensix_runner/pcc.py` | ours |  | 165 | 6 | Layer and model checks against transformers on the same export (the `ref` extra) |
 | `tensix_runner/rope.py` | ours |  | 36 | 2 | Rotary position embedding in Hugging Face's layout (rotate_half: the first and second halves of each head pair up), for ttnn.experimental.rotary_embedding_hf |
@@ -65,7 +65,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_origins.py` | ours |  | 21 | 4 | every tracked file is listed in ORIGINS.md exactly once |
 | `tests/test_pcc.py` | ours |  | 46 | 1 | The greedy check's bookkeeping on the host: bfloat16's spacing and the tie rule |
 | `tests/test_qwen3.py` | ours |  | 14 | 2 |  |
-| `tests/test_qwen35.py` | ours |  | 42 | 4 |  |
+| `tests/test_qwen35.py` | ours |  | 57 | 4 |  |
 | `tests/test_review_fixes.py` | ours |  | 165 | 6 | Regression tests for the 2026-11-28 review fixes, mostly on the host with stand-ins for the device; the decode sharding and compute-config tests use ttnn (and ttsim) |
 
 ## Method
@@ -85,6 +85,8 @@ tt-metal v0.81.1 and the TT-NN 0.81.1 runtime tree. `README.md` and `CHANGELOG.m
 after a wording change, against the same two trees.
 The five files the gemma-4-12B change touches (`CHANGELOG.md`, `README.md`, `tensix_runner/models/__init__.py`,
 `tensix_runner/models/gemma4.py`, `tests/test_gemma4.py`) were counted again on 2026-12-04 against the same trees.
+The files the Qwen3.5 decode change touches (`CHANGELOG.md`, `tensix_runner/models/qwen35.py`,
+`tests/test_qwen35.py`) were counted again on 2026-12-04 against the same trees.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

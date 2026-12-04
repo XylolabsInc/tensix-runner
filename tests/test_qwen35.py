@@ -10,7 +10,7 @@ import types
 import pytest
 import torch
 
-from tensix_runner.models.qwen35 import Qwen35, head_perm, permute_heads, tables
+from tensix_runner.models.qwen35 import Qwen35, Qwen35Rope, head_perm, permute_heads, tables
 from tensix_runner.rope import inv_freq
 
 
@@ -60,6 +60,29 @@ def test_permutation_moves_whole_tiles():
     w = torch.arange(2 * d * 3, dtype=torch.float32).reshape(2 * d, 3)
     p = permute_heads(w, d, perm)
     assert torch.equal(p[:d], w[:d][perm]) and torch.equal(p[d:], w[d:][perm])
+
+
+def test_decode_rope_gathers_users_in_dram(monkeypatch):
+    ttnn = types.ModuleType("ttnn")
+    ttnn.TILE_LAYOUT = object()
+    ttnn.DRAM_MEMORY_CONFIG = object()
+
+    def embedding(pos, table, *, layout, memory_config):
+        assert layout is ttnn.TILE_LAYOUT
+        assert memory_config is ttnn.DRAM_MEMORY_CONFIG
+        return table[pos]
+
+    ttnn.embedding = embedding
+    ttnn.unsqueeze_to_4D = lambda t: t.unsqueeze(0)
+    ttnn.transpose = torch.transpose
+    monkeypatch.setitem(sys.modules, "ttnn", ttnn)
+    rope = Qwen35Rope.__new__(Qwen35Rope)
+    rope.cos_rows = torch.arange(4 * 32).reshape(4, 32)
+    rope.sin_rows = -rope.cos_rows
+    pos = torch.tensor([[3, 1]])
+    cos, sin = rope.decode(pos, object())
+    assert torch.equal(cos, rope.cos_rows[pos].unsqueeze(2))
+    assert torch.equal(sin, rope.sin_rows[pos].unsqueeze(2))
 
 
 def test_traced_decode_is_rejected_before_device_setup(monkeypatch):
