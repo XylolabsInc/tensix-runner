@@ -211,6 +211,8 @@ def cmd_pcc(a):
     bad = []
     try:
         layers = sorted(ints(a.layers)) if a.layers else None
+        if a.window and ex.model_type == "qwen2":
+            raise NotImplementedError("Qwen2 does not support pcc --window")
         _check_layers(ex, layers)
         n = a.prefill + a.decode + (1 if a.mtp else 0)  # MTP reads one token past the prompt
         tokens = pcc.prompt_tokens(ex, n)

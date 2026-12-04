@@ -3,6 +3,7 @@
 """The model families, by the checkpoint's model_type."""
 
 FAMILIES = {
+    "qwen2": "qwen2",
     "qwen3": "qwen3",
     "llama": "llama",
     "mistral": "llama",
@@ -21,6 +22,10 @@ def load(export, device, **kw):
     if mt not in FAMILIES:
         raise NotImplementedError(f"model_type {mt!r}: not supported yet ({sorted(FAMILIES)})")
     family = FAMILIES[mt]
+    if family == "qwen2":
+        from .qwen2 import Qwen2
+
+        return Qwen2(export, device, **kw)
     if family in ("qwen3", "llama"):
         from .qwen3 import Qwen3
 

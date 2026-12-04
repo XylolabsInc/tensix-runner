@@ -8,6 +8,7 @@ q, k and v are one matrix ([q | k | v] along the output, whole tiles: exact). Th
 (kv.PagedKV), bf16, one per layer.
 
 The Llama family skips q/k RMSNorm and uses Llama 3 RoPE scaling where the config declares it.
+Qwen2 uses the same decoder with a biased qkv projection and skips q/k RMSNorm.
 
 Prefill takes the prompt from position 0 in one pass (its length padded to a multiple of 32);
 decode takes one token at a position. Both run eagerly here; the embedding lookup, the RoPE rows,
@@ -33,13 +34,9 @@ class Qwen3Layer:
         def fmt(proj):
             return ex.formats[(i, proj)]
 
-        qkv_fmts = {fmt(f"self_attn.{n}_proj") for n in "qkv"}
-        assert len(qkv_fmts) == 1, f"layer {i}: q, k and v in different formats {qkv_fmts}"
-        self.qkv_fmt = qkv_fmts.pop()
+        self.wqkv = self._load_qkv(p, fmt)
         self.o_fmt = fmt("self_attn.o_proj")
         g = ex.get
-        wqkv = torch.cat([g(p + f"self_attn.{n}_proj.weight") for n in "qkv"], 0)
-        self.wqkv = ops.matrix(dev, wqkv, self.qkv_fmt)
         self.wo = ops.matrix(dev, g(p + "self_attn.o_proj.weight"), self.o_fmt)
         self.attn_norm = ops.norm_weight(dev, g(p + "input_layernorm.weight"))
         self.mlp_norm = ops.norm_weight(dev, g(p + "post_attention_layernorm.weight"))
@@ -54,6 +51,23 @@ class Qwen3Layer:
             [fmt(f"mlp.{n}_proj") for n in ("gate", "up", "down")],
         )
         self.kv = PagedKV(dev, c.kv_heads, c.head_dim, model.max_seq)
+
+    def _load_qkv(self, prefix, fmt):
+        """Pack the three projection weights as one matrix at their shared format."""
+        i = self.i
+        qkv_fmts = {fmt(f"self_attn.{n}_proj") for n in "qkv"}
+        assert len(qkv_fmts) == 1, f"layer {i}: q, k and v in different formats {qkv_fmts}"
+        self.qkv_fmt = qkv_fmts.pop()
+        g = self.model.export.get
+        wqkv = torch.cat([g(prefix + f"self_attn.{n}_proj.weight") for n in "qkv"], 0)
+        return ops.matrix(self.model.device, wqkv, self.qkv_fmt)
+
+    def _project_qkv(self, x, decode=False):
+        """Project the normalized rows before splitting them into heads."""
+        import ttnn
+
+        mc = ttnn.L1_MEMORY_CONFIG if decode else None
+        return ops.linear(x, self.wqkv, ops.fidelity_for(self.qkv_fmt), mc)
 
     def _head_norm(self, x, w, decode):
         """q_norm or k_norm over each head's head_dim (decode heads are height sharded)."""
@@ -74,7 +88,7 @@ class Qwen3Layer:
 
         c = self.model.cfg
         h = ops.rms_norm(x, self.attn_norm, c.eps)
-        qkv = ops.linear(h, self.wqkv, ops.fidelity_for(self.qkv_fmt))
+        qkv = self._project_qkv(h)
         ttnn.deallocate(h)
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             qkv,
@@ -111,7 +125,7 @@ class Qwen3Layer:
 
         c = self.model.cfg
         h = ops.rows(ops.rms_norm(x, self.attn_norm, c.eps), mcs["users"])
-        qkv = ops.linear(h, self.wqkv, ops.fidelity_for(self.qkv_fmt), ttnn.L1_MEMORY_CONFIG)
+        qkv = self._project_qkv(h, decode=True)
         ttnn.deallocate(h)
         users = mcs["users"]  # one decode row, or a verify's T rows as T users
         qkv = ttnn.reshape(qkv, (1, 1, users, qkv.shape[-1]), (1, 1, TILE, qkv.shape[-1]))
@@ -182,12 +196,13 @@ class Config:
         self.eps = tc["rms_norm_eps"]
         self.vocab = tc["vocab_size"]
         self.qk_norm = not llama
-        self.rope_scaling = None
+        self.theta, self.rope_scaling = self._rope_config(tc, llama)
+
+    def _rope_config(self, tc, llama):
         if llama:
-            self.theta, self.rope_scaling = _llama_rope(tc)
-        else:
-            rope = tc.get("rope_parameters", {})
-            self.theta = tc.get("rope_theta") or rope.get("rope_theta", 1e6)
+            return _llama_rope(tc)
+        rope = tc.get("rope_parameters", {})
+        return tc.get("rope_theta") or rope.get("rope_theta", 1e6), None
 
     def inv_freq(self):
         """The default inverse frequencies, with Llama 3 scaling by wavelength where configured."""
@@ -216,19 +231,26 @@ class Qwen3:
     """The model on one chip. layers: the decoder layers to load (default all); the embedding, the
     final norm and the head load with head=True."""
 
+    _layer_type = Qwen3Layer
+
     def __init__(
         self, export, device, max_seq=1024, layers=None, head=True, trace=False, *, llama=False
     ):
+        c = Config(export.text_config, llama=llama)
+        assert max_seq % TILE == 0
+        inv = c.inv_freq() if llama else None
+        self._load(export, device, max_seq, layers, head, trace, c, inv=inv)
+
+    def _load(self, export, device, max_seq, layers, head, trace, config, inv=None):
+        """Load the selected layers, with the embedding, final norm and head on request."""
         import ttnn
 
         self.export, self.device, self.max_seq = export, device, max_seq
         self.trace, self._trace = trace, None
-        self.cfg = c = Config(export.text_config, llama=llama)
-        assert max_seq % TILE == 0
-        inv = c.inv_freq() if llama else None
-        self.rope = HfRope(device, c.head_dim, max_seq, c.theta, inv=inv)
-        ids = range(c.layers) if layers is None else layers
-        self.layers = {i: Qwen3Layer(self, i) for i in ids}
+        self.cfg = config
+        self.rope = HfRope(device, config.head_dim, max_seq, config.theta, inv=inv)
+        ids = range(config.layers) if layers is None else layers
+        self.layers = {i: self._layer_type(self, i) for i in ids}
         self._mcs = {}
         self.mcs = self.decode_configs(1)
         self.head = self.khead = None
@@ -242,7 +264,10 @@ class Qwen3:
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             self.final_norm = ops.norm_weight(device, ex.get(f"{ex.prefix}norm.weight"))
-            self.head, self.khead = head_for(self, ex, device)
+            self.head, self.khead = self._load_head()
+
+    def _load_head(self):
+        return head_for(self, self.export, self.device)
 
     def decode_configs(self, users=1):
         """The decode heads' height-sharded layouts for `users` rows (one decode row, or a

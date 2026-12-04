@@ -5,6 +5,8 @@
 - A stdin/stdout worker (protocol 1) with model loading, token streaming and cancellation.
 - The Llama family (Llama 3.x, Mistral): the Qwen3 decoder without q/k norms, with Llama 3 RoPE scaling where the
   config declares it.
+- Qwen2.5 dense (Qwen2.5-7B-Instruct): the Qwen3 decoder with a biased qkv projection and no q/k norms; Qwen2.5-14B
+  needs Blackhole.
 - gemma-4-12B (Gemma 4's unified text model): keys as values and one KV head on its full-attention layers, no
   per-layer inputs.
 
