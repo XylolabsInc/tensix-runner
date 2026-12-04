@@ -25,7 +25,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
 | `CHANGELOG.md` | ours |  | 20 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 106 | 0 | documentation |
+| `README.md` | ours |  | 109 | 0 | documentation |
 | `docs/worker-protocol.md` | ours |  | 76 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 20 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
@@ -87,6 +87,7 @@ The five files the gemma-4-12B change touches (`CHANGELOG.md`, `README.md`, `ten
 `tensix_runner/models/gemma4.py`, `tests/test_gemma4.py`) were counted again on 2026-12-04 against the same trees.
 The files the Qwen3.5 decode change touches (`CHANGELOG.md`, `tensix_runner/models/qwen35.py`,
 `tests/test_qwen35.py`) were counted again on 2026-12-04 against the same trees.
+`README.md` was counted again on 2026-12-04 after each change to its Models table.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

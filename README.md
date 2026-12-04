@@ -29,8 +29,11 @@ It is developed from Tenstorrent's open software stack only ([DEVELOPMENT.md](DE
 |---|---|---|---|
 | Qwen3 | Qwen3-4B | Blackhole, Wormhole | full model |
 | Qwen3 | Qwen3-8B | Blackhole, Wormhole | layers |
+| Qwen3.5 (with MTP drafting) | Qwen3.5-0.8B | Blackhole | full model |
+| Qwen3.5 (with MTP drafting) | Qwen3.5-2B | Blackhole | full model |
 | Qwen3.5 (with MTP drafting) | Qwen3.5-4B | Blackhole | full model |
 | Qwen3.5 (with MTP drafting) | Qwen3.5-9B | Blackhole | layers |
+| Qwen3.5 (with MTP drafting) | Qwen3.5-27B | Blackhole | layers |
 | Gemma 4 | gemma-4-E2B | Blackhole, Wormhole | full model |
 | Gemma 4 | gemma-4-E4B | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
 | Gemma 4 | gemma-4-12B | Blackhole, Wormhole | layers |
