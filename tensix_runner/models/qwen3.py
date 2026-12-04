@@ -7,6 +7,8 @@ Each decoder layer: RMSNorm, attention with grouped KV heads, a per-head RMSNorm
 q, k and v are one matrix ([q | k | v] along the output, whole tiles: exact). The KV cache is paged
 (kv.PagedKV), bf16, one per layer.
 
+The Llama family skips q/k RMSNorm and uses Llama 3 RoPE scaling where the config declares it.
+
 Prefill takes the prompt from position 0 in one pass (its length padded to a multiple of 32);
 decode takes one token at a position. Both run eagerly here; the embedding lookup, the RoPE rows,
 the head and its argmax run on the device, and only token ids and positions cross to it."""
@@ -17,7 +19,7 @@ import torch
 
 from .. import kernels, ops
 from ..kv import PagedKV
-from ..rope import HfRope
+from ..rope import HfRope, inv_freq
 
 TILE = 32
 
@@ -41,8 +43,9 @@ class Qwen3Layer:
         self.wo = ops.matrix(dev, g(p + "self_attn.o_proj.weight"), self.o_fmt)
         self.attn_norm = ops.norm_weight(dev, g(p + "input_layernorm.weight"))
         self.mlp_norm = ops.norm_weight(dev, g(p + "post_attention_layernorm.weight"))
-        self.q_norm = ops.norm_weight(dev, g(p + "self_attn.q_norm.weight"))
-        self.k_norm = ops.norm_weight(dev, g(p + "self_attn.k_norm.weight"))
+        if c.qk_norm:
+            self.q_norm = ops.norm_weight(dev, g(p + "self_attn.q_norm.weight"))
+            self.k_norm = ops.norm_weight(dev, g(p + "self_attn.k_norm.weight"))
         self.mlp = ops.SwiGLU(
             dev,
             g(p + "mlp.gate_proj.weight"),
@@ -81,8 +84,9 @@ class Qwen3Layer:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         ttnn.deallocate(qkv)
-        q = self._head_norm(q, self.q_norm, False)
-        k = self._head_norm(k, self.k_norm, False)
+        if c.qk_norm:
+            q = self._head_norm(q, self.q_norm, False)
+            k = self._head_norm(k, self.k_norm, False)
         q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, is_decode_mode=False)
         k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, is_decode_mode=False)
         self.kv.fill(k, v)
@@ -115,8 +119,9 @@ class Qwen3Layer:
             qkv, num_heads=c.heads, num_kv_heads=c.kv_heads, memory_config=mcs["heads"]
         )
         ttnn.deallocate(qkv)
-        q = self._head_norm(q, self.q_norm, True)
-        k = self._head_norm(k, self.k_norm, True)
+        if c.qk_norm:
+            q = self._head_norm(q, self.q_norm, True)
+            k = self._head_norm(k, self.k_norm, True)
         q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, is_decode_mode=True)
         k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, is_decode_mode=True)
         self.kv.update(k, v, pos, users)
@@ -150,16 +155,51 @@ class Qwen3Layer:
         return out
 
 
+def _llama_rope(tc):
+    """The Llama family's RoPE base and scaling parameters, after checking the decoder config."""
+    if tc.get("sliding_window") is not None:
+        raise NotImplementedError("the Llama family does not support sliding_window")
+    for key in ("attention_bias", "mlp_bias"):
+        if tc.get(key):
+            raise NotImplementedError(f"the Llama family does not support {key}")
+    act = tc.get("hidden_act", "silu")
+    if act != "silu":
+        raise NotImplementedError(f"the Llama family's hidden_act must be silu, got {act!r}")
+    rope = {**(tc.get("rope_scaling") or {}), **(tc.get("rope_parameters") or {})}
+    kind = rope.get("rope_type", "default")
+    if kind not in ("default", "llama3"):
+        raise NotImplementedError(f"the Llama family does not support rope_type {kind!r}")
+    return rope.get("rope_theta", tc.get("rope_theta") or 1e6), rope if kind == "llama3" else None
+
+
 class Config:
-    def __init__(self, tc):
+    def __init__(self, tc, *, llama=False):
         self.dim = tc["hidden_size"]
         self.layers = tc["num_hidden_layers"]
         self.heads = tc["num_attention_heads"]
         self.kv_heads = tc["num_key_value_heads"]
         self.head_dim = tc.get("head_dim") or self.dim // self.heads
         self.eps = tc["rms_norm_eps"]
-        self.theta = tc.get("rope_theta") or tc.get("rope_parameters", {}).get("rope_theta", 1e6)
         self.vocab = tc["vocab_size"]
+        self.qk_norm = not llama
+        self.rope_scaling = None
+        if llama:
+            self.theta, self.rope_scaling = _llama_rope(tc)
+        else:
+            rope = tc.get("rope_parameters", {})
+            self.theta = tc.get("rope_theta") or rope.get("rope_theta", 1e6)
+
+    def inv_freq(self):
+        """The default inverse frequencies, with Llama 3 scaling by wavelength where configured."""
+        f = inv_freq(self.head_dim, self.theta)
+        if self.rope_scaling is None:
+            return f
+        rope = self.rope_scaling
+        wavelength = math.tau / f
+        low, high = rope["low_freq_factor"], rope["high_freq_factor"]
+        blend = (rope["original_max_position_embeddings"] / wavelength - low) / (high - low)
+        blend = blend.clamp(0.0, 1.0)
+        return (1.0 - blend) * (f / rope["factor"]) + blend * f
 
 
 def head_for(model, ex, device):
@@ -176,14 +216,17 @@ class Qwen3:
     """The model on one chip. layers: the decoder layers to load (default all); the embedding, the
     final norm and the head load with head=True."""
 
-    def __init__(self, export, device, max_seq=1024, layers=None, head=True, trace=False):
+    def __init__(
+        self, export, device, max_seq=1024, layers=None, head=True, trace=False, *, llama=False
+    ):
         import ttnn
 
         self.export, self.device, self.max_seq = export, device, max_seq
         self.trace, self._trace = trace, None
-        self.cfg = c = Config(export.text_config)
+        self.cfg = c = Config(export.text_config, llama=llama)
         assert max_seq % TILE == 0
-        self.rope = HfRope(device, c.head_dim, max_seq, c.theta)
+        inv = c.inv_freq() if llama else None
+        self.rope = HfRope(device, c.head_dim, max_seq, c.theta, inv=inv)
         ids = range(c.layers) if layers is None else layers
         self.layers = {i: Qwen3Layer(self, i) for i in ids}
         self._mcs = {}

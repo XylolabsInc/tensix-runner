@@ -4,6 +4,8 @@
 
 FAMILIES = {
     "qwen3": "qwen3",
+    "llama": "llama",
+    "mistral": "llama",
     "qwen3_5_text": "qwen35",
     "qwen3_5": "qwen35",
     "gemma4_text": "gemma4",
@@ -18,15 +20,16 @@ def load(export, device, **kw):
     mt = export.model_type
     if mt not in FAMILIES:
         raise NotImplementedError(f"model_type {mt!r}: not supported yet ({sorted(FAMILIES)})")
-    if FAMILIES[mt] == "qwen3":
+    family = FAMILIES[mt]
+    if family in ("qwen3", "llama"):
         from .qwen3 import Qwen3
 
-        return Qwen3(export, device, **kw)
-    if FAMILIES[mt] == "qwen35":
+        return Qwen3(export, device, llama=family == "llama", **kw)
+    if family == "qwen35":
         from .qwen35 import Qwen35
 
         return Qwen35(export, device, **kw)
-    if FAMILIES[mt] == "gemma4":
+    if family == "gemma4":
         from .gemma4 import Gemma4
 
         return Gemma4(export, device, **kw)
