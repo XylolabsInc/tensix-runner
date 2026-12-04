@@ -25,7 +25,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
 | `CHANGELOG.md` | ours |  | 20 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 112 | 0 | documentation |
+| `README.md` | ours |  | 93 | 0 | documentation |
 | `docs/worker-protocol.md` | ours |  | 76 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 20 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
@@ -62,7 +62,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_kernels.py` | ours |  | 33 | 2 |  |
 | `tests/test_kv.py` | ours |  | 57 | 10 |  |
 | `tests/test_ops.py` | ours |  | 10 | 2 | compute_config's matmul accumulation: bf16 on ttsim's Wormhole only, fp32 everywhere else (needs the ttnn package, no device) |
-| `tests/test_origins.py` | ours |  | 21 | 4 | every tracked file is listed in ORIGINS.md exactly once |
+| `tests/test_origins.py` | ours |  | 20 | 4 | every tracked file is listed in ORIGINS.md exactly once |
 | `tests/test_pcc.py` | ours |  | 46 | 1 | The greedy check's bookkeeping on the host: bfloat16's spacing and the tie rule |
 | `tests/test_qwen3.py` | ours |  | 14 | 2 |  |
 | `tests/test_qwen35.py` | ours |  | 57 | 4 |  |
