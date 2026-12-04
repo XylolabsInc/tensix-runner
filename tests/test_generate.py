@@ -3,6 +3,7 @@
 """The chat template, the stop tokens and the greedy loop's bookkeeping, on the host."""
 
 import json
+import types
 
 import pytest
 
@@ -33,8 +34,16 @@ def test_chat_prompt(tiny_export):
 
 
 class Tok:
+    """Token "x" is id 7; with post_bos, the post-processor puts <bos> (id 2) before it."""
+
+    def __init__(self, post_bos=False):
+        self.post_bos = post_bos
+
     def token_to_id(self, t):
         return {"<bos>": 2}.get(t)
+
+    def encode(self, text, add_special_tokens=True):
+        return types.SimpleNamespace(ids=[2] * (self.post_bos and add_special_tokens) + [7])
 
 
 def test_template_bos(tiny_export):
@@ -48,6 +57,10 @@ def test_template_bos(tiny_export):
     cfg.write_text(json.dumps({"chat_template": TEMPLATE, "bos_token": "<bos>"}))
     assert g.template_bos(Export(tiny_export), Tok()) == []
     cfg.write_text(json.dumps({"chat_template": TEMPLATE}))
+    assert g.template_bos(Export(tiny_export), Tok()) == []
+    # no chat template (a base model): BOS when the tokenizer's post-processor adds it
+    cfg.write_text(json.dumps({"bos_token": "<bos>"}))
+    assert g.template_bos(Export(tiny_export), Tok(post_bos=True)) == [2]
     assert g.template_bos(Export(tiny_export), Tok()) == []
 
 

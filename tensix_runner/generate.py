@@ -55,15 +55,23 @@ def chat_prompt(export, messages, thinking=False):
 
 def template_bos(export, tok):
     """[the BOS token's id] if the chat template starts its text with the BOS token, else []: a
-    prompt given without the template starts the same way."""
+    prompt given without the template starts the same way. An export without a chat template (a
+    base model) gets BOS when its tokenizer's post-processor adds it, as transformers' encode does."""
     bos = json.loads((Path(export.root) / "tokenizer_config.json").read_text()).get("bos_token")
     if not bos or tok.token_to_id(bos) is None:
         return []
+    bos_id = tok.token_to_id(bos)
+    try:
+        chat_template(export)
+    except ValueError:  # no chat template: the tokenizer's post-processor decides
+        added = tok.encode("x", add_special_tokens=True).ids
+        plain = tok.encode("x", add_special_tokens=False).ids
+        return [bos_id] if added[:1] == [bos_id] and plain[:1] != [bos_id] else []
     try:
         text = chat_prompt(export, [{"role": "user", "content": "x"}])
-    except ValueError:  # no chat template
+    except ValueError:
         return []
-    return [tok.token_to_id(bos)] if text.startswith(bos) else []
+    return [bos_id] if text.startswith(bos) else []
 
 
 def stop_ids(export):

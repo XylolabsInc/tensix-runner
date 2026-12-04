@@ -23,9 +23,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 22 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 24 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 97 | 0 | documentation |
+| `README.md` | ours |  | 98 | 0 | documentation |
 | `docs/worker-protocol.md` | ours |  | 76 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 20 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
@@ -37,7 +37,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/cli.py` | ours |  | 250 | 3 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 25 | 3 |  |
 | `tensix_runner/export.py` | ours |  | 74 | 3 |  |
-| `tensix_runner/generate.py` | ours |  | 83 | 2 | Prompts, stop tokens and the greedy loop |
+| `tensix_runner/generate.py` | ours |  | 87 | 2 | Prompts, stop tokens and the greedy loop |
 | `tensix_runner/kernels.py` | ours |  | 52 | 1 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 55 | 7 | A layer's paged KV cache for one sequence |
 | `tensix_runner/models/__init__.py` | ours |  | 11 | 1 | The model families, by the checkpoint's model_type |
@@ -59,7 +59,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_export.py` | ours |  | 148 | 4 | Export loading on synthetic exports: formats, prefixes, the head's name and tie rules, refusals, and the host check |
 | `tests/test_export_device.py` | ours |  | 13 | 1 |  |
 | `tests/test_gemma4.py` | ours |  | 110 | 15 | Gemma 4 on the host: which layer's KV cache each layer reads, the RoPE frequencies of both layer types (against transformers where it is installed), and gemma-4-12B's KV heads, keys as values and loading without per-layer inputs |
-| `tests/test_generate.py` | ours |  | 40 | 1 | The chat template, the stop tokens and the greedy loop's bookkeeping, on the host |
+| `tests/test_generate.py` | ours |  | 48 | 2 | The chat template, the stop tokens and the greedy loop's bookkeeping, on the host |
 | `tests/test_kernels.py` | ours |  | 33 | 2 |  |
 | `tests/test_kv.py` | ours |  | 57 | 10 |  |
 | `tests/test_ops.py` | ours |  | 10 | 2 | compute_config's matmul accumulation: bf16 on ttsim's Wormhole only, fp32 everywhere else (needs the ttnn package, no device) |
@@ -98,6 +98,8 @@ The four files the Llama family change touches (`CHANGELOG.md`, `tensix_runner/m
 The files the Qwen2.5 change adds or touches (`AGENTS.md`, `CHANGELOG.md`, `README.md`, `tensix_runner/cli.py`,
 `tensix_runner/models/__init__.py`, `tensix_runner/models/qwen2.py`, `tensix_runner/models/qwen3.py`,
 `tests/test_qwen2.py`) were counted on 2026-12-05 against the same trees.
+The four files the raw-prompt BOS fix touches (`CHANGELOG.md`, `README.md`, `tensix_runner/generate.py`,
+`tests/test_generate.py`) were counted again on 2026-12-05 against the same trees.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

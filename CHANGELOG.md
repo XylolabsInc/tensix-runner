@@ -11,6 +11,8 @@
   per-layer inputs.
 
 ### Fixed
+- `run --raw` and the `pcc` prompt start with BOS for an export without a chat template when its tokenizer's
+  post-processor adds BOS (gemma-4-12B), as transformers' encode does.
 - Qwen3.5 decode keeps the step's RoPE rows in DRAM and shards them only inside attention layers, so the
   5120-wide RMSNorm of Qwen3.5-27B has the L1 it needs.
 - A one-token prompt of a Qwen3.5 speculative request goes through the padded prefill rows, so the MTP inputs have the

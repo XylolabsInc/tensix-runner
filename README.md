@@ -92,8 +92,8 @@ tensix-runner bench exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --pp 512 --tg 128 -
 ```
 
 `run` and `chat` render the checkpoint's chat template (`--think` turns on thinking where the template has it) and
-decode greedily. `run --raw` skips the chat template but prepends a BOS token when the template uses one. `--max-seq`
-must be a multiple of 32.
+decode greedily. `run --raw` skips the chat template but prepends a BOS token when the template uses one; an export
+without a template gets one when its tokenizer adds BOS. `--max-seq` must be a multiple of 32.
 
 `bench` times prefill (`pp`) and decode (`tg`) in llama-bench's terms. Each `--pp` and each `--depth` must not exceed
 its prompt's tokens, and `--pp`, and `--depth` (at least 1) plus `--tg`, must fit `--max-seq`.
