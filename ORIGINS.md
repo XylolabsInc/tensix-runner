@@ -25,7 +25,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
 | `CHANGELOG.md` | ours |  | 17 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 118 | 0 | documentation |
+| `README.md` | ours |  | 101 | 0 | documentation |
 | `docs/worker-protocol.md` | ours |  | 76 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 20 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
@@ -81,7 +81,8 @@ For the 0.1.3 fixes, the "Lines compared" column of every row was recounted on 2
 30 or more characters after whitespace normalization); the "Lines in tt-metal" column and the token comparison below
 were not rerun, so they still describe the 2026-11-25 to 2026-11-28 runs above.
 The protocol 1 worker and the four other files it adds or changes in the table were compared on 2026-12-03 against
-tt-metal v0.81.1 and the TT-NN 0.81.1 runtime tree.
+tt-metal v0.81.1 and the TT-NN 0.81.1 runtime tree. `README.md` and `CHANGELOG.md` were compared again on 2026-12-04,
+after a wording change, against the same two trees.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,
