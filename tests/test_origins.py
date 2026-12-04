@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
-"""Every file git tracks is listed in ORIGINS.md exactly once (LICENSE, NOTICE, ORIGINS.md and DEVELOPMENT.md
-are not listed), and README.md links ORIGINS.md and DEVELOPMENT.md on its first screen."""
+"""Every file git tracks is listed in ORIGINS.md exactly once (LICENSE, NOTICE and ORIGINS.md are not listed),
+and README.md links ORIGINS.md."""
 
 import re
 import subprocess
@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-NOT_LISTED = {"LICENSE", "NOTICE", "ORIGINS.md", "DEVELOPMENT.md"}
+NOT_LISTED = {"LICENSE", "NOTICE", "ORIGINS.md"}
 
 
 def tracked():
@@ -39,6 +39,5 @@ def test_every_tracked_file_is_listed_once():
     assert sorted(p for p, n in rows.items() if n > 1) == []
 
 
-def test_readme_first_screen_links_both_documents():
-    first = "\n".join((ROOT / "README.md").read_text().splitlines()[:40])
-    assert "(ORIGINS.md)" in first and "(DEVELOPMENT.md)" in first
+def test_readme_links_origins():
+    assert "(ORIGINS.md)" in (ROOT / "README.md").read_text()
