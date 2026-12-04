@@ -29,6 +29,7 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | Qwen3 | Qwen3-4B | Blackhole, Wormhole | full model |
 | Qwen3 | Qwen3-8B | Blackhole, Wormhole | layers |
 | Qwen3 | Qwen3-14B | Blackhole | layers |
+| Qwen3 | Qwen3-32B | Blackhole | layers |
 | Qwen3.5 (with MTP drafting) | Qwen3.5-0.8B | Blackhole | full model |
 | Qwen3.5 (with MTP drafting) | Qwen3.5-2B | Blackhole | full model |
 | Qwen3.5 (with MTP drafting) | Qwen3.5-4B | Blackhole | full model |

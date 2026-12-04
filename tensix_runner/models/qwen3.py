@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
-"""Qwen3 dense (Qwen3-0.6B to Qwen3-14B) on one chip.
+"""Qwen3 dense (Qwen3-0.6B to Qwen3-32B) on one chip.
 
 Each decoder layer: RMSNorm, attention with grouped KV heads, a per-head RMSNorm on q and k
 (q_norm, k_norm) and HF-style RoPE, then RMSNorm and a SwiGLU MLP, each with its residual add.
