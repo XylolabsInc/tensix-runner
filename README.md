@@ -27,8 +27,11 @@ It is developed from Tenstorrent's open software stack only ([DEVELOPMENT.md](DE
 
 | Family | Export | Chips | Checked on ttsim |
 |---|---|---|---|
+| Qwen3 | Qwen3-0.6B | Blackhole, Wormhole | full model |
+| Qwen3 | Qwen3-1.7B | Blackhole, Wormhole | full model |
 | Qwen3 | Qwen3-4B | Blackhole, Wormhole | full model |
 | Qwen3 | Qwen3-8B | Blackhole, Wormhole | layers |
+| Qwen3 | Qwen3-14B | Blackhole | layers |
 | Qwen3.5 (with MTP drafting) | Qwen3.5-0.8B | Blackhole | full model |
 | Qwen3.5 (with MTP drafting) | Qwen3.5-2B | Blackhole | full model |
 | Qwen3.5 (with MTP drafting) | Qwen3.5-4B | Blackhole | full model |

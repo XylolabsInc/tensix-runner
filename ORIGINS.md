@@ -25,7 +25,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
 | `CHANGELOG.md` | ours |  | 20 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 109 | 0 | documentation |
+| `README.md` | ours |  | 112 | 0 | documentation |
 | `docs/worker-protocol.md` | ours |  | 76 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 20 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
@@ -42,7 +42,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/kv.py` | ours |  | 55 | 7 | A layer's paged KV cache for one sequence |
 | `tensix_runner/models/__init__.py` | ours |  | 9 | 1 | The model families, by the checkpoint's model_type |
 | `tensix_runner/models/gemma4.py` | ours |  | 225 | 15 | Gemma 4's text models (gemma-4-E2B, gemma-4-E4B with per-layer inputs; gemma-4-12B) on one chip |
-| `tensix_runner/models/qwen3.py` | ours |  | 191 | 18 | Qwen3 dense (Qwen3-4B, Qwen3-8B) on one chip |
+| `tensix_runner/models/qwen3.py` | ours |  | 191 | 18 | Qwen3 dense (Qwen3-0.6B to Qwen3-14B) on one chip |
 | `tensix_runner/models/qwen35.py` | ours |  | 346 | 11 | Qwen3.5 (Qwen3.5-0.8B to Qwen3.5-27B) on one chip: Gated DeltaNet and gated attention layers |
 | `tensix_runner/ops.py` | ours |  | 75 | 9 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
 | `tensix_runner/pcc.py` | ours |  | 165 | 6 | Layer and model checks against transformers on the same export (the `ref` extra) |
@@ -87,7 +87,8 @@ The five files the gemma-4-12B change touches (`CHANGELOG.md`, `README.md`, `ten
 `tensix_runner/models/gemma4.py`, `tests/test_gemma4.py`) were counted again on 2026-12-04 against the same trees.
 The files the Qwen3.5 decode change touches (`CHANGELOG.md`, `tensix_runner/models/qwen35.py`,
 `tests/test_qwen35.py`) were counted again on 2026-12-04 against the same trees.
-`README.md` was counted again on 2026-12-04 after each change to its Models table.
+`README.md` was counted again on 2026-12-04 after each change to its Models table, and `tensix_runner/models/qwen3.py`
+after its docstring named the Qwen3 sizes.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,
