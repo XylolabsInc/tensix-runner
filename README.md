@@ -37,6 +37,8 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | Gemma 4 | gemma-4-E2B | Blackhole, Wormhole | full model |
 | Gemma 4 | gemma-4-E4B | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
 | Gemma 4 | gemma-4-12B | Blackhole, Wormhole | layers |
+| Llama | Llama-3.1-8B-Instruct | Blackhole, Wormhole | layers |
+| Mistral | Mistral-7B-Instruct-v0.3 | Blackhole, Wormhole | layers |
 
 ## Install
 
