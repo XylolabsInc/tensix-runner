@@ -3,6 +3,8 @@
 ## Unreleased
 ### Added
 - A stdin/stdout worker (protocol 1) with model loading, token streaming and cancellation.
+- gemma-4-12B (Gemma 4's unified text model): keys as values and one KV head on its full-attention layers, no
+  per-layer inputs.
 
 ### Fixed
 - A one-token prompt of a Qwen3.5 speculative request goes through the padded prefill rows, so the MTP inputs have the

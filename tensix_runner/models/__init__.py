@@ -8,6 +8,8 @@ FAMILIES = {
     "qwen3_5": "qwen35",
     "gemma4_text": "gemma4",
     "gemma4": "gemma4",
+    "gemma4_unified_text": "gemma4",
+    "gemma4_unified": "gemma4",
 }
 
 

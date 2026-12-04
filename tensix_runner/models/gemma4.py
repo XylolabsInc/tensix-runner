@@ -1,18 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
-"""Gemma 4's text models with per-layer inputs (gemma-4-E2B, gemma-4-E4B) on one chip.
+"""Gemma 4's text models on one chip: gemma-4-E2B and gemma-4-E4B (per-layer inputs), gemma-4-12B.
 
 Layers alternate sliding-window attention (head_dim, RoPE over the whole head) and full attention
 (global_head_dim, proportional RoPE: only the first frequencies are nonzero, so rotate_half over
 the whole head with cos 1 and sin 0 elsewhere is exact). q, k and v each get an RMSNorm per head
 (v's without a weight) and the attention scale is 1. The last num_kv_shared_layers layers have
 no k or v projection: each attends over the KV cache of the last earlier layer of its type, which
-the KV-sharing layer reads after that layer has written the step's row.
+the KV-sharing layer reads after that layer has written the step's row. gemma-4-12B
+(attention_k_eq_v) has no v projection on its full-attention layers: their values are the key
+projection's output before k_norm and RoPE, and they have num_global_key_value_heads KV heads.
 
 Each layer: input norm, attention, post-attention norm, residual add; pre-feedforward norm, a GELU
-(tanh) gated MLP, post-feedforward norm, residual add; then gelu(per_layer_input_gate(x)) times the
-layer's per-layer input, per_layer_projection, a norm, residual add; the sum scaled by
-layer_scalar.
+(tanh) gated MLP, post-feedforward norm, residual add; then, with per-layer inputs (not in
+gemma-4-12B), gelu(per_layer_input_gate(x)) times the layer's per-layer input,
+per_layer_projection, a norm, residual add; the sum scaled by layer_scalar.
 
 A layer's per-layer input: its slice of embed_tokens_per_layer at the token (times
 sqrt(hidden_size_per_layer_input)) plus the RMSNorm of its slice of per_layer_model_projection
@@ -41,6 +43,9 @@ class Config:
         self.types = tc["layer_types"]
         self.heads = tc["num_attention_heads"]
         self.kv_heads = tc["num_key_value_heads"]
+        self.k_eq_v = tc.get("attention_k_eq_v", False)
+        global_kv_heads = tc.get("num_global_key_value_heads") if self.k_eq_v else None
+        self.global_kv_heads = self.kv_heads if global_kv_heads is None else global_kv_heads
         self.head_dim = tc["head_dim"]
         self.global_head_dim = tc.get("global_head_dim") or self.head_dim
         self.eps = tc["rms_norm_eps"]
@@ -51,20 +56,21 @@ class Config:
         self.softcap = tc.get("final_logit_softcapping")
         self.rope = tc["rope_parameters"]
         for key, ok in (
-            ("attention_k_eq_v", False),
             ("enable_moe_block", False),
             ("attention_bias", False),
             ("hidden_activation", "gelu_pytorch_tanh"),
         ):
             if tc.get(key, ok) != ok:
                 raise NotImplementedError(f"Gemma 4 with {key} = {tc[key]!r}")
-        if tc.get("use_bidirectional_attention"):
+        bidirectional = tc.get("use_bidirectional_attention")
+        if bidirectional and bidirectional != "vision":
             raise NotImplementedError("Gemma 4 with bidirectional attention")
-        if not self.ple_dim:
-            raise NotImplementedError("Gemma 4 without per-layer inputs (only the E models)")
 
     def head_dim_of(self, kind):
         return self.global_head_dim if kind == FULL else self.head_dim
+
+    def kv_heads_of(self, kind):
+        return self.global_kv_heads if kind == FULL else self.kv_heads
 
     def source(self, i):
         """The layer whose KV cache layer i attends over: i itself, or for a KV-sharing layer the
@@ -93,6 +99,7 @@ class Gemma4Layer:
         ex, dev, c = model.export, model.device, model.cfg
         self.model, self.i = model, i
         self.type, self.hd, self.src = c.types[i], c.head_dim_of(c.types[i]), c.source(i)
+        self.kv_heads = c.kv_heads_of(self.type)
         p = f"{ex.prefix}layers.{i}."
         g = ex.get
 
@@ -100,12 +107,17 @@ class Gemma4Layer:
             return ex.formats.get((i, proj), "bf16")
 
         if self.src == i:
-            fmts = {fmt(f"self_attn.{n}_proj") for n in "qkv"}
+            use_k_for_v = c.k_eq_v and self.type == FULL
+            names = "qk" if use_k_for_v else "qkv"
+            fmts = {fmt(f"self_attn.{n}_proj") for n in names}
             assert len(fmts) == 1, f"layer {i}: q, k and v in different formats {fmts}"
             self.q_fmt = fmts.pop()
-            w = torch.cat([g(p + f"self_attn.{n}_proj.weight") for n in "qkv"], 0)
+            blocks = [g(p + f"self_attn.{n}_proj.weight") for n in names]
+            if use_k_for_v:
+                blocks.append(blocks[-1])
+            w = torch.cat(blocks, dim=0)
             self.k_norm = ops.norm_weight(dev, g(p + "self_attn.k_norm.weight"))
-            self.kv = PagedKV(dev, c.kv_heads, self.hd, model.max_seq)
+            self.kv = PagedKV(dev, self.kv_heads, self.hd, model.max_seq)
         else:  # KV-sharing: q only
             self.q_fmt = fmt("self_attn.q_proj")
             w = g(p + "self_attn.q_proj.weight")
@@ -114,16 +126,15 @@ class Gemma4Layer:
         self.q_norm = ops.norm_weight(dev, g(p + "self_attn.q_norm.weight"))
         self.o_fmt = fmt("self_attn.o_proj")
         self.wo = ops.matrix(dev, g(p + "self_attn.o_proj.weight"), self.o_fmt)
-        self.norms = {
-            n: ops.norm_weight(dev, g(p + f"{n}.weight"))
-            for n in (
-                "input_layernorm",
-                "post_attention_layernorm",
-                "pre_feedforward_layernorm",
-                "post_feedforward_layernorm",
-                "post_per_layer_input_norm",
-            )
-        }
+        norms = [
+            "input_layernorm",
+            "post_attention_layernorm",
+            "pre_feedforward_layernorm",
+            "post_feedforward_layernorm",
+        ]
+        if c.ple_dim:
+            norms.append("post_per_layer_input_norm")
+        self.norms = {n: ops.norm_weight(dev, g(p + f"{n}.weight")) for n in norms}
         self.mlp = ops.GeluTanhMLP(
             dev,
             g(p + "mlp.gate_proj.weight"),
@@ -131,9 +142,10 @@ class Gemma4Layer:
             g(p + "mlp.down_proj.weight"),
             [fmt(f"mlp.{n}_proj") for n in ("gate", "up", "down")],
         )
-        self.ple_fmts = [fmt(n) for n in ("per_layer_input_gate", "per_layer_projection")]
-        self.ple_gate = ops.matrix(dev, g(p + "per_layer_input_gate.weight"), self.ple_fmts[0])
-        self.ple_proj = ops.matrix(dev, g(p + "per_layer_projection.weight"), self.ple_fmts[1])
+        if c.ple_dim:
+            self.ple_fmts = [fmt(n) for n in ("per_layer_input_gate", "per_layer_projection")]
+            self.ple_gate = ops.matrix(dev, g(p + "per_layer_input_gate.weight"), self.ple_fmts[0])
+            self.ple_proj = ops.matrix(dev, g(p + "per_layer_projection.weight"), self.ple_fmts[1])
         self.scalar = float(g(p + "layer_scalar").float().reshape(-1)[0])
 
     @property
@@ -158,8 +170,9 @@ class Gemma4Layer:
         return ttnn.to_memory_config(y, mc)
 
     def prefill(self, x, cos, sin, ple):
-        """x [1, 1, T, dim] from position 0 and the layer's per-layer input [1, 1, T, ple_dim];
-        fills the KV cache's first T rows (a layer with its own k and v)."""
+        """x [1, 1, T, dim] from position 0 and the layer's per-layer input [1, 1, T, ple_dim] (None
+        without per-layer inputs); fills the KV cache's first T rows (a layer with its own k and
+        v)."""
         import ttnn
 
         c, m = self.model.cfg, self.model
@@ -170,7 +183,7 @@ class Gemma4Layer:
             q, k, v = ttnn.experimental.nlp_create_qkv_heads(
                 qkv,
                 num_heads=c.heads,
-                num_kv_heads=c.kv_heads,
+                num_kv_heads=self.kv_heads,
                 transpose_k_heads=False,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
@@ -209,7 +222,7 @@ class Gemma4Layer:
 
     def decode(self, x, cos, sin, pos, mcs, ple):
         """x [1, 1, users, dim] at the positions in pos (int32 [users] on the device), with the
-        layer's per-layer input [1, 1, users, ple_dim]."""
+        layer's per-layer input [1, 1, users, ple_dim] (None without per-layer inputs)."""
         import ttnn
 
         c = self.model.cfg
@@ -221,7 +234,7 @@ class Gemma4Layer:
         qkv = ttnn.reshape(qkv, (1, 1, users, w), (1, 1, TILE, w))
         if self.kv is not None:
             q, k, v = ttnn.experimental.nlp_create_qkv_heads_decode(
-                qkv, num_heads=c.heads, num_kv_heads=c.kv_heads, memory_config=sh["heads"]
+                qkv, num_heads=c.heads, num_kv_heads=self.kv_heads, memory_config=sh["heads"]
             )
             ttnn.deallocate(qkv)
             k = self._head_norm(k, self.k_norm, True)
@@ -248,7 +261,8 @@ class Gemma4Layer:
         return self._rest(x, o, ple)
 
     def _rest(self, x, o, ple):
-        """The output projection, the MLP and the per-layer input, each normed and added."""
+        """The output projection, the MLP and the per-layer input (where the model has them), each
+        normed and added; then layer_scalar."""
         import ttnn
 
         n = x.shape[-2]  # both sides of each add at x's rows
@@ -266,15 +280,16 @@ class Gemma4Layer:
         m = ops.rows(self.mlp(h), n)
         ttnn.deallocate(h)
         s = add(s, self._norm_free(m, "post_feedforward_layernorm"))
-        gate = ops.rows(ops.linear(s, self.ple_gate, ops.fidelity_for(self.ple_fmts[0])), n)
-        a = ops.gelu_tanh(gate)
-        ttnn.deallocate(gate)
-        a2 = ttnn.multiply(a, ple)
-        ttnn.deallocate(a)
-        ttnn.deallocate(ple)
-        y = ops.rows(ops.linear(a2, self.ple_proj, ops.fidelity_for(self.ple_fmts[1])), n)
-        ttnn.deallocate(a2)
-        s = add(s, self._norm_free(y, "post_per_layer_input_norm"))
+        if self.model.cfg.ple_dim:
+            gate = ops.rows(ops.linear(s, self.ple_gate, ops.fidelity_for(self.ple_fmts[0])), n)
+            a = ops.gelu_tanh(gate)
+            ttnn.deallocate(gate)
+            a2 = ttnn.multiply(a, ple)
+            ttnn.deallocate(a)
+            ttnn.deallocate(ple)
+            y = ops.rows(ops.linear(a2, self.ple_proj, ops.fidelity_for(self.ple_fmts[1])), n)
+            ttnn.deallocate(a2)
+            s = add(s, self._norm_free(y, "post_per_layer_input_norm"))
         if self.scalar == 1.0:
             return s
         out = ttnn.multiply(s, self.scalar)
@@ -292,8 +307,8 @@ class Gemma4Layer:
 class Gemma4(Qwen3):
     """Gemma 4 on one chip; the interface of Qwen3. layers: the decoder layers to load (default
     all), with the layers whose KV caches they attend over; the embedding and the per-layer input
-    tables of those layers always load (the per-layer inputs read them), the final norm and the
-    head with head=True."""
+    tables of those layers (where the model has per-layer inputs) always load, the final norm and
+    the head with head=True."""
 
     def __init__(self, export, device, max_seq=1024, layers=None, head=True, trace=False):
         import ttnn
@@ -325,11 +340,12 @@ class Gemma4(Qwen3):
             )
 
         self.embedding = table(ex.get(ex.embed_name))
-        tab = ex.part(f"{p}embed_tokens_per_layer.weight")
-        proj = ex.part(f"{p}per_layer_model_projection.weight")
-        self.ple_tables = {i: table(tab[:, i * d : (i + 1) * d]) for i in ids}
-        self.ple_w = {i: ops.matrix(device, proj[i * d : (i + 1) * d], "bf16") for i in ids}
-        self.ple_norm = ops.norm_weight(device, ex.get(f"{p}per_layer_projection_norm.weight"))
+        if d:
+            tab = ex.part(f"{p}embed_tokens_per_layer.weight")
+            proj = ex.part(f"{p}per_layer_model_projection.weight")
+            self.ple_tables = {i: table(tab[:, i * d : (i + 1) * d]) for i in ids}
+            self.ple_w = {i: ops.matrix(device, proj[i * d : (i + 1) * d], "bf16") for i in ids}
+            self.ple_norm = ops.norm_weight(device, ex.get(f"{p}per_layer_projection_norm.weight"))
         self.head = self.khead = None
         if head:
             self.final_norm = ops.norm_weight(device, ex.get(f"{p}norm.weight"))
@@ -370,7 +386,10 @@ class Gemma4(Qwen3):
 
     def per_layer_inputs(self, ids, x0, rows=None, layers=None):
         """{layer: per-layer input [1, 1, n, ple_dim]} from the token ids and the scaled embedding
-        x0 [1, 1, n, dim], for the loaded layers (or those in layers)."""
+        x0 [1, 1, n, dim], for the loaded layers (or those in layers); {} without per-layer
+        inputs."""
+        if not self.cfg.ple_dim:
+            return {}
         import ttnn
 
         c = self.cfg
@@ -395,8 +414,8 @@ class Gemma4(Qwen3):
         return out
 
     def embed(self, ids, rows=None):
-        """The scaled embedding [1, 1, n, dim]; the loaded layers' per-layer inputs are made from
-        the same ids and kept for the step's layers."""
+        """The scaled embedding [1, 1, n, dim]; the loaded layers' per-layer inputs, where the model
+        has them, are made from the same ids and kept for the step's layers."""
         import ttnn
 
         x = Qwen3.embed(self, ids, rows)
@@ -405,14 +424,16 @@ class Gemma4(Qwen3):
         self._ple = self.per_layer_inputs(ids, x0, rows)
         return x0
 
-    def _inputs(self, tokens, rows, layers):
+    def _layer_input(self, i, tokens, rows=None):
+        if not self.cfg.ple_dim:
+            return None
         import ttnn
 
         ids = self.ids(tokens)
         x = Qwen3.embed(self, ids, rows)
         x0 = ttnn.multiply(x, float(self.cfg.dim) ** 0.5)
         ttnn.deallocate(x)
-        out = self.per_layer_inputs(ids, x0, rows, layers)
+        out = self.per_layer_inputs(ids, x0, rows, [i])[i]
         ttnn.deallocate(x0)
         return out
 
@@ -425,7 +446,7 @@ class Gemma4(Qwen3):
         rope = {k: r.prefill(0, T) for k, r in self.ropes.items()}
         for i in sorted(self.layers):
             layer = self.layers[i]
-            x = layer.prefill(x, *rope[layer.type], self._ple.pop(i))
+            x = layer.prefill(x, *rope[layer.type], self._ple.pop(i, None))
         for kv in self.prefill_kv.values():
             for t in kv:
                 ttnn.deallocate(t)
@@ -437,30 +458,33 @@ class Gemma4(Qwen3):
         rope = {k: r.decode(idx, mcs[r.head_dim]["heads"]) for k, r in self.ropes.items()}
         for i in sorted(self.layers):
             layer = self.layers[i]
-            x = layer.decode(x, *rope[layer.type], cur, mcs, self._ple.pop(i))
+            x = layer.decode(x, *rope[layer.type], cur, mcs, self._ple.pop(i, None))
         return x
 
     # pcc's layer access -------------------------------------------------------------------------
 
     def check_prefill(self, i, x, tokens):
         layer = self.layers[i]
-        ple = self._inputs(tokens, None, [i])[i]
+        ple = self._layer_input(i, tokens)
         cos, sin = self.ropes[layer.type].prefill(0, x.shape[-2])
         return layer.prefill(x, cos, sin, ple)
 
     def check_decode(self, i, x, token, p):
         layer = self.layers[i]
-        ple = self._inputs([token], 1, [i])[i]
+        ple = self._layer_input(i, [token], 1)
         cur, idx = self.position(p)
         rope = self.ropes[layer.type]
         cos, sin = rope.decode(idx, self.mcs[rope.head_dim]["heads"])
         return layer.decode(x, cos, sin, cur, self.mcs, ple)
 
     def per_layer_input(self, i, tokens):
-        """Layer i's per-layer input rows [n, ple_dim] for tokens, read back (for pcc)."""
+        """Layer i's per-layer input rows [n, ple_dim] for tokens, read back (for pcc); None without
+        per-layer inputs."""
+        t = self._layer_input(i, tokens)
+        if t is None:
+            return None
         import ttnn
 
-        t = self._inputs(tokens, None, [i])[i]
         out = ttnn.to_torch(t).float().reshape(-1, self.cfg.ple_dim)[: len(tokens)]
         ttnn.deallocate(t)
         return out

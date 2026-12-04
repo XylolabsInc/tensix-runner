@@ -25,11 +25,15 @@ It is developed from Tenstorrent's open software stack only ([DEVELOPMENT.md](DE
 
 ## Models
 
-| Family | Exports | Chips |
-|---|---|---|
-| Qwen3 | Qwen3-4B, Qwen3-8B | Blackhole, Wormhole |
-| Qwen3.5 (with MTP drafting) | Qwen3.5-4B, Qwen3.5-9B | Blackhole |
-| Gemma 4 | gemma-4-E2B, gemma-4-E4B | Blackhole, Wormhole |
+| Family | Export | Chips | Checked on ttsim |
+|---|---|---|---|
+| Qwen3 | Qwen3-4B | Blackhole, Wormhole | full model |
+| Qwen3 | Qwen3-8B | Blackhole, Wormhole | layers |
+| Qwen3.5 (with MTP drafting) | Qwen3.5-4B | Blackhole | full model |
+| Qwen3.5 (with MTP drafting) | Qwen3.5-9B | Blackhole | layers |
+| Gemma 4 | gemma-4-E2B | Blackhole, Wormhole | full model |
+| Gemma 4 | gemma-4-E4B | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
+| Gemma 4 | gemma-4-12B | Blackhole, Wormhole | layers |
 
 None of these has run on a card; the checks run in [ttsim](https://github.com/tenstorrent/ttsim) v1.16.0,
 Tenstorrent's simulator.
