@@ -25,7 +25,7 @@ It is developed from Tenstorrent's open software stack only ([DEVELOPMENT.md](DE
 
 ## Models
 
-| Family | Export | Chips | Checked on ttsim |
+| Family | Export | Chips | Run on ttsim |
 |---|---|---|---|
 | Qwen3 | Qwen3-0.6B | Blackhole, Wormhole | full model |
 | Qwen3 | Qwen3-1.7B | Blackhole, Wormhole | full model |
