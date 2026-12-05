@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
-"""Qwen3.5 (Qwen3.5-0.8B to Qwen3.5-27B) on one chip: Gated DeltaNet and gated attention layers.
+"""Qwen3.5 on one Blackhole chip with Gated DeltaNet and gated attention layers.
+
+The dense Qwen3.5 models use SwiGLU. The qwen3_5_moe and qwen3_5_moe_text exports use routed
+experts and a sigmoid-gated shared expert. Load Qwen3.6-35B-A3B from bfp4 or Ornith-1.5-35B-A3B
+from text-bfp4 with --kernels PATH or TENSIX_KERNELS pointing to tensix-kernels. For the worker,
+set TENSIX_KERNELS and request kernels=true. Both exports support eager text inference.
 
 Gated attention: q_proj's rows hold each head's q and its output gate in turn; at load they are
 split by whole heads into q and gate matrices (exact). Only the first quarter of each head
@@ -22,15 +27,25 @@ import math
 import torch
 
 from .. import ops
+from ..device import info
 from ..kv import PagedKV
 from ..rope import HfRope, inv_freq
 from .qwen3 import TILE, head_for
+from .qwen35_moe import (
+    MoeConfig,
+    ShardedWeight,
+    SparseMLP,
+    kernel_modules,
+    prompt_capacity,
+    validate_weights,
+)
 
 GDN, ATTN = "linear_attention", "full_attention"
 
 
 class Config:
-    def __init__(self, tc):
+    def __init__(self, tc, moe=False):
+        self.moe = MoeConfig(tc) if moe else None
         self.dim = tc["hidden_size"]
         self.layers = tc["num_hidden_layers"]
         self.types = tc["layer_types"]
@@ -133,22 +148,38 @@ class GatedAttention:
         self.model = model
         p = (prefix or f"{ex.prefix}layers.{i}.") + "self_attn."
         if fmt is None:
-            fmts = {ex.formats[(i, f"self_attn.{n}_proj")] for n in "qkv"}
-            assert len(fmts) == 1, f"layer {i}: q, k and v in different formats {fmts}"
-            self.qkv_fmt, self.o_fmt = fmts.pop(), ex.formats[(i, "self_attn.o_proj")]
+            fmts = [ex.formats[(i, f"self_attn.{n}_proj")] for n in "qkv"]
+            assert c.moe or len(set(fmts)) == 1, (
+                f"layer {i}: q, k and v in different formats {fmts}"
+            )
+            self.qkv_fmt, self.o_fmt = fmts[0], ex.formats[(i, "self_attn.o_proj")]
         else:
             self.qkv_fmt = self.o_fmt = fmt
+            fmts = [fmt] * 3
         d, perm = c.head_dim, model.perm
         qg = ex.get(p + "q_proj.weight").reshape(c.heads, 2, d, -1)
         q = permute_heads(qg[:, 0].reshape(c.heads * d, -1), d, perm)
         gate = qg[:, 1].reshape(c.heads * d, -1).contiguous()
         k = permute_heads(ex.get(p + "k_proj.weight"), d, perm)
-        self.wqkv = ops.matrix(dev, torch.cat([q, k, ex.get(p + "v_proj.weight")], 0), self.qkv_fmt)
-        self.wgate = ops.matrix(dev, gate, self.qkv_fmt)
-        self.wo = ops.matrix(dev, ex.get(p + "o_proj.weight"), self.o_fmt)
-        self.q_norm = ops.norm_weight(dev, ex.get(p + "q_norm.weight")[perm], 1.0)
-        self.k_norm = ops.norm_weight(dev, ex.get(p + "k_norm.weight")[perm], 1.0)
+        qkv = [q, k, ex.get(p + "v_proj.weight")]
+        if len(set(fmts)) == 1:
+            self.wqkv = model.matrix(dev, torch.cat(qkv, 0), self.qkv_fmt)
+        else:
+            self.wqkv = tuple(model.matrix(dev, w, f) for w, f in zip(qkv, fmts, strict=True))
+        self.wgate = model.matrix(dev, gate, self.qkv_fmt)
+        self.wo = model.matrix(dev, ex.get(p + "o_proj.weight"), self.o_fmt)
+        self.q_norm = model.offset_norm(ex.get(p + "q_norm.weight")[perm])
+        self.k_norm = model.offset_norm(ex.get(p + "k_norm.weight")[perm])
         self.kv = PagedKV(dev, c.kv_heads, d, model.max_seq)
+
+    def _qkv(self, h, mc=None):
+        import ttnn
+
+        if isinstance(self.wqkv, tuple):
+            return ttnn.concat(
+                [ops.linear(h, w, mc=mc) for w in self.wqkv], dim=3, memory_config=mc
+            )
+        return ops.linear(h, self.wqkv, ops.fidelity_for(self.qkv_fmt), mc)
 
     def _head_norm(self, x, w, decode):
         import ttnn
@@ -177,7 +208,7 @@ class GatedAttention:
         import ttnn
 
         c = self.model.cfg
-        qkv = ops.linear(h, self.wqkv, ops.fidelity_for(self.qkv_fmt))
+        qkv = self._qkv(h)
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             qkv,
             num_heads=c.heads,
@@ -212,7 +243,7 @@ class GatedAttention:
         import ttnn
 
         c = self.model.cfg
-        qkv = ops.linear(h, self.wqkv, ops.fidelity_for(self.qkv_fmt), ttnn.L1_MEMORY_CONFIG)
+        qkv = self._qkv(h, ttnn.L1_MEMORY_CONFIG)
         users = mcs["users"]  # one decode row, or a verify's T rows as T users
         qkv = ttnn.reshape(qkv, (1, 1, users, qkv.shape[-1]), (1, 1, TILE, qkv.shape[-1]))
         q, k, v = ttnn.experimental.nlp_create_qkv_heads_decode(
@@ -252,17 +283,20 @@ class GatedDeltaNet:
             f[(i, "linear_attn.in_proj_z")],
         )
         self.ab_fmt = f[(i, "linear_attn.in_proj_a")]
-        assert f[(i, "linear_attn.in_proj_b")] == self.ab_fmt, f"layer {i}: a and b differ"
+        b_fmt = f[(i, "linear_attn.in_proj_b")]
+        assert c.moe or b_fmt == self.ab_fmt, f"layer {i}: a and b differ"
         self.out_fmt = f[(i, "linear_attn.out_proj")]
         self.kd, self.vd = c.k_heads * c.k_dim, c.v_heads * c.v_dim
         self.conv_dim = 2 * self.kd + self.vd
         g = ex.get
-        self.wqkv = ops.matrix(dev, g(p + "in_proj_qkv.weight"), self.qkv_fmt)
-        self.wz = ops.matrix(dev, g(p + "in_proj_z.weight"), self.z_fmt)
-        self.wab = ops.matrix(
-            dev, torch.cat([g(p + "in_proj_a.weight"), g(p + "in_proj_b.weight")], 0), self.ab_fmt
-        )
-        self.wout = ops.matrix(dev, g(p + "out_proj.weight"), self.out_fmt)
+        self.wqkv = model.matrix(dev, g(p + "in_proj_qkv.weight"), self.qkv_fmt)
+        self.wz = model.matrix(dev, g(p + "in_proj_z.weight"), self.z_fmt)
+        a, b = g(p + "in_proj_a.weight"), g(p + "in_proj_b.weight")
+        if c.moe and (b_fmt != self.ab_fmt or c.v_heads % TILE):
+            self.wab = (model.matrix(dev, a, self.ab_fmt), model.matrix(dev, b, b_fmt))
+        else:
+            self.wab = model.matrix(dev, torch.cat([a, b], 0), self.ab_fmt)
+        self.wout = model.matrix(dev, g(p + "out_proj.weight"), self.out_fmt)
         self.norm = ops.norm_weight(dev, g(p + "norm.weight"))
 
         def row(t, dtype=ttnn.bfloat16):
@@ -276,7 +310,11 @@ class GatedDeltaNet:
 
         w = g(p + "conv1d.weight").float().reshape(self.conv_dim, c.conv)  # [C, 1, K] depthwise
         self.taps = [row(w[:, j]) for j in range(c.conv)]
-        self.a_neg = row(-g(p + "A_log").float().exp(), ttnn.float32)
+        log = g(p + "A_log")
+        if c.moe:
+            self.a_neg = ttnn.neg(ttnn.exp(row(log, ttnn.float32)))
+        else:
+            self.a_neg = row(-log.float().exp(), ttnn.float32)
         self.dt_bias = row(g(p + "dt_bias").float(), ttnn.float32)
         zeros = {"dtype": ttnn.bfloat16, "layout": ttnn.TILE_LAYOUT, "device": dev}
         # the conv's last conv - 1 inputs, oldest first, one logical row each (decode)
@@ -297,11 +335,17 @@ class GatedDeltaNet:
         import ttnn
 
         c = self.model.cfg
-        ab = ops.linear(h, self.wab, ops.fidelity_for(self.ab_fmt))
         rows = n
-        a = ttnn.slice(ab, [0, 0, 0, 0], [1, 1, rows, c.v_heads])
-        b = ttnn.slice(ab, [0, 0, 0, c.v_heads], [1, 1, rows, 2 * c.v_heads])
-        ttnn.deallocate(ab)
+        if isinstance(self.wab, tuple):
+            a, b = (
+                ttnn.slice(ops.linear(h, w), [0, 0, 0, 0], [1, 1, rows, c.v_heads])
+                for w in self.wab
+            )
+        else:
+            ab = ops.linear(h, self.wab, ops.fidelity_for(self.ab_fmt))
+            a = ttnn.slice(ab, [0, 0, 0, 0], [1, 1, rows, c.v_heads])
+            b = ttnn.slice(ab, [0, 0, 0, c.v_heads], [1, 1, rows, 2 * c.v_heads])
+            ttnn.deallocate(ab)
         a = ttnn.typecast(a, ttnn.float32)
         sp = ttnn.softplus(ttnn.add(a, self.dt_bias))
         gdec = ttnn.multiply(sp, self.a_neg)
@@ -335,11 +379,15 @@ class GatedDeltaNet:
         z = ops.linear(h, self.wz, ops.fidelity_for(self.z_fmt))
         gdec, beta = self._gates(h, T)
         if n < T:  # padded positions: identity updates
-            keep = torch.zeros(1, T, c.v_heads)
-            keep[0, :n] = 1.0
-            m = ttnn.from_torch(
-                keep, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=h.device()
-            )
+            if c.moe:
+                pos = ttnn.moreh.arange(0, T, 1, h.device(), dtype=ttnn.float32)
+                m = ttnn.reshape(ttnn.lt(pos, n), (1, T, 1))
+            else:
+                keep = torch.zeros(1, T, c.v_heads)
+                keep[0, :n] = 1.0
+                m = ttnn.from_torch(
+                    keep, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=h.device()
+                )
             gdec, beta = ttnn.multiply(gdec, m), ttnn.multiply(beta, m)
         rm = ttnn.to_layout(qkv, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(qkv)
@@ -500,8 +548,11 @@ class Qwen35Layer:
             self.mix = GatedDeltaNet(model, i)
         else:
             self.mix = GatedAttention(model, i, prefix, fmt)
-        self.attn_norm = ops.norm_weight(dev, ex.get(p + "input_layernorm.weight"), 1.0)
-        self.mlp_norm = ops.norm_weight(dev, ex.get(p + "post_attention_layernorm.weight"), 1.0)
+        self.attn_norm = model.offset_norm(ex.get(p + "input_layernorm.weight"))
+        self.mlp_norm = model.offset_norm(ex.get(p + "post_attention_layernorm.weight"))
+        if model.cfg.moe:
+            self.mlp = SparseMLP(model, i)
+            return
         f = ex.formats
         self.mlp = ops.SwiGLU(
             dev,
@@ -511,7 +562,7 @@ class Qwen35Layer:
             [fmt or f[(i, f"mlp.{n}_proj")] for n in ("gate", "up", "down")],
         )
 
-    def _rest(self, x, y):
+    def _rest(self, x, y, real_rows):
         import ttnn
 
         c = self.model.cfg
@@ -520,7 +571,7 @@ class Qwen35Layer:
         ttnn.deallocate(y)
         ttnn.deallocate(x)  # the layer's input, made by the step before it
         h = ops.rms_norm(s, self.mlp_norm, c.eps)
-        m = ops.rows(self.mlp(h), n)
+        m = ops.rows(self.mlp(h, real_rows) if c.moe else self.mlp(h), n)
         ttnn.deallocate(h)
         out = ttnn.add(s, m)
         ttnn.deallocate(m)
@@ -531,9 +582,10 @@ class Qwen35Layer:
         import ttnn
 
         h = ops.rms_norm(x, self.attn_norm, self.model.cfg.eps)
-        y = self.mix.prefill(h, cos, sin, x.shape[-2] if n is None else n)
+        n = x.shape[-2] if n is None else n
+        y = self.mix.prefill(h, cos, sin, n)
         ttnn.deallocate(h)
-        return self._rest(x, y)
+        return self._rest(x, y, n)
 
     def decode(self, x, cos, sin, pos, mcs):
         import ttnn
@@ -541,7 +593,7 @@ class Qwen35Layer:
         h = ops.rows(ops.rms_norm(x, self.attn_norm, self.model.cfg.eps), mcs["users"])
         y = self.mix.decode(h, cos, sin, pos, mcs)
         ttnn.deallocate(h)
-        return self._rest(x, y)
+        return self._rest(x, y, mcs["users"])
 
 
 class Qwen35:
@@ -561,11 +613,28 @@ class Qwen35:
             )
         self.export, self.device, self.max_seq = export, device, max_seq
         self.trace, self._trace = trace, None
-        self.cfg = c = Config(export.text_config)
+        self.cfg = c = Config(export.text_config, moe=export.is_qwen35_moe)
         assert max_seq % TILE == 0
+        ids = range(c.layers) if layers is None else layers
+        self.matrix = ops.matrix
+        if c.moe:
+            ids = sorted(set(ids))
+            self.moe_kernels = kernel_modules()
+            validate_weights(export, c, ids, head)
+            self.device_info = info(device)
+            self.moe_rows = prompt_capacity(
+                export,
+                c,
+                ids,
+                head,
+                max_seq,
+                self.device_info,
+                ttnn.get_memory_view(device, ttnn.BufferType.DRAM),
+                self.moe_kernels[2],
+            )
+            self.matrix = ShardedWeight
         self.perm = head_perm(c.head_dim, c.rotary)
         self.rope = Qwen35Rope(device, c, max_seq)
-        ids = range(c.layers) if layers is None else layers
         self.layers = {i: Qwen35Layer(self, i) for i in ids}
         self._mcs = {}
         self.mcs = Qwen3.decode_configs(self, 1)
@@ -579,14 +648,44 @@ class Qwen35:
                 device=device,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
-            self.final_norm = ops.norm_weight(device, ex.get(f"{ex.prefix}norm.weight"), 1.0)
-            self.head, self.khead = head_for(self, ex, device)
+            self.final_norm = self.offset_norm(ex.get(f"{ex.prefix}norm.weight"))
+            if c.moe:
+                from ..kernels import Head
+
+                self.khead = Head(device, ex.get(ex.head_name), fmt=ex.head_format)
+            else:
+                self.head, self.khead = head_for(self, ex, device)
+
+    def offset_norm(self, w):
+        """The 1 + stored weight used by the layer, q/k and final RMSNorms."""
+        if not self.cfg.moe:
+            return ops.norm_weight(self.device, w, 1.0)
+        import ttnn
+
+        rows = ttnn.as_tensor(
+            w.reshape(1, 1, -1, TILE),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        return ttnn.to_layout(
+            ttnn.typecast(ttnn.add(rows, 1.0), ttnn.bfloat16), ttnn.ROW_MAJOR_LAYOUT
+        )
 
     def prefill_layers(self, x, n=None):
         cos, sin = self.rope.prefill(0, x.shape[-2])
         for i in sorted(self.layers):
             x = self.layers[i].prefill(x, cos, sin, n)
         return x
+
+    def verify(self, tokens, pos):
+        """Verify draft tokens using the dense family's recurrent state history."""
+        from .qwen3 import Qwen3
+
+        if self.cfg.moe:
+            raise NotImplementedError("Qwen3.5 MoE does not support speculative verification")
+        return Qwen3.verify(self, tokens, pos)
 
 
 class Mtp:
@@ -599,6 +698,8 @@ class Mtp:
 
     def __init__(self, model, fmt="bf16"):
         ex, dev = model.export, model.device
+        if ex.is_qwen35_moe:
+            raise NotImplementedError("MTP drafting is unsupported for Qwen3.5 MoE")
         self.model = model
         self.fc = ops.matrix(dev, ex.get("mtp.fc.weight"), fmt)
         self.norm_e = ops.norm_weight(dev, ex.get("mtp.pre_fc_norm_embedding.weight"), 1.0)
@@ -691,7 +792,6 @@ def _borrow():
         "decode_traced",
         "release_trace",
         "decode_configs",
-        "verify",
         "kv_source",
         "check_prefill",
         "check_decode",

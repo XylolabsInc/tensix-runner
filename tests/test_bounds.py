@@ -125,6 +125,7 @@ def test_negative_new_tokens_are_refused(ttnn_stub, fn):
 
 @pytest.fixture
 def cli_env(monkeypatch, ttnn_stub):
+    monkeypatch.delenv("TENSIX_KERNELS", raising=False)  # these commands use the stubbed device
     env = types.SimpleNamespace(loads=[], opened=[], closed=[], model=Stub(), want=None, tokens=[])
 
     def open_device(device_id=0, **kw):

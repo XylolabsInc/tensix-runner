@@ -35,6 +35,7 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | Qwen3.5 (with MTP drafting) | Qwen3.5-4B | Blackhole | full model |
 | Qwen3.5 (with MTP drafting) | Qwen3.5-9B | Blackhole | layers |
 | Qwen3.5 (with MTP drafting) | Qwen3.5-27B | Blackhole | layers |
+| Qwen3.5 MoE | Qwen3.6-35B-A3B (BFP4) | Blackhole | layers (0, 3) with `--kernels` |
 | Gemma 4 | gemma-4-E2B | Blackhole, Wormhole | full model |
 | Gemma 4 | gemma-4-E4B | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
 | Gemma 4 | gemma-4-12B | Blackhole, Wormhole | layers |

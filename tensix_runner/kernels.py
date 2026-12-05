@@ -95,14 +95,14 @@ class Weight:
 
 
 class Head:
-    """lm_head_topk's DeviceHead over the export's bf16 head: the dense reader's top-k records over
-    vocabulary blocks of the head's own bf16 values (each core's best 8 of each row), then on the
+    """lm_head_topk's DeviceHead over the export's head: the dense reader's top-k records over
+    vocabulary blocks packed at fmt (each core's best 8 of each row), then on the
     device an exact rescore of each row's best 16 candidates (bf16 rows, float32 sums) and the
     pick, the lowest id on ties: the argmax of float32 logits. table: the head's rows already on
     the device in ttnn.embedding's layout (a tied embedding), else the head makes its own copy. Up
     to HEAD_ROWS (8) rows a call."""
 
-    def __init__(self, device, w, table=None, chunks=16):
+    def __init__(self, device, w, table=None, chunks=16, fmt="bf16"):
         import torch
         from lm_head_topk import lmhead
 
@@ -115,7 +115,7 @@ class Head:
         self.head = lmhead.DeviceHead(
             device,
             w.to(torch.bfloat16),
-            fmt="bf16",
+            fmt=fmt,
             chunks=chunks,
             k=8,  # rows * k <= 64 per core: HEAD_ROWS rows a call (k=4 stops ttsim, b2f72be)
             top=16,

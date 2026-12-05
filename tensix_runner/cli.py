@@ -106,29 +106,49 @@ def cmd_check(a):
     from .export import Export
 
     ex = Export(a.export)
-    layers = ints(a.layers) if a.layers else None
-    _check_layers(ex, layers)
-    head = ex.head_name  # a head the manifest names but the checkpoint lacks stops here
     dev = None
-    if a.host:
-        from .bfp import on_grid
+    n, bad = 0, []
 
-        def ok(w, fmt):
-            return on_grid(w, fmt)
-    else:
-        from . import weights
+    def record(label, fmt, exact):
+        nonlocal n
+        n += 1
+        if not exact:
+            bad.append(f"{label} ({fmt})")
+            print(f"MOVED {label} ({fmt})", flush=True)
 
-        if a.device:
-            from .device import info, open_device
-
-            dev = open_device(a.device_id)
-            print(f"device: {info(dev)}", flush=True)
-
-        def ok(w, fmt):
-            return weights.check(w, fmt, dev)
-
-    t0, n, bad = time.monotonic(), 0, []
     try:
+        layers = ints(a.layers) if a.layers else None
+        _check_layers(ex, layers)
+        head = ex.head_name
+        if ex.is_qwen35_moe:
+            from .models.qwen35 import Config
+            from .models.qwen35_moe import validate_weights
+
+            cfg = Config(ex.text_config, moe=True)
+            validate_weights(ex, cfg, range(cfg.layers) if layers is None else layers, head=True)
+        if a.host:
+            from .bfp import on_grid
+
+            def check_matrix(w, fmt):
+                if ex.is_qwen35_moe and fmt != "bf16" and w.shape[0] % 16:
+                    # A partial final exponent group is zero-filled in the packed tile.
+                    from torch.nn.functional import pad
+
+                    w = pad(w, (0, 0, 0, -w.shape[0] % 16))
+                return on_grid(w, fmt)
+        else:
+            from . import weights
+
+            if a.device:
+                from .device import info, open_device
+
+                dev = open_device(a.device_id)
+                print(f"device: {info(dev)}", flush=True)
+
+            def check_matrix(w, fmt):
+                return weights.check(w, fmt, dev)
+
+        t0 = time.monotonic()
         if ex.model_type == "glm4_moe_lite":
             ids = range(ex.glm47.cfg.layers) if layers is None else sorted(layers)
             n = ex.glm47.check(ids, a.host, dev)
@@ -137,18 +157,27 @@ def cmd_check(a):
         if ex.model_type == "gpt_oss":
             from .models.gpt_oss import check_matrices
 
-            return check_matrices(ex, layers, ok, a.host, dev)
-        items = [
-            (f"layer {layer} {proj}", fmt, name) for layer, proj, fmt, name in ex.matrices(layers)
-        ]
-        items.append(("head", ex.head_format, head))  # every layer selection checks the head too
-        for label, fmt, name in items:
-            if fmt == "bf16" and not a.host:
+            return check_matrices(ex, layers, check_matrix, a.host, dev)
+
+        head_fmt = ex.head_format
+        for layer, proj, fmt, name in ex.matrices(layers):
+            if fmt == "bf16" and not a.host and not ex.is_qwen35_moe:
                 continue  # bf16 packs as it is stored
-            n += 1
-            if not ok(ex.get(name), fmt):
-                bad.append(f"{label} ({fmt})")
-                print(f"MOVED {label} ({fmt})", flush=True)
+            for label, w in ex.projection_parts(layer, proj, name):
+                record(label, fmt, check_matrix(w, fmt))
+        if ex.is_qwen35_moe:
+            part = ex.part(head)
+            # Whole output tiles preserve every exponent group while bounding host and device use.
+            record(
+                f"head {head}",
+                head_fmt,
+                all(
+                    check_matrix(part[start : start + 1024], head_fmt)
+                    for start in range(0, cfg.vocab, 1024)
+                ),
+            )
+        elif head_fmt != "bf16" or a.host:
+            record("head", head_fmt, check_matrix(ex.get(head), head_fmt))
     finally:
         try:
             if dev is not None:
@@ -236,6 +265,10 @@ def cmd_pcc(a):
         if a.window and ex.model_type == "qwen2":
             raise NotImplementedError("Qwen2 does not support pcc --window")
         _check_layers(ex, layers)
+        if (a.mtp or a.spec or a.verify) and getattr(ex, "is_qwen35_moe", False):
+            raise NotImplementedError(
+                "MTP drafting and speculative verification are unsupported for Qwen3.5 MoE"
+            )
         n = a.prefill + a.decode + (1 if a.mtp else 0)  # MTP reads one token past the prompt
         tokens = pcc.prompt_tokens(ex, n)
         dev = open_device(a.device_id)

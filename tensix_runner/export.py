@@ -13,7 +13,9 @@ from pathlib import Path
 
 FORMATS = ("bf16", "bfp8", "bfp4")
 EXPERT_GU = "mlp.experts.gate_up_proj"
+EXPERT_GATE_UP = EXPERT_GU
 EXPERT_DOWN = "mlp.experts.down_proj"
+QWEN35_MOE = ("qwen3_5_moe", "qwen3_5_moe_text")
 
 
 class ExportError(ValueError):
@@ -77,6 +79,10 @@ class Export:
     def model_type(self):
         return self.text_config.get("model_type") or self.config.get("model_type")
 
+    @property
+    def is_qwen35_moe(self):
+        return self.model_type in QWEN35_MOE
+
     def _formats(self):
         """{(layer, projection): format} from quant4.json, e.g. (0, "self_attn.q_proj"): "bfp4"."""
         out = {}
@@ -99,6 +105,15 @@ class Export:
                 out[(int(layer), proj)] = fmt
         if not out:
             raise ExportError(f"{self.root}: quant4.json lists no layers")
+        if self.is_qwen35_moe:
+            for field in ("online_signs", "online_block"):
+                if self.manifest.get(field):
+                    raise ExportError(f"{field}: this runner does not apply online rotations")
+            for setting in self.manifest.get("variant", "").replace(",", " ").split():
+                if setting.startswith("router=") and setting != "router=bf16":
+                    raise NotImplementedError(f"mlp.gate requires router=bf16, got {setting}")
+            for layer in {layer for layer, _ in out}:
+                out.setdefault((layer, "mlp.gate"), "bf16")
         return out
 
     @property
@@ -113,20 +128,26 @@ class Export:
         """The text model's tensor prefix: "model." (Qwen3) or "model.language_model." (the
         multimodal checkpoints of Qwen3.5 and Gemma 4)."""
         layer, proj = min(self.formats)
-        if proj in (EXPERT_GU, EXPERT_DOWN):
+        if not self.is_qwen35_moe and proj in (EXPERT_GU, EXPERT_DOWN):
             proj = "self_attn.q_proj"
-        tail = f"layers.{layer}.{proj}.weight"
-        hits = [k[: -len(tail)] for k in self.weight_map if k.endswith(tail) and "mtp." not in k]
+        tail = self._tail(layer, proj)
+        hits = [
+            k[: -len(tail)]
+            for k in self.weight_map
+            if k.endswith(tail) and "mtp." not in k and not (self.is_qwen35_moe and "visual." in k)
+        ]
         if len(hits) != 1:
             raise ExportError(f"{self.root}: {len(hits)} tensors end in {tail}")
         return hits[0]
 
+    @staticmethod
+    def _tail(layer, proj):
+        literal = proj in (EXPERT_GU, EXPERT_DOWN)
+        return f"layers.{layer}.{proj}" + ("" if literal else ".weight")
+
     def name(self, layer, proj):
         """The tensor name of layer's projection weight."""
-        base = f"{self.prefix}layers.{layer}.{proj}"
-        if proj in (EXPERT_GU, EXPERT_DOWN):
-            return base
-        return base + ".weight"
+        return self.prefix + self._tail(layer, proj)
 
     @property
     def embed_name(self):
@@ -166,7 +187,7 @@ class Export:
         )
 
     def matrices(self, layers=None):
-        """(layer, projection, format, tensor name) of every projection quant4.json lists, in order."""
+        """(layer, projection, format, tensor name) in order, including Qwen3.5 MoE's BF16 router."""
         if self.model_type == "glm4_moe_lite":
             ids = range(self.glm47.cfg.layers) if layers is None else sorted(layers)
             for layer in ids:
@@ -177,6 +198,21 @@ class Export:
         for (layer, proj), fmt in sorted(self.formats.items()):
             if layers is None or layer in layers:
                 yield layer, proj, fmt, self.name(layer, proj)
+
+    def projection_parts(self, layer, proj, name):
+        """Labeled [out, in] matrices for a check, reading one expert at a time."""
+        label = f"layer {layer}"
+        if self.is_qwen35_moe and proj in (EXPERT_GATE_UP, EXPERT_DOWN):
+            part = self.part(name)
+            for expert in range(part.get_shape()[0]):
+                if proj == EXPERT_GATE_UP:
+                    gate, up = part[expert].chunk(2)
+                    yield f"{label} expert {expert} mlp.experts.gate_proj", gate
+                    yield f"{label} expert {expert} mlp.experts.up_proj", up
+                else:
+                    yield f"{label} expert {expert} {proj}", part[expert]
+        else:
+            yield f"{label} {proj}", self.get(name)
 
     def _handle(self, name):
         from safetensors import safe_open

@@ -12,6 +12,8 @@ FAMILIES = {
     "gpt_oss": "gpt_oss",
     "qwen3_5_text": "qwen35",
     "qwen3_5": "qwen35",
+    "qwen3_5_moe_text": "qwen35",
+    "qwen3_5_moe": "qwen35",
     "gemma4_text": "gemma4",
     "gemma4": "gemma4",
     "gemma4_unified_text": "gemma4",

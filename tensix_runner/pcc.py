@@ -42,23 +42,29 @@ def _hf_model(export, overrides=None, layers=None):
     from transformers import AutoConfig, AutoModelForCausalLM
 
     kw = {}
-    if getattr(export, "model_type", None) == "gpt_oss":
+    gpt_oss = getattr(export, "model_type", None) == "gpt_oss"
+    if gpt_oss:
         kw.update(attn_implementation="eager", experts_implementation="eager")
-        if layers:
-            # Later decoder blocks cannot affect the selected layers' inputs or outputs.
-            depth = max(layers) + 1
-            overrides = dict(
-                overrides or {},
-                num_hidden_layers=depth,
-                layer_types=export.text_config["layer_types"][:depth],
-            )
+    if layers and (gpt_oss or getattr(export, "is_qwen35_moe", False)):
+        # Later decoder blocks cannot affect the selected layers' inputs or outputs.
+        depth = max(layers) + 1
+        overrides = dict(
+            overrides or {},
+            num_hidden_layers=depth,
+            layer_types=export.text_config["layer_types"][:depth],
+        )
     if overrides:
         cfg = AutoConfig.from_pretrained(str(export.root))
         tc = getattr(cfg, "text_config", cfg)
         for k, v in overrides.items():
             setattr(tc, k, v)
         kw["config"] = cfg
-    return AutoModelForCausalLM.from_pretrained(str(export.root), dtype=torch.float32, **kw)
+    cls = AutoModelForCausalLM
+    if export.config.get("model_type") == "qwen3_5_moe":
+        from transformers import Qwen3_5MoeForConditionalGeneration
+
+        cls = Qwen3_5MoeForConditionalGeneration
+    return cls.from_pretrained(str(export.root), dtype=torch.float32, **kw)
 
 
 def _glm_reference(export, tokens, layers):
