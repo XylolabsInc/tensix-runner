@@ -127,6 +127,10 @@ def _hf_model(export, overrides=None, layers=None):
         from transformers import Qwen3_5MoeForConditionalGeneration
 
         cls = Qwen3_5MoeForConditionalGeneration
+    elif model_type in ("qwen3_vl", "qwen3_vl_text"):
+        from transformers import Qwen3VLForConditionalGeneration
+
+        cls = Qwen3VLForConditionalGeneration
     return cls.from_pretrained(str(export.root), dtype=torch.float32, **kw)
 
 

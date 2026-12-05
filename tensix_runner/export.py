@@ -140,6 +140,12 @@ class Export:
 
     def _formats(self):
         """{(layer, projection): format} from quant4.json, e.g. (0, "self_attn.q_proj"): "bfp4"."""
+        if self.model_type in ("qwen3_vl", "qwen3_vl_text") and (
+            self.manifest.get("online")
+            or self.manifest.get("online_block", 0)
+            or self.manifest.get("online_signs") is not None
+        ):
+            raise ExportError(f"{self.root}: unsupported global online rotation")
         out = {}
         nemotron = self.model_type == "nemotron_h"
         seen_layers = set()

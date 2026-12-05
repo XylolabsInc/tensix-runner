@@ -30,6 +30,8 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | Qwen3 | Qwen3-8B | Blackhole, Wormhole | layers |
 | Qwen3 | Qwen3-14B | Blackhole, Wormhole | layers on Blackhole, layers (0, 39) on Wormhole |
 | Qwen3 | Qwen3-32B | Blackhole | layers |
+| Qwen3-VL (text and image prompts) | Qwen3-VL-4B-Instruct (BFP4) | Blackhole | layers |
+| Qwen3-VL (text and image prompts) | Qwen3-VL-8B-Instruct (BFP4) | Blackhole | layers |
 | Qwen3.5 (with MTP drafting) | Qwen3.5-0.8B | Blackhole | full model |
 | Qwen3.5 (with MTP drafting) | Qwen3.5-2B | Blackhole | full model |
 | Qwen3.5 (with MTP drafting) | Qwen3.5-4B | Blackhole | full model |
@@ -169,7 +171,7 @@ All commands accept `-h` for help. `EXPORT` is an export directory; `NAME` ident
 | `info` | `--device-id 0` |
 | `check EXPORT` | `--host` or `--device` (default: packer only), `--layers` (comma-separated, default all), `--device-id 0` |
 | `pcc EXPORT` | `--layers` (default none), `--prefill 32` (positive; multiple of 32 for layers or drift), `--decode 2` (nonnegative), `--greedy 0`, `--mtp` (off), `--drift` (off), `--spec 0`, `--k 2`, `--verify 0`, `--window 0` (no override), `--bar 0.99`, `--device-id 0`, `--kernels PATH` (default `TENSIX_KERNELS`, else off) |
-| `run EXPORT PROMPT` | `--raw`, `--think`, `--trace` (all off), `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--kernels PATH` |
+| `run EXPORT PROMPT` | `--image FILE` (one still image for Qwen3-VL), `--raw`, `--think`, `--trace` (all off), `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--kernels PATH` |
 | `chat EXPORT` | `--system TEXT` (none), `--think`, `--trace` (off), `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--kernels PATH` |
 | `bench EXPORT` | `--pp 512`, `--tg 128`, `--depth 0`, `--repeat 3`, `--max-seq 4096`, `--trace` (off), `--trace-mb 64`, `--device-id 0`, `--kernels PATH` |
 

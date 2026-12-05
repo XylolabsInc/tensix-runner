@@ -6,6 +6,8 @@ FAMILIES = {
     "qwen2": "qwen2",
     "nemotron_h": "nemotron_h",
     "qwen3": "qwen3",
+    "qwen3_vl": "qwen3_vl",
+    "qwen3_vl_text": "qwen3_vl",
     "llama": "llama",
     "mistral": "llama",
     "granite": "granite",
@@ -39,6 +41,10 @@ def load(export, device, **kw):
     if mt not in FAMILIES:
         raise NotImplementedError(f"model_type {mt!r}: not supported yet ({sorted(FAMILIES)})")
     family = FAMILIES[mt]
+    if family == "qwen3_vl":
+        from .qwen3_vl import Qwen3VL
+
+        return Qwen3VL(export, device, **kw)
     if family == "qwen2":
         from .qwen2 import Qwen2
 

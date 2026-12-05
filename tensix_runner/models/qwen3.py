@@ -441,7 +441,7 @@ class Qwen3:
             return ttnn.reshape(x, (1, 1, n, d))
         return ttnn.reshape(x, (1, 1, rows, d), (1, 1, n, d))
 
-    def position(self, pos, device=True):
+    def position(self, pos, device=True, *, rope_pos=None):
         """The decode position as int32 [1] (the KV cache's row) and uint32 [1, 1] (the RoPE
         gather's index), on the device or (device=False) on the host."""
         import ttnn
@@ -449,6 +449,8 @@ class Qwen3:
         dev = self.device if device else None
         p = torch.tensor([pos], dtype=torch.int32)
         cur = ttnn.from_torch(p, dtype=ttnn.int32, device=dev)
+        if rope_pos is not None:
+            p = torch.tensor([rope_pos], dtype=torch.int32)
         idx = ttnn.from_torch(
             p.reshape(1, 1), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev
         )

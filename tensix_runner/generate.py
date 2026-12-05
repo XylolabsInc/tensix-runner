@@ -37,6 +37,8 @@ def tokenizer(export):
 
 def chat_template(export):
     root = Path(export.root)
+    if getattr(export, "model_type", None) in ("qwen3_vl", "qwen3_vl_text"):
+        return json.loads((root / "chat_template.json").read_text())["chat_template"]
     f = root / "chat_template.jinja"
     if f.exists():
         return f.read_text()
@@ -132,10 +134,12 @@ def check_k(k, kernels_head=False):
         )
 
 
-def generate(model, tokens, max_new, stop=(), on_token=None):
+def generate(model, tokens, max_new, stop=(), on_token=None, *, image=None):
     """Greedy tokens after the prompt tokens, until a stop token or max_new. max_new 0 returns no
     tokens and runs nothing. Returns (tokens, prefill seconds, decode seconds)."""
     check_count(max_new)
+    if image is not None and not hasattr(model, "image_inputs"):
+        raise NotImplementedError("this model does not support image input")
     if max_new == 0:
         return [], 0.0, 0.0
     if not tokens:
@@ -149,7 +153,7 @@ def generate(model, tokens, max_new, stop=(), on_token=None):
             f"{len(tokens)} prompt + {max_new} new tokens exceed max_seq {model.max_seq}"
         )
     t0 = time.perf_counter()
-    out = [model.prefill(tokens)]
+    out = [model.prefill(tokens) if image is None else model.prefill(tokens, image=image)]
     t1 = time.perf_counter()
     if on_token:
         on_token(out[-1])

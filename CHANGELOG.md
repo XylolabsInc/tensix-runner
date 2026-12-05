@@ -18,6 +18,7 @@
 - Phi-4 exports on the Llama decoder with LongRoPE for Phi-4 Mini and the Jinja `generation` tag in chat templates.
 - Nemotron-H BFP4 exports with Mamba-2, attention and routed experts.
 - Hunyuan dense exports. If `quant4.json` is absent, the loader takes each decoder matrix's format from its stored values.
+- Qwen3-VL 4B and 8B BFP4 exports accept text and a still image as input and generate text.
 
 ### Fixed
 - `run --raw` and the `pcc` prompt start with BOS for an export without a chat template when its tokenizer's

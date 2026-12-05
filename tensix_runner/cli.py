@@ -166,6 +166,8 @@ def cmd_check(a):
     ex = Export(a.export)
     dev = None
     n, bad = 0, []
+    noun = "matrices"
+    comparison = None
 
     try:
         layers = ints(a.layers) if a.layers else None
@@ -210,12 +212,21 @@ def cmd_check(a):
 
             return check_matrices(ex, layers, check_matrix, a.host, dev)
 
-        checks, router_vectors = _export_checks(ex, layers, head, check_matrix, dev, a.host)
-        for label, fmt, exact in checks:
+        if ex.model_type in ("qwen3_vl", "qwen3_vl_text"):
+            from .qwen3_vl_check import ValueCheck, layout_checks
+
+            comparison = ValueCheck()
+            checks = layout_checks(ex, layers, dev, a.host, comparison=comparison)
+            router_vectors = ()
+            noun = "tensor layouts"
+        else:
+            matrices, router_vectors = _export_checks(ex, layers, head, check_matrix, dev, a.host)
+            checks = ((f"{label} ({fmt})", exact) for label, fmt, exact in matrices)
+        for label, exact in checks:
             n += 1
             if not exact:
-                bad.append(f"{label} ({fmt})")
-                print(f"MOVED {label} ({fmt})", flush=True)
+                bad.append(label)
+                print(f"MOVED {label}", flush=True)
         vectors = list(router_vectors)
         for label, exact in vectors:
             if not exact:
@@ -231,15 +242,23 @@ def cmd_check(a):
     how = "torch's grid check" if a.host else ("ttnn through DRAM" if a.device else "ttnn's packer")
     if vectors:
         print(f"{sum(exact for _, exact in vectors)} of {len(vectors)} router vectors exact")
+    if comparison is not None:
+        how += f", signed zeros normalized = {comparison.normalized_zeros}"
     print(
-        f"{ex.root.name}: {n - len(bad)} of {n} matrices exact ({how}) in {time.monotonic() - t0:.0f} s"
+        f"{ex.root.name}: {n - len(bad)} of {n} {noun} exact ({how}) in {time.monotonic() - t0:.0f} s"
     )
     return int(bool(bad) or any(not exact for _, exact in vectors))
 
 
 def _check_pcc_args(a):
     """Refuse a pcc command line that checks nothing or counts wrongly, before a device opens."""
-    if a.prefill < 1 or ((a.layers or a.drift) and a.prefill % 32):
+    if a.image and (a.mtp or a.verify or a.spec or a.drift or a.window):
+        raise NotImplementedError("image PCC supports --layers and --greedy")
+    if a.prefill is None and not a.image:
+        a.prefill = 32
+    if a.prefill is not None and (
+        a.prefill < 1 or (not a.image and (a.layers or a.drift) and a.prefill % 32)
+    ):
         raise SystemExit(
             f"--prefill is {a.prefill}: it must be positive and a multiple of 32 for layer checks"
         )
@@ -284,6 +303,10 @@ def _check_pcc_args(a):
 
 def cmd_pcc(a):
     _check_pcc_args(a)
+    if a.image:
+        from .qwen3_vl_pcc import image_pcc
+
+        return image_pcc(a)
     import ttnn
 
     from . import pcc
@@ -312,6 +335,8 @@ def cmd_pcc(a):
         layers = sorted(ints(a.layers)) if a.layers else None
         if a.window and ex.model_type == "qwen2":
             raise NotImplementedError("Qwen2 does not support pcc --window")
+        if a.window and ex.model_type in ("qwen3_vl", "qwen3_vl_text"):
+            raise NotImplementedError("Qwen3-VL does not support sliding text attention")
         _check_layers(ex, layers)
         if a.window and ex.model_type == "hunyuan_v1_dense":
             raise NotImplementedError("Hunyuan does not support a sliding window")
@@ -497,23 +522,41 @@ def _summary(out, t_pf, t_dec, n_prompt, trace=False):
 
 
 def cmd_run(a):
-    import ttnn
-
     from . import generate as g
 
-    ex, dev, model = _open_model(a)
+    image = None
+    if getattr(a, "image", None):
+        from .export import Export
+        from .qwen3_vl_input import image_prompt
+
+        ex = Export(a.export)
+        try:
+            ids, image = image_prompt(ex, a.prompt, a.image, raw=a.raw, thinking=a.think)
+            g.check_count(a.max_new)
+            if a.max_new and len(ids) + a.max_new - 1 > a.max_seq:
+                raise ValueError("expanded image prompt and generation exceed --max-seq")
+        except BaseException:
+            ex.close()
+            raise
+        ex, dev, model = _open_model(a, ex)
+    else:
+        ex, dev, model = _open_model(a)
+    import ttnn
+
     try:
         tok, stop = g.tokenizer(ex), g.stop_ids(ex)
-        text = (
-            a.prompt
-            if a.raw
-            else g.chat_prompt(ex, [{"role": "user", "content": a.prompt}], thinking=a.think)
-        )
-        ids = tok.encode(text, add_special_tokens=False).ids
-        if a.raw:  # starts as the template would (BOS for Gemma)
-            ids = g.template_bos(ex, tok) + ids
+        if image is None:
+            text = (
+                a.prompt
+                if a.raw
+                else g.chat_prompt(ex, [{"role": "user", "content": a.prompt}], thinking=a.think)
+            )
+            ids = tok.encode(text, add_special_tokens=False).ids
+            if a.raw:
+                ids = g.template_bos(ex, tok) + ids
         stream = Stream(tok, stop)
-        out, t_pf, t_dec = g.generate(model, ids, a.max_new, stop, stream)
+        options = {"image": image} if image is not None else {}
+        out, t_pf, t_dec = g.generate(model, ids, a.max_new, stop, stream, **options)
         stream.finish()
         print("\n" + _summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
     finally:
@@ -648,6 +691,15 @@ def _trace_args(p):
     p.add_argument("--trace-mb", type=int, default=64, help="the device's trace region, MiB")
 
 
+def _image_arg(p):
+    p.add_argument("--image", action="append", metavar="FILE", help="one still image for Qwen3-VL")
+
+    def unsupported_media(_):
+        raise NotImplementedError("video and audio inputs are unsupported")
+
+    p.add_argument("--video", "--audio", type=unsupported_media, help=argparse.SUPPRESS)
+
+
 class _DefaultsParser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs):
         kwargs.setdefault("formatter_class", argparse.ArgumentDefaultsHelpFormatter)
@@ -677,18 +729,20 @@ def main(argv=None):
     g.add_argument("--device", action="store_true", help="also write each matrix to DRAM and back")
     p.add_argument("--device-id", type=int, default=0, help="device index")
     p.add_argument("--layers", help="comma-separated layer numbers; all when omitted")
-    _kernel_args(
-        p, "a tensix-kernels checkout to check Gemma 4 and gpt-oss expert packs with --device"
+    p.add_argument(
+        "--kernels",
+        metavar="PATH",
+        help="a tensix-kernels checkout for packed device checks (from $TENSIX_KERNELS with --device)",
     )
     p.set_defaults(fn=cmd_check)
     p = sub.add_parser("pcc", help="layers and greedy tokens against transformers (the ref extra)")
+    _image_arg(p)
     p.add_argument("export", help="the export's directory")
     p.add_argument("--layers", help="comma-separated layers to compare one by one")
     p.add_argument(
         "--prefill",
         type=int,
-        default=32,
-        help="prompt rows (positive; a multiple of 32 for layer and drift checks)",
+        help="prompt rows (text default 32, image default the whole expanded prompt)",
     )
     p.add_argument("--decode", type=int, default=2, help="decode steps after the prompt")
     p.add_argument(
@@ -740,6 +794,7 @@ def main(argv=None):
         p = sub.add_parser(name, help=what)
         p.add_argument("export", help="the export's directory")
         if name == "run":
+            _image_arg(p)
             p.add_argument("prompt")
             p.add_argument(
                 "--raw",
@@ -773,6 +828,11 @@ def main(argv=None):
     _kernel_args(p)
     p.set_defaults(fn=cmd_bench)
     a = ap.parse_args(argv)
+    if a.cmd == "check":
+        if a.kernels and not a.device:
+            ap.error("checking dense-reader weights requires --device")
+        if a.device and a.kernels is None:
+            a.kernels = os.environ.get("TENSIX_KERNELS")
     if getattr(a, "kernels", None):
         from . import kernels
 
