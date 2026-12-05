@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 
 from . import HF_NAMESPACE
+from .models import check_modes
 
 
 def ints(s):
@@ -133,6 +134,10 @@ def cmd_check(a):
             n = ex.glm47.check(ids, a.host, dev)
             print(f"{ex.root.name}: {n} of {n} matrices exact", flush=True)
             return 0
+        if ex.model_type == "gpt_oss":
+            from .models.gpt_oss import check_matrices
+
+            return check_matrices(ex, layers, ok, a.host, dev)
         items = [
             (f"layer {layer} {proj}", fmt, name) for layer, proj, fmt, name in ex.matrices(layers)
         ]
@@ -226,6 +231,7 @@ def cmd_pcc(a):
             )
         if a.window and getattr(ex, "model_type", None) == "ministral3":
             raise NotImplementedError("ministral3 does not support --window")
+        check_modes(ex, speculative=a.mtp or a.spec or a.verify)
         layers = sorted(ints(a.layers)) if a.layers else None
         if a.window and ex.model_type == "qwen2":
             raise NotImplementedError("Qwen2 does not support pcc --window")
@@ -364,12 +370,19 @@ class Stream:
         self.prefix, self.read = self.read, len(self.ids)
 
 
+def _generation_export(a):
+    from .export import Export
+
+    ex = Export(a.export)
+    check_modes(ex, trace=getattr(a, "trace", False))
+    return ex
+
+
 def _open_model(a, ex=None):
     from .device import info, open_device
-    from .export import Export
     from .models import load
 
-    ex = ex or Export(a.export)
+    ex = ex or _generation_export(a)
     trace = getattr(a, "trace", False)
     dev = None
     try:
@@ -451,7 +464,8 @@ def cmd_chat(a):
             out, t_pf, t_dec = g.generate(model, ids, a.max_new, stop, s)
             s.finish()
             print("\n" + _summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
-            msgs.append({"role": "assistant", "content": s.shown})
+            content = model.chat_answer(tok, out) if hasattr(model, "chat_answer") else s.shown
+            msgs.append({"role": "assistant", "content": content})
     finally:
         try:
             ttnn.close_device(dev)
@@ -468,7 +482,6 @@ def cmd_bench(a):
     import ttnn
 
     from . import generate as g
-    from .export import Export
 
     pps, depths = sorted(ints(a.pp)), sorted(ints(a.depth))
     for option, values, minimum in (
@@ -482,7 +495,7 @@ def cmd_bench(a):
         for value in values:
             if value < minimum:
                 raise SystemExit(f"--{option} {value}: must be at least {minimum}")
-    ex = Export(a.export)
+    ex = _generation_export(a)
     tok = g.tokenizer(ex)
     text = " ".join(["The quick brown fox jumps over the lazy dog."] * 400)
     ids = tok.encode(text, add_special_tokens=False).ids
@@ -580,6 +593,9 @@ def main(argv=None):
     g.add_argument("--device", action="store_true", help="also write each matrix to DRAM and back")
     p.add_argument("--device-id", type=int, default=0, help="device index")
     p.add_argument("--layers", help="comma-separated layer numbers; all when omitted")
+    p.add_argument(
+        "--kernels", metavar="PATH", help="also verify the GPT-OSS BFP4 banked pack with --device"
+    )
     p.set_defaults(fn=cmd_check)
     p = sub.add_parser("pcc", help="layers and greedy tokens against transformers (the ref extra)")
     p.add_argument("export", help="the export's directory")

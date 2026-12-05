@@ -9,6 +9,7 @@ FAMILIES = {
     "mistral": "llama",
     "granite": "granite",
     "ministral3": "llama",
+    "gpt_oss": "gpt_oss",
     "qwen3_5_text": "qwen35",
     "qwen3_5": "qwen35",
     "gemma4_text": "gemma4",
@@ -17,6 +18,13 @@ FAMILIES = {
     "gemma4_unified": "gemma4",
     "glm4_moe_lite": "glm47",
 }
+
+
+def check_modes(export, *, trace=False, speculative=False):
+    """Check requested execution modes before opening a device or rendering a prompt."""
+    if (trace or speculative) and getattr(export, "model_type", None) == "gpt_oss":
+        mode = "trace" if trace else "speculative decode and MTP"
+        raise NotImplementedError(f"gpt_oss: {mode}")
 
 
 def load(export, device, **kw):
@@ -55,4 +63,8 @@ def load(export, device, **kw):
         from .glm47 import Glm47
 
         return Glm47(export, device, **kw)
+    if family == "gpt_oss":
+        from .gpt_oss import GptOss
+
+        return GptOss(export, device, **kw)
     raise AssertionError(mt)

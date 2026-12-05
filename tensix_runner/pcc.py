@@ -37,11 +37,21 @@ def prompt_tokens(export, n):
     return ids[:n]
 
 
-def _hf_model(export, overrides=None):
+def _hf_model(export, overrides=None, layers=None):
     """The export in transformers, float32 on the CPU; overrides: text config values to change."""
     from transformers import AutoConfig, AutoModelForCausalLM
 
     kw = {}
+    if getattr(export, "model_type", None) == "gpt_oss":
+        kw.update(attn_implementation="eager", experts_implementation="eager")
+        if layers:
+            # Later decoder blocks cannot affect the selected layers' inputs or outputs.
+            depth = max(layers) + 1
+            overrides = dict(
+                overrides or {},
+                num_hidden_layers=depth,
+                layer_types=export.text_config["layer_types"][:depth],
+            )
     if overrides:
         cfg = AutoConfig.from_pretrained(str(export.root))
         tc = getattr(cfg, "text_config", cfg)
@@ -118,7 +128,7 @@ def reference(export, tokens, layers, overrides=None):
     transformers in float32 on the CPU. overrides: text config values to change (pcc's --window)."""
     if getattr(export, "model_type", None) == "glm4_moe_lite":
         return _glm_reference(export, tokens, layers)
-    m = _hf_model(export, overrides)
+    m = _hf_model(export, overrides, layers=layers)
     m.eval()
     rec = {}
     # the decoder layers: model.layers (text models) or model.language_model.layers (multimodal)

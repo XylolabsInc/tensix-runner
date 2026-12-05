@@ -10,20 +10,25 @@ by the position ids on the device. Per token only the position id crosses to the
 import torch
 
 
-def inv_freq(head_dim, theta, rotary_dim=None):
-    """HF's default inverse frequencies: theta^(-2i/d) over the rotated dimensions."""
+def inv_freq(head_dim, theta, rotary_dim=None, *, factor=1.0):
+    """HF's inverse frequencies over the rotated dimensions, with optional position interpolation."""
     d = rotary_dim or head_dim
-    return 1.0 / (theta ** (torch.arange(0, d, 2, dtype=torch.int64).float() / d))
+    periods = theta ** (torch.arange(0, d, 2, dtype=torch.int64).float() / d)
+    return 1.0 / (factor * periods)
 
 
-def tables(head_dim, max_seq, theta, inv=None):
-    """cos and sin [max_seq, head_dim] in HF's layout, float32 (computed as transformers does), from
-    the default inverse frequencies or the head_dim / 2 given in inv."""
+def tables(head_dim, max_seq, theta, inv=None, *, gain=1.0):
+    """Float32 cos and sin [max_seq, head_dim] in HF's layout from the given or default inverse
+    frequencies. Apply the model's attention gain before rounding the tables for the device."""
     f = inv_freq(head_dim, theta) if inv is None else inv
     t = torch.arange(max_seq, dtype=torch.int64).float()
     ang = torch.outer(t, f)
     emb = torch.cat([ang, ang], dim=-1)
-    return emb.cos(), emb.sin()
+    cos, sin = emb.cos(), emb.sin()
+    if gain != 1.0:
+        cos.mul_(gain)
+        sin.mul_(gain)
+    return cos, sin
 
 
 class HfRope:
@@ -31,10 +36,7 @@ class HfRope:
         import ttnn
 
         self.device, self.head_dim, self.max_seq = device, head_dim, max_seq
-        cos, sin = tables(head_dim, max_seq, theta, inv)
-        if amplitude != 1.0:
-            cos.mul_(amplitude)
-            sin.mul_(amplitude)
+        cos, sin = tables(head_dim, max_seq, theta, inv, gain=amplitude)
         dram = ttnn.DRAM_MEMORY_CONFIG
 
         def put(t, layout, shape):

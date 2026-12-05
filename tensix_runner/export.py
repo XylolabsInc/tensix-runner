@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 
 FORMATS = ("bf16", "bfp8", "bfp4")
+EXPERT_GU = "mlp.experts.gate_up_proj"
+EXPERT_DOWN = "mlp.experts.down_proj"
 
 
 class ExportError(ValueError):
@@ -39,7 +41,12 @@ class Export:
         raw = man.read_bytes()
         glm = self.model_type == "glm4_moe_lite"
         read_options = {"object_pairs_hook": _unique_records} if glm else {}
-        self.manifest = json.loads(raw, **read_options)
+        if self.model_type == "gpt_oss":
+            from .models.gpt_oss import read_manifest
+
+            self.manifest = read_manifest(raw, man, self.text_config)
+        else:
+            self.manifest = json.loads(raw, **read_options)
         self.sha1 = hashlib.sha1(raw).hexdigest()  # names the weight cache
         index = self.root / "model.safetensors.index.json"
         if index.exists():
@@ -75,6 +82,8 @@ class Export:
         out = {}
         for layer, projs in self.manifest.get("layers", {}).items():
             for proj, info in projs.items():
+                if proj == "mlp.experts.routed_tokens":
+                    continue  # calibration counts, not a matrix
                 info = info if isinstance(info, dict) else {"format": info}
                 fmt = info.get("format")
                 if fmt not in FORMATS:
@@ -104,6 +113,8 @@ class Export:
         """The text model's tensor prefix: "model." (Qwen3) or "model.language_model." (the
         multimodal checkpoints of Qwen3.5 and Gemma 4)."""
         layer, proj = min(self.formats)
+        if proj in (EXPERT_GU, EXPERT_DOWN):
+            proj = "self_attn.q_proj"
         tail = f"layers.{layer}.{proj}.weight"
         hits = [k[: -len(tail)] for k in self.weight_map if k.endswith(tail) and "mtp." not in k]
         if len(hits) != 1:
@@ -112,7 +123,10 @@ class Export:
 
     def name(self, layer, proj):
         """The tensor name of layer's projection weight."""
-        return f"{self.prefix}layers.{layer}.{proj}.weight"
+        base = f"{self.prefix}layers.{layer}.{proj}"
+        if proj in (EXPERT_GU, EXPERT_DOWN):
+            return base
+        return base + ".weight"
 
     @property
     def embed_name(self):

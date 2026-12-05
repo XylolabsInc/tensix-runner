@@ -1,0 +1,319 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+"""The GPT-OSS router and biased experts. Keep exponent groups and expert IDs intact from
+the export through the stock matmuls or the optional banked BFP4 kernel pack."""
+
+import math
+
+import torch
+
+from .. import kernels, ops, weights
+from ..export import EXPERT_DOWN, EXPERT_GU, ExportError
+
+TILE = 32
+PICKS = 4
+ROWS_PER_CALL = 32
+
+
+def tile_tensor(device, value, dtype=None):
+    """An interleaved DRAM tile tensor, bf16 unless the operation requires another dtype."""
+    import ttnn
+
+    return ttnn.as_tensor(
+        value.contiguous(),
+        dtype=dtype or ttnn.bfloat16,
+        device=device,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
+def expert_matrices(ex, layer, expert, proj):
+    """One expert projection as (name, weight) pairs for weights.pack's [out,in] interface.
+
+    The safetensors slice is already [in,out]. For input blocks the physical tile matrix
+    is its transpose. The matmul transposes B while reading it, preserving its exponents.
+    """
+    w = ex.part(ex.name(layer, proj))[expert]
+    logical = (("gate", w[:, ::2]), ("up", w[:, 1::2])) if proj == EXPERT_GU else (("down", w),)
+    inputs = ex.manifest["expert_blocks"] == "inputs"
+    for name, matrix in logical:
+        yield name, matrix if inputs else matrix.T
+
+
+def canonical(w, fmt, layer, expert, name):
+    """The TT-NN host pack, checked before either device path can use a rounded expert."""
+    tile = weights.pack(w, fmt)
+    if not torch.equal(weights.unpack(tile), w.T):
+        raise ExportError(f"layer {layer} expert {expert} {name}: inexact {fmt} pack")
+    return tile
+
+
+def _bank_bytes(t, banks):
+    """Undo the 64-byte width shards in a kernel pack read back from DRAM."""
+    import ttnn
+
+    return ttnn.to_torch(t).reshape(-1, banks, 64).permute(1, 0, 2).reshape(banks, -1).numpy()
+
+
+def _verify_kernel_pack(pack, gate_up, down, gu_bias, layer):
+    """Invert bank, expert, tile-group and face order, checking the DRAM bytes of each expert."""
+    import numpy as np
+    import ttnn
+    from moe import moe8
+
+    banks = pack["banks"]
+    gu, dn = (_bank_bytes(pack[k], banks) for k in ("gu", "dn"))
+    offsets = ttnn.to_torch(pack["gu_table"]).int().numpy()
+    kt, it = pack["H"] // TILE, pack["I"] // TILE
+    _, group_width = moe8.gu_groups(it, banks)
+    tb = 576
+    for e in range(pack["E"]):
+        pairs = np.empty((kt, it, 2, tb), dtype=np.uint8)
+        dtiles = np.empty((it, kt, tb), dtype=np.uint8)
+        for b in range(banks):
+            first, count = moe8.gu_pairs(e, b, banks, it)
+            off = int(offsets[e, b])
+            cols = pairs.reshape(kt, 2 * it, tb)
+            for start in range(0, 2 * count, group_width):
+                n = min(group_width, 2 * count - start)
+                size = kt * n * tb
+                chunk = gu[b, off : off + size].reshape(kt, n, tb)
+                cols[:, 2 * first + start : 2 * first + start + n] = chunk
+                off += size
+            bias = gu[b, off : off + 2 * count * 64].view(np.int16).reshape(count, 2, TILE)
+            expected = (
+                gu_bias[e].reshape(2, it, TILE).flip(0)[:, first : first + count].transpose(0, 1)
+            )
+            if not np.array_equal(bias, expected.contiguous().view(torch.int16).numpy()):
+                raise ExportError(
+                    f"layer {layer} expert {e} gate_up_proj_bias: inexact banked pack"
+                )
+            col, _ = pack["dn_cols"][b]
+            for first_col, n in pack["dn_core"][b]:
+                off = (e * pack["dn_width"] + first_col) * it * tb
+                data = dn[b, off : off + it * n * tb].reshape(it, n, tb)
+                dtiles[:, col + first_col : col + first_col + n] = data
+
+        u, g = gate_up[e].chunk(2, dim=-1)
+        for name, tiles, w in (
+            ("gate", pairs[:, :, 0], g),
+            ("up", pairs[:, :, 1], u),
+            ("down", dtiles, down[e]),
+        ):
+            standard = canonical(w, "bfp4", layer, e, name)
+            got = moe8.bfp4_values(tiles, kblock=True).swapaxes(1, 2).reshape(w.shape)
+            if not torch.equal(torch.from_numpy(got), weights.unpack(standard).T):
+                raise ExportError(f"layer {layer} expert {e} {name}: inexact banked pack")
+
+
+def kernel_pack(ex, layer, c, device):
+    """Pack just this layer, putting all up columns before all gates for moe8.pack."""
+    from moe import moe8
+
+    gu = torch.empty((c.experts, c.dim, 2 * c.intermediate), dtype=torch.bfloat16)
+    down = torch.empty((c.experts, c.intermediate, c.dim), dtype=torch.bfloat16)
+    name = ex.name(layer, EXPERT_GU)
+    stored, down_slice = ex.part(name), ex.part(ex.name(layer, EXPERT_DOWN))
+    for e in range(c.experts):
+        w = stored[e]
+        gu[e, :, : c.intermediate] = w[:, 1::2]
+        gu[e, :, c.intermediate :] = w[:, ::2]
+        down[e] = down_slice[e]
+    b = ex.get(name + "_bias")
+    gu_bias = torch.cat((b[:, 1::2], b[:, ::2]), dim=-1)
+    pack = moe8.pack(device, gu, down, gu_bias=gu_bias, kblock=True)
+    _verify_kernel_pack(pack, gu, down, gu_bias, layer)
+    return pack
+
+
+def _scatter(logits, ids, scores):
+    """Routing rows [1,1,S,E] with one coefficient at each selected expert."""
+    import ttnn
+
+    zeros = ttnn.zeros_like(logits, dtype=ttnn.bfloat16)
+    return ttnn.scatter(
+        zeros, -1, ttnn.typecast(ids, ttnn.uint32), ttnn.typecast(scores, ttnn.bfloat16)
+    )
+
+
+def route(logits):
+    """Stable top four in fp32, followed by softmax over only the selected logits."""
+    import ttnn
+
+    values, ids = ttnn.topk(logits, k=PICKS, dim=-1, stable=True)
+    values = ttnn.fill_implicit_tile_padding(values, float("-inf"))
+    scores = ttnn.softmax(values, dim=-1, numeric_stable=True)
+    return ids, _scatter(logits, ids, scores)
+
+
+def activate(g, u):
+    """The export's SwiGLU, with an upper limit on gate and symmetric limits on up."""
+    import ttnn
+
+    a = ttnn.clamp(g, max=7.0)
+    b = ttnn.clamp(u, min=-7.0, max=7.0)
+    return ttnn.multiply(ttnn.multiply(a, ttnn.sigmoid(ttnn.multiply(a, 1.702))), ttnn.add(b, 1.0))
+
+
+def _transpose_program(chip, k, n):
+    """One tile of rows, split over output columns. The multicast matmul transposes B internally."""
+    import ttnn
+
+    columns = math.ceil(n / (TILE * math.prod(chip.grid)))
+    # Double-buffer one row of bf16 activation tiles and its BFP4 weight tiles.
+    # Reserve the output columns' bf16 tiles and fp32 partial sums on each worker.
+    k_tiles = (chip.l1_bytes - columns * (2048 + 4096)) // (2 * (2048 + 576 * columns))
+    if k_tiles < 1:
+        raise MemoryError(f"insufficient L1 for the {k} by {n} transposed expert matmul")
+    return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=chip.grid,
+        in0_block_w=math.gcd(k // TILE, min(8, k_tiles)),
+        out_subblock_h=1,
+        out_subblock_w=1,
+        per_core_M=1,
+        per_core_N=columns,
+        fuse_batch=True,
+        fused_activation=None,
+        mcast_in0=True,
+    )
+
+
+def expert_programs(chip, c, fmt):
+    """The two stock input-block programs, shared by layers with the same dimensions."""
+    if fmt != "bfp4" or kernels.enabled():
+        return None, None
+    return _transpose_program(chip, c.dim, c.intermediate), _transpose_program(
+        chip, c.intermediate, c.dim
+    )
+
+
+class Experts:
+    """One layer's router and a single resident copy of each expert matrix."""
+
+    def __init__(self, ex, layer, device, c, programs):
+        import ttnn
+
+        root = f"{ex.prefix}layers.{layer}."
+        fmt = ex.formats[layer, EXPERT_GU]
+        self.router = ops.matrix(
+            device,
+            ex.get(root + "mlp.router.weight"),
+            ex.formats[layer, "mlp.router"],
+            kernel=False,
+        )
+        self.router_bias = tile_tensor(
+            device, ex.get(root + "mlp.router.bias")[None, :], ttnn.float32
+        )
+        self.pack = None
+        bd = ex.get(root + EXPERT_DOWN + "_bias")
+        if kernels.enabled() and fmt == "bfp4":
+            self.pack = kernel_pack(ex, layer, c, device)
+            self.down_bias = tile_tensor(device, bd.reshape(1, 1, c.experts, c.dim))
+            return
+        gu = ex.get(root + EXPERT_GU + "_bias")
+        self.experts = []
+        self.matmul_config = ops.compute_config("hifi4", matmul=True, device=device)
+        self.programs = programs
+        for e in range(c.experts):
+            matrices = []
+            for proj in (EXPERT_GU, EXPERT_DOWN):
+                for name, w in expert_matrices(ex, layer, e, proj):
+                    t = canonical(w, ex.formats[layer, proj], layer, e, name)
+                    matrices.append(
+                        ttnn.to_device(t, device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    )
+            for bias in (gu[e, ::2], gu[e, 1::2], bd[e]):
+                matrices.append(tile_tensor(device, bias.reshape(1, 1, 1, -1)))
+            self.experts.append(matrices)
+
+    def logits(self, x):
+        """Compute router logits and add their bias in fp32 before selecting experts."""
+        import ttnn
+
+        y = ttnn.linear(
+            x, self.router, dtype=ttnn.float32, compute_kernel_config=ops.compute_config("hifi4")
+        )
+        return ttnn.add(y, self.router_bias)
+
+    def _stock(self, x, logits):
+        import ttnn
+
+        _, routing = route(logits)
+
+        def project(rows, w, bias, program):
+            y = ttnn.matmul(
+                rows,
+                w,
+                transpose_b=program is not None,
+                program_config=program,
+                compute_kernel_config=self.matmul_config,
+            )
+            return ttnn.add(y, bias)
+
+        out = ttnn.zeros_like(x, dtype=ttnn.float32)
+        gu, dn = self.programs
+        for e, (g, u, d, bg, bu, bd) in enumerate(self.experts):
+            a = activate(project(x, g, bg, gu), project(x, u, bu, gu))
+            y = project(a, d, bd, dn)
+            coef = routing[:, :, :, e : e + 1]
+            term = ttnn.multiply(ttnn.typecast(y, ttnn.float32), ttnn.typecast(coef, ttnn.float32))
+            out = ttnn.add(out, term, output_tensor=out)
+            del a, y, coef, term
+        return ttnn.typecast(out, ttnn.bfloat16)
+
+    def _kernel(self, x, logits, decode):
+        import ttnn
+        from moe import moe8, moe_grouped
+
+        if decode:
+            shape = (1, 1, 1, PICKS)
+            opts = {"layout": ttnn.TILE_LAYOUT, "device": x.device()}
+            ids = ttnn.zeros(shape, dtype=ttnn.uint16, **opts)
+            scores = ttnn.zeros(shape, dtype=ttnn.bfloat16, **opts)
+            moe8.route(logits, ids, scores, PICKS, kind="softmax")
+            h = moe8.gate_up(
+                x, self.pack, ids, scores, PICKS, act="swiglu_oai", loaders=2, fidelity="hifi4"
+            )
+            y = moe8.down(h, self.pack, ids, PICKS, fidelity="hifi4")
+            coeffs = _scatter(logits, ids, scores)
+            return ttnn.add(y, ops.linear(coeffs, self.down_bias))
+
+        n = x.shape[-2]
+        if n % TILE:
+            padding = [(0, 0), (0, 0), (0, TILE - n % TILE), (0, 0)]
+
+            def pad(t):
+                rm = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
+                return ttnn.to_layout(ttnn.pad(rm, padding, 0.0), ttnn.TILE_LAYOUT)
+
+            x, logits = pad(x), pad(logits)
+        y, buffers = moe_grouped.moe(
+            x,
+            self.pack,
+            logits,
+            PICKS,
+            route_kw={"kind": "softmax"},
+            act="swiglu_oai",
+            fidelity="hifi4",
+            rows_per_call=ROWS_PER_CALL,
+        )
+        y = moe_grouped.add_down_bias(y, buffers, self.down_bias, PICKS)
+        return y[:, :, :n, :] if n % TILE else y
+
+    def __call__(self, x, decode=False):
+        """Bound the stock temporaries and apply each grouped call's own down-bias routes."""
+        import ttnn
+
+        ys = []
+        rows = x.shape[-2]
+        for start in range(0, rows, ROWS_PER_CALL):
+            stop = min(start + ROWS_PER_CALL, rows)
+            chunk = x if stop - start == rows else x[:, :, start:stop, :]
+            logits = self.logits(chunk)
+            ys.append(
+                self._stock(chunk, logits)
+                if self.pack is None
+                else self._kernel(chunk, logits, decode)
+            )
+        return ys[0] if len(ys) == 1 else ttnn.concat(ys, dim=2)

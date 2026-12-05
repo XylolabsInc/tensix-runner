@@ -15,6 +15,7 @@ from itertools import chain
 from queue import SimpleQueue
 
 from . import __version__
+from .models import check_modes
 
 _LOG = logging.getLogger(__name__)
 _MAX_PAYLOAD = 16 * 2**20
@@ -270,6 +271,7 @@ class _Worker:
             trace = request["trace"]
             if trace and getattr(export, "model_type", None) == "glm4_moe_lite":
                 raise NotImplementedError("glm4_moe_lite: traced decode is unsupported")
+            check_modes(export, trace=trace)
             trace_bytes = request["trace_mb"] * 2**20 if trace else 0
             device_handle = device.open_device(request["device_id"], trace_region_size=trace_bytes)
             info = device.info(device_handle)

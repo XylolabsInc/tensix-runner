@@ -1,0 +1,532 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+"""GPT-OSS-20B uses four of 32 resident experts in every sliding or full sink-attention layer.
+BFP4 groups 16 inputs per output. BFP8 groups 16 outputs per input after separating gate and up.
+Both fit Blackhole at short context. A 12 GiB Wormhole can check weights or run selected layers.
+
+Harmony uses the export's dated template. Generation stops on return (200002), endoftext (199999)
+or call (200012) and continues across the channel boundary end (200007).
+"""
+
+import json
+import math
+
+import torch
+
+from .. import kernels, ops
+from ..device import info
+from ..export import EXPERT_DOWN, EXPERT_GU, FORMATS, ExportError
+from ..kv import PagedKV
+from ..rope import inv_freq
+from .gpt_oss_moe import Experts, expert_matrices, expert_programs, tile_tensor
+from .qwen3 import TILE, Config, Qwen3
+
+
+def _require(supported, layer, field, value):
+    if not supported:
+        raise NotImplementedError(f"layer {layer}: unsupported {field} {value!r}")
+
+
+def read_manifest(raw, path, config):
+    """Read GPT-OSS projection declarations and the optional per-expert calibration counts."""
+    try:
+        manifest = json.loads(raw)
+        layers = manifest["layers"]
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ExportError(f"{path}: malformed manifest ({exc})") from exc
+    if not isinstance(layers, dict):
+        raise ExportError(f"{path}: expected a layers object")
+
+    def online(record):
+        return (
+            record.get("online")
+            or record.get("online_block")
+            or record.get("online_signs") is not None
+        )
+
+    valid_layers = {str(i) for i in range(config["num_hidden_layers"])}
+    for layer, projs in layers.items():
+        if layer not in valid_layers or not isinstance(projs, dict):
+            raise ExportError(f"layer {layer}: malformed projection records")
+        for proj, record in projs.items():
+            if proj == "mlp.experts.routed_tokens":
+                if (
+                    not isinstance(record, list)
+                    or len(record) != config["num_local_experts"]
+                    or any(type(n) is not int or n < 0 for n in record)
+                ):
+                    raise ExportError(f"layer {layer} {proj}: expected one count per expert")
+                continue
+            record = record if isinstance(record, dict) else {"format": record}
+            fmt = record.get("format")
+            if isinstance(fmt, str):
+                _require(fmt in FORMATS, layer, proj + " format", fmt)
+            if online(manifest) or online(record):
+                raise NotImplementedError(f"layer {layer} {proj}: online rotation")
+    return manifest
+
+
+class GptOssConfig(Config):
+    """Dimensions, attention windows, router and YaRN parameters from the export."""
+
+    def __init__(self, tc, layer=0):
+        super().__init__(tc)
+        self.intermediate = tc["intermediate_size"]
+        self.experts = tc["num_local_experts"]
+        self.types = tc["layer_types"]
+        if not isinstance(self.types, list) or len(self.types) != self.layers:
+            raise ExportError(f"layer_types must name all {self.layers} layers")
+        for i, kind in enumerate(self.types):
+            _require(kind in ("full_attention", "sliding_attention"), i, "layer_types", kind)
+        self.window = tc["sliding_window"]
+        _require(
+            tc.get("attention_bias") is True, layer, "attention_bias", tc.get("attention_bias")
+        )
+        if tc.get("num_experts", self.experts) != self.experts:
+            raise ExportError(f"layer {layer}: conflicting expert-count aliases")
+        for name, default, expected in (
+            ("hidden_act", "silu", "silu"),
+            ("swiglu_alpha", 1.702, 1.702),
+            ("swiglu_limit", 7.0, 7.0),
+            ("num_local_experts", None, 32),
+            ("scoring_func", "softmax", "softmax"),
+        ):
+            _require(tc.get(name, default) == expected, layer, name, tc.get(name, default))
+        k = tc.get("num_experts_per_tok", tc.get("experts_per_token"))
+        if tc.get("experts_per_token", k) != k:
+            raise ExportError(f"layer {layer}: conflicting expert-count aliases")
+        _require(k == 4, layer, "num_experts_per_tok", k)
+        r = tc.get("rope_scaling") or tc.get("rope_parameters") or {}
+        _require(r.get("rope_type") == "yarn", layer, "rope_type", r.get("rope_type"))
+        _require(r.get("truncate") is False, layer, "truncate", r.get("truncate"))
+        rotary = r.get("partial_rotary_factor", tc.get("partial_rotary_factor", 1))
+        _require(rotary == 1, layer, "partial_rotary_factor", rotary)
+        self.theta = r.get("rope_theta", self.theta)
+        if "factor" not in r or "original_max_position_embeddings" not in r:
+            raise NotImplementedError(f"layer {layer}: incomplete rope_scaling {r!r}")
+        self.factor = r["factor"]
+        self.original = r["original_max_position_embeddings"]
+        self.fast, self.slow = r.get("beta_fast", 32), r.get("beta_slow", 1)
+        _require(
+            self.factor >= 1 and self.theta > 1 and self.original > 0, layer, "rope_scaling", r
+        )
+        _require(self.fast > self.slow > 0, layer, "beta_fast/beta_slow", (self.fast, self.slow))
+        self.gain = 1 + 0.1 * math.log(self.factor)
+        _require(
+            r.get("attention_factor") in (None, self.gain)
+            and r.get("mscale") is None
+            and r.get("mscale_all_dim") is None,
+            layer,
+            "YaRN attention_factor",
+            r,
+        )
+        if self.heads % self.kv_heads or any(
+            width % TILE for width in (self.dim, self.intermediate, self.head_dim, self.vocab)
+        ):
+            raise ExportError(
+                f"layer {layer}: invalid head grouping or non-tile-aligned dimensions"
+            )
+
+    def inv_freq(self):
+        """Blend the original and interpolated frequencies across the fractional YaRN ramp."""
+
+        def correction(beta):
+            rotations = self.original / (math.tau * beta)
+            return self.head_dim * math.log(rotations) / (2 * math.log(self.theta))
+
+        lo = max(0, correction(self.fast))
+        hi = min(self.head_dim - 1, correction(self.slow))
+        pairs = torch.arange(self.head_dim // 2, dtype=torch.float32)
+        original_weight = 1 - ((pairs - lo) / (hi - lo or 0.001)).clamp(0, 1)
+        original = inv_freq(self.head_dim, self.theta)
+        interpolated = inv_freq(self.head_dim, self.theta, factor=self.factor)
+        return interpolated * (1 - original_weight) + original * original_weight
+
+    def validate(self, ex, layers, head):
+        """Check manifest declarations and safetensors headers without reading tensor payloads."""
+        from safetensors import SafetensorError
+
+        h, d, e = self.dim, self.intermediate, self.experts
+        q, kv = self.heads * self.head_dim, self.kv_heads * self.head_dim
+
+        def shape(name, want):
+            if name not in ex.weight_map:
+                raise ExportError(f"missing {name}")
+            try:
+                part = ex.part(name)
+            except (OSError, KeyError, SafetensorError) as exc:
+                raise ExportError(f"missing {name} in {ex.weight_map[name]}") from exc
+            got = tuple(part.get_shape())
+            if got != want or part.get_dtype() != "BF16":
+                raise ExportError(f"{name}: expected bf16 {want}, got {part.get_dtype()} {got}")
+
+        if "expert_blocks" not in ex.manifest:
+            raise ExportError("quant4.json is missing expert_blocks")
+        axis = ex.manifest["expert_blocks"]
+        for i in layers:
+            prefix = f"{ex.prefix}layers.{i}."
+            fmts = {p: f for (layer, p), f in ex.formats.items() if layer == i}
+            expected = {f"self_attn.{n}_proj": "bfp8" for n in "qkvo"}
+            expected["mlp.router"] = "bf16"
+            if set(fmts) != set(expected) | {EXPERT_GU, EXPERT_DOWN}:
+                raise ExportError(f"layer {i}: malformed projection records {list(fmts)}")
+            for proj, fmt in expected.items():
+                _require(fmts[proj] == fmt, i, proj + " format", fmts[proj])
+            for proj in (EXPERT_GU, EXPERT_DOWN):
+                _require(
+                    (fmts[proj], axis) in (("bfp4", "inputs"), ("bfp8", "outputs")),
+                    i,
+                    proj + " format/expert_blocks",
+                    (fmts[proj], axis),
+                )
+            for proj, width, k in (("q", q, h), ("k", kv, h), ("v", kv, h), ("o", h, q)):
+                base = prefix + f"self_attn.{proj}_proj."
+                shape(base + "weight", (width, k))
+                shape(base + "bias", (width,))
+            for name, dims in (
+                ("input_layernorm.weight", (h,)),
+                ("post_attention_layernorm.weight", (h,)),
+                ("self_attn.sinks", (self.heads,)),
+                ("mlp.router.weight", (e, h)),
+                ("mlp.router.bias", (e,)),
+                (EXPERT_GU, (e, h, 2 * d)),
+                (EXPERT_GU + "_bias", (e, 2 * d)),
+                (EXPERT_DOWN, (e, d, h)),
+                (EXPERT_DOWN + "_bias", (e, h)),
+            ):
+                shape(prefix + name, dims)
+        if head:
+            first = next(iter(layers), 0)
+            if "lm_head" not in ex.manifest:
+                raise ExportError("quant4.json is missing the lm_head format")
+            _require(ex.head_format == "bfp8", first, "lm_head format", ex.head_format)
+            if ex.head_name == ex.embed_name or ex.tied:
+                raise ExportError("gpt_oss requires an independent lm_head.weight")
+            shape(ex.embed_name, (self.vocab, h))
+            shape(ex.head_name, (self.vocab, h))
+            shape(ex.prefix + "norm.weight", (h,))
+
+
+def head_chunks(vocab):
+    """Equal whole-tile blocks of the real vocabulary for the records-only device head."""
+    return next(n for n in range(16, 0, -1) if vocab % (n * TILE) == 0)
+
+
+def dram_budget(c, fmts, max_seq, head, banks, kernel):
+    """Peak bytes per bank and largest allocation, including tile and shard padding."""
+    h, d, e, hd = c.dim, c.intermediate, c.experts, c.head_dim
+    q, kv = c.heads * hd, c.kv_heads * hd
+    pages = []
+
+    def reserve(n, page=2048, count=1):
+        pages.append((math.ceil(n / banks) * page, count))
+
+    def matrix(k, n, tile_bytes, sharded=False, count=1):
+        kt, nt = math.ceil(k / TILE), math.ceil(n / TILE)
+        if sharded:
+            nt = math.ceil(nt / banks) * banks
+        reserve(kt * nt, tile_bytes, count)
+
+    for fmt in fmts:
+        t = 576 if fmt == "bfp4" else 1088
+        matrix(h, q + 2 * kv, 1088, kernel)
+        matrix(q, h, 1088, kernel)
+        matrix(h, e, 2048)
+        if kernel and fmt == "bfp4":
+            # Each bank holds at most ceil(I-tiles/banks) gate/up tile pairs per expert.
+            pairs = math.ceil(d / (TILE * banks))
+            pages.append((2 * e * pairs * (h // TILE * t + 64), 1))
+            pages.append((e * (d // TILE) * math.ceil(h / (TILE * banks)) * t, 1))
+            reserve(e, 64)
+            matrix(e, h, 2048)
+        else:
+            matrix(h, d, t, count=3 * e)
+            matrix(1, d, 2048, count=2 * e)
+            matrix(1, h, 2048, count=e)
+        matrix(1, q + 2 * kv, 2048)
+        matrix(1, h, 2048)
+        matrix(1, e, 4096)
+        reserve(h // TILE, 64, 2)
+        reserve(c.heads, 2048)
+        reserve(1, max(64, 4 * max_seq // TILE))
+        matrix(max_seq, kv, 2048, count=2)
+    matrix(max_seq, hd, 2048, count=4)
+    if head:
+        reserve(c.vocab, h * 2)
+        chunks = head_chunks(c.vocab) if kernel else 1
+        matrix(h, c.vocab // chunks, 1088, kernel, chunks)
+        reserve(h // TILE, 64)
+    # Prefill QKV, rotated heads, attention and residuals. Experts work on one tile of rows.
+    matrix(max_seq, q + 2 * kv + h, 2048, count=4)
+    matrix(TILE, max(h, d, c.vocab if head else 0), 4096, count=8)
+    if kernel and "bfp4" in fmts:
+        # Grouped routing may put each expert's few rows in a separate padded tile.
+        matrix((e + 4) * TILE, h, 2048, count=3)
+    return sum(size * count for size, count in pages), max(size for size, _ in pages)
+
+
+def check_matrices(ex, layers, ok, host, device):
+    """Stream every logical matrix through the checker's ordinary [out,in] interface."""
+    ids = sorted(layers) if layers is not None else range(ex.text_config["num_hidden_layers"])
+    c = GptOssConfig(ex.text_config, next(iter(ids), 0))
+    c.validate(ex, ids, head=True)
+    total = bad = 0
+
+    def record(label, exact):
+        nonlocal total, bad
+        total += 1
+        if not exact:
+            bad += 1
+            print(f"MOVED {label}", flush=True)
+
+    for i in ids:
+        for _, proj, fmt, name in ex.matrices({i}):
+            if proj in (EXPERT_GU, EXPERT_DOWN):
+                for expert in range(c.experts):
+                    for kind, w in expert_matrices(ex, i, expert, proj):
+                        record(f"layer {i} expert {expert} {kind} ({fmt})", ok(w, fmt))
+            else:
+                record(f"layer {i} {proj} ({fmt})", ok(ex.get(name), fmt))
+        if device is not None and kernels.enabled() and ex.formats[i, EXPERT_GU] == "bfp4":
+            from .gpt_oss_moe import kernel_pack
+
+            kernel_pack(ex, i, c, device)
+    head = ex.part(ex.head_name)
+    exact = True
+    for start in range(0, c.vocab, 1024):
+        exact &= ok(head[start : start + 1024], ex.head_format)
+    record("head", exact)
+    how = "torch's grid check" if host else ("ttnn through DRAM" if device else "ttnn's packer")
+    print(f"{ex.root.name}: {total - bad} of {total} matrices exact ({how})")
+    return int(bool(bad))
+
+
+class GptOssLayer:
+    """A pre-norm residual block with its own paged KV cache and sliding or full sink attention."""
+
+    def __init__(self, model, i):
+        import ttnn
+
+        self.model, self.i = model, i
+        dev, ex, c = model.device, model.export, model.cfg
+        pre = f"{ex.prefix}layers.{i}."
+
+        def get(name):
+            return ex.get(pre + name)
+
+        qkv = [get(f"self_attn.{n}_proj.weight") for n in "qkv"]
+        self.wqkv = ops.matrix(dev, torch.cat(qkv), ex.formats[i, "self_attn.q_proj"])
+        self.wo = ops.matrix(dev, get("self_attn.o_proj.weight"), ex.formats[i, "self_attn.o_proj"])
+        self.bqkv = tile_tensor(
+            dev, torch.cat([get(f"self_attn.{n}_proj.bias") for n in "qkv"])[None, :]
+        )
+        self.bo = tile_tensor(dev, get("self_attn.o_proj.bias")[None, :])
+        self.attn_norm = ops.norm_weight(dev, get("input_layernorm.weight"))
+        self.mlp_norm = ops.norm_weight(dev, get("post_attention_layernorm.weight"))
+        self.scale = 1 / math.sqrt(c.head_dim)
+        sinks = get("self_attn.sinks")
+        self.sink = ttnn.multiply(tile_tensor(dev, sinks.reshape(1, c.heads, 1, 1)), 1 / self.scale)
+        self.chunked = (c.heads, c.kv_heads) == (64, 8)
+        if not self.chunked:
+            cols = torch.zeros(math.ceil(c.heads / TILE) * TILE, TILE, dtype=torch.bfloat16)
+            cols[: c.heads, 0] = sinks
+            self.decode_sink = ttnn.multiply(tile_tensor(dev, cols), 1 / self.scale)
+        self.kv = PagedKV(dev, c.kv_heads, c.head_dim, model.max_seq)
+        self.experts = Experts(ex, i, dev, c, model.expert_programs)
+
+    def _attention_args(self):
+        import ttnn
+
+        c = self.model.cfg
+        return {
+            "scale": self.scale,
+            "attention_sink": self.sink,
+            "sliding_window_size": c.window if c.types[self.i] == "sliding_attention" else None,
+            "compute_kernel_config": ops.compute_config("hifi4"),
+            "program_config": self.model.sdpa,
+            "memory_config": ttnn.DRAM_MEMORY_CONFIG,
+        }
+
+    def _qkv(self, x):
+        import ttnn
+
+        h = ops.rms_norm(x, self.attn_norm, self.model.cfg.eps)
+        return ops.rows(ttnn.add(ops.linear(h, self.wqkv), self.bqkv), x.shape[-2])
+
+    def prefill(self, x, cos, sin):
+        """Rotate Q and K at their prompt positions and fill this layer's own cache."""
+        import ttnn
+
+        c = self.model.cfg
+        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+            self._qkv(x),
+            num_heads=c.heads,
+            num_kv_heads=c.kv_heads,
+            transpose_k_heads=False,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, is_decode_mode=False)
+        k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, is_decode_mode=False)
+        self.kv.fill(k, v)
+        a = ttnn.transformer.scaled_dot_product_attention(
+            q, k, v, is_causal=True, **self._attention_args()
+        )
+        o = ttnn.experimental.nlp_concat_heads(a, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        return self._rest(x, o, False)
+
+    def _chunk_attention(self, q, p):
+        """Repeat the query over its absolute 32-position chunk and keep the causal row at p."""
+        import ttnn
+
+        q = ttnn.to_memory_config(q, ttnn.DRAM_MEMORY_CONFIG)
+        # A row-major repeat copies the one real query, excluding the tile's padding rows.
+        q = ttnn.reshape(ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT), (1, q.shape[2], 1, q.shape[3]))
+        q = ttnn.to_layout(ttnn.repeat(q, (1, 1, TILE, 1)), ttnn.TILE_LAYOUT)
+        offset = p % TILE
+        a = ttnn.transformer.chunked_scaled_dot_product_attention(
+            q, self.kv.k, self.kv.v, self.kv.table(), p - offset, **self._attention_args()
+        )
+        joined = ttnn.experimental.nlp_concat_heads(a, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        return joined[:, :, offset : offset + 1, :]
+
+    def decode(self, x, cos, sin, cur, p):
+        """Write the real token's K and V before attending to its visible cache positions."""
+        import ttnn
+
+        c, mcs = self.model.cfg, self.model.mcs
+        q, k, v = ttnn.experimental.nlp_create_qkv_heads_decode(
+            ttnn.to_memory_config(self._qkv(x), ttnn.L1_MEMORY_CONFIG),
+            num_heads=c.heads,
+            num_kv_heads=c.kv_heads,
+            memory_config=mcs["heads"],
+        )
+        q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, is_decode_mode=True)
+        k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, is_decode_mode=True)
+        self.kv.update(k, v, cur)
+        del k, v
+        if self.chunked:
+            o = self._chunk_attention(q, p)
+        else:
+            opts = self._attention_args()
+            opts["attention_sink"] = self.decode_sink
+            a = ttnn.transformer.paged_scaled_dot_product_attention_decode(
+                q,
+                self.kv.k,
+                self.kv.v,
+                page_table_tensor=self.kv.table(),
+                cur_pos_tensor=cur,
+                **opts,
+            )
+            a = ttnn.to_memory_config(a, mcs["sdpa_out"])
+            o = ttnn.experimental.nlp_concat_heads_decode(a, num_heads=c.heads)
+            o = ops.rows(ttnn.to_memory_config(o, ttnn.DRAM_MEMORY_CONFIG), 1)
+        return self._rest(x, o, True)
+
+    def _rest(self, x, o, decode):
+        import ttnn
+
+        y = ops.rows(ttnn.add(ops.linear(o, self.wo), self.bo), x.shape[-2])
+        residual = ttnn.add(x, y)
+        h = ops.rms_norm(residual, self.mlp_norm, self.model.cfg.eps)
+        return ttnn.add(residual, self.experts(h, decode))
+
+
+class GptOss(Qwen3):
+    """The single-sequence embedding, layer checks, final norm and greedy interface of Qwen3."""
+
+    _layer_type = GptOssLayer
+
+    def __init__(self, export, device, max_seq=1024, layers=None, head=True, trace=False):
+        import ttnn
+
+        ids = tuple(range(export.text_config["num_hidden_layers"]) if layers is None else layers)
+        c = GptOssConfig(export.text_config, next(iter(ids), 0))
+        if max_seq <= 0 or max_seq % TILE:
+            raise ValueError(f"max_seq {max_seq}: expected a positive multiple of {TILE}")
+        c.validate(export, ids, head)
+        chip = info(device)
+        fmts = [export.formats[i, EXPERT_GU] for i in ids]
+        budget, largest = dram_budget(
+            c,
+            fmts,
+            max_seq,
+            head,
+            chip.dram_banks,
+            kernels.enabled(),
+        )
+        memory = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
+        if (
+            budget > memory.total_bytes_free_per_bank
+            or largest > memory.largest_contiguous_bytes_free_per_bank
+        ):
+            raise MemoryError(
+                f"gpt_oss: insufficient DRAM for {len(ids)} layers, head={head}: "
+                f"need {budget} bytes per bank ({largest} contiguous), "
+                f"have {memory.total_bytes_free_per_bank} "
+                f"({memory.largest_contiguous_bytes_free_per_bank} contiguous)"
+            )
+        self.expert_programs = expert_programs(chip, c, fmts[0] if fmts else None)
+        self.sdpa = ops.sdpa_config(device)
+        self._load(export, device, max_seq, ids, head, trace, c, inv=c.inv_freq())
+
+    def _load_rope(self, inv):
+        return super()._load_rope(inv, amplitude=self.cfg.gain)
+
+    def _load_head(self):
+        """Load the untied head and configure its 32-bit device pick for the real vocabulary."""
+        w = self.export.get(self.export.head_name)
+        fmt = self.export.head_format
+        if not kernels.enabled():
+            return ops.matrix(self.device, w, fmt, kernel=False), None
+        from lm_head_topk.lmhead import DeviceHead
+
+        return None, DeviceHead(
+            self.device,
+            w,
+            fmt=fmt,
+            device_pick=True,
+            rescore=False,
+            chunks=head_chunks(self.cfg.vocab),
+            logits="float32",
+            fidelity=ops.fidelity_for(fmt),
+        )
+
+    def check_decode(self, i, x, token, p):
+        """Run one layer on its reference input and its own updated cache at position p."""
+        cur, idx = self.position(p)
+        cos, sin = self.rope.decode(idx, self.mcs["rope"])
+        return self.layers[i].decode(x, cos, sin, cur, p)
+
+    def decode_layers(self, x, pos):
+        cur, idx = self.position(pos)
+        cos, sin = self.rope.decode(idx, self.mcs["rope"])
+        for i in sorted(self.layers):
+            x = self.layers[i].decode(x, cos, sin, cur, pos)
+        return x
+
+    def decode(self, token, pos):
+        x = self.decode_layers(self.embed(self.ids([token]), rows=1), pos)
+        return int(self.greedy(x, 1)[0])
+
+    def greedy_normed(self, h, rows):
+        """Return ordinary token IDs for both the stock argmax and the kernel's 32-bit pick."""
+        return [int(t) for t in super().greedy_normed(h, rows)]
+
+    @staticmethod
+    def chat_answer(tok, ids):
+        """The previous assistant's final-channel text for the next Harmony turn.
+
+        Find the channel header and its terminator while the token stream still contains them.
+        An interrupted analysis or tool channel contributes no assistant text to the history.
+        """
+        header = tok.encode("<|channel|>final<|message|>", add_special_tokens=False).ids
+        for start in range(len(ids) - len(header), -1, -1):
+            if ids[start : start + len(header)] == header:
+                content = ids[start + len(header) :]
+                ends = {
+                    tok.token_to_id(t)
+                    for t in ("<|end|>", "<|return|>", "<|call|>", "<|endoftext|>")
+                }
+                stop = next((i for i, t in enumerate(content) if t in ends), len(content))
+                return tok.decode(content[:stop])
+        return ""
