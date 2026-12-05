@@ -1,0 +1,505 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+"""Gemma 4's routed GELU experts. The router compares FP32 logits on device. A BFP4 kernel
+pack holds up then gate as tile pairs. Indexed TT-NN matmuls use gate then up at the export's
+format. Both read the same folded down weights and return one weighted hidden row per token."""
+
+import math
+
+import torch
+
+from .. import kernels, ops, weights
+from ..export import ROUTER_VECTORS, ExportError
+
+GU, DOWN = "experts.gate_up_proj", "experts.down_proj"
+BRANCH_NORMS = (
+    "pre_feedforward_layernorm_2",
+    "post_feedforward_layernorm_1",
+    "post_feedforward_layernorm_2",
+)
+TILE = ops.TILE
+
+
+def check_shape(ex, name, shape, *, expert=False):
+    """Check the safetensors header without reading the tensor into host memory."""
+    part = ex.part(name)
+    actual = tuple(part.get_shape())
+    if actual != shape:
+        error = NotImplementedError if expert else ExportError
+        raise error(f"{name}: shape {actual}, expected {shape}")
+    if part.get_dtype() != "BF16":
+        raise ExportError(f"{name}: expected stored BF16, got {part.get_dtype()}")
+
+
+def check_moe_layer(ex, layer, c):
+    """Validate both expert banks and the router before allocating any device weights."""
+    h, e, i = c.dim, c.experts, c.expert_dim
+    for proj, shape in ((GU, (e, 2 * i, h)), (DOWN, (e, h, i)), ("router.proj", (e, h))):
+        fmt = ex.formats.get((layer, proj))
+        if fmt is None:
+            raise ExportError(f"layer {layer}: missing format for {proj}")
+        if proj == "router.proj" and fmt != "bf16":
+            raise NotImplementedError(f"layer {layer}: router projection at {fmt}")
+        if proj != "router.proj" and fmt not in ("bfp4", "bfp8"):
+            raise NotImplementedError(f"layer {layer}: expert format {fmt}")
+        check_shape(ex, ex.name(layer, proj), shape, expert=proj != "router.proj")
+    for proj, width in zip(ROUTER_VECTORS, (h, e), strict=True):
+        if ex.formats.get((layer, proj), "bf16") != "bf16":
+            raise ExportError(f"layer {layer}: {proj} must be bf16")
+        check_shape(ex, ex.name(layer, proj), (width,))
+    for norm in BRANCH_NORMS:
+        check_shape(ex, ex.name(layer, norm), (h,))
+    prefix = f"{ex.prefix}layers.{layer}."
+    known = {ex.name(layer, proj) for proj in (GU, DOWN, "router.proj", *ROUTER_VECTORS)}
+    for name in ex.weight_map:
+        if (
+            name.startswith((prefix + "experts.", prefix + "router.", prefix + "shared_expert"))
+            and name not in known
+        ):
+            raise NotImplementedError(f"layer {layer}: unsupported MoE parameter {name}")
+    scales = ex.get(ex.name(layer, "router.per_expert_scale"))
+    entries = ex.manifest["layers"][str(layer)]
+    entry = entries.get(
+        "router.per_expert_scale", entries.get("router.per_expert_scale.weight", {})
+    )
+    folded = isinstance(entry, dict) and any(
+        k in entry for k in ("folded_into", "written_as", "original")
+    )
+    if folded:
+        target = entry.get("folded_into")
+        original = entry.get("original")
+        if (
+            not isinstance(target, str)
+            or target.split(" ", 1)[0] not in (DOWN, ex.name(layer, DOWN))
+            or entry.get("written_as") != 1.0
+            or not isinstance(original, list)
+            or len(original) != e
+            or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in original)
+            or not torch.all(scales == 1)
+        ):
+            raise ExportError(f"layer {layer}: inconsistent folded router.per_expert_scale")
+    elif not torch.all(scales == 1):
+        raise NotImplementedError(f"layer {layer}: unfolded non-unit expert scales")
+
+
+def expert_matrices(ex, layer, proj, c):
+    """Yield each stored 2D projection in expert order, reading only its slice of the shard."""
+    part = ex.part(ex.name(layer, proj))
+    for e in range(c.experts):
+        if proj == GU:
+            yield f"expert {e} gate", part[e, : c.expert_dim, :]
+            yield f"expert {e} up", part[e, c.expert_dim :, :]
+        else:
+            yield f"expert {e} down", part[e, :, :]
+
+
+def check_vectors(ex, layers, host, device):
+    """Check the two BF16 vectors as stored, including a DRAM round trip for a device check."""
+    for layer in layers:
+        for proj in ROUTER_VECTORS:
+            v = ex.get(ex.name(layer, proj))
+            if host:
+                got = v.bfloat16()
+            else:
+                import ttnn
+
+                t = ttnn.as_tensor(
+                    v.reshape(1, -1),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG if device is not None else None,
+                )
+                got = ttnn.to_torch(t).reshape(v.shape)
+            yield f"layer {layer} {proj}", torch.equal(got, v)
+
+
+def _bank(ex, layer, proj, c, *, up_first):
+    """Transpose each expert independently into the host staging bank for one device upload."""
+    h, i = c.dim, c.expert_dim
+    shape = (h, 2 * i) if proj == GU else (i, h)
+    bank = torch.empty((c.experts, *shape), dtype=torch.bfloat16)
+    part = ex.part(ex.name(layer, proj))
+    for e in range(c.experts):
+        if proj == GU and up_first:
+            bank[e, :, :i] = part[e, i:, :].T
+            bank[e, :, i:] = part[e, :i, :].T
+        else:
+            bank[e] = part[e, :, :].T
+    return bank
+
+
+def kernel_route(c):
+    """Whether the public row router can represent the selected expert set and its IDs."""
+    return kernels.enabled() and c.experts % TILE == 0 and c.experts <= 1024 and c.top_k <= 16
+
+
+def kernel_pack(ex, layer, c, banks):
+    """Use the paired kernel pack only for layers whose two banks are both BFP4."""
+    return (
+        kernel_route(c)
+        and banks <= 16
+        and all(ex.formats[layer, proj] == "bfp4" for proj in (GU, DOWN))
+    )
+
+
+class ExpertBanks:
+    """The layer's single resident representation, shared by every row and both attention phases."""
+
+    def __init__(self, ex, layer, c, device):
+        import ttnn
+
+        self.pack = None
+        banks = device.dram_grid_size()
+        if kernel_pack(ex, layer, c, banks.x * banks.y):
+            from moe import moe8
+
+            self.pack = moe8.pack(
+                device,
+                _bank(ex, layer, GU, c, up_first=True),
+                _bank(ex, layer, DOWN, c, up_first=False),
+                gu_bias=None,
+                kblock=False,
+            )
+        else:
+
+            def upload(proj):
+                bank = _bank(ex, layer, proj, c, up_first=False)
+                return ttnn.as_tensor(
+                    bank.unsqueeze(0),
+                    dtype=weights.dtype(ex.formats[layer, proj]),
+                    layout=ttnn.TILE_LAYOUT,
+                    device=device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+
+            self.gu, self.down = upload(GU), upload(DOWN)
+
+    def read_experts(self, c):
+        """Read the device representation back in stored [out, in] order for the exactness check."""
+        import ttnn
+
+        if self.pack is not None:
+            yield from _read_pack(self.pack)
+            return
+        for e in range(c.experts):
+            for bank in (self.gu, self.down):
+                rows, cols = bank.shape[-2], bank.shape[-1]
+                t = ttnn.slice(bank, [0, e, 0, 0], [1, e + 1, rows, cols])
+                w = ttnn.to_torch(t).reshape(rows, cols).T
+                if bank is self.gu:
+                    yield from w.split(c.expert_dim)
+                else:
+                    yield w
+
+
+def _read_pack(pack):
+    """Undo the gate/up pair placement and each core's down-column split from the DRAM bytes."""
+    import ttnn
+    from moe import moe8
+
+    banks, kt, it = pack["banks"], pack["H"] // TILE, pack["I"] // TILE
+
+    def bank_bytes(name):
+        rows = ttnn.to_torch(pack[name]).reshape(-1, banks, 64)
+        return rows.transpose(0, 1).contiguous().view(banks, -1).numpy()
+
+    def matrix(data, rows, cols):
+        tiles = moe8.bfp4_values(data.reshape(rows, cols, 576))
+        return torch.from_numpy(tiles.transpose(0, 2, 1, 3).reshape(rows * TILE, cols * TILE))
+
+    gu, down = bank_bytes("gu"), bank_bytes("dn")
+    offsets = ttnn.to_torch(pack["gu_table"]).reshape(pack["E"], 16)
+    group_width = moe8.gu_groups(it, banks)[1]
+    for e in range(pack["E"]):
+        gate = torch.empty(pack["H"], pack["I"])
+        up, d = torch.empty_like(gate), torch.empty(pack["I"], pack["H"])
+        for b in range(banks):
+            start, count = moe8.gu_pairs(e, b, banks, it)
+            offset = int(offsets[e, b])
+            for pair in range(0, count, group_width // 2):
+                pairs = min(group_width // 2, count - pair)
+                size = kt * pairs * 2 * 576
+                values = matrix(gu[b, offset : offset + size], kt, 2 * pairs)
+                begin = (start + pair) * TILE
+                for j, dest in enumerate((gate, up)):
+                    dest[:, begin : begin + pairs * TILE] = values.reshape(
+                        pack["H"], pairs, 2, TILE
+                    )[:, :, j].reshape(pack["H"], -1)
+                offset += size
+            first = pack["dn_cols"][b][0]
+            for col, width in pack["dn_core"][b]:
+                if width:
+                    offset = (e * pack["dn_width"] + col) * it * 576
+                    values = matrix(down[b, offset : offset + width * it * 576], it, width)
+                    d[:, (first + col) * TILE : (first + col + width) * TILE] = values
+        yield from (gate.T, up.T, d.T)
+
+
+def check_experts(ex, layer, c, check, device):
+    """Check gate, up and down separately for every expert, in the pack used for inference."""
+    gu = expert_matrices(ex, layer, GU, c)
+    down = expert_matrices(ex, layer, DOWN, c)
+    got = None if device is None else ExpertBanks(ex, layer, c, device).read_experts(c)
+    for _ in range(c.experts):
+        projections = ((GU, next(gu)), (GU, next(gu)), (DOWN, next(down)))
+        for proj, (label, stored) in projections:
+            fmt = ex.formats[layer, proj]
+            exact = (
+                check(stored, fmt)
+                if got is None
+                else torch.equal(next(got).float(), stored.float())
+            )
+            yield f"layer {layer} {label}", fmt, exact
+
+
+def sparse_program(device, width):
+    """Spread one token's output tiles over the available multicast grid."""
+    import ttnn
+
+    grid = device.compute_with_storage_grid_size()
+    tiles = width // TILE
+    per_core = math.ceil(tiles / (grid.x * grid.y))
+    return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(grid.x, grid.y),
+        in0_block_w=1,
+        out_subblock_h=1,
+        out_subblock_w=1,
+        out_block_h=1,
+        out_block_w=1,
+        per_core_M=1,
+        per_core_N=per_core,
+        fuse_batch=False,
+        fused_activation=None,
+        mcast_in0=True,
+    )
+
+
+def _rows(x, start, stop):
+    import ttnn
+
+    return ttnn.slice(x, [0, 0, start, 0], [1, 1, stop, x.shape[-1]])
+
+
+def stock_route(logits, k):
+    """Select by FP32 value and lower ID on ties, then normalize over exactly the k valid slots."""
+    import ttnn
+
+    if logits.shape[-1] % TILE:
+        logits = ttnn.fill_implicit_tile_padding(logits, -math.inf)
+    scores, ids = ttnn.topk(logits, k=k, dim=-1, largest=True, sorted=True, stable=True)
+    scores = ttnn.fill_implicit_tile_padding(scores, -math.inf)
+    prob = ttnn.softmax(
+        scores, dim=-1, numeric_stable=True, compute_kernel_config=ops.compute_config()
+    )
+    return ttnn.typecast(ids, ttnn.uint16), ttnn.fill_implicit_tile_padding(prob, 0.0)
+
+
+def _kernel_route(logits, c):
+    """Route up to one row tile into the ID and weight buffers consumed by the expert kernels."""
+    import ttnn
+    from moe import moe8
+
+    shape = [1, 1, logits.shape[-2], c.top_k]
+
+    def buffer(dtype):
+        return ttnn.allocate_tensor_on_device(
+            ttnn.Shape(shape), dtype, ttnn.TILE_LAYOUT, logits.device(), ttnn.DRAM_MEMORY_CONFIG
+        )
+
+    ids, prob = buffer(ttnn.uint16), buffer(ttnn.bfloat16)
+    moe8.route(logits, ids, prob, c.top_k, kind="softmax", norm=True, scale=1.0, experts=c.experts)
+    return ids, prob
+
+
+def _router_linear(x, w, device):
+    """Keep the projection and its partial sums FP32, including on simulated Wormhole."""
+    import ttnn
+
+    if isinstance(w, kernels.Weight):
+        return w(ttnn.typecast(x, ttnn.bfloat16), "hifi4", ttnn.DRAM_MEMORY_CONFIG, out32=True)
+    kw = {"dtype": ttnn.float32, "compute_kernel_config": ops.compute_config()}
+    if not ops.bf16_matmul(device):
+        return ttnn.linear(x, w, **kw)
+    total = None
+    for start in range(0, x.shape[-1], TILE):
+        a = ttnn.slice(x, [0, 0, 0, start], [1, 1, x.shape[-2], start + TILE])
+        b = ttnn.slice(w, [start, 0], [start + TILE, w.shape[-1]])
+        partial = ttnn.linear(a, b, **kw)
+        total = partial if total is None else ttnn.add(total, partial)
+    return total
+
+
+class GroupedWorkspace:
+    """Share one padded chunk size across layers and prompts so the grouped buffers are reused."""
+
+    def __init__(self):
+        self.rows = None
+        self.limit = math.inf
+
+    def _chunks(self, z, logits, pack, c, block):
+        import ttnn
+        from moe import moe_grouped
+
+        def padded(x, start, stop):
+            part = _rows(x, start, stop)
+            extra = block - (stop - start)
+            if extra:
+                rm = ttnn.to_layout(part, ttnn.ROW_MAJOR_LAYOUT)
+                rm = ttnn.pad(rm, [(0, 0), (0, 0), (0, extra), (0, 0)], 0.0)
+                part = ttnn.to_layout(rm, ttnn.TILE_LAYOUT)
+            return part
+
+        outputs = []
+        for start in range(0, z.shape[-2], block):
+            stop = min(start + block, z.shape[-2])
+            y, _ = moe_grouped.moe(
+                padded(z, start, stop),
+                pack,
+                padded(logits, start, stop),
+                c.top_k,
+                mb=1,
+                nh=1,
+                act="gelu_tanh",
+                fidelity="hifi4",
+                rows_per_call=block,
+                route_kw={"kind": "softmax", "norm": True, "scale": 1.0, "experts": c.experts},
+            )
+            outputs.append(_rows(y, 0, stop - start))
+        return outputs[0] if len(outputs) == 1 else ttnn.concat(outputs, dim=2)
+
+    def run(self, z, logits, pack, c, device):
+        """Return None when the grouped unit cannot fit, so the caller can use row tiles."""
+        import ttnn
+        from moe import moe_grouped
+
+        if self.rows is not None:
+            return self._chunks(z, logits, pack, c, self.rows) if self.rows else None
+        dram = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
+        available = min(self.limit, dram.total_bytes_free_per_bank * dram.num_banks)
+        largest = dram.largest_contiguous_bytes_free_per_bank * dram.num_banks
+        block = math.ceil(z.shape[-2] / TILE) * TILE
+        while block >= TILE:
+            gathered = moe_grouped.n_max_rows(block, c.top_k, c.experts, 1)
+            partials = 4 * block * c.top_k * c.dim
+            gather_bytes = 2 * gathered * c.dim
+            # In addition to gathered rows and FP32 partials: plan/route indices and coefficients,
+            # BF16 output, and the input/logit copies needed to pad the last chunk.
+            scratch = (
+                partials + gather_bytes + 16 * gathered + block * (8 * c.dim + 16 * c.experts + 512)
+            )
+            largest_buffer = max(partials, gather_bytes, 4 * block * c.experts)
+            if gathered <= 65536 and scratch <= available and largest_buffer <= largest:
+                try:
+                    y = self._chunks(z, logits, pack, c, block)
+                except ValueError as error:
+                    if "of L1 free" not in str(error):
+                        raise
+                else:
+                    self.rows = block
+                    return y
+            block = (block // (2 * TILE)) * TILE
+        self.rows = 0
+        return None
+
+
+class RoutedExperts:
+    """Route the attention residual and run the selected experts on their separately normed rows."""
+
+    def __init__(self, ex, layer, c, device, workspace=None):
+        import ttnn
+
+        self.cfg, self.device = c, device
+        self.workspace = workspace if workspace is not None else GroupedWorkspace()
+        self.router = ops.matrix(device, ex.get(ex.name(layer, "router.proj")), "bf16")
+        self.scale = ttnn.as_tensor(
+            ex.get(ex.name(layer, "router.scale")).reshape(1, 1, 1, c.dim),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.banks = ExpertBanks(ex, layer, c, device)
+        if self.banks.pack is None:
+            self.sparsity = ttnn.zeros(
+                [1, 1, 1, c.experts],
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            self.programs = [sparse_program(device, width) for width in (2 * c.expert_dim, c.dim)]
+
+    def logits(self, residual):
+        """Normalize and scale the residual before producing a tile of unrounded router scores."""
+        import ttnn
+
+        x = ops.rms_norm(ttnn.typecast(residual, ttnn.float32), None, self.cfg.eps)
+        x = ttnn.multiply(x, ttnn.typecast(self.scale, ttnn.float32))
+        x = ttnn.multiply(x, self.cfg.dim**-0.5)
+        return ops.rows(_router_linear(x, self.router, self.device), residual.shape[-2])
+
+    def _sparse_row(self, x, ids, prob):
+        """Broadcast the input to gate/up and consume compact A for down with the same ID stick."""
+        import ttnn
+
+        c = self.cfg
+        ids = ttnn.to_layout(ids, ttnn.ROW_MAJOR_LAYOUT)
+
+        def project(a, b, compact):
+            out = ttnn.sparse_matmul(
+                a,
+                b,
+                sparsity=self.sparsity,
+                indices=ids,
+                is_input_a_sparse=compact,
+                is_input_b_sparse=True,
+                program_config=self.programs[int(compact)],
+                compute_kernel_config=ops.compute_config(matmul=True, device=self.device),
+            )
+            return ttnn.reshape(out, (1, c.top_k, 1, b.shape[-1]))
+
+        gu = project(x, self.banks.gu, False)
+        g = ttnn.slice(gu, [0, 0, 0, 0], [1, c.top_k, 1, c.expert_dim])
+        u = ttnn.slice(gu, [0, 0, 0, c.expert_dim], [1, c.top_k, 1, 2 * c.expert_dim])
+        d = project(ttnn.multiply(ops.gelu_tanh(g), u), self.banks.down, True)
+        w = ttnn.reshape(ttnn.typecast(prob, ttnn.float32), (1, c.top_k, 1, 1))
+        y = ttnn.multiply(ttnn.typecast(d, ttnn.float32), w)
+        return ttnn.typecast(ttnn.sum(y, dim=1, keepdim=True), ttnn.bfloat16)
+
+    def _tile(self, z, logits):
+        import ttnn
+
+        c, rows, pack = self.cfg, z.shape[-2], self.banks.pack
+        ids, w = _kernel_route(logits, c) if kernel_route(c) else stock_route(logits, c.top_k)
+        if pack is not None:
+            from moe import moe8
+
+            if rows == 1:
+                h = moe8.gate_up(z, pack, ids, w, c.top_k, act="gelu_tanh", fidelity="hifi4")
+                return moe8.down(h, pack, ids, c.top_k, fidelity="hifi4")
+            z = ttnn.fill_implicit_tile_padding(z, 0.0)
+            h = moe8.gate_up_rows(z, pack, ids, w, c.top_k, rows, act="gelu_tanh", fidelity="hifi4")
+            return _rows(moe8.down_rows(h, pack, ids, c.top_k, rows, fidelity="hifi4"), 0, rows)
+        ys = [
+            self._sparse_row(_rows(z, r, r + 1), _rows(ids, r, r + 1), _rows(w, r, r + 1))
+            for r in range(rows)
+        ]
+        return ys[0] if rows == 1 else ttnn.concat(ys, dim=2)
+
+    def __call__(self, residual, z):
+        import ttnn
+
+        logits = self.logits(residual)
+        rows, c, pack = z.shape[-2], self.cfg, self.banks.pack
+        if rows <= TILE:
+            return self._tile(z, logits)
+        if pack is not None and c.top_k <= 8:
+            y = self.workspace.run(z, logits, pack, c, self.device)
+            if y is not None:
+                return y
+        ys = []
+        for start in range(0, rows, TILE):
+            stop = min(rows, start + TILE)
+            ys.append(self._tile(_rows(z, start, stop), _rows(logits, start, stop)))
+        return ttnn.concat(ys, dim=2)

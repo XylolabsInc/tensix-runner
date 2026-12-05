@@ -14,6 +14,7 @@
 - Ministral 3 text on the Llama decoder with YaRN and position-dependent query scaling.
 - gpt-oss-20b BFP4 exports with YaRN, attention sinks and routed experts.
 - Qwen3.5 MoE text exports with routed experts and a sigmoid-gated shared expert, using `--kernels`.
+- Gemma 4 31B and 26B-A4B BFP4 exports, with routed experts on 26B-A4B.
 
 ### Fixed
 - `run --raw` and the `pcc` prompt start with BOS for an export without a chat template when its tokenizer's

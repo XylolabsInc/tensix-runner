@@ -173,6 +173,9 @@ def unified_model(request, monkeypatch):
         prefix=prefix,
         embed_name=embed_name,
         formats=formats,
+        name=lambda i, proj: (
+            prefix + f"layers.{i}.{proj}" + ("" if proj == "layer_scalar" else ".weight")
+        ),
         get=tensors.__getitem__,
         part=tensors.__getitem__,
     )

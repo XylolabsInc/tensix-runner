@@ -102,19 +102,42 @@ def cmd_info(a):
     return 0
 
 
+def _export_checks(ex, layers, head, check, device, host):
+    """The selected matrix checks and any separate vector checks for this export."""
+    from .models.gemma4 import export_checks, needs_memory_plan
+
+    if needs_memory_plan(ex):
+        return export_checks(ex, layers, head, check, device, host)
+
+    def matrices():
+        qwen35_moe = ex.is_qwen35_moe
+        head_fmt = ex.head_format
+        for layer, proj, fmt, name in ex.matrices(layers):
+            if fmt == "bf16" and not host and not qwen35_moe:
+                continue  # bf16 packs as it is stored
+            for label, w in ex.projection_parts(layer, proj, name):
+                yield label, fmt, check(w, fmt)
+
+        if qwen35_moe:
+            part = ex.part(head)
+            # Whole output tiles preserve every exponent group while bounding memory use.
+            exact = all(
+                check(part[start : start + 1024], head_fmt)
+                for start in range(0, part.get_shape()[0], 1024)
+            )
+            yield f"head {head}", head_fmt, exact
+        elif head_fmt != "bf16" or host:
+            yield "head", head_fmt, check(ex.get(head), head_fmt)
+
+    return matrices(), ()
+
+
 def cmd_check(a):
     from .export import Export
 
     ex = Export(a.export)
     dev = None
     n, bad = 0, []
-
-    def record(label, fmt, exact):
-        nonlocal n
-        n += 1
-        if not exact:
-            bad.append(f"{label} ({fmt})")
-            print(f"MOVED {label} ({fmt})", flush=True)
 
     try:
         layers = ints(a.layers) if a.layers else None
@@ -159,25 +182,16 @@ def cmd_check(a):
 
             return check_matrices(ex, layers, check_matrix, a.host, dev)
 
-        head_fmt = ex.head_format
-        for layer, proj, fmt, name in ex.matrices(layers):
-            if fmt == "bf16" and not a.host and not ex.is_qwen35_moe:
-                continue  # bf16 packs as it is stored
-            for label, w in ex.projection_parts(layer, proj, name):
-                record(label, fmt, check_matrix(w, fmt))
-        if ex.is_qwen35_moe:
-            part = ex.part(head)
-            # Whole output tiles preserve every exponent group while bounding host and device use.
-            record(
-                f"head {head}",
-                head_fmt,
-                all(
-                    check_matrix(part[start : start + 1024], head_fmt)
-                    for start in range(0, cfg.vocab, 1024)
-                ),
-            )
-        elif head_fmt != "bf16" or a.host:
-            record("head", head_fmt, check_matrix(ex.get(head), head_fmt))
+        checks, router_vectors = _export_checks(ex, layers, head, check_matrix, dev, a.host)
+        for label, fmt, exact in checks:
+            n += 1
+            if not exact:
+                bad.append(f"{label} ({fmt})")
+                print(f"MOVED {label} ({fmt})", flush=True)
+        vectors = list(router_vectors)
+        for label, exact in vectors:
+            if not exact:
+                print(f"MOVED {label} (bf16)", flush=True)
     finally:
         try:
             if dev is not None:
@@ -187,10 +201,12 @@ def cmd_check(a):
         finally:
             ex.close()
     how = "torch's grid check" if a.host else ("ttnn through DRAM" if a.device else "ttnn's packer")
+    if vectors:
+        print(f"{sum(exact for _, exact in vectors)} of {len(vectors)} router vectors exact")
     print(
         f"{ex.root.name}: {n - len(bad)} of {n} matrices exact ({how}) in {time.monotonic() - t0:.0f} s"
     )
-    return 1 if bad else 0
+    return int(bool(bad) or any(not exact for _, exact in vectors))
 
 
 def _check_pcc_args(a):
@@ -579,12 +595,12 @@ def cmd_bench(a):
     return 0
 
 
-def _kernel_args(p):
+def _kernel_args(p, help_text="a tensix-kernels checkout to run matrices with its dense reader"):
     p.add_argument(
         "--kernels",
         metavar="PATH",
         default=os.environ.get("TENSIX_KERNELS"),
-        help="a tensix-kernels checkout: its dense reader runs the matrices (default: %(default)s; $TENSIX_KERNELS if set, else None)",
+        help=f"{help_text} (default %(default)s, from $TENSIX_KERNELS when set)",
     )
 
 
@@ -626,8 +642,8 @@ def main(argv=None):
     g.add_argument("--device", action="store_true", help="also write each matrix to DRAM and back")
     p.add_argument("--device-id", type=int, default=0, help="device index")
     p.add_argument("--layers", help="comma-separated layer numbers; all when omitted")
-    p.add_argument(
-        "--kernels", metavar="PATH", help="also verify the GPT-OSS BFP4 banked pack with --device"
+    _kernel_args(
+        p, "a tensix-kernels checkout to check Gemma 4 and gpt-oss expert packs with --device"
     )
     p.set_defaults(fn=cmd_check)
     p = sub.add_parser("pcc", help="layers and greedy tokens against transformers (the ref extra)")

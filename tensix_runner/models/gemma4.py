@@ -1,6 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
-"""Gemma 4's text models on one chip: gemma-4-E2B and gemma-4-E4B (per-layer inputs), gemma-4-12B.
+"""Gemma 4's text models on one chip, including the dense 31B and the routed 26B-A4B.
+
+The 31B has a 21504-wide dense MLP. The 26B-A4B adds its 2112-wide dense branch to the
+normalized sum of eight routed, 704-wide experts. Both sizes use the raw K projection for V
+on full-attention layers. Base exports take `run --raw` (stop ID 1). IT exports use the chat
+template and its generation stop IDs 1, 106 and 50.
+
+The calculated resident text weights in GiB exclude KV, padding and workspace.
+
+    export / folder              attention   dense   experts   BF16 head       GiB
+    31B / bfp4                   BFP8        BFP4              embedding      24.65
+    31B-it / bfp4-mlp            BFP8        BFP4              lm_head        24.65
+    31B / bfp8                   BFP8        BFP8              embedding      34.34 (31.61 compact)
+    26B-A4B base and IT / bfp4   BFP4        BFP4    BFP4      embedding      15.61
+    26B-A4B base and IT / bfp8   BFP8        BFP8    BFP8      embedding      27.01
+
+Selected layers fit on a 12 GB Wormhole chip. On Blackhole, budget 28 GB (p100a) or 32 GB
+(p150a/b) per chip. The compact 31B BFP8 head and the 26B BFP8 on p100a need a short context
+and enough free workspace. The loader checks the actual DRAM banks before allocating.
 
 Layers alternate sliding-window attention (head_dim, RoPE over the whole head) and full attention
 (global_head_dim, proportional RoPE: only the first frequencies are nonzero, so rotate_half over
@@ -29,8 +47,21 @@ import math
 import torch
 
 from .. import ops
+from ..export import ExportError
 from ..kv import PagedKV
 from ..rope import HfRope, inv_freq
+from .gemma4_memory import choose_layout, table_logits, tied_top1
+from .gemma4_moe import (
+    BRANCH_NORMS,
+    DOWN,
+    GU,
+    GroupedWorkspace,
+    RoutedExperts,
+    check_experts,
+    check_moe_layer,
+    check_shape,
+    check_vectors,
+)
 from .qwen3 import TILE, Qwen3, head_for
 
 SLIDING, FULL = "sliding_attention", "full_attention"
@@ -55,9 +86,11 @@ class Config:
         self.ple_dim = tc.get("hidden_size_per_layer_input") or 0
         self.softcap = tc.get("final_logit_softcapping")
         self.rope = tc["rope_parameters"]
+        self.moe = tc.get("enable_moe_block", False)
+        self.intermediate = tc.get("intermediate_size")
         for key, ok in (
-            ("enable_moe_block", False),
             ("attention_bias", False),
+            ("mlp_bias", False),
             ("hidden_activation", "gelu_pytorch_tanh"),
         ):
             if tc.get(key, ok) != ok:
@@ -65,6 +98,54 @@ class Config:
         bidirectional = tc.get("use_bidirectional_attention")
         if bidirectional and bidirectional != "vision":
             raise NotImplementedError("Gemma 4 with bidirectional attention")
+        if len(self.types) != self.layers:
+            raise ExportError("layer_types must name each Gemma 4 decoder layer")
+        for kind in set(self.types):
+            if kind not in (FULL, SLIDING):
+                raise NotImplementedError(f"Gemma 4 attention kind {kind!r}")
+            if kind not in self.rope:
+                raise ExportError(f"missing RoPE parameters for {kind}")
+            how = self.rope[kind].get("rope_type", "default")
+            if how not in ("default", "proportional"):
+                raise NotImplementedError(f"RoPE type {how!r}")
+        if self.moe:
+            if self.ple_dim or self.first_shared != self.layers or tc.get("use_double_wide_mlp"):
+                raise NotImplementedError(
+                    "enable_moe_block with per-layer inputs, shared KV or double-wide MLP"
+                )
+            self.experts, self.top_k = tc.get("num_experts"), tc.get("top_k_experts")
+            self.expert_dim = tc.get("moe_intermediate_size")
+            if not all(
+                isinstance(d, int) and d > 0 and d % TILE == 0
+                for d in (self.dim, self.expert_dim, self.intermediate)
+            ):
+                raise NotImplementedError(
+                    "MoE hidden and intermediate widths must be positive multiples of 32"
+                )
+            if not (
+                isinstance(self.experts, int)
+                and isinstance(self.top_k, int)
+                and 1 <= self.top_k <= self.experts <= 65536
+            ):
+                raise NotImplementedError("MoE requires 1 <= top_k_experts <= num_experts <= 65536")
+            for key, value in (
+                ("router_bias", False),
+                ("expert_bias", False),
+                ("router_kind", "softmax"),
+                ("router_norm", True),
+                ("router_groups", None),
+                ("router_shared", None),
+                ("router_slot", None),
+                ("router_scale", 1.0),
+                ("scoring_func", "softmax"),
+                ("norm_topk_prob", True),
+                ("routed_scaling_factor", 1.0),
+                ("n_group", 1),
+                ("topk_group", 1),
+                ("num_shared_experts", 0),
+            ):
+                if tc.get(key, value) != value:
+                    raise NotImplementedError(f"Gemma 4 MoE with {key} = {tc[key]!r}")
 
     def head_dim_of(self, kind):
         return self.global_head_dim if kind == FULL else self.head_dim
@@ -94,14 +175,138 @@ class Config:
         raise NotImplementedError(f"RoPE type {how!r}")
 
 
+def needs_memory_plan(ex):
+    """The routed and dense shared-K Gemma text exports use the large-model load planner."""
+    tc = ex.text_config
+    if tc.get("enable_moe_block"):
+        return ex.model_type in ("gemma4", "gemma4_text", "gemma4_unified", "gemma4_unified_text")
+    return (
+        ex.model_type in ("gemma4", "gemma4_text")
+        and tc.get("attention_k_eq_v")
+        and not tc.get("hidden_size_per_layer_input")
+    )
+
+
+def validate_weights(ex, c, ids, head):
+    """Check the selected large-model layers and vocabulary tables using their indexed headers."""
+    if ex.manifest.get("online_block", 0):
+        raise ExportError("Gemma 4 export requests an online rotation")
+    if not all(isinstance(d, int) and d > 0 and d % TILE == 0 for d in (c.dim, c.intermediate)):
+        raise ExportError("Gemma 4 requires positive tile-aligned hidden and intermediate sizes")
+    check_shape(ex, ex.embed_name, (c.vocab, c.dim))
+    if head:
+        check_shape(ex, ex.head_name, (c.vocab, c.dim))
+        check_shape(ex, ex.prefix + "norm.weight", (c.dim,))
+    for layer in ids:
+        kind = c.types[layer]
+        hd = c.head_dim_of(kind)
+        q, kv = c.heads * hd, c.kv_heads_of(kind) * hd
+        shapes = {
+            "self_attn.q_proj": (q, c.dim),
+            "self_attn.k_proj": (kv, c.dim),
+            "self_attn.o_proj": (c.dim, q),
+            "mlp.gate_proj": (c.intermediate, c.dim),
+            "mlp.up_proj": (c.intermediate, c.dim),
+            "mlp.down_proj": (c.dim, c.intermediate),
+        }
+        if kind != FULL or not c.k_eq_v:
+            shapes["self_attn.v_proj"] = (kv, c.dim)
+        for proj, shape in shapes.items():
+            if (layer, proj) not in ex.formats:
+                raise ExportError(f"layer {layer}: missing format for {proj}")
+            check_shape(ex, ex.name(layer, proj), shape)
+        fmts = {
+            ex.formats[layer, proj]
+            for proj in shapes
+            if proj in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj")
+        }
+        if len(fmts) != 1:
+            raise ExportError(f"layer {layer}: q, k and v in different formats {fmts}")
+        for norm in (
+            "input_layernorm",
+            "post_attention_layernorm",
+            "pre_feedforward_layernorm",
+            "post_feedforward_layernorm",
+        ):
+            check_shape(ex, ex.name(layer, norm), (c.dim,))
+        for proj in ("self_attn.q_norm", "self_attn.k_norm"):
+            check_shape(ex, ex.name(layer, proj), (hd,))
+        check_shape(ex, ex.name(layer, "layer_scalar"), (1,))
+        prefix = f"{ex.prefix}layers.{layer}."
+        if any(n.startswith(prefix) and n.endswith(".bias") for n in ex.weight_map):
+            raise NotImplementedError(f"layer {layer}: biased Gemma 4 projections")
+        if c.moe:
+            check_moe_layer(ex, layer, c)
+
+
+def export_checks(ex, layers, head, check, device, host):
+    """Check selected 31B or 26B matrices and return the routed model's separate vector checks."""
+    c = Config(ex.text_config)
+    ids = sorted(layers) if layers is not None else range(c.layers)
+    validate_weights(ex, c, ids, head=True)
+
+    def matrices():
+        for layer, proj, fmt, name in ex.matrices(layers):
+            if c.moe and proj in (GU, DOWN):
+                if proj == DOWN:  # check both banks together in the inference pack's expert order
+                    yield from check_experts(ex, layer, c, check, device)
+            elif host or fmt != "bf16":
+                yield f"layer {layer} {proj}", fmt, check(ex.get(name), fmt)
+        if host or ex.head_format != "bf16":
+            # These vocabulary tables span several GiB. Check whole output tiles at a time.
+            part = ex.part(head)
+            exact = all(
+                check(part[start : start + 1024, :], ex.head_format)
+                for start in range(0, part.get_shape()[0], 1024)
+            )
+            yield "head", ex.head_format, exact
+
+    return matrices(), check_vectors(ex, ids, host, device) if c.moe else ()
+
+
+def _norm_shard(device, dim):
+    """Split a tile of 31B hidden rows into equal whole-tile widths across a row of cores."""
+    import ttnn
+
+    tiles = dim // TILE
+    grid = device.compute_with_storage_grid_size()
+    cores = max(n for n in range(1, min(grid.x, tiles) + 1) if tiles % n == 0)
+    return ttnn.create_sharded_memory_config(
+        shape=(TILE, dim // cores),
+        core_grid=ttnn.CoreGrid(x=cores, y=1),
+        strategy=ttnn.ShardStrategy.WIDTH,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+
+
+def _concat_prefill_heads(a):
+    """Join [batch, heads, rows, width] in head order. TT-NN double-buffers a BF16 tile row
+    per core, so join at most 8192 columns (1 MiB of L1) at once, then concatenate in DRAM."""
+    import ttnn
+
+    batch, heads, rows, width = a.shape
+    heads_per_call = max(1, 8192 // width)
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    if heads <= heads_per_call:
+        return ttnn.experimental.nlp_concat_heads(a, memory_config=dram)
+    parts = []
+    for start in range(0, heads, heads_per_call):
+        end = min(start + heads_per_call, heads)
+        group = ttnn.slice(a, [0, start, 0, 0], [batch, end, rows, width])
+        parts.append(ttnn.experimental.nlp_concat_heads(group, memory_config=dram))
+    return ttnn.concat(parts, dim=-1, memory_config=dram)
+
+
 class Gemma4Layer:
     def __init__(self, model, i):
         ex, dev, c = model.export, model.device, model.cfg
         self.model, self.i = model, i
         self.type, self.hd, self.src = c.types[i], c.head_dim_of(c.types[i]), c.source(i)
         self.kv_heads = c.kv_heads_of(self.type)
-        p = f"{ex.prefix}layers.{i}."
-        g = ex.get
+
+        def g(proj):
+            return ex.get(ex.name(i, proj))
 
         def fmt(proj):
             return ex.formats.get((i, proj), "bf16")
@@ -110,22 +315,23 @@ class Gemma4Layer:
             use_k_for_v = c.k_eq_v and self.type == FULL
             names = "qk" if use_k_for_v else "qkv"
             fmts = {fmt(f"self_attn.{n}_proj") for n in names}
-            assert len(fmts) == 1, f"layer {i}: q, k and v in different formats {fmts}"
+            if len(fmts) != 1:
+                raise ExportError(f"layer {i}: q, k and v in different formats {fmts}")
             self.q_fmt = fmts.pop()
-            blocks = [g(p + f"self_attn.{n}_proj.weight") for n in names]
-            if use_k_for_v:
+            blocks = [g(f"self_attn.{n}_proj") for n in names]
+            if use_k_for_v and not model.compact:
                 blocks.append(blocks[-1])
             w = torch.cat(blocks, dim=0)
-            self.k_norm = ops.norm_weight(dev, g(p + "self_attn.k_norm.weight"))
+            self.k_norm = ops.norm_weight(dev, g("self_attn.k_norm"))
             self.kv = PagedKV(dev, self.kv_heads, self.hd, model.max_seq)
         else:  # KV-sharing: q only
             self.q_fmt = fmt("self_attn.q_proj")
-            w = g(p + "self_attn.q_proj.weight")
+            w = g("self_attn.q_proj")
             self.kv = None
         self.wq = ops.matrix(dev, w, self.q_fmt)
-        self.q_norm = ops.norm_weight(dev, g(p + "self_attn.q_norm.weight"))
+        self.q_norm = ops.norm_weight(dev, g("self_attn.q_norm"))
         self.o_fmt = fmt("self_attn.o_proj")
-        self.wo = ops.matrix(dev, g(p + "self_attn.o_proj.weight"), self.o_fmt)
+        self.wo = ops.matrix(dev, g("self_attn.o_proj"), self.o_fmt)
         norms = [
             "input_layernorm",
             "post_attention_layernorm",
@@ -134,26 +340,40 @@ class Gemma4Layer:
         ]
         if c.ple_dim:
             norms.append("post_per_layer_input_norm")
-        self.norms = {n: ops.norm_weight(dev, g(p + f"{n}.weight")) for n in norms}
+        if c.moe:
+            norms.extend(BRANCH_NORMS)
+            self.experts = RoutedExperts(ex, i, c, dev, model.expert_workspace)
+        self.norms = {n: ops.norm_weight(dev, g(n)) for n in norms}
         self.mlp = ops.GeluTanhMLP(
             dev,
-            g(p + "mlp.gate_proj.weight"),
-            g(p + "mlp.up_proj.weight"),
-            g(p + "mlp.down_proj.weight"),
+            g("mlp.gate_proj"),
+            g("mlp.up_proj"),
+            g("mlp.down_proj"),
             [fmt(f"mlp.{n}_proj") for n in ("gate", "up", "down")],
         )
         if c.ple_dim:
             self.ple_fmts = [fmt(n) for n in ("per_layer_input_gate", "per_layer_projection")]
-            self.ple_gate = ops.matrix(dev, g(p + "per_layer_input_gate.weight"), self.ple_fmts[0])
-            self.ple_proj = ops.matrix(dev, g(p + "per_layer_projection.weight"), self.ple_fmts[1])
-        self.scalar = float(g(p + "layer_scalar").float().reshape(-1)[0])
+            self.ple_gate = ops.matrix(dev, g("per_layer_input_gate"), self.ple_fmts[0])
+            self.ple_proj = ops.matrix(dev, g("per_layer_projection"), self.ple_fmts[1])
+        self.scalar = float(g("layer_scalar").float().reshape(-1)[0])
 
     @property
     def window(self):
         return self.model.cfg.window if self.type == SLIDING else None
 
     def _norm(self, x, name):
-        return ops.rms_norm(x, self.norms[name], self.model.cfg.eps)
+        return self.model._hidden_norm(x, self.norms[name])
+
+    def _qkv(self, h, mc=None):
+        """Project the attention heads. In the compact layout duplicate only the projected raw K."""
+        import ttnn
+
+        qkv = ops.linear(h, self.wq, ops.fidelity_for(self.q_fmt), mc)
+        if self.model.compact and self.type == FULL:
+            start = self.model.cfg.heads * self.hd
+            raw_k = ttnn.slice(qkv, [0, 0, 0, start], list(qkv.shape))
+            qkv = ttnn.concat([qkv, raw_k], dim=-1, memory_config=mc or ttnn.DRAM_MEMORY_CONFIG)
+        return qkv
 
     def _head_norm(self, x, w, decode):
         """An RMSNorm over each head's head_dim (w None: without a weight); decode heads are height
@@ -177,7 +397,7 @@ class Gemma4Layer:
 
         c, m = self.model.cfg, self.model
         h = self._norm(x, "input_layernorm")
-        qkv = ops.linear(h, self.wq, ops.fidelity_for(self.q_fmt))
+        qkv = self._qkv(h)
         ttnn.deallocate(h)
         if self.kv is not None:
             q, k, v = ttnn.experimental.nlp_create_qkv_heads(
@@ -216,7 +436,7 @@ class Gemma4Layer:
         if self.kv is not None and self.i not in m.kv_sources:
             ttnn.deallocate(k)
             ttnn.deallocate(v)
-        o = ttnn.experimental.nlp_concat_heads(a, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        o = _concat_prefill_heads(a)
         ttnn.deallocate(a)
         return self._rest(x, o, ple)
 
@@ -228,7 +448,7 @@ class Gemma4Layer:
         c = self.model.cfg
         users, sh = mcs["users"], mcs[self.hd]
         h = ops.rows(self._norm(x, "input_layernorm"), users)
-        qkv = ops.linear(h, self.wq, ops.fidelity_for(self.q_fmt), ttnn.L1_MEMORY_CONFIG)
+        qkv = self._qkv(h, ttnn.L1_MEMORY_CONFIG)
         ttnn.deallocate(h)
         w = qkv.shape[-1]
         qkv = ttnn.reshape(qkv, (1, 1, users, w), (1, 1, TILE, w))
@@ -279,6 +499,12 @@ class Gemma4Layer:
         h = self._norm(s, "pre_feedforward_layernorm")
         m = ops.rows(self.mlp(h), n)
         ttnn.deallocate(h)
+        if self.model.cfg.moe:
+            dense = self._norm_free(m, "post_feedforward_layernorm_1")
+            z = self._norm(s, "pre_feedforward_layernorm_2")
+            routed = self.experts(s, z)
+            ttnn.deallocate(z)
+            m = add(dense, self._norm_free(routed, "post_feedforward_layernorm_2"))
         s = add(s, self._norm_free(m, "post_feedforward_layernorm"))
         if self.model.cfg.ple_dim:
             gate = ops.rows(ops.linear(s, self.ple_gate, ops.fidelity_for(self.ple_fmts[0])), n)
@@ -319,6 +545,16 @@ class Gemma4(Qwen3):
         assert max_seq % TILE == 0
         want = range(c.layers) if layers is None else layers
         ids = sorted(set(want) | {c.source(i) for i in want})
+        self.compact = False
+        self.norm_shard = None
+        self.expert_workspace = GroupedWorkspace() if c.moe else None
+        if needs_memory_plan(export):
+            validate_weights(export, c, ids, head)
+            self.compact = choose_layout(
+                export, c, ids, max_seq, head, device, self.expert_workspace
+            )
+            if not c.moe:
+                self.norm_shard = _norm_shard(device, c.dim)
         kinds = {c.types[i] for i in ids}
         self.ropes = {
             k: HfRope(device, c.head_dim_of(k), max_seq, None, c.inv_freq(k)) for k in kinds
@@ -349,7 +585,69 @@ class Gemma4(Qwen3):
         self.head = self.khead = None
         if head:
             self.final_norm = ops.norm_weight(device, ex.get(f"{p}norm.weight"))
-            self.head, self.khead = head_for(self, ex, device)
+            if not self.compact:
+                self.head, self.khead = head_for(self, ex, device)
+
+    def _hidden_norm(self, x, weight):
+        """Normalize hidden rows with their stored affine weight. On 31B, split the width so
+        RMSNorm's FP32 working buffers fit in L1, including for a single decode row."""
+        import ttnn
+
+        if self.norm_shard is None:
+            return ops.rms_norm(x, weight, self.cfg.eps)
+
+        def norm(tile):
+            local = ttnn.to_memory_config(tile, self.norm_shard)
+            y = ops.rms_norm(local, weight, self.cfg.eps, self.norm_shard)
+            return ttnn.to_memory_config(y, ttnn.DRAM_MEMORY_CONFIG)
+
+        rows, width = x.shape[-2], x.shape[-1]
+        if rows <= TILE:
+            return norm(x)
+        chunks = []
+        for start in range(0, rows, TILE):
+            tile = ttnn.slice(x, [0, 0, start, 0], [1, 1, min(start + TILE, rows), width])
+            chunks.append(norm(tile))
+        return ttnn.concat(chunks, dim=2)
+
+    def _top1(self, x):
+        """Normalize device rows and pick their greedy tokens on the device."""
+        import ttnn
+
+        h = self._hidden_norm(x, self.final_norm)
+        top = self._head_top1(h)
+        ttnn.deallocate(h)
+        return top
+
+    def greedy(self, x, rows):
+        """Read the greedy token IDs for the first rows after their final RMSNorm."""
+        import ttnn
+
+        h = self._hidden_norm(x, self.final_norm)
+        ids = self.greedy_normed(h, rows)
+        ttnn.deallocate(h)
+        return ids
+
+    def _head_top1(self, h):
+        if self.compact:
+            return tied_top1(h, self.embedding)
+        return super()._head_top1(h)
+
+    def logits(self, x):
+        """The final norm and softcapped vocabulary logits on device, for a load with a head."""
+        import ttnn
+
+        h = self._hidden_norm(x, self.final_norm)
+        if self.compact or self.khead is not None:
+            table = self.embedding if self.compact else self.khead.head.rows_t
+            blocks = [part for _, part in table_logits(h, table)]
+            y = blocks[0] if len(blocks) == 1 else ttnn.concat(blocks, dim=-1)
+            if y.shape[-1] != self.cfg.vocab:
+                y = ttnn.slice(y, [0, 0, 0, 0], [1, 1, y.shape[-2], self.cfg.vocab])
+        else:
+            y = ops.linear(h, self.head, ops.fidelity_for(self.export.head_format))
+        cap = self.cfg.softcap
+        return ttnn.multiply(ttnn.tanh(ttnn.multiply(y, 1.0 / cap)), cap) if cap else y
 
     def kv_source(self, i):
         return self.cfg.source(i)

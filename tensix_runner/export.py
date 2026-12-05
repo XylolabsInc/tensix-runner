@@ -11,11 +11,14 @@ import hashlib
 import json
 from pathlib import Path
 
+from .models import FAMILIES
+
 FORMATS = ("bf16", "bfp8", "bfp4")
 EXPERT_GU = "mlp.experts.gate_up_proj"
 EXPERT_GATE_UP = EXPERT_GU
 EXPERT_DOWN = "mlp.experts.down_proj"
 QWEN35_MOE = ("qwen3_5_moe", "qwen3_5_moe_text")
+ROUTER_VECTORS = ("router.scale", "router.per_expert_scale")
 
 
 class ExportError(ValueError):
@@ -39,20 +42,34 @@ class Export:
         for f in (cfg, man):
             if not f.exists():
                 raise ExportError(f"{self.root}: no {f.name} (not a Xylolabs Tensix export)")
-        self.config = json.loads(cfg.read_text())
         raw = man.read_bytes()
-        glm = self.model_type == "glm4_moe_lite"
-        read_options = {"object_pairs_hook": _unique_records} if glm else {}
-        if self.model_type == "gpt_oss":
-            from .models.gpt_oss import read_manifest
+        try:
+            self.config = json.loads(cfg.read_text())
+            if not isinstance(self.config, dict):
+                raise ExportError(f"{cfg}: expected a JSON object")
+            glm = self.model_type == "glm4_moe_lite"
+            read_options = {"object_pairs_hook": _unique_records} if glm else {}
+            if self.model_type == "gpt_oss":
+                from .models.gpt_oss import read_manifest
 
-            self.manifest = read_manifest(raw, man, self.text_config)
-        else:
-            self.manifest = json.loads(raw, **read_options)
+                self.manifest = read_manifest(raw, man, self.text_config)
+            else:
+                self.manifest = json.loads(raw, **read_options)
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise ExportError(f"{self.root}: invalid config.json or quant4.json: {e}") from e
+        if not isinstance(self.manifest, dict):
+            raise ExportError(f"{man}: expected a JSON object")
         self.sha1 = hashlib.sha1(raw).hexdigest()  # names the weight cache
         index = self.root / "model.safetensors.index.json"
         if index.exists():
-            self.weight_map = json.loads(index.read_text(), **read_options)["weight_map"]
+            try:
+                self.weight_map = json.loads(index.read_text(), **read_options)["weight_map"]
+            except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError) as e:
+                raise ExportError(f"{index}: invalid weight_map") from e
+            if not isinstance(self.weight_map, dict) or not all(
+                isinstance(shard, str) for shard in self.weight_map.values()
+            ):
+                raise ExportError(f"{index}: expected tensor names mapped to shard names")
         elif (self.root / "model.safetensors").exists():
             from safetensors import safe_open
 
@@ -86,7 +103,12 @@ class Export:
     def _formats(self):
         """{(layer, projection): format} from quant4.json, e.g. (0, "self_attn.q_proj"): "bfp4"."""
         out = {}
-        for layer, projs in self.manifest.get("layers", {}).items():
+        layers = self.manifest.get("layers", {})
+        if not isinstance(layers, dict):
+            raise ExportError(f"{self.root}: expected layers in quant4.json to be an object")
+        for layer, projs in layers.items():
+            if not layer.isdecimal() or not isinstance(projs, dict):
+                raise ExportError(f"{self.root}: invalid manifest layer {layer!r}")
             for proj, info in projs.items():
                 if proj == "mlp.experts.routed_tokens":
                     continue  # calibration counts, not a matrix
@@ -102,7 +124,10 @@ class Export:
                     raise ExportError(
                         f"layer {layer} {proj}: an online rotation, which this runner does not apply"
                     )
-                out[(int(layer), proj)] = fmt
+                key = (int(layer), proj.removesuffix(".weight"))
+                if key in out:
+                    raise ExportError(f"layer {layer}: duplicate format for {proj}")
+                out[key] = fmt
         if not out:
             raise ExportError(f"{self.root}: quant4.json lists no layers")
         if self.is_qwen35_moe:
@@ -128,26 +153,42 @@ class Export:
         """The text model's tensor prefix: "model." (Qwen3) or "model.language_model." (the
         multimodal checkpoints of Qwen3.5 and Gemma 4)."""
         layer, proj = min(self.formats)
-        if not self.is_qwen35_moe and proj in (EXPERT_GU, EXPERT_DOWN):
+        qwen35_moe = self.is_qwen35_moe
+        if (
+            proj in (EXPERT_GU, EXPERT_DOWN)
+            and not qwen35_moe
+            and FAMILIES.get(self.model_type) != "gemma4"
+        ):
             proj = "self_attn.q_proj"
-        tail = self._tail(layer, proj)
+        tails = self._tails(layer, proj)
         hits = [
-            k[: -len(tail)]
-            for k in self.weight_map
-            if k.endswith(tail) and "mtp." not in k and not (self.is_qwen35_moe and "visual." in k)
+            key[: -len(tail)]
+            for key in self.weight_map
+            if "mtp." not in key and not (qwen35_moe and "visual." in key)
+            for tail in tails
+            if key == tail or key.endswith("." + tail)
         ]
         if len(hits) != 1:
-            raise ExportError(f"{self.root}: {len(hits)} tensors end in {tail}")
+            raise ExportError(f"{self.root}: {len(hits)} tensors end in {tails[0]}")
         return hits[0]
 
-    @staticmethod
-    def _tail(layer, proj):
-        literal = proj in (EXPERT_GU, EXPERT_DOWN)
-        return f"layers.{layer}.{proj}" + ("" if literal else ".weight")
+    def _tails(self, layer, proj):
+        proj = proj.removesuffix(".weight")
+        tail = f"layers.{layer}.{proj}"
+        if FAMILIES.get(self.model_type) == "gemma4":
+            return tail, tail + ".weight"
+        return (tail if proj in (EXPERT_GU, EXPERT_DOWN) else tail + ".weight",)
 
     def name(self, layer, proj):
-        """The tensor name of layer's projection weight."""
-        return self.prefix + self._tail(layer, proj)
+        """The tensor name of a projection, resolving Gemma 4's literal and module names."""
+        tails = self._tails(layer, proj)
+        if len(tails) == 1:
+            return self.prefix + tails[0]
+        base = self.prefix + tails[0]
+        hits = [key for key in (base, self.prefix + tails[1]) if key in self.weight_map]
+        if len(hits) != 1:
+            raise ExportError(f"{self.root}: expected one tensor for {base}, found {hits}")
+        return hits[0]
 
     @property
     def embed_name(self):
@@ -196,7 +237,7 @@ class Export:
                         yield layer, key.removesuffix(".weight"), spec.fmt, spec.name
             return
         for (layer, proj), fmt in sorted(self.formats.items()):
-            if layers is None or layer in layers:
+            if proj not in ROUTER_VECTORS and (layers is None or layer in layers):
                 yield layer, proj, fmt, self.name(layer, proj)
 
     def projection_parts(self, layer, proj, name):
@@ -219,18 +260,31 @@ class Export:
 
         shard = self.weight_map.get(name)
         if shard is None:
-            raise KeyError(f"{self.root}: no tensor {name}")
+            raise ExportError(f"{self.root}: no tensor {name}")
         if shard not in self._handles:
-            self._handles[shard] = safe_open(self.root / shard, "pt")
+            try:
+                self._handles[shard] = safe_open(self.root / shard, "pt")
+            except FileNotFoundError as e:
+                raise ExportError(f"{self.root}: missing indexed shard {shard} for {name}") from e
         return self._handles[shard]
 
     def get(self, name):
         """One tensor, as stored."""
-        return self._handle(name).get_tensor(name)
+        from safetensors import SafetensorError
+
+        try:
+            return self._handle(name).get_tensor(name)
+        except SafetensorError as e:
+            raise ExportError(f"{self.root}: cannot read indexed tensor {name}: {e}") from e
 
     def part(self, name):
         """A tensor to read in parts: indexing it (part(name)[:, a:b]) reads only those values."""
-        return self._handle(name).get_slice(name)
+        from safetensors import SafetensorError
+
+        try:
+            return self._handle(name).get_slice(name)
+        except SafetensorError as e:
+            raise ExportError(f"{self.root}: cannot read indexed tensor {name}: {e}") from e
 
     def close(self):
         self._handles.clear()
