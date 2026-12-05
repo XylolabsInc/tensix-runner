@@ -3,17 +3,57 @@
 """Rotary position embedding in Hugging Face's layout (rotate_half: the first and second halves of
 each head pair up), for ttnn.experimental.rotary_embedding_hf.
 
-The cos and sin tables are computed once at load and kept on the device: a tile copy for prefill
-(rows sliced on the device) and a row-major copy that decode gathers rows from with ttnn.embedding,
-by the position ids on the device. Per token only the position id crosses to the device."""
+The cos and sin tables are computed on the host at load and kept on the device: a tile copy for
+prefill and a row-major copy that decode gathers rows from with ttnn.embedding. Per token only
+the position id crosses to the device."""
+
+import math
 
 import torch
 
 
-def inv_freq(head_dim, theta, rotary_dim=None, *, factor=1.0):
-    """HF's inverse frequencies over the rotated dimensions, with optional position interpolation."""
+def longrope_gain(rope, head_dim, max_positions):
+    """Validate both LongRoPE regimes and resolve their shared attention gain."""
+
+    def positive(value):
+        return type(value) in (float, int) and 0 < value < math.inf
+
+    for name in ("short_factor", "long_factor"):
+        factors = rope.get(name)
+        if (
+            not isinstance(factors, list)
+            or len(factors) != head_dim // 2
+            or not all(positive(value) for value in factors)
+        ):
+            raise ValueError(f"LongRoPE {name} must list {head_dim // 2} finite positive numbers")
+    original = rope.get("original_max_position_embeddings")
+    if type(original) is not int or original < 1:
+        raise ValueError("LongRoPE original_max_position_embeddings must be a positive integer")
+    ratio = rope.get("factor")
+    if "factor" in rope and not positive(ratio):
+        raise ValueError("LongRoPE factor must be a finite positive number")
+    if "attention_factor" in rope:
+        gain = rope["attention_factor"]
+        if not positive(gain):
+            raise ValueError("LongRoPE attention_factor must be a finite positive number")
+        return gain
+    if ratio is None:
+        if not positive(max_positions):
+            raise ValueError("LongRoPE needs max_position_embeddings to derive attention_factor")
+        ratio = max_positions / original
+    if ratio <= 1:
+        return 1.0
+    if original == 1:
+        raise ValueError("LongRoPE needs original_max_position_embeddings > 1 to derive the gain")
+    return math.sqrt(1 + math.log(ratio) / math.log(original))
+
+
+def inv_freq(head_dim, theta, rotary_dim=None, *, factor=1.0, factors=None):
+    """HF's inverse frequencies with optional position interpolation and per-pair scaling."""
     d = rotary_dim or head_dim
     periods = theta ** (torch.arange(0, d, 2, dtype=torch.int64).float() / d)
+    if factors is not None:
+        periods = torch.tensor(factors, dtype=torch.float32) * periods
     return 1.0 / (factor * periods)
 
 

@@ -23,9 +23,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 30 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 31 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 105 | 0 | documentation |
+| `README.md` | ours |  | 106 | 0 | documentation |
 | `docs/worker-protocol.md` | ours |  | 76 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 20 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
@@ -34,10 +34,10 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/__init__.py` | ours |  | 3 | 1 | tensix-runner: Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices through ttnn |
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
-| `tensix_runner/cli.py` | ours |  | 297 | 3 | tensix-runner's command line |
+| `tensix_runner/cli.py` | ours |  | 303 | 3 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 25 | 3 |  |
 | `tensix_runner/export.py` | ours |  | 146 | 4 |  |
-| `tensix_runner/generate.py` | ours |  | 92 | 2 | Prompts, stop tokens and the greedy loop |
+| `tensix_runner/generate.py` | ours |  | 100 | 2 | Prompts, stop tokens and the greedy loop |
 | `tensix_runner/kernels.py` | ours |  | 58 | 1 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 55 | 7 | A layer's paged KV cache for one sequence |
 | `tensix_runner/models/__init__.py` | ours |  | 23 | 1 | The model families, by the checkpoint's model_type |
@@ -50,14 +50,15 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/gpt_oss.py` | ours |  | 281 | 11 | gpt-oss decoder, manifest checks and sink attention |
 | `tensix_runner/models/gpt_oss_moe.py` | ours |  | 142 | 4 | gpt-oss routed experts and BFP4 weight packing |
 | `tensix_runner/models/granite.py` | ours |  | 67 | 3 | Granite dense decoder and scaling |
+| `tensix_runner/models/llama_memory.py` | ours |  | 80 | 2 | Phi-4 DRAM fit checks for the Llama decoder |
 | `tensix_runner/models/ministral3.py` | ours |  | 116 | 6 | Ministral 3 text decoder with YaRN and position-dependent query scaling |
 | `tensix_runner/models/qwen2.py` | ours |  | 108 | 5 | Qwen2.5 dense on one chip: the Qwen3 decoder with a biased qkv projection |
-| `tensix_runner/models/qwen3.py` | ours |  | 255 | 17 | Qwen3 dense (Qwen3-0.6B to Qwen3-32B) and the Llama family (Llama 3.x, Mistral) on one chip |
+| `tensix_runner/models/qwen3.py` | ours |  | 295 | 17 | Qwen3 dense (Qwen3-0.6B to Qwen3-32B) and the Llama family (Llama 3.x, Mistral) on one chip |
 | `tensix_runner/models/qwen35.py` | ours |  | 386 | 12 | Qwen3.5 (Qwen3.5-0.8B to Qwen3.5-27B) on one chip: Gated DeltaNet and gated attention layers |
 | `tensix_runner/models/qwen35_moe.py` | ours |  | 244 | 4 | Qwen3.5 MoE routing, expert weights and device kernels |
 | `tensix_runner/ops.py` | ours |  | 77 | 9 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
-| `tensix_runner/pcc.py` | ours |  | 207 | 7 | Layer and model checks against transformers on the same export (the `ref` extra) |
-| `tensix_runner/rope.py` | ours |  | 38 | 3 | Rotary position embedding in Hugging Face's layout (rotate_half: the first and second halves of each head pair up), for ttnn.experimental.rotary_embedding_hf |
+| `tensix_runner/pcc.py` | ours |  | 217 | 7 | Layer and model checks against transformers on the same export (the `ref` extra) |
+| `tensix_runner/rope.py` | ours |  | 59 | 3 | Rotary position embedding in Hugging Face's layout (rotate_half: the first and second halves of each head pair up), for ttnn.experimental.rotary_embedding_hf |
 | `tensix_runner/serve_worker.py` | ours |  | 150 | 2 | stdin/stdout worker, protocol 1 |
 | `tensix_runner/weights.py` | ours |  | 17 | 2 | Weights packed for TT-NN exactly as the export stores them |
 | `tests/conftest.py` | ours |  | 40 | 5 | Shared fixtures |
@@ -70,7 +71,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_export_device.py` | ours |  | 15 | 1 |  |
 | `tests/test_gemma4.py` | ours |  | 111 | 15 | Gemma 4 on the host: which layer's KV cache each layer reads, the RoPE frequencies of both layer types (against transformers where it is installed), and gemma-4-12B's KV heads, keys as values and loading without per-layer inputs |
 | `tests/test_gemma4_moe.py` | ours |  | 418 | 13 | Gemma 4 expert packing, routing and memory layout tests |
-| `tests/test_generate.py` | ours |  | 76 | 3 | The chat template, the stop tokens and the greedy loop's bookkeeping, on the host |
+| `tests/test_generate.py` | ours |  | 87 | 3 | The chat template, the stop tokens and the greedy loop's bookkeeping, on the host |
 | `tests/test_glm47_attention.py` | ours |  | 107 | 4 | Latent attention, cache and expert conversion tests |
 | `tests/test_glm47_export.py` | ours |  | 135 | 7 | GLM export layout, packing and prompt tests |
 | `tests/test_glm47_moe.py` | ours |  | 121 | 3 | Expert routing and kernel packing tests |
@@ -81,6 +82,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_ops.py` | ours |  | 10 | 2 | compute_config's matmul accumulation: bf16 on ttsim's Wormhole only, fp32 everywhere else (needs the ttnn package, no device) |
 | `tests/test_origins.py` | ours |  | 20 | 4 | every tracked file is listed in ORIGINS.md exactly once |
 | `tests/test_pcc.py` | ours |  | 46 | 1 | The greedy check's bookkeeping on the host: bfloat16's spacing and the tie rule |
+| `tests/test_phi4.py` | ours |  | 242 | 6 | Phi-4 loading, LongRoPE and DRAM fit checks |
 | `tests/test_qwen2.py` | ours |  | 198 | 5 | Qwen2.5 on the host: config refusals, the DRAM budget, the biased qkv projection and the 14B guard |
 | `tests/test_qwen3.py` | ours |  | 257 | 16 | the Llama family on the host: RoPE against transformers, config refusals, loading without q/k norms |
 | `tests/test_qwen35.py` | ours |  | 57 | 4 |  |
@@ -131,6 +133,8 @@ The 11 table entries for files added or changed for Qwen3.5 MoE were counted on 
 tt-metal v0.81.1 line index.
 The 11 table entries for files added or changed for Gemma 4 31B and 26B-A4B were counted on 2026-12-05
 using the tt-metal v0.81.1 line index.
+The 10 table entries for files added or changed for Phi-4 were counted on 2026-12-05 using the tt-metal v0.81.1
+line index.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

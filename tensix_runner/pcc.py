@@ -37,6 +37,25 @@ def prompt_tokens(export, n):
     return ids[:n]
 
 
+def reference_overrides(model, overrides=None):
+    """Fix both Transformers LongRoPE regimes to the runner's allocated context."""
+    cfg = getattr(model, "cfg", None)
+    if getattr(cfg, "rope_type", None) != "longrope":
+        return overrides
+    factors = cfg.longrope_factors(model.max_seq)
+    rope = {
+        **cfg.rope_scaling,
+        "rope_theta": cfg.theta,
+        "short_factor": list(factors),
+        "long_factor": list(factors),
+        "attention_factor": cfg.rope_gain,
+    }
+    out = {**(overrides or {}), "rope_parameters": rope}
+    if model.export.tied and model.export.head_name != model.export.embed_name:
+        out["tie_word_embeddings"] = False
+    return out
+
+
 def _hf_model(export, overrides=None, layers=None):
     """The export in transformers, float32 on the CPU; overrides: text config values to change."""
     from transformers import AutoConfig, AutoModelForCausalLM
@@ -239,7 +258,7 @@ def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None):
     import ttnn
 
     run = sorted(set(layers) | {model.kv_source(i) for i in layers})
-    ref = reference(model.export, tokens, run, overrides)
+    ref = reference(model.export, tokens, run, reference_overrides(model, overrides))
     out = {}
 
     def record(key, got, want, t0, what):
@@ -275,7 +294,9 @@ def check_drift(model, tokens, n, log=print, overrides=None):
     so that the drift through the depth shows. Returns {layer: (pcc, largest difference)}."""
     import ttnn
 
-    ref = reference(model.export, tokens[:n], sorted(model.layers), overrides)
+    ref = reference(
+        model.export, tokens[:n], sorted(model.layers), reference_overrides(model, overrides)
+    )
     got = {}
     for i, layer in model.layers.items():
 

@@ -8,6 +8,8 @@ q, k and v are one matrix ([q | k | v] along the output, whole tiles: exact). Th
 (kv.PagedKV), bf16, one per layer.
 
 The Llama family skips q/k RMSNorm and uses Llama 3 RoPE scaling where the config declares it.
+Phi-4 Mini uses LongRoPE on the Llama path, with frequencies chosen once from the allocated
+context length (short through 4096 and long from 4128).
 Qwen2 uses the same decoder with a biased qkv projection and skips q/k RMSNorm.
 Ministral 3 uses YaRN and position-dependent query scaling on the Llama path.
 
@@ -21,7 +23,8 @@ import torch
 
 from .. import kernels, ops
 from ..kv import PagedKV
-from ..rope import HfRope, inv_freq
+from ..rope import HfRope, inv_freq, longrope_gain
+from .llama_memory import LlamaMemory
 
 TILE = 32
 
@@ -53,6 +56,8 @@ class Qwen3Layer:
             [fmt(f"mlp.{n}_proj") for n in ("gate", "up", "down")],
         )
         self.kv = PagedKV(dev, c.kv_heads, c.head_dim, model.max_seq)
+        if c.phi4:
+            self.kv.table()
 
     def _projection_weight(self, prefix, proj):
         """Read one stored projection before packing it."""
@@ -204,9 +209,14 @@ def _llama_rope(tc):
     """The Llama family's RoPE base and scaling parameters, after checking the decoder config."""
     rope = _checked_rope(tc, "the Llama family")
     kind = rope.get("rope_type", "default")
-    if kind not in ("default", "llama3"):
+    if kind not in ("default", "llama3", "longrope"):
         raise NotImplementedError(f"the Llama family does not support rope_type {kind!r}")
-    return rope.get("rope_theta", tc.get("rope_theta") or 1e6), rope if kind == "llama3" else None
+    partial = rope.get("partial_rotary_factor", tc.get("partial_rotary_factor", 1.0))
+    if type(partial) not in (int, float) or partial != 1.0:
+        raise NotImplementedError(
+            f"the Llama family does not support partial_rotary_factor {partial!r}"
+        )
+    return rope.get("rope_theta", tc.get("rope_theta") or 1e6), rope if kind != "default" else None
 
 
 class Config:
@@ -219,10 +229,24 @@ class Config:
         self.heads = tc["num_attention_heads"]
         self.kv_heads = tc["num_key_value_heads"]
         self.head_dim = tc.get("head_dim") or self.dim // self.heads
+        self.intermediate = tc.get("intermediate_size")
         self.eps = tc["rms_norm_eps"]
         self.vocab = tc["vocab_size"]
+        self.max_positions = tc.get("max_position_embeddings")
         self.qk_norm = not llama
         self.theta, self.rope_scaling = self._rope_config(tc, llama)
+        self.rope_type = (self.rope_scaling or {}).get("rope_type", "default")
+        self.rope_gain = 1.0
+        if self.rope_type == "longrope":
+            self.rope_gain = longrope_gain(self.rope_scaling, self.head_dim, self.max_positions)
+        # The full Phi-4 exports use default RoPE with 40 Q heads and 10 KV heads.
+        self.phi4 = llama and (
+            self.rope_type == "longrope"
+            or self.rope_type == "default"
+            and (self.heads, self.kv_heads) == (40, 10)
+        )
+        if self.phi4 and (type(self.theta) not in (float, int) or not 0 < self.theta < math.inf):
+            raise ValueError("rope_theta must be a finite positive number")
 
     @property
     def attention_scale(self):
@@ -237,10 +261,27 @@ class Config:
         rope = tc.get("rope_parameters", {})
         return tc.get("rope_theta") or rope.get("rope_theta", 1e6), None
 
-    def inv_freq(self):
-        """The default inverse frequencies, with Llama 3 scaling by wavelength where configured."""
-        f = inv_freq(self.head_dim, self.theta)
-        if self.rope_scaling is None:
+    def check_max_seq(self, max_seq):
+        """Check the requested Llama context against tile alignment and the export's limit."""
+        if type(max_seq) is not int or max_seq <= 0 or max_seq % TILE:
+            raise ValueError(f"max_seq {max_seq!r} must be a positive multiple of {TILE}")
+        if self.max_positions is not None and max_seq > self.max_positions:
+            raise ValueError(
+                f"max_seq {max_seq} exceeds max_position_embeddings {self.max_positions}"
+            )
+
+    def longrope_factors(self, max_seq):
+        """The frequency divisors for the allocated context, if using LongRoPE."""
+        if self.rope_type != "longrope":
+            return None
+        rope = self.rope_scaling
+        extend = max_seq is not None and max_seq > rope["original_max_position_embeddings"]
+        return rope["long_factor" if extend else "short_factor"]
+
+    def inv_freq(self, max_seq=None):
+        """Compute the inverse frequencies for default, Llama 3, or fixed LongRoPE tables."""
+        f = inv_freq(self.head_dim, self.theta, factors=self.longrope_factors(max_seq))
+        if self.rope_type != "llama3":
             return f
         rope = self.rope_scaling
         wavelength = math.tau / f
@@ -270,13 +311,22 @@ class Qwen3:
     final norm and the head load with head=True."""
 
     _layer_type = Qwen3Layer
+    _memory = None
 
     def __init__(
         self, export, device, max_seq=1024, layers=None, head=True, trace=False, *, llama=False
     ):
         c = Config(export.text_config, llama=llama)
-        assert max_seq % TILE == 0
-        inv = c.inv_freq() if llama else None
+        if llama:
+            c.check_max_seq(max_seq)
+            if c.heads * c.head_dim % TILE or c.kv_heads * c.head_dim % TILE:
+                raise NotImplementedError("the fused q/k/v output widths must be tile aligned")
+        else:
+            assert max_seq % TILE == 0
+        if c.phi4:
+            layers = range(c.layers) if layers is None else tuple(dict.fromkeys(layers))
+            self._memory = LlamaMemory.for_load(device, export, c, max_seq, layers, head)
+        inv = c.inv_freq(max_seq) if llama else None
         self._load(export, device, max_seq, layers, head, trace, c, inv=inv)
 
     def _load(self, export, device, max_seq, layers, head, trace, config, inv=None):
@@ -304,9 +354,11 @@ class Qwen3:
             self.final_norm = ops.norm_weight(device, ex.get(f"{ex.prefix}norm.weight"))
             self.head, self.khead = self._load_head()
 
-    def _load_rope(self, inv, *, amplitude=1.0):
+    def _load_rope(self, inv, *, amplitude=None):
         """Upload the position tables shared by the decoder layers."""
         c = self.cfg
+        if amplitude is None:
+            amplitude = getattr(c, "rope_gain", 1.0)
         return HfRope(self.device, c.head_dim, self.max_seq, c.theta, inv=inv, amplitude=amplitude)
 
     def _load_head(self):
@@ -418,6 +470,9 @@ class Qwen3:
 
     def check_prefill(self, i, x, tokens):
         """Layer i's prefill of x [1, 1, T, dim] (the rows of tokens) from position 0."""
+        memory = getattr(self, "_memory", None)
+        if memory is not None:
+            memory.check_prefill(self.device, x.shape[-2], layer_only=True)
         return self.layers[i].prefill(x, *self._prefill_position(x.shape[-2]))
 
     def check_decode(self, i, x, token, p):
@@ -472,10 +527,17 @@ class Qwen3:
         x = self._decode_layers(self.embed(ids, rows=1), cur, idx)
         return self._top1(x)
 
+    def check_context(self, positions):
+        """Check the prompt and decode positions against the allocated DRAM context."""
+        if self._memory is not None:
+            self._memory.check_context(positions)
+
     def prefill(self, tokens):
         """The prompt's KV rows and the greedy token after it."""
         import ttnn
 
+        if self._memory is not None:
+            self._memory.check_prefill(self.device, len(tokens))
         x = self.prefill_layers(self.embed(self.ids(tokens)))
         last = len(tokens) - 1
         # a slice of the whole tensor may be the tensor itself: x is freed only after the head

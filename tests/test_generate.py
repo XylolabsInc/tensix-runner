@@ -45,6 +45,24 @@ def test_chat_prompt_strftime_now(tiny_export, monkeypatch):
     assert g.chat_prompt(Export(tiny_export), []) == "2026-12-05 06:07:08"
 
 
+def test_chat_generation_block(tiny_export):
+    template = (
+        "{% for m in messages %}<{{ m.role }}>"
+        "{% if m.role == 'assistant' %}{% generation %}{{ m.content }}\n{% endgeneration %}"
+        "{% else %}{{ m.content }}\n{% endif %}{% endfor %}"
+        "{% if add_generation_prompt %}<assistant>{% endif %}"
+    )
+    (tiny_export / "tokenizer_config.json").write_text(json.dumps({"chat_template": template}))
+    messages = [
+        {"role": "user", "content": " One "},
+        {"role": "assistant", "content": " Two "},
+        {"role": "user", "content": " Three "},
+    ]
+    assert g.chat_prompt(Export(tiny_export), messages) == (
+        "<user> One \n<assistant> Two \n<user> Three \n<assistant>"
+    )
+
+
 class Tok:
     """Token "x" is id 7; with post_bos, the post-processor puts <bos> (id 2) before it."""
 

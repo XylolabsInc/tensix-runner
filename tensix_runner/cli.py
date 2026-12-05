@@ -286,6 +286,12 @@ def cmd_pcc(a):
                 "MTP drafting and speculative verification are unsupported for Qwen3.5 MoE"
             )
         n = a.prefill + a.decode + (1 if a.mtp else 0)  # MTP reads one token past the prompt
+        needed = max(n + a.verify + a.spec + (a.k if a.spec else 0) + 1, a.prefill + a.greedy)
+        max_seq = getattr(a, "max_seq", None)
+        if max_seq is None:
+            max_seq = max(256, -(-needed // 32) * 32)
+        elif max_seq < needed or max_seq % 32:
+            raise SystemExit(f"--max-seq {max_seq} must be a multiple of 32 and at least {needed}")
         tokens = pcc.prompt_tokens(ex, n)
         dev = open_device(a.device_id)
         print(f"device: {info(dev)}", flush=True)
@@ -295,14 +301,7 @@ def cmd_pcc(a):
         model = load(
             ex,
             dev,
-            max_seq=max(
-                256,
-                -(
-                    -max(n + a.verify + a.spec + (a.k if a.spec else 0) + 1, a.prefill + a.greedy)
-                    // 32
-                )
-                * 32,
-            ),
+            max_seq=max_seq,
             layers=None
             if a.greedy or a.drift or ((a.verify or a.spec) and not layers)
             else layers or [],
@@ -359,7 +358,9 @@ def cmd_pcc(a):
             # transformers first: the device decodes its tokens (teacher forcing), so a tie
             # within bf16 rounding at one step leaves the later steps comparable
             prompt = tokens[: a.prefill]
-            want, logits = pcc.greedy_reference(ex, prompt, a.greedy, overrides)
+            want, logits = pcc.greedy_reference(
+                ex, prompt, a.greedy, pcc.reference_overrides(model, overrides)
+            )
             if len(want) != a.greedy or len(logits) != a.greedy:
                 raise ValueError(
                     f"the reference gave {len(want)} tokens and {len(logits)} logits rows, "
@@ -656,6 +657,9 @@ def main(argv=None):
         help="prompt rows (positive; a multiple of 32 for layer and drift checks)",
     )
     p.add_argument("--decode", type=int, default=2, help="decode steps after the prompt")
+    p.add_argument(
+        "--max-seq", type=int, help="allocated context length for this check (aligned to 32)"
+    )
     p.add_argument(
         "--greedy",
         type=int,

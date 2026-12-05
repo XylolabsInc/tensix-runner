@@ -10,8 +10,23 @@ import datetime
 import json
 import time
 from pathlib import Path
+from typing import ClassVar
+
+from jinja2 import nodes
+from jinja2.ext import Extension
 
 from .kernels import HEAD_ROWS
+
+
+class _GenerationBlock(Extension):
+    """Render a template's assistant-generation block as ordinary text."""
+
+    tags: ClassVar[set[str]] = {"generation"}
+
+    def parse(self, parser):
+        tag = next(parser.stream)
+        content = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+        return nodes.Scope(content).set_lineno(tag.lineno)
 
 
 def tokenizer(export):
@@ -43,7 +58,9 @@ def chat_prompt(export, messages, thinking=False):
         """Format the current local time for the chat template."""
         return datetime.datetime.now().strftime(fmt)
 
-    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+    env = ImmutableSandboxedEnvironment(
+        trim_blocks=True, lstrip_blocks=True, extensions=[_GenerationBlock]
+    )
     env.filters["tojson"] = lambda x, indent=None, **kw: json.dumps(
         x, ensure_ascii=False, indent=indent
     )
@@ -123,7 +140,11 @@ def generate(model, tokens, max_new, stop=(), on_token=None):
         return [], 0.0, 0.0
     if not tokens:
         raise ValueError("the prompt must contain at least one token")
-    if len(tokens) + max_new - 1 > model.max_seq:
+    needed = len(tokens) + max_new - 1
+    if needed > model.max_seq:
+        check_context = getattr(model, "check_context", None)
+        if check_context is not None:
+            check_context(needed)
         raise ValueError(
             f"{len(tokens)} prompt + {max_new} new tokens exceed max_seq {model.max_seq}"
         )
