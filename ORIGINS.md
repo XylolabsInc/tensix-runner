@@ -24,24 +24,29 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 35 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 36 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 111 | 0 | documentation |
+| `README.md` | ours |  | 118 | 0 | documentation |
 | `docs/worker-protocol.md` | ours |  | 76 | 1 | the worker's wire contract, protocol 1 |
-| `pyproject.toml` | ours |  | 21 | 0 | package metadata |
+| `pyproject.toml` | ours |  | 22 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
 | `scripts/install.sh` | ours |  | 37 | 1 |  |
 | `scripts/ttsim.sh` | ours |  | 11 | 4 |  |
 | `tensix_runner/__init__.py` | ours |  | 3 | 1 | tensix-runner: Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices through ttnn |
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
-| `tensix_runner/cli.py` | ours |  | 343 | 3 | tensix-runner's command line |
+| `tensix_runner/cli.py` | ours |  | 376 | 3 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 45 | 5 |  |
-| `tensix_runner/export.py` | ours |  | 223 | 4 |  |
+| `tensix_runner/export.py` | ours |  | 243 | 4 |  |
+| `tensix_runner/forecast.py` | ours |  | 41 | 1 | CSV input and forecast output |
 | `tensix_runner/generate.py` | ours |  | 105 | 2 | Prompts, stop tokens and the greedy loop |
 | `tensix_runner/kernels.py` | ours |  | 65 | 2 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 55 | 7 | A layer's paged KV cache for one sequence |
-| `tensix_runner/models/__init__.py` | ours |  | 28 | 1 | The model families, by the checkpoint's model_type |
+| `tensix_runner/models/__init__.py` | ours |  | 32 | 1 | The model families, by the checkpoint's model_type |
+| `tensix_runner/models/chronos3.py` | ours |  | 173 | 8 | Chronos-3 encoder and forecast head |
+| `tensix_runner/models/chronos3_export.py` | ours |  | 165 | 2 | Chronos-3 export validation and weight packing |
+| `tensix_runner/models/chronos3_inputs.py` | ours |  | 96 | 5 | Time series patches and forecast inputs |
+| `tensix_runner/models/chronos3_pcc.py` | ours |  | 117 | 3 | Forecast and layer comparison against the CPU reference |
 | `tensix_runner/models/gemma4.py` | ours |  | 373 | 22 | Gemma 4's text models (gemma-4-E2B, gemma-4-E4B with per-layer inputs; gemma-4-12B) on one chip |
 | `tensix_runner/models/gemma4_memory.py` | ours |  | 112 | 3 | Gemma 4 DRAM planning and chunked LM head |
 | `tensix_runner/models/gemma4_moe.py` | ours |  | 229 | 8 | Gemma 4 expert packing, routing and grouped matmuls |
@@ -68,13 +73,14 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/qwen3_vl_input.py` | ours |  | 82 | 3 | Still-image preprocessing and Qwen3-VL prompt tokens |
 | `tensix_runner/qwen3_vl_pcc.py` | ours |  | 94 | 2 | Qwen3-VL image prompt checks against transformers |
 | `tensix_runner/rope.py` | ours |  | 59 | 3 | Rotary position embedding in Hugging Face's layout (rotate_half: the first and second halves of each head pair up), for ttnn.experimental.rotary_embedding_hf |
-| `tensix_runner/serve_worker.py` | ours |  | 150 | 2 | stdin/stdout worker, protocol 1 |
+| `tensix_runner/serve_worker.py` | ours |  | 153 | 2 | stdin/stdout worker, protocol 1 |
 | `tensix_runner/weights.py` | ours |  | 17 | 2 | Weights packed for TT-NN exactly as the export stores them |
 | `tests/conftest.py` | ours |  | 40 | 5 | Shared fixtures |
 | `tests/data/NOTICE` | ours |  | 2 | 1 | Attribution for the image fixture |
 | `tests/data/tensor.png` | adapted | Tenstorrent's tt-metal, `docs/source/ttnn/ttnn/images/tensor.png` at `v0.81.1`, Apache-2.0 | 0 | 0 | Unmodified binary image. Copyright 2026 Tenstorrent USA, Inc., in `tests/data/NOTICE`. SHA-256 `6112230de3507d7ca43ac9bc7bd79f12c8cf098b43592ee6cfecf77a1fe2fd3f` |
 | `tests/test_bfp.py` | ours |  | 21 | 2 | The torch grid check: bfp() on hand-computed blocks and on_grid() on rounded and raw weights |
 | `tests/test_bounds.py` | ours |  | 224 | 2 | Count and length checks before the runner runs: speculation's k, the greedy check's lengths and allocation, the benchmark's lengths, zero and negative generation counts, and a pcc command line that checks nothing |
+| `tests/test_chronos3.py` | ours |  | 159 | 14 | Chronos-3 input, export and forecast tests |
 | `tests/test_conftest_env.py` | ours |  | 10 | 1 | The conftest rule that turns off the instruction the simulator does not support |
 | `tests/test_device.py` | ours |  | 18 | 2 |  |
 | `tests/test_download.py` | ours |  | 59 | 3 | Download layout and CLI checks with Hugging Face calls stubbed |
@@ -154,6 +160,7 @@ tt-metal v0.81.1 line index.
 The files the Hunyuan dense change adds or touches were counted on 2026-12-05 using the tt-metal v0.81.1 line index.
 The text files the Qwen3-VL change adds or touches were counted on 2026-12-05 using the tt-metal v0.81.1 line index.
 The binary image fixture was matched by SHA-256.
+The files added or changed for Chronos-3 were counted on 2026-12-05 using the tt-metal v0.81.1 line index.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

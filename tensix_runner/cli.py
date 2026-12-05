@@ -10,6 +10,8 @@ tensix-runner check EXPORT [--host | --device] [--layers 0,1]
     torch alone (no ttnn), by default through ttnn's packer, with --device also through DRAM
 tensix-runner pcc EXPORT [--layers 0,17] [--prefill 32 --decode 2] [--greedy 8]
     device layers on transformers' inputs, and greedy tokens, against transformers on the CPU
+tensix-runner forecast EXPORT --input FILE.csv --horizon H
+    independent univariate forecasts on the native Chronos-3 quantile grid
 tensix-runner run EXPORT PROMPT [--max-new 256] [--raw] [--think]   one prompt, greedy
 tensix-runner chat EXPORT [--system TEXT]                           a conversation on the terminal
 tensix-runner bench EXPORT [--pp 512] [--tg 128] [--depth 0]        llama-bench's pp and tg, timed here
@@ -23,6 +25,7 @@ import time
 from pathlib import Path
 
 from . import HF_NAMESPACE
+from .export import is_chronos3
 from .models import check_modes
 
 
@@ -35,7 +38,11 @@ def _check_layers(ex, layers):
         return
     if not layers:
         raise SystemExit("--layers requires at least one layer number")
-    count = ex.text_config["num_hidden_layers"]
+    count = (
+        ex.chronos3.cfg.layers
+        if getattr(ex, "model_type", None) == "chronos3"
+        else ex.text_config["num_hidden_layers"]
+    )
     for layer in sorted(layers):
         if getattr(ex, "model_type", None) == "glm4_moe_lite" and layer == count:
             raise NotImplementedError(f"model.layers.{layer}: prediction is unsupported")
@@ -172,6 +179,22 @@ def cmd_check(a):
     try:
         layers = ints(a.layers) if a.layers else None
         _check_layers(ex, layers)
+        if getattr(ex, "model_type", None) == "chronos3":
+            if getattr(a, "kernels", None):
+                raise NotImplementedError("Chronos-3 does not support --kernels")
+            if a.device:
+                from .device import info, open_device
+
+                dev = open_device(a.device_id)
+                print(f"device: {info(dev)}", flush=True)
+            n = ex.chronos3.check(a.host, dev, layers)
+            how = (
+                "torch's grid check"
+                if a.host
+                else ("ttnn through DRAM" if a.device else "ttnn's packer")
+            )
+            print(f"{ex.root.name}: {n} of {n} matrices exact ({how})", flush=True)
+            return 0
         head = ex.head_name
         if ex.is_qwen35_moe:
             from .models.qwen35 import Config
@@ -302,6 +325,12 @@ def _check_pcc_args(a):
 
 
 def cmd_pcc(a):
+    if is_chronos3(a.export):
+        from .models.chronos3_pcc import command
+
+        return command(a)
+    if any(getattr(a, k, None) is not None for k in ("input", "horizon", "base")):
+        raise NotImplementedError("forecast PCC options require Chronos-3")
     _check_pcc_args(a)
     if a.image:
         from .qwen3_vl_pcc import image_pcc
@@ -483,6 +512,9 @@ def _generation_export(a):
     from .export import Export
 
     ex = Export(a.export)
+    if getattr(ex, "model_type", None) == "chronos3":
+        ex.close()
+        raise NotImplementedError("Chronos-3 supports forecast and forecast PCC commands")
     check_modes(ex, trace=getattr(a, "trace", False))
     return ex
 
@@ -706,6 +738,12 @@ class _DefaultsParser(argparse.ArgumentParser):
         super().__init__(*args, **kwargs)
 
 
+def cmd_forecast(a):
+    from .forecast import command
+
+    return command(a)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="tensix-runner", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True, parser_class=_DefaultsParser)
@@ -739,6 +777,9 @@ def main(argv=None):
     _image_arg(p)
     p.add_argument("export", help="the export's directory")
     p.add_argument("--layers", help="comma-separated layers to compare one by one")
+    p.add_argument("--input", help="Chronos-3 history CSV")
+    p.add_argument("--horizon", type=int, help="Chronos-3 future steps")
+    p.add_argument("--base", help="Chronos-3 public base checkpoint for a CPU rounding comparison")
     p.add_argument(
         "--prefill",
         type=int,
@@ -787,6 +828,16 @@ def main(argv=None):
     p.add_argument("--device-id", type=int, default=0, help="device index")
     _kernel_args(p)
     p.set_defaults(fn=cmd_pcc)
+    p = sub.add_parser("forecast", help="forecast independent Chronos-3 series from CSV")
+    p.add_argument("export", help="the export's directory")
+    p.add_argument("--input", required=True, help="CSV with value or series_id,value columns")
+    p.add_argument("--horizon", required=True, type=int, help="number of future steps, 1–1,024")
+    p.add_argument("--device-id", type=int, default=0, help="device index")
+    _kernel_args(p)
+    _trace_args(p)
+    for option in ("grouped", "covariates", "text", "aggregation"):
+        p.add_argument(f"--{option}", nargs="?", const=True, help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_forecast)
     for name, fn, what in (
         ("run", cmd_run, "one prompt, greedy, printed as it is decoded"),
         ("chat", cmd_chat, "a conversation on the terminal (each turn prefills the whole history)"),
@@ -828,12 +879,15 @@ def main(argv=None):
     _kernel_args(p)
     p.set_defaults(fn=cmd_bench)
     a = ap.parse_args(argv)
-    if a.cmd == "check":
-        if a.kernels and not a.device:
-            ap.error("checking dense-reader weights requires --device")
-        if a.device and a.kernels is None:
-            a.kernels = os.environ.get("TENSIX_KERNELS")
+    if a.cmd == "check" and a.device and a.kernels is None:
+        a.kernels = os.environ.get("TENSIX_KERNELS")
+    if a.cmd in ("run", "chat", "bench") and is_chronos3(a.export):
+        raise NotImplementedError("Chronos-3 supports forecast and forecast PCC commands")
     if getattr(a, "kernels", None):
+        if a.cmd == "forecast" or is_chronos3(a.export):
+            raise NotImplementedError("Chronos-3 does not support --kernels")
+        if a.cmd == "check" and not a.device:
+            ap.error("checking dense-reader weights requires --device")
         from . import kernels
 
         kernels.enable(a.kernels)

@@ -3,6 +3,7 @@
 """The model families, by the checkpoint's model_type."""
 
 FAMILIES = {
+    "chronos3": "chronos3",
     "qwen2": "qwen2",
     "nemotron_h": "nemotron_h",
     "qwen3": "qwen3",
@@ -31,6 +32,8 @@ def check_modes(export, *, trace=False, speculative=False):
     if (trace or speculative) and getattr(export, "model_type", None) == "gpt_oss":
         mode = "trace" if trace else "speculative decode and MTP"
         raise NotImplementedError(f"gpt_oss: {mode}")
+    if (trace or speculative) and getattr(export, "model_type", None) == "chronos3":
+        raise NotImplementedError("Chronos-3 supports raw singleton forecasting")
 
 
 def load(export, device, **kw):
@@ -45,6 +48,10 @@ def load(export, device, **kw):
         from .qwen3_vl import Qwen3VL
 
         return Qwen3VL(export, device, **kw)
+    if family == "chronos3":
+        from .chronos3 import Chronos3
+
+        return Chronos3(export, device, **kw)
     if family == "qwen2":
         from .qwen2 import Qwen2
 

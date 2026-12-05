@@ -15,6 +15,7 @@ from itertools import chain
 from queue import SimpleQueue
 
 from . import __version__
+from .export import is_chronos3
 from .models import check_modes
 
 _LOG = logging.getLogger(__name__)
@@ -262,6 +263,8 @@ class _Worker:
         self._unload()
         export = device_handle = model = None
         try:
+            if is_chronos3(request["dir"]):
+                raise NotImplementedError("Chronos-3 supports forecast and forecast PCC commands")
             if request["trace"] and request["kernels"]:
                 raise ValueError("trace and kernels cannot be used together")
             if request["kernels"] and not kernels.enable(os.environ.get("TENSIX_KERNELS")):

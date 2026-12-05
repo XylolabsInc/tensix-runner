@@ -33,6 +33,7 @@ dependencies = [
 ttnn = ["ttnn==0.81.1; python_version == '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'"]
 # the references the layer checks compare against (transformers on the same export, on the CPU)
 ref = ["transformers>=5.0", "torchvision"]
+forecast-ref = ["chronos-forecasting==3.0.0"]
 test = ["pytest"]
 
 [project.scripts]

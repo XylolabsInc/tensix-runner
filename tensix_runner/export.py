@@ -30,8 +30,17 @@ class ExportError(ValueError):
     """The directory is not an export this runner can load."""
 
 
+def is_chronos3(root):
+    """Identify forecast commands before loading decoder-specific dependencies or options."""
+    try:
+        config = json.loads((Path(root).expanduser() / "config.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(config, dict) and config.get("model_type") == "chronos3"
+
+
 def _unique_records(pairs):
-    """Keep duplicate JSON keys visible while reading the GLM manifest and physical index."""
+    """Keep duplicate JSON keys visible while reading a strict export layout."""
     records = {}
     for name, value in pairs:
         if name in records:
@@ -53,10 +62,13 @@ class Export:
                 raise ExportError(f"{cfg}: expected a JSON object")
             model_type = self.model_type
             glm = model_type == "glm4_moe_lite"
-            read_options = {"object_pairs_hook": _unique_records} if glm else {}
+            chronos = model_type == "chronos3"
+            read_options = {"object_pairs_hook": _unique_records} if glm or chronos else {}
+            if chronos:
+                self.config = json.loads(cfg.read_text(), **read_options)
             if raw is None:
                 if (
-                    model_type in ("glm4_moe_lite", "gpt_oss", "nemotron_h")
+                    model_type in ("glm4_moe_lite", "gpt_oss", "nemotron_h", "chronos3")
                     or self.is_qwen35_moe
                     or (
                         FAMILIES.get(model_type) == "gemma4"
@@ -79,9 +91,12 @@ class Export:
         if index.is_file():
             index_bytes = index.read_bytes()
             try:
-                self.weight_map = json.loads(index_bytes, **read_options)["weight_map"]
+                index_data = json.loads(index_bytes, **read_options)
+                self.weight_map = index_data["weight_map"]
             except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError) as e:
                 raise ExportError(f"{index}: invalid weight_map") from e
+        elif chronos:
+            raise ExportError(f"{self.root}: Chronos-3 requires model.safetensors.index.json")
         elif (self.root / "model.safetensors").is_file():
             shard = "model.safetensors"
             with self._open_shard(shard) as f:
@@ -98,6 +113,13 @@ class Export:
             raise ExportError(f"{index}: expected tensor names mapped to shard names")
         self.sha1 = hashlib.sha1(raw if raw is not None else index_bytes).hexdigest()
         self._handles = {}
+        if chronos:
+            from .models.chronos3_export import Layout
+
+            self.chronos3 = Layout(self, index_data.get("metadata"))
+            self.formats = self.chronos3.formats
+            self.prefix = ""
+            return
         if raw is None:
             self._shards = sorted(set(self.weight_map.values()))
             if not self._shards:
@@ -132,6 +154,8 @@ class Export:
 
     @property
     def model_type(self):
+        if self.config.get("model_type") == "chronos3":
+            return "chronos3"
         return self.text_config.get("model_type") or self.config.get("model_type")
 
     @property
@@ -195,6 +219,8 @@ class Export:
     @property
     def head_format(self):
         """The LM head's format ("bf16" unless quant4.json says otherwise)."""
+        if self.model_type == "chronos3":
+            raise NotImplementedError("Chronos-3 has a forecast head")
         fmt = self.manifest.get("lm_head", "bf16")
         if fmt not in FORMATS:
             raise ExportError(f"lm_head: format {fmt!r} is not one of {FORMATS}")
@@ -309,6 +335,10 @@ class Export:
 
     def name(self, layer, proj):
         """The tensor name of a projection, resolving Gemma 4's literal and module names."""
+        if self.model_type == "chronos3":
+            from .models.chronos3_export import projection_name
+
+            return projection_name(layer, proj)
         tails = self._tails(layer, proj)
         if len(tails) == 1:
             return self.prefix + tails[0]
@@ -320,6 +350,8 @@ class Export:
 
     @property
     def embed_name(self):
+        if self.model_type == "chronos3":
+            raise NotImplementedError("Chronos-3 takes series values")
         if self.model_type == "nemotron_h":
             return f"{self.prefix}embeddings.weight"
         return f"{self.prefix}embed_tokens.weight"
@@ -338,6 +370,8 @@ class Export:
     def head_name(self):
         """The LM head's tensor name: quant4.json's `lm_head_tensor` where the checkpoint holds it,
         else `lm_head.weight`, else the embedding where `tie_word_embeddings` is true."""
+        if self.model_type == "chronos3":
+            raise NotImplementedError("Chronos-3 has a forecast head")
         declared = self.manifest.get("lm_head_tensor")
         if declared is not None and not isinstance(declared, str):  # null counts as absent
             raise ExportError(f"{self.root}: lm_head_tensor {declared!r} is not a tensor name")
