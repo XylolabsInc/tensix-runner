@@ -2,13 +2,18 @@
 # Copyright 2026 Xylolabs
 """Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP."""
 
+import math
 import os
+from dataclasses import dataclass
 
 import torch
 
 from . import kernels, weights
+from .device import program_l1
 
 TILE = 32
+_BF16_TILE = TILE * TILE * 2
+_FP32_TILE = TILE * TILE * 4
 
 
 # ttsim's Wormhole stops on a matmul that reloads fp32 partial sums ("UndefinedBehavior: tensix_unpacr"),
@@ -90,15 +95,126 @@ def matrix(device, w, fmt, kernel=True):
     return ttnn.to_device(weights.pack(w, fmt), device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
-def norm_weight(device, w, offset=0.0):
-    """An RMSNorm weight [dim] in the form ttnn.rms_norm reads: bf16 rows of 32, row major. offset
-    1.0 for checkpoints that store the weight zero-centered (Qwen3.5's RMSNorm scales by 1 + w)."""
+@dataclass(frozen=True)
+class _PartialNormWeight:
+    """The native sticks and the number of valid scales in them."""
+
+    sticks: object
+    width: int
+
+
+def _round_wormhole_sticks(effective, upload):
+    """Narrow IEEE FP32 sticks on the data movers without a TF32 unpack.
+
+    The boundary tables depend only on the two formats. Each boundary is the last FP32
+    number in the lower BF16 rounding interval, including an even endpoint at a tie.
+    Each device argmax of [boundary, value] selects the next bit of the BF16 index.
+    """
     import ttnn
 
-    dim = w.shape[-1]
-    assert dim % TILE == 0, f"norm width {dim} is not a multiple of {TILE}"
+    ranks = torch.arange(1 << 16, dtype=torch.int64)
+    # Invert negative encodings and flip the sign bit of nonnegative encodings to order
+    # the floats numerically. An inverted FP32 center ends in sixteen ones.
+    bits = torch.where(ranks < 0x8000, 0xFFFF - ranks, ranks - 0x8000)
+    centers = (ranks << 16) | ((ranks < 0x8000).long() * 0xFFFF)
+    ordered = centers - 0x8000 + (bits & 1) - 1
+    words = torch.where(ordered < 0x80000000, 0xFFFFFFFF - ordered, ordered ^ 0x80000000)
+    edges = words.int().view(torch.float32)
+    edges[:0x80] = -math.inf
+    edges[0x8000] = -torch.nextafter(torch.tensor(0.0), torch.tensor(1.0))
+    edges[0xFF81:] = math.inf
+    codes = bits.short().view(torch.bfloat16)
+    codes[:0x80] = -math.inf
+    codes[0xFF81:] = math.inf
+    codes[-1] = torch.tensor(math.nan).bfloat16()
+
+    def table(tensor, dtype):
+        return upload(tensor.contiguous().reshape(1, 1, 1, -1), dtype)
+
+    levels = []
+    for shift in reversed(range(16)):
+        bit = 1 << shift
+        levels.append(table(edges[bit :: 2 * bit], ttnn.float32))
+    results = table(codes, ttnn.bfloat16)
+    pieces = []
+    sticks = effective.shape[-2]
+    for start in range(0, sticks, TILE):
+        end = min(start + TILE, sticks)
+        n = (end - start) * TILE
+        piece = ttnn.slice(effective, [0, 0, start, 0], [1, 1, end, TILE])
+        values = ttnn.reshape(piece, (1, 1, n, 1))
+        # Write the two FP32 comparison columns with the data mover. A width-one
+        # row-major concat would transpose through a tiled FP32 program on Wormhole.
+        columns = torch.zeros((1, 1, n, 1), dtype=torch.int32)
+        first = upload(columns, ttnn.int32)
+        pairs = ttnn.scatter(
+            upload(torch.zeros((1, 1, n, 2)), ttnn.float32),
+            -1,
+            upload(columns + 1, ttnn.int32),
+            values,
+        )
+        identity = table(torch.arange(n, dtype=torch.int32), ttnn.uint32)
+        rank = table(torch.zeros(n, dtype=torch.int32), ttnn.uint32)
+        for level in levels:
+            boundary = ttnn.reshape(ttnn.gather(level, -1, rank), values.shape)
+            pair = ttnn.scatter(pairs, -1, first, boundary)
+            upper = ttnn.reshape(ttnn.argmax(pair, dim=-1, keepdim=True), rank.shape)
+            rank = ttnn.scatter_add(ttnn.scatter_add(rank, -1, identity, rank), -1, identity, upper)
+        rounded = ttnn.gather(results, -1, rank)
+        pieces.append(ttnn.reshape(rounded, (1, 1, end - start, TILE)))
+    return _pairwise(pieces, lambda a, b: ttnn.concat([a, b], dim=2))
+
+
+def _partial_norm_sticks(device, raw, offset, tail):
+    """Pack a partial gamma with the row-major data mover, which adds in IEEE FP32.
+
+    Exported BF16 weights and the family offsets fit in the BF16 scatter inputs. For a
+    higher-precision source, scatter FP32 first and narrow its result on the device.
+    """
+    import ttnn
+
+    def upload(tensor, dtype):
+        return ttnn.as_tensor(
+            tensor,
+            dtype=dtype,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    raw = torch.nn.functional.pad(raw, (0, TILE - tail)).reshape(1, 1, -1, TILE)
+    bf16 = raw.dtype == torch.bfloat16 and float(torch.tensor(offset).bfloat16()) == offset
+    dtype = ttnn.bfloat16 if bf16 else ttnn.float32
+    effective = upload(raw if bf16 else raw.float(), dtype)
+    if offset:
+        offsets = torch.full(raw.shape, offset, dtype=torch.float32)
+        offsets[..., -1, tail:] = 0
+        indices = torch.arange(TILE, dtype=torch.int32).expand_as(raw).contiguous()
+        effective = ttnn.scatter_add(
+            effective, -1, upload(indices, ttnn.int32), upload(offsets, dtype)
+        )
+    if bf16:
+        return effective
+    if program_l1(device).arch == "wormhole_b0":
+        return _round_wormhole_sticks(effective, upload)
+    return ttnn.typecast(effective, ttnn.bfloat16)
+
+
+def norm_weight(device, w, offset=0.0):
+    """Pack a scale vector in native BF16 ROW_MAJOR DRAM sticks of shape [1, 1, ceil(W/32), 32].
+    Existing whole sticks keep their original packing. For a partial last stick, form the
+    effective scale (1 + w for Qwen3.5) in FP32 on device, round once, then zero its padding.
+    Keep W with those sticks so a different width in the same tile cannot use them."""
+    import ttnn
+
+    if w.ndim != 1 or not w.numel():
+        raise ValueError(f"expected a nonempty RMSNorm scale vector, got {tuple(w.shape)}")
+    dim = w.numel()
+    whole, tail = divmod(dim, TILE)
+    if tail:
+        return _PartialNormWeight(_partial_norm_sticks(device, w, offset, tail), dim)
     return ttnn.as_tensor(
-        (w.float() + offset).to(torch.bfloat16).reshape(1, 1, dim // TILE, TILE),
+        (w.float() + offset).to(torch.bfloat16).reshape(1, 1, whole, TILE),
         dtype=ttnn.bfloat16,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=device,
@@ -106,16 +222,314 @@ def norm_weight(device, w, offset=0.0):
     )
 
 
-def rms_norm(x, w, eps, mc=None):
+def _norm_bytes(width, weighted=True):
+    """Worker buffers for the pinned interleaved HiFi4, FP32-destination whole-row program."""
+    tiles = -(-width // (4 * TILE)) * 4
+    bf16 = tiles + 12 + (tiles if weighted else 0)
+    fp32 = tiles + 10 + (8 if weighted else 0)
+    return bf16 * _BF16_TILE + fp32 * _FP32_TILE
+
+
+def _tile_extent(shape):
+    """Physical shape with ordinary 32-by-32 edge padding, including the single row of a vector."""
+    shape = tuple(shape) if len(shape) > 1 else (1, shape[-1])
+    return (*shape[:-2], *(-(-n // TILE) * TILE for n in shape[-2:]))
+
+
+def _clean_norm_padding(x, mc):
+    """Clear a private copy for a native norm that reads a partial stick."""
     import ttnn
 
-    return ttnn.rms_norm(
-        x,
-        epsilon=eps,
-        weight=w,
-        compute_kernel_config=compute_config("hifi4"),
-        memory_config=mc or ttnn.DRAM_MEMORY_CONFIG,
+    private = ttnn.clone(x, memory_config=mc)
+    if len(x.shape) == 1:
+        private = ttnn.reshape(private, (1, x.shape[-1]))
+    private = ttnn.fill_implicit_tile_padding(private, 0.0)
+    return ttnn.reshape(private, x.shape, x.padded_shape)
+
+
+def _block_scratch(tiles, width, weighted, l1):
+    """Upper bound per worker for one band. Programs reuse L1 between dispatches.
+
+    A width reduction buffers two read batches, a scaler and two output tiles. The
+    Blackhole broadcast has two tiles per operand, two for the expanded operand and two for output.
+    Typecast, square, padding fill, tiled slice and pairwise concat all fit in that bound.
+    Gamma tilization stages one BF16 input and output row of tiles. Its multicore block
+    variant also stages a stick per tile and two alignments. These bounds include the
+    row-major stick slice and reshape to one row.
+    """
+    if l1.arch == "wormhole_b0":
+        # One FP32 statistics tile per block. Pre double-buffers the BF16 input and FP32
+        # squares. Post holds input, output, optional gamma and its normalized FP32 input,
+        # plus the statistics, variance, reciprocal RMS, epsilon and scaler tiles.
+        pre = 2 * tiles * (_BF16_TILE + _FP32_TILE) + 2 * _FP32_TILE
+        post = tiles * (2 * _BF16_TILE + (_BF16_TILE + _FP32_TILE if weighted else 0))
+        post += 3 * _FP32_TILE + 2 * _BF16_TILE
+        blocks = -(-width // (tiles * TILE))
+        batch = 4 if blocks >= 4 else 1
+        reduce = (2 * batch + 3) * _FP32_TILE if blocks > 1 else 0
+        return max(pre, post, reduce)
+    batch = 4 if tiles >= 4 else 1
+    reduce = (2 * batch + 3) * _FP32_TILE
+    broadcast = 8 * _FP32_TILE
+    tilize = 2 * tiles * _BF16_TILE if weighted else 0
+    if weighted and tiles > 32 and math.prod(l1.grid) > 1:
+        tilize += tiles * TILE * 2 + 2 * l1.alignment
+    join = 2 * _BF16_TILE
+    return max(reduce, broadcast, tilize, join)
+
+
+def _block_columns(x, weighted, l1):
+    """Largest power-of-two block that fits the ordinary bank, down to one tile."""
+    width = x.shape[-1]
+    tiles = -(-width // TILE)
+    tiles = 1 << (tiles.bit_length() - 1)
+    while tiles > 1 and _norm_bytes(tiles * TILE) > l1.ordinary:
+        tiles //= 2
+    while tiles > 1 and _block_scratch(tiles, width, weighted, l1) > l1.ordinary:
+        tiles //= 2
+    required = _block_scratch(tiles, width, weighted, l1)
+    if required > l1.ordinary:
+        raise NotImplementedError(
+            f"RMSNorm {tuple(x.shape)} {x.layout}: one block needs {required} bytes, "
+            f"{l1.ordinary} available"
+        )
+    return tiles * TILE
+
+
+def _pairwise(parts, combine):
+    """Combine adjacent tensors at each level, carrying an odd last tensor to the next level.
+    Drop each owned handle after use. TT-NN slices and reshapes can share their input buffer."""
+    while len(parts) > 1:
+        pairs = []
+        for i in range(0, len(parts) - 1, 2):
+            pairs.append(combine(parts[i], parts[i + 1]))
+            parts[i] = parts[i + 1] = None
+        if len(parts) % 2:
+            pairs.append(parts.pop())
+        parts = pairs
+    return parts.pop()
+
+
+def _gamma_block(sticks, start, end):
+    """Read contiguous native sticks into a tiled row with only the valid columns exposed."""
+    import ttnn
+
+    stop = -(-end // TILE)
+    piece = ttnn.slice(sticks, [0, 0, start // TILE, 0], [1, 1, stop, TILE])
+    piece = ttnn.reshape(piece, (1, 1, 1, stop * TILE - start))
+    piece = ttnn.to_layout(piece, ttnn.TILE_LAYOUT)
+    if end % TILE:
+        piece = ttnn.slice(piece, [0, 0, 0, 0], [1, 1, 1, end - start])
+    return piece
+
+
+def _fp32_norm_blocks(read, w, eps, width, columns):
+    """Use the accurate FP32 width reduction and share its inverse RMS across the band."""
+    import ttnn
+
+    starts = range(0, width, columns)
+
+    def widen(start):
+        return ttnn.typecast(read(start), ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    def sum_squares(start):
+        block = widen(start)
+        if block.shape[-1] % TILE:
+            block = ttnn.fill_implicit_tile_padding(block, 0.0)
+        return ttnn.sum(
+            ttnn.square(block),
+            dim=-1,
+            keepdim=True,
+            compute_kernel_config=compute_config("hifi4"),
+            fast_and_approximate_mode=False,
+        )
+
+    total = _pairwise([sum_squares(start) for start in starts], ttnn.add)
+    inv = ttnn.rsqrt(
+        ttnn.add(ttnn.divide(total, float(width)), eps), fast_and_approximate_mode=False
     )
+    del total
+
+    def scale(start, inverse_rms):
+        values = ttnn.multiply(widen(start), inverse_rms)
+        if w is not None:
+            gamma = _gamma_block(w, start, min(start + columns, width))
+            values = ttnn.multiply(values, ttnn.typecast(gamma, ttnn.float32))
+        return ttnn.typecast(values, ttnn.bfloat16)
+
+    return [scale(start, inv) for start in starts]
+
+
+def _wormhole_norm_blocks(read, w, eps, width, columns):
+    """Normalize BF16 blocks with stock pre/post RMSNorm and one shared statistics tile.
+
+    Pre writes an FP32 sum of squares in column zero, with zeros in the other lanes. The
+    Wormhole FPU reads these statistics at TF32 precision and accumulates in FP32. Post
+    divides by its input width. Giving every post the same width and a sum scaled by
+    span / W makes its denominator the logical row width, including a short last block.
+    """
+    import ttnn
+
+    config = compute_config("hifi4")
+    span = min(columns, width)
+    starts = range(0, width, span)
+    partials = []
+    for start in starts:
+        block = read(start)
+        if block.shape[-1] % TILE:
+            block = ttnn.fill_implicit_tile_padding(ttnn.clone(block), 0.0)
+        part = ttnn.rms_norm_pre_all_gather(block, dtype=ttnn.float32, compute_kernel_config=config)
+        partials.append(ttnn.reshape(part, part.padded_shape, part.padded_shape))
+    if len(partials) == 1:
+        stats = partials.pop()
+    else:
+        joined = _pairwise(partials, lambda a, b: ttnn.concat([a, b], dim=-1))
+        total = ttnn.sum(
+            joined,
+            dim=-1,
+            keepdim=True,
+            scalar=span / width,
+            compute_kernel_config=config,
+            fast_and_approximate_mode=True,
+        )
+        stats = ttnn.reshape(total, total.padded_shape, total.padded_shape)
+        del joined, total
+
+    def scale(start):
+        block = read(start)
+        shape = tuple(block.shape)
+        end = start + shape[-1]
+        gamma = None
+        if w is not None:
+            gamma = ttnn.slice(w, [0, 0, start // TILE, 0], [1, 1, -(-end // TILE), TILE])
+        if shape[-1] < span:
+            block = ttnn.pad(block, (*shape[:-1], span), [0] * 4, 0.0)
+            if gamma is not None and gamma.shape[-2] < -(-span // TILE):
+                gamma = ttnn.pad(gamma, (1, 1, -(-span // TILE), TILE), [0] * 4, 0.0)
+        out = ttnn.rms_norm_post_all_gather(
+            block, stats, epsilon=eps, weight=gamma, compute_kernel_config=config
+        )
+        return out if shape[-1] == span else ttnn.slice(out, [0] * 4, shape)
+
+    return [scale(start) for start in starts]
+
+
+def _blocked_rms_norm(x, w, eps, mc, l1, columns):
+    """Join physical tiles within each row band and leading index, then crop the logical edges."""
+    import ttnn
+
+    shape = tuple(x.shape)
+    width = shape[-1]
+    height = shape[-2] if len(shape) >= 2 else 1
+    batches = math.prod(shape[:-2])
+    padded = tuple(x.padded_shape)
+    tile_extent = _tile_extent(shape)
+    if padded != tile_extent:
+        # Expose physical tiles before cropping so a leading index retains its storage stride.
+        physical = ttnn.reshape(x, padded, padded)
+        logical = shape if len(shape) > 1 else (1, width)
+        x = ttnn.slice(physical, [0] * len(padded), logical, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    flat = ttnn.reshape(x, (batches, 1, height, width))
+    normalize = _wormhole_norm_blocks if l1.arch == "wormhole_b0" else _fp32_norm_blocks
+
+    def band(batch, row):
+        def read(start):
+            return ttnn.slice(
+                flat,
+                [batch, 0, row, start],
+                [batch + 1, 1, min(row + TILE, height), min(start + columns, width)],
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+
+        blocks = normalize(read, w, eps, width, columns)
+        tiles = [ttnn.reshape(b, b.padded_shape, b.padded_shape) for b in blocks]
+        return _pairwise(tiles, lambda a, b: ttnn.concat([a, b], dim=3))
+
+    planes = []
+    for batch in range(batches):
+        bands = [band(batch, row) for row in range(0, height, TILE)]
+        planes.append(_pairwise(bands, lambda a, b: ttnn.concat([a, b], dim=2)))
+    joined = _pairwise(planes, lambda a, b: ttnn.concat([a, b], dim=0))
+    if padded != tile_extent:
+        physical = ttnn.reshape(joined, tile_extent, tile_extent)
+        physical = ttnn.pad(physical, padded, [0] * len(padded), 0.0)
+        return ttnn.to_memory_config(ttnn.reshape(physical, shape, padded), mc)
+    cropped = ttnn.slice(joined, [0, 0, 0, 0], [batches, 1, height, width])
+    return ttnn.to_memory_config(ttnn.reshape(cropped, shape), mc)
+
+
+def rms_norm(x, w, eps, mc=None):
+    """Normalize each logical row with its family's epsilon and optional native gamma sticks.
+    Keep the stock HiFi4 call whenever its whole-row buffers fit below live worker allocations.
+    Sharded inputs use their native program. For wider interleaved BF16 TILE rows, Blackhole
+    reduces in FP32. Wormhole uses stock pre/post RMSNorm with FP32 statistics read at TF32
+    precision. Each row shares one normalization across its blocks and rounds to BF16 after
+    scaling. The output uses mc (interleaved DRAM by default). The caller owns x and w."""
+    import ttnn
+
+    if not len(x.shape) or x.shape[-1] < 1:
+        raise ValueError(f"RMSNorm needs a positive row width, got {tuple(x.shape)}")
+    width = x.shape[-1]
+    if w is not None:
+        if isinstance(w, _PartialNormWeight):
+            weight_width, w = w.width, w.sticks
+        else:
+            weight_width = math.prod(w.shape)
+        if weight_width != width or tuple(w.shape) != (1, 1, -(-width // TILE), TILE):
+            raise ValueError(
+                f"RMSNorm width {width} does not match weight {weight_width} {w.shape}"
+            )
+
+    mc = mc or ttnn.DRAM_MEMORY_CONFIG
+    if 0 in x.shape:
+        return ttnn.empty_like(x, memory_config=mc)
+    config = compute_config("hifi4")
+    if x.is_sharded():
+        if width % TILE:
+            x = _clean_norm_padding(x, x.memory_config())
+        return ttnn.rms_norm(
+            x, epsilon=eps, weight=w, compute_kernel_config=config, memory_config=mc
+        )
+
+    l1 = program_l1(x.device())
+    required = _norm_bytes(x.padded_shape[-1], w is not None)
+    reserved = None
+    try:
+        output_l1 = l1
+        if mc.buffer_type in (ttnn.BufferType.L1, ttnn.BufferType.L1_SMALL):
+            reserved = ttnn.empty_like(x, memory_config=mc)
+            output_l1 = program_l1(x.device())
+        native = not mc.is_sharded() and required <= output_l1.physical
+        # The native gamma and output use the ordinary tile-rounded logical extents.
+        if x.layout == ttnn.TILE_LAYOUT:
+            native = native and tuple(x.padded_shape) == _tile_extent(x.shape)
+        elif width % TILE:
+            native = False
+        if w is None:
+            native = native and required < output_l1.streaming_limit
+        if native and width % TILE:
+            x = _clean_norm_padding(x, ttnn.DRAM_MEMORY_CONFIG)
+    finally:
+        if reserved is not None:
+            ttnn.deallocate(reserved)
+    if native:
+        return ttnn.rms_norm(
+            x, epsilon=eps, weight=w, compute_kernel_config=config, memory_config=mc
+        )
+    if x.dtype != ttnn.bfloat16 or x.layout != ttnn.TILE_LAYOUT:
+        raise NotImplementedError(
+            f"blocked RMSNorm {tuple(x.shape)} {x.dtype} {x.layout}: requires BF16 TILE "
+            f"(whole row {required} bytes, {output_l1.physical} available)"
+        )
+    # The general tiled copy double-buffers one page. to_memory_config also checks whether
+    # a sharded conversion fits before selecting it: an L1 shard borrows its destination,
+    # and a DRAM shard stages one shard per worker. The arithmetic itself stays in DRAM.
+    if mc != ttnn.DRAM_MEMORY_CONFIG and output_l1.ordinary < 2 * _BF16_TILE:
+        raise NotImplementedError(
+            f"RMSNorm {tuple(x.shape)} {x.layout}: output copy needs {2 * _BF16_TILE} bytes, "
+            f"{output_l1.ordinary} available"
+        )
+    return _blocked_rms_norm(x, w, eps, mc, l1, _block_columns(x, w is not None, l1))
 
 
 def linear(x, w, fidelity="hifi4", mc=None):

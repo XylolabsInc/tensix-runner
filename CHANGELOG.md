@@ -25,6 +25,7 @@
 - A one-token prompt of a Qwen3.5 speculative request goes through the padded prefill rows, so the MTP inputs have the
   same row count.
 - Speculation accepts a request that exactly fills the cache (`prompt + max_new + k - 1 == max_seq`).
+- RMSNorm handles rows that exceed a core's L1 on Blackhole and Wormhole, keeping the native call when it fits.
 
 ## 0.1.3
 ### Fixed

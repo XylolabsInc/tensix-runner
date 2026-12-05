@@ -23,9 +23,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 31 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 32 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 106 | 0 | documentation |
+| `README.md` | ours |  | 107 | 0 | documentation |
 | `docs/worker-protocol.md` | ours |  | 76 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 20 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
@@ -35,7 +35,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
 | `tensix_runner/cli.py` | ours |  | 303 | 3 | tensix-runner's command line |
-| `tensix_runner/device.py` | ours |  | 25 | 3 |  |
+| `tensix_runner/device.py` | ours |  | 45 | 5 |  |
 | `tensix_runner/export.py` | ours |  | 146 | 4 |  |
 | `tensix_runner/generate.py` | ours |  | 100 | 2 | Prompts, stop tokens and the greedy loop |
 | `tensix_runner/kernels.py` | ours |  | 58 | 1 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
@@ -56,7 +56,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/qwen3.py` | ours |  | 295 | 17 | Qwen3 dense (Qwen3-0.6B to Qwen3-32B) and the Llama family (Llama 3.x, Mistral) on one chip |
 | `tensix_runner/models/qwen35.py` | ours |  | 386 | 12 | Qwen3.5 (Qwen3.5-0.8B to Qwen3.5-27B) on one chip: Gated DeltaNet and gated attention layers |
 | `tensix_runner/models/qwen35_moe.py` | ours |  | 244 | 4 | Qwen3.5 MoE routing, expert weights and device kernels |
-| `tensix_runner/ops.py` | ours |  | 77 | 9 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
+| `tensix_runner/ops.py` | ours |  | 295 | 16 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
 | `tensix_runner/pcc.py` | ours |  | 217 | 7 | Layer and model checks against transformers on the same export (the `ref` extra) |
 | `tensix_runner/rope.py` | ours |  | 59 | 3 | Rotary position embedding in Hugging Face's layout (rotate_half: the first and second halves of each head pair up), for ttnn.experimental.rotary_embedding_hf |
 | `tensix_runner/serve_worker.py` | ours |  | 150 | 2 | stdin/stdout worker, protocol 1 |
@@ -79,7 +79,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_granite.py` | ours |  | 254 | 4 | Granite config, loading, scaling and weight checks |
 | `tests/test_kernels.py` | ours |  | 33 | 2 |  |
 | `tests/test_kv.py` | ours |  | 57 | 10 |  |
-| `tests/test_ops.py` | ours |  | 10 | 2 | compute_config's matmul accumulation: bf16 on ttsim's Wormhole only, fp32 everywhere else (needs the ttnn package, no device) |
+| `tests/test_ops.py` | ours |  | 327 | 5 | compute_config's matmul accumulation: bf16 on ttsim's Wormhole only, fp32 everywhere else (needs the ttnn package, no device) |
 | `tests/test_origins.py` | ours |  | 20 | 4 | every tracked file is listed in ORIGINS.md exactly once |
 | `tests/test_pcc.py` | ours |  | 46 | 1 | The greedy check's bookkeeping on the host: bfloat16's spacing and the tie rule |
 | `tests/test_phi4.py` | ours |  | 242 | 6 | Phi-4 loading, LongRoPE and DRAM fit checks |
@@ -135,6 +135,8 @@ The 11 table entries for files added or changed for Gemma 4 31B and 26B-A4B were
 using the tt-metal v0.81.1 line index.
 The 10 table entries for files added or changed for Phi-4 were counted on 2026-12-05 using the tt-metal v0.81.1
 line index.
+The five table entries for files changed by the wide RMSNorm fix were counted on 2026-12-05 using the
+tt-metal v0.81.1 line index.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

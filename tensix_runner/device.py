@@ -60,3 +60,47 @@ def _l1_unreserved(device):
         return int(f(device))
     except TypeError:  # the binding takes no device in some releases
         return int(f())
+
+
+@dataclass(frozen=True)
+class ProgramL1:
+    """Bytes available from the aligned program base, up to the first live allocation.
+
+    A program can reach into empty L1_SMALL. Stock streaming decisions use 95% of the
+    ordinary bank, measured from the allocator base before the first buffer is aligned.
+    """
+
+    physical: int
+    ordinary: int
+    streaming_limit: int
+    alignment: int
+    grid: tuple
+    arch: str
+
+
+def program_l1(device):
+    """Read the current contiguous worker L1 span. The allocator reports block offsets
+    relative to each bank, with L1_SMALL immediately above the ordinary bank."""
+    import ttnn
+
+    worker = info(device)
+    base = ttnn.get_allocator_base_address(device, ttnn.BufferType.L1)
+    alignment = ttnn.get_dram_alignment()
+    normal = ttnn.get_memory_view(device, ttnn.BufferType.L1)
+    small = ttnn.get_memory_view(device, ttnn.BufferType.L1_SMALL)
+    small_start = base + normal.total_bytes_per_bank
+    frontier = min(base + worker.l1_bytes, small_start + small.total_bytes_per_bank)
+    for start, bank in ((base, normal), (small_start, small)):
+        for block in bank.block_table:
+            if block["allocated"] == "yes":
+                frontier = min(frontier, start + int(block["address"]))
+    ordinary_end = min(frontier, small_start)
+    aligned_base = -(-base // alignment) * alignment
+    return ProgramL1(
+        max(0, frontier - aligned_base),
+        max(0, ordinary_end - aligned_base),
+        max(0, ordinary_end - base) * 95 // 100,
+        alignment,
+        worker.grid,
+        worker.arch,
+    )

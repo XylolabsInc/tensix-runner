@@ -28,7 +28,7 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | Qwen3 | Qwen3-1.7B | Blackhole, Wormhole | full model |
 | Qwen3 | Qwen3-4B | Blackhole, Wormhole | full model |
 | Qwen3 | Qwen3-8B | Blackhole, Wormhole | layers |
-| Qwen3 | Qwen3-14B | Blackhole | layers |
+| Qwen3 | Qwen3-14B | Blackhole, Wormhole | layers on Blackhole, layers (0, 39) on Wormhole |
 | Qwen3 | Qwen3-32B | Blackhole | layers |
 | Qwen3.5 (with MTP drafting) | Qwen3.5-0.8B | Blackhole | full model |
 | Qwen3.5 (with MTP drafting) | Qwen3.5-2B | Blackhole | full model |
@@ -42,6 +42,7 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | Gemma 4 | gemma-4-31B (BFP4) | Blackhole | layers (0, 5) with stock TT-NN |
 | Gemma 4 | gemma-4-26B-A4B (BFP4) | Blackhole | layers (0, 5) with stock TT-NN |
 | Llama | Llama-3.1-8B-Instruct | Blackhole, Wormhole | layers |
+| Llama | Nanbeige4.3-33B (BFP4) | Blackhole | layers (0, 51) |
 | Mistral | Mistral-7B-Instruct-v0.3 | Blackhole, Wormhole | layers |
 | Phi-4 | Phi-4-mini-instruct (BFP4) | Blackhole | layers (0, 31) with `--max-seq 4128` |
 | Qwen2.5 | Qwen2.5-7B-Instruct | Blackhole | layers |
