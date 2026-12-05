@@ -110,8 +110,17 @@ def _export_checks(ex, layers, head, check, device, host):
         return export_checks(ex, layers, head, check, device, host)
 
     def matrices():
-        qwen35_moe = ex.is_qwen35_moe
         head_fmt = ex.head_format
+        if device is not None and ex.model_type == "nemotron_h":
+            from .models import load
+
+            resident = load(ex, device, max_seq=32, layers=layers, head=True)
+            for layer, proj, fmt, name in ex.matrices(layers):
+                yield f"layer {layer} {proj}", fmt, resident.packed_equal(layer, proj, name)
+            yield "head", head_fmt, resident.packed_equal(None, "head", head)
+            return
+
+        qwen35_moe = ex.is_qwen35_moe
         for layer, proj, fmt, name in ex.matrices(layers):
             if fmt == "bf16" and not host and not qwen35_moe:
                 continue  # bf16 packs as it is stored
@@ -276,6 +285,10 @@ def cmd_pcc(a):
             )
         if a.window and getattr(ex, "model_type", None) == "ministral3":
             raise NotImplementedError("ministral3 does not support --window")
+        if getattr(ex, "model_type", None) == "nemotron_h":
+            for flag in ("mtp", "spec", "verify", "window"):
+                if getattr(a, flag):
+                    raise NotImplementedError(f"Nemotron-H does not support --{flag}")
         check_modes(ex, speculative=a.mtp or a.spec or a.verify)
         layers = sorted(ints(a.layers)) if a.layers else None
         if a.window and ex.model_type == "qwen2":

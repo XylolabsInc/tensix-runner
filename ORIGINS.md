@@ -23,9 +23,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 32 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 33 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 107 | 0 | documentation |
+| `README.md` | ours |  | 108 | 0 | documentation |
 | `docs/worker-protocol.md` | ours |  | 76 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 20 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
@@ -34,13 +34,13 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/__init__.py` | ours |  | 3 | 1 | tensix-runner: Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices through ttnn |
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
-| `tensix_runner/cli.py` | ours |  | 303 | 3 | tensix-runner's command line |
+| `tensix_runner/cli.py` | ours |  | 311 | 3 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 45 | 5 |  |
-| `tensix_runner/export.py` | ours |  | 146 | 4 |  |
+| `tensix_runner/export.py` | ours |  | 158 | 4 |  |
 | `tensix_runner/generate.py` | ours |  | 100 | 2 | Prompts, stop tokens and the greedy loop |
-| `tensix_runner/kernels.py` | ours |  | 58 | 1 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
+| `tensix_runner/kernels.py` | ours |  | 63 | 2 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 55 | 7 | A layer's paged KV cache for one sequence |
-| `tensix_runner/models/__init__.py` | ours |  | 23 | 1 | The model families, by the checkpoint's model_type |
+| `tensix_runner/models/__init__.py` | ours |  | 25 | 1 | The model families, by the checkpoint's model_type |
 | `tensix_runner/models/gemma4.py` | ours |  | 373 | 22 | Gemma 4's text models (gemma-4-E2B, gemma-4-E4B with per-layer inputs; gemma-4-12B) on one chip |
 | `tensix_runner/models/gemma4_memory.py` | ours |  | 112 | 3 | Gemma 4 DRAM planning and chunked LM head |
 | `tensix_runner/models/gemma4_moe.py` | ours |  | 229 | 8 | Gemma 4 expert packing, routing and grouped matmuls |
@@ -52,12 +52,14 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/granite.py` | ours |  | 67 | 3 | Granite dense decoder and scaling |
 | `tensix_runner/models/llama_memory.py` | ours |  | 80 | 2 | Phi-4 DRAM fit checks for the Llama decoder |
 | `tensix_runner/models/ministral3.py` | ours |  | 116 | 6 | Ministral 3 text decoder with YaRN and position-dependent query scaling |
+| `tensix_runner/models/nemotron_h.py` | ours |  | 275 | 10 | Nemotron-H decoder with Mamba-2, attention and routed experts |
+| `tensix_runner/models/nemotron_h_export.py` | ours |  | 159 | 3 | Nemotron-H export validation and memory planning |
 | `tensix_runner/models/qwen2.py` | ours |  | 108 | 5 | Qwen2.5 dense on one chip: the Qwen3 decoder with a biased qkv projection |
 | `tensix_runner/models/qwen3.py` | ours |  | 295 | 17 | Qwen3 dense (Qwen3-0.6B to Qwen3-32B) and the Llama family (Llama 3.x, Mistral) on one chip |
 | `tensix_runner/models/qwen35.py` | ours |  | 386 | 12 | Qwen3.5 (Qwen3.5-0.8B to Qwen3.5-27B) on one chip: Gated DeltaNet and gated attention layers |
 | `tensix_runner/models/qwen35_moe.py` | ours |  | 244 | 4 | Qwen3.5 MoE routing, expert weights and device kernels |
 | `tensix_runner/ops.py` | ours |  | 295 | 16 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
-| `tensix_runner/pcc.py` | ours |  | 217 | 7 | Layer and model checks against transformers on the same export (the `ref` extra) |
+| `tensix_runner/pcc.py` | ours |  | 253 | 7 | Layer and model checks against transformers on the same export (the `ref` extra) |
 | `tensix_runner/rope.py` | ours |  | 59 | 3 | Rotary position embedding in Hugging Face's layout (rotate_half: the first and second halves of each head pair up), for ttnn.experimental.rotary_embedding_hf |
 | `tensix_runner/serve_worker.py` | ours |  | 150 | 2 | stdin/stdout worker, protocol 1 |
 | `tensix_runner/weights.py` | ours |  | 17 | 2 | Weights packed for TT-NN exactly as the export stores them |
@@ -79,6 +81,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_granite.py` | ours |  | 254 | 4 | Granite config, loading, scaling and weight checks |
 | `tests/test_kernels.py` | ours |  | 33 | 2 |  |
 | `tests/test_kv.py` | ours |  | 57 | 10 |  |
+| `tests/test_nemotron_h.py` | ours |  | 381 | 6 | Nemotron-H layout, reference and mixer tests |
 | `tests/test_ops.py` | ours |  | 327 | 5 | compute_config's matmul accumulation: bf16 on ttsim's Wormhole only, fp32 everywhere else (needs the ttnn package, no device) |
 | `tests/test_origins.py` | ours |  | 20 | 4 | every tracked file is listed in ORIGINS.md exactly once |
 | `tests/test_pcc.py` | ours |  | 46 | 1 | The greedy check's bookkeeping on the host: bfloat16's spacing and the tie rule |

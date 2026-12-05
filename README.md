@@ -50,6 +50,7 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | Granite | granite-3.3-8b-instruct (BFP8) | Blackhole | layers |
 | Ministral 3 | Ministral-3-14B-Instruct-2512 (text BFP4) | Blackhole | layers (0, 39) |
 | gpt-oss | gpt-oss-20b (BFP4) | Blackhole | layers (0, 1) |
+| Nemotron-H | NVIDIA-Nemotron-3-Nano-30B-A3B (BFP4) | Blackhole | layers |
 
 ## Install
 

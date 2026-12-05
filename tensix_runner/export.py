@@ -84,6 +84,11 @@ class Export:
 
             self.prefix = "model."
             self.glm47 = Layout(self)
+        elif self.model_type == "nemotron_h":
+            from .models.nemotron_h_export import Layout
+
+            self.prefix = "backbone."
+            self.layout = Layout(self)
         else:
             self.prefix = self._prefix()
 
@@ -103,14 +108,21 @@ class Export:
     def _formats(self):
         """{(layer, projection): format} from quant4.json, e.g. (0, "self_attn.q_proj"): "bfp4"."""
         out = {}
+        nemotron = self.model_type == "nemotron_h"
+        seen_layers = set()
         layers = self.manifest.get("layers", {})
         if not isinstance(layers, dict):
             raise ExportError(f"{self.root}: expected layers in quant4.json to be an object")
         for layer, projs in layers.items():
             if not layer.isdecimal() or not isinstance(projs, dict):
                 raise ExportError(f"{self.root}: invalid manifest layer {layer!r}")
+            i = int(layer)
+            if nemotron:
+                if i in seen_layers:
+                    raise ExportError(f"invalid or duplicate manifest layer {layer!r}")
+                seen_layers.add(i)
             for proj, info in projs.items():
-                if proj == "mlp.experts.routed_tokens":
+                if not nemotron and proj == "mlp.experts.routed_tokens":
                     continue  # calibration counts, not a matrix
                 info = info if isinstance(info, dict) else {"format": info}
                 fmt = info.get("format")
@@ -124,7 +136,7 @@ class Export:
                     raise ExportError(
                         f"layer {layer} {proj}: an online rotation, which this runner does not apply"
                     )
-                key = (int(layer), proj.removesuffix(".weight"))
+                key = (i, proj.removesuffix(".weight"))
                 if key in out:
                     raise ExportError(f"layer {layer}: duplicate format for {proj}")
                 out[key] = fmt
@@ -192,6 +204,8 @@ class Export:
 
     @property
     def embed_name(self):
+        if self.model_type == "nemotron_h":
+            return f"{self.prefix}embeddings.weight"
         return f"{self.prefix}embed_tokens.weight"
 
     @property
@@ -236,8 +250,17 @@ class Export:
                     if spec.fmt == "bfp4":
                         yield layer, key.removesuffix(".weight"), spec.fmt, spec.name
             return
+        nemotron = self.model_type == "nemotron_h"
         for (layer, proj), fmt in sorted(self.formats.items()):
-            if proj not in ROUTER_VECTORS and (layers is None or layer in layers):
+            if proj in ROUTER_VECTORS or (layers is not None and layer not in layers):
+                continue
+            if nemotron and proj.startswith("mixer.experts."):
+                from .models.nemotron_h_export import expert_proj
+
+                for e in range(self.layout.cfg.experts):
+                    expanded = expert_proj(proj, e)
+                    yield layer, expanded, fmt, self.name(layer, expanded)
+            else:
                 yield layer, proj, fmt, self.name(layer, proj)
 
     def projection_parts(self, layer, proj, name):

@@ -102,7 +102,7 @@ class Head:
     the device in ttnn.embedding's layout (a tied embedding), else the head makes its own copy. Up
     to HEAD_ROWS (8) rows a call."""
 
-    def __init__(self, device, w, table=None, chunks=16, fmt="bf16"):
+    def __init__(self, device, w, table=None, chunks=16, fmt="bf16", *, pack_blocks=False):
         import torch
         from lm_head_topk import lmhead
 
@@ -112,6 +112,34 @@ class Head:
         if padded != vocab:  # pad rows: never candidates (valid)
             w = torch.cat([w, torch.zeros(padded - vocab, dim, dtype=w.dtype)])
             table = None  # the pick checks that a given table has every padded row
+        kw = {}
+        if pack_blocks:
+            import ttnn
+            from dense_reader.linear import sharded_memcfg
+
+            from .weights import dtype
+
+            # One BF16 rescore table and one tiled copy in output blocks at the export format.
+            table = ttnn.as_tensor(
+                w,
+                device=device,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            mc = sharded_memcfg(device, dim, step)
+            block_dtype = dtype(fmt)
+            blocks = []
+            for block in w.split(step):
+                packed = ttnn.as_tensor(
+                    block.T.contiguous().reshape(1, 1, dim, step),
+                    device=device,
+                    dtype=block_dtype,
+                    layout=ttnn.TILE_LAYOUT,
+                    memory_config=mc,
+                )
+                blocks.append((packed, None))
+            kw["blocks"] = blocks
         self.head = lmhead.DeviceHead(
             device,
             w.to(torch.bfloat16),
@@ -123,6 +151,7 @@ class Head:
             device_pick=True,
             rows=table,
             valid=vocab if padded != vocab else None,
+            **kw,
         )
 
     def __call__(self, h, rows):

@@ -4,6 +4,7 @@
 
 FAMILIES = {
     "qwen2": "qwen2",
+    "nemotron_h": "nemotron_h",
     "qwen3": "qwen3",
     "llama": "llama",
     "mistral": "llama",
@@ -45,6 +46,10 @@ def load(export, device, **kw):
         from .ministral3 import Ministral3
 
         return Ministral3(export, device, **kw)
+    if family == "nemotron_h":
+        from .nemotron_h import NemotronH
+
+        return NemotronH(export, device, **kw)
     if family in ("qwen3", "llama"):
         from .qwen3 import Qwen3
 

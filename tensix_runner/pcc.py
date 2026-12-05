@@ -56,12 +56,56 @@ def reference_overrides(model, overrides=None):
     return out
 
 
+def _nemotron_reference(export, last=None):
+    """Load the native CPU model, or its backbone through layer last for a layer check.
+
+    The index holds one matrix per expert. Native transformers stores a single parameter per
+    direction, with experts on axis zero. Fill that parameter directly in numeric order.
+    """
+    from transformers import NemotronHConfig, NemotronHForCausalLM
+
+    from .export import ExportError
+
+    raw = dict(export.text_config)
+    raw.pop("hybrid_override_pattern", None)
+    raw.pop("layer_types", None)
+    native = {"attention": "full_attention", "mamba": "linear_attention", "moe": "moe"}
+    schedule = export.layout.cfg.types
+    raw["layers_block_type"] = [native[k] for k in schedule[: None if last is None else last + 1]]
+    raw["num_hidden_layers"] = len(raw["layers_block_type"])
+    cfg = NemotronHConfig.from_dict(raw)
+    cfg._attn_implementation = "eager"
+    cfg._experts_implementation = "eager"
+    with torch.device("meta"):
+        model = NemotronHForCausalLM(cfg)
+    target = model if last is None else model.model
+    state = {}
+    for key, parameter in target.state_dict().items():
+        relative = key.removeprefix("model.")
+        name = key if key == "lm_head.weight" else export.prefix + relative
+        if ".mixer.experts." in name:
+            prefix, direction = name.rsplit(".", 1)
+            value = torch.empty(parameter.shape, dtype=torch.float32)
+            for e, dest in enumerate(value.unbind()):
+                dest.copy_(export.get(f"{prefix}.{e}.{direction}.weight"))
+        else:
+            if name not in export.weight_map:
+                raise ExportError(f"missing native reference weight {name}")
+            value = export.get(name).float()
+        state[key] = value
+    target.load_state_dict(state, strict=True, assign=True)
+    return model.eval()
+
+
 def _hf_model(export, overrides=None, layers=None):
     """The export in transformers, float32 on the CPU; overrides: text config values to change."""
     from transformers import AutoConfig, AutoModelForCausalLM
 
+    model_type = getattr(export, "model_type", None)
+    if model_type == "nemotron_h":
+        return _nemotron_reference(export, None if layers is None else max(layers))
     kw = {}
-    gpt_oss = getattr(export, "model_type", None) == "gpt_oss"
+    gpt_oss = model_type == "gpt_oss"
     if gpt_oss:
         kw.update(attn_implementation="eager", experts_implementation="eager")
     if layers and (gpt_oss or getattr(export, "is_qwen35_moe", False)):
@@ -151,7 +195,8 @@ def _glm_reference(export, tokens, layers):
 def reference(export, tokens, layers, overrides=None):
     """{layer: (input [n, dim], output [n, dim], per-layer input [n, d] or None)} from
     transformers in float32 on the CPU. overrides: text config values to change (pcc's --window)."""
-    if getattr(export, "model_type", None) == "glm4_moe_lite":
+    model_type = getattr(export, "model_type", None)
+    if model_type == "glm4_moe_lite":
         return _glm_reference(export, tokens, layers)
     m = _hf_model(export, overrides, layers=layers)
     m.eval()
@@ -177,7 +222,10 @@ def reference(export, tokens, layers, overrides=None):
 
     hs = [blocks[i].register_forward_hook(hook(i), with_kwargs=True) for i in layers]
     with torch.no_grad():
-        m(input_ids=torch.tensor([tokens]))
+        if model_type == "nemotron_h":
+            m.model(input_ids=torch.tensor([tokens]), use_cache=False)
+        else:
+            m(input_ids=torch.tensor([tokens]))
     for h in hs:
         h.remove()
     return rec
@@ -190,11 +238,16 @@ def greedy_reference(export, tokens, n, overrides=None):
     does not end the generation early and is never masked: exactly n tokens and n logits rows come
     back."""
     m = _hf_model(export, overrides)
+    nemotron = getattr(export, "model_type", None) == "nemotron_h"
     ids, past, want, rows = torch.tensor([tokens]), None, [], []
     with torch.no_grad():
         for _ in range(n):
-            r = m(input_ids=ids, past_key_values=past, use_cache=True)
-            past = r.past_key_values
+            if nemotron:
+                r = m(input_ids=ids, cache=past, use_cache=True, logits_to_keep=1)
+                past = r.cache
+            else:
+                r = m(input_ids=ids, past_key_values=past, use_cache=True)
+                past = r.past_key_values
             rows.append(r.logits[0, -1])
             want.append(int(rows[-1].argmax()))
             ids = torch.tensor([[want[-1]]])
