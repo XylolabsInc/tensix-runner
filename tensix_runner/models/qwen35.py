@@ -680,6 +680,8 @@ def _borrow():
         "position",
         "decode_layers",
         "_decode_layers",
+        "_prefill_position",
+        "_decode_position",
         "_top1",
         "_head_top1",
         "greedy",
