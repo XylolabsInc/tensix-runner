@@ -84,14 +84,14 @@ def sdpa_config(device, k_chunk=32):
     )
 
 
-def matrix(device, w, fmt, kernel=True):
+def matrix(device, w, fmt, kernel=True, *, interleaved=False):
     """A PyTorch [out, in] weight on the device as [in, out] at fmt, in DRAM (packed exactly): a
     dense-reader weight when the tensix-kernels path is on (kernels.py) and kernel is True, else a
     ttnn tensor."""
     import ttnn
 
     if kernel and kernels.enabled():
-        return kernels.Weight(device, w, fmt)
+        return kernels.Weight(device, w, fmt, interleaved=interleaved)
     return ttnn.to_device(weights.pack(w, fmt), device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
@@ -556,11 +556,12 @@ def fidelity_for(fmt):
 class SwiGLU:
     """gate, up and down: down(silu(gate(x)) * up(x))."""
 
-    def __init__(self, device, gate, up, down, fmts):
+    def __init__(self, device, gate, up, down, fmts, *, interleaved=False):
         self.fmts = fmts
-        self.gate = matrix(device, gate, fmts[0])
-        self.up = matrix(device, up, fmts[1])
-        self.down = matrix(device, down, fmts[2])
+        layout = {"interleaved": True} if interleaved else {}
+        self.gate = matrix(device, gate, fmts[0], **layout)
+        self.up = matrix(device, up, fmts[1], **layout)
+        self.down = matrix(device, down, fmts[2], **layout)
 
     def __call__(self, x):
         import ttnn

@@ -11,6 +11,7 @@ FAMILIES = {
     "granite": "granite",
     "ministral3": "llama",
     "gpt_oss": "gpt_oss",
+    "hunyuan_v1_dense": "hunyuan",
     "qwen3_5_text": "qwen35",
     "qwen3_5": "qwen35",
     "qwen3_5_moe_text": "qwen35",
@@ -58,6 +59,10 @@ def load(export, device, **kw):
         from .granite import Granite
 
         return Granite(export, device, **kw)
+    if family == "hunyuan":
+        from .hunyuan import Hunyuan
+
+        return Hunyuan(export, device, **kw)
     if family == "qwen35":
         from .qwen35 import Qwen35
 

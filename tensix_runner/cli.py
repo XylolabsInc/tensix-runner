@@ -6,7 +6,7 @@ tensix-runner download NAME [--repo ORG/NAME] [--dir DIR] [--variant FOLDER]
     fetch a Hugging Face export into DIR or DIR/FOLDER (DIR defaults to exports/<repo name>)
 tensix-runner info [--device-id N]                          what ttnn reports about the device
 tensix-runner check EXPORT [--host | --device] [--layers 0,1]
-    every projection quant4.json lists packs at its format without moving a value: --host with
+    every decoder projection packs at its format without moving a value: --host with
     torch alone (no ttnn), by default through ttnn's packer, with --device also through DRAM
 tensix-runner pcc EXPORT [--layers 0,17] [--prefill 32 --decode 2] [--greedy 8]
     device layers on transformers' inputs, and greedy tokens, against transformers on the CPU
@@ -47,16 +47,25 @@ def _check_layers(ex, layers):
 
 def _download_layout(files, variant):
     """Return the download patterns and folder, both None for a root export."""
-    root_export = "quant4.json" in files
-    if variant is None and root_export:
+    files = set(files)
+
+    def has_weights(prefix):
+        return f"{prefix}config.json" in files and any(
+            f"{prefix}{name}" in files
+            for name in ("model.safetensors", "model.safetensors.index.json")
+        )
+
+    root_declared = "quant4.json" in files
+    candidates = {p.split("/", 1)[0] for p in files if "/" in p}
+    declared = {p for p in candidates if f"{p}/quant4.json" in files}
+    if variant is None and (root_declared or (not declared and has_weights(""))):
         return None, None
 
-    paths = (path.partition("/") for path in files)
-    folders = sorted({folder for folder, _, name in paths if folder and name == "quant4.json"})
+    folders = sorted(declared | {p for p in candidates if has_weights(f"{p}/")})
     if variant is not None:
         variant = variant.rstrip("/")
     if not folders:
-        if root_export:
+        if root_declared or has_weights(""):
             raise SystemExit(f"Unknown variant {variant!r}. This repo has one export at its root.")
         raise SystemExit(
             "No export found. Expected quant4.json at the root or in a top-level folder."
@@ -78,11 +87,20 @@ def cmd_download(a):
 
     repo = a.repo or f"{HF_NAMESPACE}/{a.name}"
     out = Path(a.dir or Path("exports") / repo.split("/")[-1])
-    patterns, folder = _download_layout(HfApi().list_repo_files(repo), a.variant)
+    files = HfApi().list_repo_files(repo)
+    patterns, folder = _download_layout(files, a.variant)
     if folder is None:
         path = snapshot_download(repo, local_dir=out)
     else:
         path = Path(snapshot_download(repo, local_dir=out, allow_patterns=patterns)) / folder
+    if (f"{folder}/quant4.json" if folder else "quant4.json") not in files:
+        from .export import Export
+
+        ex = Export(path)
+        try:
+            ex.part(ex.head_name)  # validate the head and shard index before reporting success
+        finally:
+            ex.close()
     print(f"{repo} -> {path}")
     return 0
 
@@ -121,8 +139,9 @@ def _export_checks(ex, layers, head, check, device, host):
             return
 
         qwen35_moe = ex.is_qwen35_moe
+        check_bf16 = host or qwen35_moe or ex.model_type == "hunyuan_v1_dense"
         for layer, proj, fmt, name in ex.matrices(layers):
-            if fmt == "bf16" and not host and not qwen35_moe:
+            if fmt == "bf16" and not check_bf16:
                 continue  # bf16 packs as it is stored
             for label, w in ex.projection_parts(layer, proj, name):
                 yield label, fmt, check(w, fmt)
@@ -135,7 +154,7 @@ def _export_checks(ex, layers, head, check, device, host):
                 for start in range(0, part.get_shape()[0], 1024)
             )
             yield f"head {head}", head_fmt, exact
-        elif head_fmt != "bf16" or host:
+        elif head_fmt != "bf16" or check_bf16:
             yield "head", head_fmt, check(ex.get(head), head_fmt)
 
     return matrices(), ()
@@ -294,6 +313,8 @@ def cmd_pcc(a):
         if a.window and ex.model_type == "qwen2":
             raise NotImplementedError("Qwen2 does not support pcc --window")
         _check_layers(ex, layers)
+        if a.window and ex.model_type == "hunyuan_v1_dense":
+            raise NotImplementedError("Hunyuan does not support a sliding window")
         if (a.mtp or a.spec or a.verify) and getattr(ex, "is_qwen35_moe", False):
             raise NotImplementedError(
                 "MTP drafting and speculative verification are unsupported for Qwen3.5 MoE"

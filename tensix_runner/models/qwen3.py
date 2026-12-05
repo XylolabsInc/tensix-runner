@@ -13,11 +13,14 @@ context length (short through 4096 and long from 4128).
 Qwen2 uses the same decoder with a biased qkv projection and skips q/k RMSNorm.
 Ministral 3 uses YaRN and position-dependent query scaling on the Llama path.
 
+Hunyuan uses the shared decoder with fixed-alpha NTK RoPE and applies q/k RMSNorm after rotation.
+
 Prefill takes the prompt from position 0 in one pass (its length padded to a multiple of 32);
 decode takes one token at a position. Both run eagerly here; the embedding lookup, the RoPE rows,
 the head and its argmax run on the device, and only token ids and positions cross to it."""
 
 import math
+from types import MappingProxyType
 
 import torch
 
@@ -30,6 +33,10 @@ TILE = 32
 
 
 class Qwen3Layer:
+    _pack_options = MappingProxyType({})
+    _qk_norm_names = ("self_attn.q_norm", "self_attn.k_norm")
+    _norm_after_rope = False
+
     def __init__(self, model, i):
         ex, dev, c = model.export, model.device, model.cfg
         self.model, self.i = model, i
@@ -42,18 +49,22 @@ class Qwen3Layer:
         self.o_fmt = fmt("self_attn.o_proj")
         g = ex.get
         projection = self._projection_weight
-        self.wo = ops.matrix(dev, projection(p, "self_attn.o_proj"), self.o_fmt)
+        self.wo = ops.matrix(
+            dev, projection(p, "self_attn.o_proj"), self.o_fmt, **self._pack_options
+        )
         self.attn_norm = ops.norm_weight(dev, g(p + "input_layernorm.weight"))
         self.mlp_norm = ops.norm_weight(dev, g(p + "post_attention_layernorm.weight"))
         if c.qk_norm:
-            self.q_norm = ops.norm_weight(dev, g(p + "self_attn.q_norm.weight"))
-            self.k_norm = ops.norm_weight(dev, g(p + "self_attn.k_norm.weight"))
+            q_name, k_name = self._qk_norm_names
+            self.q_norm = ops.norm_weight(dev, g(f"{p}{q_name}.weight"))
+            self.k_norm = ops.norm_weight(dev, g(f"{p}{k_name}.weight"))
         self.mlp = ops.SwiGLU(
             dev,
             projection(p, "mlp.gate_proj"),
             projection(p, "mlp.up_proj"),
             projection(p, "mlp.down_proj"),
             [fmt(f"mlp.{n}_proj") for n in ("gate", "up", "down")],
+            **self._pack_options,
         )
         self.kv = PagedKV(dev, c.kv_heads, c.head_dim, model.max_seq)
         if c.phi4:
@@ -70,7 +81,7 @@ class Qwen3Layer:
         assert len(qkv_fmts) == 1, f"layer {i}: q, k and v in different formats {qkv_fmts}"
         self.qkv_fmt = qkv_fmts.pop()
         wqkv = torch.cat([self._projection_weight(prefix, f"self_attn.{n}_proj") for n in "qkv"])
-        return ops.matrix(self.model.device, wqkv, self.qkv_fmt)
+        return ops.matrix(self.model.device, wqkv, self.qkv_fmt, **self._pack_options)
 
     def _project_qkv(self, x, decode=False):
         """Project the normalized rows before splitting them into heads."""
@@ -92,6 +103,21 @@ class Qwen3Layer:
         )
         return ttnn.to_memory_config(y, mc)
 
+    def _rotate_qk(self, q, k, cos, sin, decode):
+        """Rotate Q and K and apply any per-head norms in the checkpoint's order."""
+        import ttnn
+
+        norm = self.model.cfg.qk_norm
+        if norm and not self._norm_after_rope:
+            q = self._head_norm(q, self.q_norm, decode)
+            k = self._head_norm(k, self.k_norm, decode)
+        q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, is_decode_mode=decode)
+        k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, is_decode_mode=decode)
+        if norm and self._norm_after_rope:
+            q = self._head_norm(q, self.q_norm, decode)
+            k = self._head_norm(k, self.k_norm, decode)
+        return q, k
+
     def prefill(self, x, cos, sin, q_scale=None):
         """x [1, 1, T, dim] from position 0; fills the KV cache's first T rows."""
         import ttnn
@@ -108,11 +134,7 @@ class Qwen3Layer:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         ttnn.deallocate(qkv)
-        if c.qk_norm:
-            q = self._head_norm(q, self.q_norm, False)
-            k = self._head_norm(k, self.k_norm, False)
-        q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, is_decode_mode=False)
-        k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, is_decode_mode=False)
+        q, k = self._rotate_qk(q, k, cos, sin, False)
         if q_scale is not None:
             q = ttnn.multiply(q, q_scale)
         self.kv.fill(k, v)
@@ -145,11 +167,7 @@ class Qwen3Layer:
             qkv, num_heads=c.heads, num_kv_heads=c.kv_heads, memory_config=mcs["heads"]
         )
         ttnn.deallocate(qkv)
-        if c.qk_norm:
-            q = self._head_norm(q, self.q_norm, True)
-            k = self._head_norm(k, self.k_norm, True)
-        q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, is_decode_mode=True)
-        k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, is_decode_mode=True)
+        q, k = self._rotate_qk(q, k, cos, sin, True)
         if q_scale is not None:
             mc = q.memory_config()
             q = ttnn.to_memory_config(q, ttnn.L1_MEMORY_CONFIG)
@@ -396,12 +414,11 @@ class Qwen3:
     # the device side of one token or one prompt -------------------------------------------------
 
     def ids(self, tokens, device=True):
-        """Token ids as uint32 [1, n] (n padded to a multiple of 32 with token 0), on the device or,
-        with device=False, on the host (for a copy into a traced step's input)."""
+        """Tile-padded uint32 token ids [1, n], on the device or on the host for a trace."""
         import ttnn
 
         n = -(-len(tokens) // TILE) * TILE
-        t = torch.zeros(1, n, dtype=torch.int32)
+        t = torch.full((1, n), getattr(self.cfg, "pad_id", 0), dtype=torch.int32)
         t[0, : len(tokens)] = torch.tensor(tokens, dtype=torch.int32)
         return ttnn.from_torch(
             t,

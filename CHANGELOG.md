@@ -17,6 +17,7 @@
 - Gemma 4 31B and 26B-A4B BFP4 exports, with routed experts on 26B-A4B.
 - Phi-4 exports on the Llama decoder with LongRoPE for Phi-4 Mini and the Jinja `generation` tag in chat templates.
 - Nemotron-H BFP4 exports with Mamba-2, attention and routed experts.
+- Hunyuan dense exports. If `quant4.json` is absent, the loader takes each decoder matrix's format from its stored values.
 
 ### Fixed
 - `run --raw` and the `pcc` prompt start with BOS for an export without a chat template when its tokenizer's

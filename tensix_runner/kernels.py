@@ -57,14 +57,20 @@ def where():
 
 class Weight:
     """A PyTorch [out, in] matrix as a dense-reader weight [1, 1, in, out] at fmt, DRAM
-    width-sharded (the out dimension padded to whole tiles a bank where the bank count needs it)."""
+    width-sharded by default, or interleaved with the runner's exact packer."""
 
-    def __init__(self, device, w, fmt):
+    def __init__(self, device, w, fmt, *, interleaved=False):
         import ttnn
 
-        dtype = {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}[fmt]
         self.n = w.shape[0]
-        self.t, _ = _STATE["dr"].native_weight(device, w.float(), dtype)
+        if interleaved:
+            from .weights import pack
+
+            packed = ttnn.to_device(pack(w, fmt), device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            self.t = ttnn.unsqueeze_to_4D(packed)
+        else:
+            dtype = {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}[fmt]
+            self.t, _ = _STATE["dr"].native_weight(device, w.float(), dtype)
 
     @classmethod
     def from_packed(cls, device, packed):

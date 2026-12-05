@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
-"""A Xylolabs Tensix export on disk: a Hugging Face checkpoint whose linear layers already sit on
-TT-NN's BFP4 or BFP8 grid, with `quant4.json` naming each projection's format.
+"""A Xylolabs Tensix export on disk: a Hugging Face checkpoint with formats from `quant4.json`
+or, when it is absent, from the grids of the stored decoder projections.
 
 The checkpoint's files are bf16 safetensors (sharded, with `model.safetensors.index.json`, or one
 `model.safetensors`). Tensors are read one at a time and never held whole: `Export.get(name)`
@@ -9,7 +9,12 @@ opens each shard once and reads the tensor it is asked for."""
 
 import hashlib
 import json
+import os
+import re
+from contextlib import suppress
+from functools import cached_property
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from .models import FAMILIES
 
@@ -39,17 +44,28 @@ class Export:
     def __init__(self, root):
         self.root = Path(root).expanduser()
         cfg, man = self.root / "config.json", self.root / "quant4.json"
-        for f in (cfg, man):
-            if not f.exists():
-                raise ExportError(f"{self.root}: no {f.name} (not a Xylolabs Tensix export)")
-        raw = man.read_bytes()
+        if not cfg.is_file():
+            raise ExportError(f"{self.root}: no config.json (not a Xylolabs Tensix export)")
+        raw = man.read_bytes() if man.exists() else None
         try:
             self.config = json.loads(cfg.read_text())
             if not isinstance(self.config, dict):
                 raise ExportError(f"{cfg}: expected a JSON object")
-            glm = self.model_type == "glm4_moe_lite"
+            model_type = self.model_type
+            glm = model_type == "glm4_moe_lite"
             read_options = {"object_pairs_hook": _unique_records} if glm else {}
-            if self.model_type == "gpt_oss":
+            if raw is None:
+                if (
+                    model_type in ("glm4_moe_lite", "gpt_oss", "nemotron_h")
+                    or self.is_qwen35_moe
+                    or (
+                        FAMILIES.get(model_type) == "gemma4"
+                        and self.text_config.get("enable_moe_block")
+                    )
+                ):
+                    raise ExportError(f"{self.root}: {model_type} requires quant4.json")
+                self.manifest = {}
+            elif model_type == "gpt_oss":
                 from .models.gpt_oss import read_manifest
 
                 self.manifest = read_manifest(raw, man, self.text_config)
@@ -59,32 +75,49 @@ class Export:
             raise ExportError(f"{self.root}: invalid config.json or quant4.json: {e}") from e
         if not isinstance(self.manifest, dict):
             raise ExportError(f"{man}: expected a JSON object")
-        self.sha1 = hashlib.sha1(raw).hexdigest()  # names the weight cache
         index = self.root / "model.safetensors.index.json"
-        if index.exists():
+        if index.is_file():
+            index_bytes = index.read_bytes()
             try:
-                self.weight_map = json.loads(index.read_text(), **read_options)["weight_map"]
+                self.weight_map = json.loads(index_bytes, **read_options)["weight_map"]
             except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError) as e:
                 raise ExportError(f"{index}: invalid weight_map") from e
-            if not isinstance(self.weight_map, dict) or not all(
-                isinstance(shard, str) for shard in self.weight_map.values()
-            ):
-                raise ExportError(f"{index}: expected tensor names mapped to shard names")
-        elif (self.root / "model.safetensors").exists():
-            from safetensors import safe_open
-
-            with safe_open(self.root / "model.safetensors", "pt") as f:
-                self.weight_map = dict.fromkeys(f.keys(), "model.safetensors")
+        elif (self.root / "model.safetensors").is_file():
+            shard = "model.safetensors"
+            with self._open_shard(shard) as f:
+                self.weight_map = dict.fromkeys(f.keys(), shard)
+            index_bytes = json.dumps(self.weight_map, sort_keys=True).encode()
         else:
-            raise ExportError(f"{self.root}: no model.safetensors.index.json or model.safetensors")
+            raise ExportError(
+                f"{self.root}: no model.safetensors.index.json or model.safetensors "
+                "(quant4.json alone does not hold weights)"
+            )
+        if not isinstance(self.weight_map, dict) or not all(
+            isinstance(shard, str) for shard in self.weight_map.values()
+        ):
+            raise ExportError(f"{index}: expected tensor names mapped to shard names")
+        self.sha1 = hashlib.sha1(raw if raw is not None else index_bytes).hexdigest()
         self._handles = {}
+        if raw is None:
+            self._shards = sorted(set(self.weight_map.values()))
+            if not self._shards:
+                raise ExportError(f"{self.root}: invalid weight index")
+            for shard in self._shards:
+                path = Path(shard)
+                if path.is_absolute() or ".." in path.parts or not shard.endswith(".safetensors"):
+                    raise ExportError(f"{self.root}: invalid weight index")
+                if not (self.root / path).is_file():
+                    raise ExportError(f"{self.root}: missing weight shard {shard}")
+            self._signature = self._shard_signature()
+            self.prefix, self._projections = self._find_projections()
+            return
         self.formats = self._formats()
         if glm:
             from .models.glm47_export import Layout
 
             self.prefix = "model."
             self.glm47 = Layout(self)
-        elif self.model_type == "nemotron_h":
+        elif model_type == "nemotron_h":
             from .models.nemotron_h_export import Layout
 
             self.prefix = "backbone."
@@ -191,6 +224,83 @@ class Export:
             return tail, tail + ".weight"
         return (tail if proj in (EXPERT_GU, EXPERT_DOWN) else tail + ".weight",)
 
+    def _find_projections(self):
+        """Find two-dimensional weights inside the text decoder layers."""
+        by_prefix = {}
+        for name in self.weight_map:
+            match = re.fullmatch(r"(.*)layers\.(\d+)\.(.+)\.weight", name)
+            if match is None:
+                continue
+            prefix, layer, proj = match.groups()
+            if "mtp." not in prefix and len(self.part(name).get_shape()) == 2:
+                by_prefix.setdefault(prefix, {})[(int(layer), proj)] = name
+        text = [p for p in by_prefix if f"{p}embed_tokens.weight" in self.weight_map]
+        prefixes = text or list(by_prefix)
+        if len(prefixes) != 1:
+            raise ExportError(f"{self.root}: expected one text decoder with projection weights")
+        prefix = prefixes[0]
+        return prefix, by_prefix[prefix]
+
+    def _shard_signature(self):
+        """Identify local shard contents even when different variants publish the same index."""
+        files = []
+        for name in self._shards:
+            try:
+                stat = (self.root / name).stat()
+            except OSError as e:
+                raise ExportError(f"{self.root}: missing weight shard {name}") from e
+            files.append(
+                (name, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            )
+        return hashlib.sha256(json.dumps(files).encode()).hexdigest()
+
+    @cached_property
+    def formats(self):
+        """Derive and cache formats for an export without a published declaration."""
+        import torch
+
+        from .bfp import on_grid
+
+        signature = self._signature
+        if self._shard_signature() != signature:
+            raise ExportError(f"{self.root}: weight shards changed since the export opened")
+        cache = os.environ.get("TENSIX_RUNNER_CACHE_DIR")
+        if cache is None:
+            cache = (
+                Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "tensix-runner"
+            )
+        path = Path(cache) / "formats" / f"{self.sha1}-{signature}.json" if cache else None
+        if path is not None:
+            try:
+                saved = json.loads(path.read_text())
+            except (OSError, ValueError):
+                saved = None
+            if (
+                isinstance(saved, dict)
+                and saved.keys() == set(self._projections.values())
+                and all(fmt in FORMATS for fmt in saved.values())
+            ):
+                return {key: saved[name] for key, name in self._projections.items()}
+
+        def grid(name):
+            w = self.get(name)
+            if w.dtype != torch.bfloat16 and not on_grid(w, "bf16"):
+                raise ExportError(f"{self.root}: {name} has values outside the BF16 grid")
+            if w.shape[0] % 16:
+                return "bf16"  # the grid check takes whole output blocks
+            # Slice only the input axis: each strip keeps whole BFP blocks on the output axis.
+            for fmt in ("bfp4", "bfp8"):
+                if all(on_grid(part, fmt) for part in w.split(256, dim=1)):
+                    return fmt
+            return "bf16"
+
+        saved = {name: grid(name) for name in self._projections.values()}
+        if self._shard_signature() != signature:
+            raise ExportError(f"{self.root}: weight shards changed while deriving formats")
+        if path is not None:
+            _save_formats(path, saved)
+        return {key: saved[name] for key, name in self._projections.items()}
+
     def name(self, layer, proj):
         """The tensor name of a projection, resolving Gemma 4's literal and module names."""
         tails = self._tails(layer, proj)
@@ -235,6 +345,8 @@ class Export:
         if "lm_head.weight" in self.weight_map:
             return "lm_head.weight"
         if self.tied:
+            if self.embed_name not in self.weight_map:
+                raise ExportError(f"{self.root}: no tied embedding tensor {self.embed_name}")
             return self.embed_name
         raise ExportError(
             f"{self.root}: no LM head tensor (lm_head.weight is missing) and tie_word_embeddings "
@@ -278,18 +390,25 @@ class Export:
         else:
             yield f"{label} {proj}", self.get(name)
 
-    def _handle(self, name):
-        from safetensors import safe_open
+    def _open_shard(self, shard):
+        from safetensors import SafetensorError, safe_open
 
+        try:
+            return safe_open(self.root / shard, "pt")
+        except (OSError, SafetensorError) as e:
+            raise ExportError(f"{self.root}: cannot read weight shard {shard}: {e}") from e
+
+    def _handle(self, name):
         shard = self.weight_map.get(name)
         if shard is None:
             raise ExportError(f"{self.root}: no tensor {name}")
         if shard not in self._handles:
-            try:
-                self._handles[shard] = safe_open(self.root / shard, "pt")
-            except FileNotFoundError as e:
-                raise ExportError(f"{self.root}: missing indexed shard {shard} for {name}") from e
-        return self._handles[shard]
+            self._handles[shard] = self._open_shard(shard)
+        handle = self._handles[shard]
+        names = handle.keys()
+        if name not in names:
+            raise ExportError(f"{self.root}: no tensor {name} in {shard}")
+        return handle
 
     def get(self, name):
         """One tensor, as stored."""
@@ -311,3 +430,20 @@ class Export:
 
     def close(self):
         self._handles.clear()
+
+
+def _save_formats(path, formats):
+    """Publish a complete format table atomically when a writable cache is available."""
+    pending = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+            pending = Path(f.name)
+            json.dump(formats, f, sort_keys=True)
+        pending.replace(path)
+    except OSError:
+        pass  # a read-only cache still permits running with the inferred formats
+    finally:
+        if pending is not None:
+            with suppress(OSError):
+                pending.unlink(missing_ok=True)
