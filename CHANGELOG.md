@@ -11,6 +11,7 @@
   per-layer inputs.
 - GLM-4.7-Flash exports with latent attention and routed experts.
 - Granite dense models with embedding, attention, residual and logit scaling from the export.
+- Ministral 3 text on the Llama decoder with YaRN and position-dependent query scaling.
 
 ### Fixed
 - `run --raw` and the `pcc` prompt start with BOS for an export without a chat template when its tokenizer's

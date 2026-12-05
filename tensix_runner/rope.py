@@ -27,11 +27,14 @@ def tables(head_dim, max_seq, theta, inv=None):
 
 
 class HfRope:
-    def __init__(self, device, head_dim, max_seq, theta, inv=None):
+    def __init__(self, device, head_dim, max_seq, theta, inv=None, *, amplitude=1.0):
         import ttnn
 
         self.device, self.head_dim, self.max_seq = device, head_dim, max_seq
         cos, sin = tables(head_dim, max_seq, theta, inv)
+        if amplitude != 1.0:
+            cos.mul_(amplitude)
+            sin.mul_(amplitude)
         dram = ttnn.DRAM_MEMORY_CONFIG
 
         def put(t, layout, shape):

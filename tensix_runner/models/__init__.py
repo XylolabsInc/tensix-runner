@@ -8,6 +8,7 @@ FAMILIES = {
     "llama": "llama",
     "mistral": "llama",
     "granite": "granite",
+    "ministral3": "llama",
     "qwen3_5_text": "qwen35",
     "qwen3_5": "qwen35",
     "gemma4_text": "gemma4",
@@ -21,6 +22,8 @@ FAMILIES = {
 def load(export, device, **kw):
     """The model for an export's model_type."""
     mt = export.model_type
+    if mt == "mistral3" or getattr(export, "config", {}).get("model_type") == "mistral3":
+        raise NotImplementedError("the mistral3 wrapper requires a standalone ministral3 export")
     if mt not in FAMILIES:
         raise NotImplementedError(f"model_type {mt!r}: not supported yet ({sorted(FAMILIES)})")
     family = FAMILIES[mt]
@@ -28,6 +31,10 @@ def load(export, device, **kw):
         from .qwen2 import Qwen2
 
         return Qwen2(export, device, **kw)
+    if mt == "ministral3":
+        from .ministral3 import Ministral3
+
+        return Ministral3(export, device, **kw)
     if family in ("qwen3", "llama"):
         from .qwen3 import Qwen3
 

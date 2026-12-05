@@ -9,6 +9,7 @@ q, k and v are one matrix ([q | k | v] along the output, whole tiles: exact). Th
 
 The Llama family skips q/k RMSNorm and uses Llama 3 RoPE scaling where the config declares it.
 Qwen2 uses the same decoder with a biased qkv projection and skips q/k RMSNorm.
+Ministral 3 uses YaRN and position-dependent query scaling on the Llama path.
 
 Prefill takes the prompt from position 0 in one pass (its length padded to a multiple of 32);
 decode takes one token at a position. Both run eagerly here; the embedding lookup, the RoPE rows,
@@ -37,7 +38,8 @@ class Qwen3Layer:
         self.wqkv = self._load_qkv(p, fmt)
         self.o_fmt = fmt("self_attn.o_proj")
         g = ex.get
-        self.wo = ops.matrix(dev, g(p + "self_attn.o_proj.weight"), self.o_fmt)
+        projection = self._projection_weight
+        self.wo = ops.matrix(dev, projection(p, "self_attn.o_proj"), self.o_fmt)
         self.attn_norm = ops.norm_weight(dev, g(p + "input_layernorm.weight"))
         self.mlp_norm = ops.norm_weight(dev, g(p + "post_attention_layernorm.weight"))
         if c.qk_norm:
@@ -45,12 +47,16 @@ class Qwen3Layer:
             self.k_norm = ops.norm_weight(dev, g(p + "self_attn.k_norm.weight"))
         self.mlp = ops.SwiGLU(
             dev,
-            g(p + "mlp.gate_proj.weight"),
-            g(p + "mlp.up_proj.weight"),
-            g(p + "mlp.down_proj.weight"),
+            projection(p, "mlp.gate_proj"),
+            projection(p, "mlp.up_proj"),
+            projection(p, "mlp.down_proj"),
             [fmt(f"mlp.{n}_proj") for n in ("gate", "up", "down")],
         )
         self.kv = PagedKV(dev, c.kv_heads, c.head_dim, model.max_seq)
+
+    def _projection_weight(self, prefix, proj):
+        """Read one stored projection before packing it."""
+        return self.model.export.get(prefix + proj + ".weight")
 
     def _load_qkv(self, prefix, fmt):
         """Pack the three projection weights as one matrix at their shared format."""
@@ -58,8 +64,7 @@ class Qwen3Layer:
         qkv_fmts = {fmt(f"self_attn.{n}_proj") for n in "qkv"}
         assert len(qkv_fmts) == 1, f"layer {i}: q, k and v in different formats {qkv_fmts}"
         self.qkv_fmt = qkv_fmts.pop()
-        g = self.model.export.get
-        wqkv = torch.cat([g(prefix + f"self_attn.{n}_proj.weight") for n in "qkv"], 0)
+        wqkv = torch.cat([self._projection_weight(prefix, f"self_attn.{n}_proj") for n in "qkv"])
         return ops.matrix(self.model.device, wqkv, self.qkv_fmt)
 
     def _project_qkv(self, x, decode=False):
@@ -82,7 +87,7 @@ class Qwen3Layer:
         )
         return ttnn.to_memory_config(y, mc)
 
-    def prefill(self, x, cos, sin):
+    def prefill(self, x, cos, sin, q_scale=None):
         """x [1, 1, T, dim] from position 0; fills the KV cache's first T rows."""
         import ttnn
 
@@ -103,6 +108,8 @@ class Qwen3Layer:
             k = self._head_norm(k, self.k_norm, False)
         q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, is_decode_mode=False)
         k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, is_decode_mode=False)
+        if q_scale is not None:
+            q = ttnn.multiply(q, q_scale)
         self.kv.fill(k, v)
         a = ttnn.transformer.scaled_dot_product_attention(
             q,
@@ -119,7 +126,7 @@ class Qwen3Layer:
         ttnn.deallocate(a)
         return self._rest(x, o)
 
-    def decode(self, x, cos, sin, pos, mcs):
+    def decode(self, x, cos, sin, pos, mcs, q_scale=None):
         """x [1, 1, 32, dim] (row 0 the token) at the position in pos (int32 [1] on the device)."""
         import ttnn
 
@@ -138,6 +145,11 @@ class Qwen3Layer:
             k = self._head_norm(k, self.k_norm, True)
         q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, is_decode_mode=True)
         k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, is_decode_mode=True)
+        if q_scale is not None:
+            mc = q.memory_config()
+            q = ttnn.to_memory_config(q, ttnn.L1_MEMORY_CONFIG)
+            q = ttnn.multiply(q, q_scale, memory_config=ttnn.L1_MEMORY_CONFIG)
+            q = ttnn.to_memory_config(q, mc)
         self.kv.update(k, v, pos, users)
         ttnn.deallocate(k)
         ttnn.deallocate(v)
@@ -170,8 +182,8 @@ class Qwen3Layer:
         return out
 
 
-def _checked_rope(tc, family):
-    """Merge the RoPE parameters after checking the shared dense decoder's config."""
+def _check_llama_decoder(tc, family="the Llama family"):
+    """Refuse options the shared dense decoder does not implement."""
     if tc.get("sliding_window") is not None:
         raise NotImplementedError(f"{family} does not support sliding_window")
     for key in ("attention_bias", "mlp_bias"):
@@ -180,6 +192,11 @@ def _checked_rope(tc, family):
     act = tc.get("hidden_act", "silu")
     if act != "silu":
         raise NotImplementedError(f"{family}'s hidden_act must be silu, got {act!r}")
+
+
+def _checked_rope(tc, family):
+    """Merge the RoPE parameters after checking the shared dense decoder's config."""
+    _check_llama_decoder(tc, family)
     return {**(tc.get("rope_scaling") or {}), **(tc.get("rope_parameters") or {})}
 
 
@@ -269,7 +286,7 @@ class Qwen3:
         self.export, self.device, self.max_seq = export, device, max_seq
         self.trace, self._trace = trace, None
         self.cfg = config
-        self.rope = HfRope(device, config.head_dim, max_seq, config.theta, inv=inv)
+        self.rope = self._load_rope(inv)
         ids = range(config.layers) if layers is None else layers
         self.layers = {i: self._layer_type(self, i) for i in ids}
         self._mcs = {}
@@ -286,6 +303,11 @@ class Qwen3:
             )
             self.final_norm = ops.norm_weight(device, ex.get(f"{ex.prefix}norm.weight"))
             self.head, self.khead = self._load_head()
+
+    def _load_rope(self, inv, *, amplitude=1.0):
+        """Upload the position tables shared by the decoder layers."""
+        c = self.cfg
+        return HfRope(self.device, c.head_dim, self.max_seq, c.theta, inv=inv, amplitude=amplitude)
 
     def _load_head(self):
         return head_for(self, self.export, self.device)
@@ -364,10 +386,9 @@ class Qwen3:
         return cur, idx
 
     def prefill_layers(self, x):
-        n = x.shape[-2]
-        cos, sin = self.rope.prefill(0, n)
+        rotary = self._prefill_position(x.shape[-2])
         for i in sorted(self.layers):
-            x = self.layers[i].prefill(x, cos, sin)
+            x = self.layers[i].prefill(x, *rotary)
         return x
 
     def decode_layers(self, x, pos):
@@ -376,10 +397,18 @@ class Qwen3:
 
     def _decode_layers(self, x, cur, idx, users=1):
         mcs = self.decode_configs(users)
-        cos, sin = self.rope.decode(idx, mcs["rope"])
+        cos, sin, *scale = self._decode_position(idx, mcs["rope"])
         for i in sorted(self.layers):
-            x = self.layers[i].decode(x, cos, sin, cur, mcs)
+            x = self.layers[i].decode(x, cos, sin, cur, mcs, *scale)
         return x
+
+    def _prefill_position(self, n):
+        """Position tensors for n prompt rows from position 0."""
+        return self.rope.prefill(0, n)
+
+    def _decode_position(self, idx, shard_mc):
+        """Position tensors for the device indices of the decode step."""
+        return self.rope.decode(idx, shard_mc)
 
     # pcc's layer access -------------------------------------------------------------------------
 
@@ -389,14 +418,13 @@ class Qwen3:
 
     def check_prefill(self, i, x, tokens):
         """Layer i's prefill of x [1, 1, T, dim] (the rows of tokens) from position 0."""
-        cos, sin = self.rope.prefill(0, x.shape[-2])
-        return self.layers[i].prefill(x, cos, sin)
+        return self.layers[i].prefill(x, *self._prefill_position(x.shape[-2]))
 
     def check_decode(self, i, x, token, p):
         """Layer i's decode step of x [1, 1, 1, dim] (the row of token) at position p."""
         cur, idx = self.position(p)
-        cos, sin = self.rope.decode(idx, self.mcs["rope"])
-        return self.layers[i].decode(x, cos, sin, cur, self.mcs)
+        cos, sin, *scale = self._decode_position(idx, self.mcs["rope"])
+        return self.layers[i].decode(x, cos, sin, cur, self.mcs, *scale)
 
     def _head_top1(self, h):
         """The argmax ids of h's rows (normed) on the device: the head and argmax there."""

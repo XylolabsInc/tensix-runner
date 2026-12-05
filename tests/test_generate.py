@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
-"""The chat template, the stop tokens and the greedy loop's bookkeeping, on the host."""
+"""Chat templates, stop tokens and the greedy loop's bookkeeping on the host."""
 
 import datetime
 import json
@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from tensix_runner import generate as g
+from tensix_runner import pcc
 from tensix_runner.export import Export
 
 TEMPLATE = (
@@ -114,3 +115,36 @@ def test_stop_ids_fall_back_to_model_config(tmp_path):
     assert g.stop_ids(ex) == {5}
     (tmp_path / "generation_config.json").write_text('{"eos_token_id": 6}')
     assert g.stop_ids(ex) == {6}
+
+
+@pytest.mark.export
+@pytest.mark.parametrize("multi_turn", [False, True])
+def test_ministral3_chat_matches_transformers(export_dir, multi_turn):
+    """Tokenize the public text export's own template with and without a completed turn."""
+    hf = pytest.importorskip("transformers")
+    ex = Export(export_dir)
+    if ex.model_type != "ministral3":
+        pytest.skip(f"{ex.model_type} is not a Ministral 3 text export")
+    reference = hf.AutoTokenizer.from_pretrained(str(ex.root))
+    messages = [{"role": "user", "content": "What is two plus two?"}]
+    if multi_turn:
+        messages.extend(
+            [
+                {"role": "assistant", "content": "Four."},
+                {"role": "user", "content": "Double it."},
+            ]
+        )
+    rendered = g.chat_prompt(ex, messages)
+    assert rendered == reference.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+    assert rendered.startswith("<s>")
+    tok = g.tokenizer(ex)
+    ids = tok.encode(rendered, add_special_tokens=False).ids
+    assert ids == reference.apply_chat_template(
+        messages, tokenize=True, add_generation_prompt=True, return_dict=False
+    )
+    assert ids[0] == 1 and ids.count(1) == 1
+    assert ids.count(2) == int(multi_turn)
+    assert g.template_bos(ex, tok) == pcc.prompt_tokens(ex, 1) == [1]
+    assert g.stop_ids(ex) == {reference.eos_token_id} == {2}

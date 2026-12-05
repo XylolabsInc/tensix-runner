@@ -224,6 +224,8 @@ def cmd_pcc(a):
                 "glm4_moe_lite: prediction, speculative verification and sliding attention "
                 "are unsupported"
             )
+        if a.window and getattr(ex, "model_type", None) == "ministral3":
+            raise NotImplementedError("ministral3 does not support --window")
         layers = sorted(ints(a.layers)) if a.layers else None
         if a.window and ex.model_type == "qwen2":
             raise NotImplementedError("Qwen2 does not support pcc --window")
