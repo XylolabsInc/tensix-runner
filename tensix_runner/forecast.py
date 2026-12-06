@@ -96,6 +96,11 @@ def command(args):
             raise NotImplementedError(f"Chronos-3 forecast --{mode}")
     chronos3.check_horizon(args.horizon)
     series = read_csv(args.input)
+    sys.stdout.flush()
+    # The CSV goes to a copy of the original stdout; native libraries also log to descriptor 1 while
+    # the device closes and at interpreter exit, so that descriptor points at stderr from here on.
+    out = os.fdopen(os.dup(1), "w", newline="")
+    os.dup2(2, 1)
     ex = Export(args.export)
     try:
         if ex.model_type != "chronos3":
@@ -110,5 +115,6 @@ def command(args):
                 ttnn.close_device(dev)
     finally:
         ex.close()
-    write_csv(sys.stdout, series, results)
+    with out:
+        write_csv(out, series, results)
     return 0

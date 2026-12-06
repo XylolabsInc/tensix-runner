@@ -29,6 +29,8 @@
   the packed weights and policy stages.
 
 ### Fixed
+- `forecast` writes only the CSV to standard output; device logs printed while the device closes or the
+  process exits go to standard error.
 - `run --raw` and the `pcc` prompt start with BOS for an export without a chat template when its tokenizer's
   post-processor adds BOS (gemma-4-12B), as transformers' encode does.
 - Qwen3.5 decode keeps the step's RoPE rows in DRAM and shards them only inside attention layers, so the

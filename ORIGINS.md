@@ -24,7 +24,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 43 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 45 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 124 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
@@ -45,7 +45,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/cli.py` | ours |  | 534 | 10 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 45 | 5 |  |
 | `tensix_runner/export.py` | ours |  | 290 | 4 |  |
-| `tensix_runner/forecast.py` | ours |  | 47 | 1 | CSV input and forecast output |
+| `tensix_runner/forecast.py` | ours |  | 50 | 1 | CSV input and forecast output |
 | `tensix_runner/generate.py` | ours |  | 105 | 2 | Prompts, stop tokens and the greedy loop |
 | `tensix_runner/kernels.py` | ours |  | 65 | 2 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 60 | 8 | A layer's paged KV cache for one sequence |
