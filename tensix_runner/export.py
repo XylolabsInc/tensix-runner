@@ -63,12 +63,15 @@ class Export:
             model_type = self.model_type
             glm = model_type == "glm4_moe_lite"
             chronos = model_type == "chronos3"
-            read_options = {"object_pairs_hook": _unique_records} if glm or chronos else {}
+            whisper = model_type == "whisper"
+            read_options = (
+                {"object_pairs_hook": _unique_records} if glm or chronos or whisper else {}
+            )
             if chronos:
                 self.config = json.loads(cfg.read_text(), **read_options)
             if raw is None:
                 if (
-                    model_type in ("glm4_moe_lite", "gpt_oss", "nemotron_h", "chronos3")
+                    model_type in ("glm4_moe_lite", "gpt_oss", "nemotron_h", "chronos3", "whisper")
                     or self.is_qwen35_moe
                     or (
                         FAMILIES.get(model_type) == "gemma4"
@@ -133,6 +136,12 @@ class Export:
             self._signature = self._shard_signature()
             self.prefix, self._projections = self._find_projections()
             return
+        if whisper:
+            from .models.whisper_config import Config, declarations, frontend
+
+            self.speech_config = Config.read(self.config)
+            frontend(self.root)
+            self.speech_formats = declarations(self, self.speech_config)
         self.formats = self._formats()
         if glm:
             from .models.glm47_export import Layout
@@ -401,6 +410,12 @@ class Export:
                 for key, spec in self.glm47.layer(layer).items():
                     if spec.fmt == "bfp4":
                         yield layer, key.removesuffix(".weight"), spec.fmt, spec.name
+            return
+        if self.model_type == "whisper":
+            for name, fmt in self.speech_formats.items():
+                _, stack, _, index, suffix = name.split(".", 4)
+                if layers is None or int(index) in layers:
+                    yield int(index), f"{stack}.{suffix.removesuffix('.weight')}", fmt, name
             return
         nemotron = self.model_type == "nemotron_h"
         for (layer, proj), fmt in sorted(self.formats.items()):

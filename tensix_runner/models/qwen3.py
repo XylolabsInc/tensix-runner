@@ -126,13 +126,7 @@ class Qwen3Layer:
         h = ops.rms_norm(x, self.attn_norm, c.eps)
         qkv = self._project_qkv(h)
         ttnn.deallocate(h)
-        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-            qkv,
-            num_heads=c.heads,
-            num_kv_heads=c.kv_heads,
-            transpose_k_heads=False,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        q, k, v = ops.split_qkv(qkv, c.heads, c.kv_heads)
         ttnn.deallocate(qkv)
         q, k = self._rotate_qk(q, k, cos, sin, False)
         if q_scale is not None:
@@ -149,7 +143,7 @@ class Qwen3Layer:
         )
         for t in (q, k, v):
             ttnn.deallocate(t)
-        o = ttnn.experimental.nlp_concat_heads(a, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        o = ops.join_heads(a)
         ttnn.deallocate(a)
         return self._rest(x, o)
 
@@ -163,9 +157,7 @@ class Qwen3Layer:
         ttnn.deallocate(h)
         users = mcs["users"]  # one decode row, or a verify's T rows as T users
         qkv = ttnn.reshape(qkv, (1, 1, users, qkv.shape[-1]), (1, 1, TILE, qkv.shape[-1]))
-        q, k, v = ttnn.experimental.nlp_create_qkv_heads_decode(
-            qkv, num_heads=c.heads, num_kv_heads=c.kv_heads, memory_config=mcs["heads"]
-        )
+        q, k, v = ops.split_qkv(qkv, c.heads, c.kv_heads, mcs["heads"])
         ttnn.deallocate(qkv)
         q, k = self._rotate_qk(q, k, cos, sin, True)
         if q_scale is not None:
@@ -179,7 +171,7 @@ class Qwen3Layer:
         a = self.kv.attend(q, pos, c.attention_scale, ops.compute_config("hifi4"), users)
         ttnn.deallocate(q)
         a = ttnn.to_memory_config(a, mcs["sdpa_out"])
-        o = ttnn.experimental.nlp_concat_heads_decode(a, num_heads=c.heads)
+        o = ops.join_heads(a, c.heads)
         ttnn.deallocate(a)
         o = ops.rows(ttnn.to_memory_config(o, ttnn.DRAM_MEMORY_CONFIG), users)
         return self._rest(x, o)

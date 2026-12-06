@@ -24,9 +24,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 38 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 39 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 118 | 0 | documentation |
+| `README.md` | ours |  | 121 | 0 | documentation |
 | `docs/worker-protocol.md` | ours |  | 88 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 22 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
@@ -35,14 +35,14 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/__init__.py` | ours |  | 3 | 1 | tensix-runner: Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices through ttnn |
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
-| `tensix_runner/cli.py` | ours |  | 376 | 3 | tensix-runner's command line |
+| `tensix_runner/cli.py` | ours |  | 430 | 4 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 45 | 5 |  |
-| `tensix_runner/export.py` | ours |  | 243 | 4 |  |
+| `tensix_runner/export.py` | ours |  | 252 | 4 |  |
 | `tensix_runner/forecast.py` | ours |  | 41 | 1 | CSV input and forecast output |
 | `tensix_runner/generate.py` | ours |  | 105 | 2 | Prompts, stop tokens and the greedy loop |
 | `tensix_runner/kernels.py` | ours |  | 65 | 2 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 55 | 7 | A layer's paged KV cache for one sequence |
-| `tensix_runner/models/__init__.py` | ours |  | 32 | 1 | The model families, by the checkpoint's model_type |
+| `tensix_runner/models/__init__.py` | ours |  | 35 | 1 | The model families, by the checkpoint's model_type |
 | `tensix_runner/models/chronos3.py` | ours |  | 173 | 8 | Chronos-3 encoder and forecast head |
 | `tensix_runner/models/chronos3_export.py` | ours |  | 165 | 2 | Chronos-3 export validation and weight packing |
 | `tensix_runner/models/chronos3_inputs.py` | ours |  | 96 | 5 | Time series patches and forecast inputs |
@@ -62,19 +62,23 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/nemotron_h.py` | ours |  | 275 | 10 | Nemotron-H decoder with Mamba-2, attention and routed experts |
 | `tensix_runner/models/nemotron_h_export.py` | ours |  | 159 | 3 | Nemotron-H export validation and memory planning |
 | `tensix_runner/models/qwen2.py` | ours |  | 108 | 5 | Qwen2.5 dense on one chip: the Qwen3 decoder with a biased qkv projection |
-| `tensix_runner/models/qwen3.py` | ours |  | 304 | 14 | Qwen3 dense (Qwen3-0.6B to Qwen3-32B) and the Llama family (Llama 3.x, Mistral) on one chip |
-| `tensix_runner/models/qwen3_vl.py` | ours |  | 157 | 3 | Qwen3-VL decoder, image embedding splice and multimodal RoPE |
-| `tensix_runner/models/qwen3_vl_vision.py` | ours |  | 187 | 10 | Qwen3-VL vision encoder, weight packing and memory planning |
+| `tensix_runner/models/qwen3.py` | ours |  | 301 | 11 | Qwen3 dense (Qwen3-0.6B to Qwen3-32B) and the Llama family (Llama 3.x, Mistral) on one chip |
 | `tensix_runner/models/qwen35.py` | ours |  | 386 | 12 | Qwen3.5 (Qwen3.5-0.8B to Qwen3.5-27B) on one chip: Gated DeltaNet and gated attention layers |
 | `tensix_runner/models/qwen35_moe.py` | ours |  | 244 | 4 | Qwen3.5 MoE routing, expert weights and device kernels |
-| `tensix_runner/ops.py` | ours |  | 296 | 16 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
+| `tensix_runner/models/qwen3_vl.py` | ours |  | 157 | 3 | Qwen3-VL decoder, image embedding splice and multimodal RoPE |
+| `tensix_runner/models/qwen3_vl_vision.py` | ours |  | 187 | 10 | Qwen3-VL vision encoder, weight packing and memory planning |
+| `tensix_runner/models/whisper.py` | ours |  | 158 | 7 | Whisper encoder and decoder with cross-attention and greedy transcription |
+| `tensix_runner/models/whisper_config.py` | ours |  | 112 | 5 | Whisper export declarations and audio front-end checks |
+| `tensix_runner/ops.py` | ours |  | 306 | 19 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
 | `tensix_runner/pcc.py` | ours |  | 256 | 8 | Layer and model checks against transformers on the same export (the `ref` extra) |
 | `tensix_runner/qwen3_vl_check.py` | ours |  | 84 | 2 | Qwen3-VL tensor layout and packing checks |
 | `tensix_runner/qwen3_vl_input.py` | ours |  | 86 | 3 | Still-image preprocessing and Qwen3-VL prompt tokens |
 | `tensix_runner/qwen3_vl_pcc.py` | ours |  | 94 | 2 | Qwen3-VL image prompt checks against transformers |
 | `tensix_runner/rope.py` | ours |  | 59 | 3 | Rotary position embedding in Hugging Face's layout (rotate_half: the first and second halves of each head pair up), for ttnn.experimental.rotary_embedding_hf |
-| `tensix_runner/serve_worker.py` | ours |  | 175 | 2 | stdin/stdout worker, protocol 1 |
+| `tensix_runner/serve_worker.py` | ours |  | 177 | 2 | stdin/stdout worker, protocol 1 |
 | `tensix_runner/weights.py` | ours |  | 17 | 2 | Weights packed for TT-NN exactly as the export stores them |
+| `tensix_runner/whisper_audio.py` | ours |  | 141 | 2 | Audio windows and log-mel features on the device |
+| `tensix_runner/whisper_pcc.py` | ours |  | 78 | 2 | Whisper layer and transcription comparison against transformers |
 | `tests/conftest.py` | ours |  | 40 | 5 | Shared fixtures |
 | `tests/data/NOTICE` | ours |  | 2 | 1 | Attribution for the image fixture |
 | `tests/data/tensor.png` | adapted | Tenstorrent's tt-metal, `docs/source/ttnn/ttnn/images/tensor.png` at `v0.81.1`, Apache-2.0 | 0 | 0 | Unmodified binary image. Copyright 2026 Tenstorrent USA, Inc., in `tests/data/NOTICE`. SHA-256 `6112230de3507d7ca43ac9bc7bd79f12c8cf098b43592ee6cfecf77a1fe2fd3f` |
@@ -104,10 +108,11 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_phi4.py` | ours |  | 242 | 6 | Phi-4 loading, LongRoPE and DRAM fit checks |
 | `tests/test_qwen2.py` | ours |  | 198 | 5 | Qwen2.5 on the host: config refusals, the DRAM budget, the biased qkv projection and the 14B guard |
 | `tests/test_qwen3.py` | ours |  | 257 | 16 | the Llama family on the host: RoPE against transformers, config refusals, loading without q/k norms |
-| `tests/test_qwen3_vl.py` | ours |  | 552 | 17 | Qwen3-VL image input, tensor layouts and layer checks |
 | `tests/test_qwen35.py` | ours |  | 57 | 4 |  |
 | `tests/test_qwen35_moe.py` | ours |  | 307 | 5 | Qwen3.5 MoE export, packing and routing tests |
+| `tests/test_qwen3_vl.py` | ours |  | 552 | 17 | Qwen3-VL image input, tensor layouts and layer checks |
 | `tests/test_review_fixes.py` | ours |  | 165 | 6 | Regression tests for the 2026-11-28 review fixes, mostly on the host with stand-ins for the device; the decode sharding and compute-config tests use ttnn (and ttsim) |
+| `tests/test_whisper.py` | ours |  | 263 | 4 | Whisper audio features, export checks and layer comparisons |
 
 ## Method
 

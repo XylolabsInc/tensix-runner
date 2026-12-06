@@ -286,6 +286,8 @@ class _Worker:
             if request["kernels"] and not kernels.enable(os.environ.get("TENSIX_KERNELS")):
                 raise FileNotFoundError("TENSIX_KERNELS names no checkout")
             export = Export(request["dir"])
+            if getattr(export, "model_type", None) == "whisper":
+                raise NotImplementedError("Whisper requires transcribe or pcc --audio")
             vocab_size = export.text_config["vocab_size"]
             trace = request["trace"]
             if trace and getattr(export, "model_type", None) == "glm4_moe_lite":

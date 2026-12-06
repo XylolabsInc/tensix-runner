@@ -14,6 +14,7 @@ tensix-runner forecast EXPORT --input FILE.csv --horizon H
     independent univariate forecasts on the native Chronos-3 quantile grid
 tensix-runner run EXPORT PROMPT [--max-new 256] [--raw] [--think]   one prompt, greedy
 tensix-runner chat EXPORT [--system TEXT]                           a conversation on the terminal
+tensix-runner transcribe EXPORT FILE.wav [--language CODE]   text from consecutive audio windows
 tensix-runner bench EXPORT [--pp 512] [--tg 128] [--depth 0]        llama-bench's pp and tg, timed here
 """
 
@@ -38,6 +39,9 @@ def _check_layers(ex, layers):
         return
     if not layers:
         raise SystemExit("--layers requires at least one layer number")
+    if getattr(ex, "model_type", None) == "whisper":
+        ex.speech_config.select("encoder", layers)
+        return
     count = (
         ex.chronos3.cfg.layers
         if getattr(ex, "model_type", None) == "chronos3"
@@ -242,6 +246,30 @@ def cmd_check(a):
             checks = layout_checks(ex, layers, dev, a.host, comparison=comparison)
             router_vectors = ()
             noun = "tensor layouts"
+        elif ex.model_type == "whisper":
+
+            def whisper_checks():
+                items = [
+                    (f"layer {layer} {proj}", fmt, name)
+                    for layer, proj, fmt, name in ex.matrices(layers)
+                ]
+                items.append(("head", ex.head_format, head))
+                for conv in ("conv1", "conv2"):
+                    items.append((conv, "bf16", f"model.encoder.{conv}.weight"))
+                for label, fmt, name in items:
+                    yield f"{label} ({fmt})", check_matrix(ex.get(name).flatten(1), fmt)
+                if not a.host:
+                    import torch
+                    import ttnn
+
+                    table = ex.get(head)
+                    packed = ttnn.as_tensor(
+                        table, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev
+                    )
+                    yield head, torch.equal(ttnn.to_torch(packed), table)
+
+            checks = whisper_checks()
+            router_vectors = ()
         else:
             matrices, router_vectors = _export_checks(ex, layers, head, check_matrix, dev, a.host)
             checks = ((f"{label} ({fmt})", exact) for label, fmt, exact in matrices)
@@ -326,17 +354,29 @@ def _check_pcc_args(a):
 
 def cmd_pcc(a):
     if is_chronos3(a.export):
+        if any(getattr(a, k, None) for k in ("audio", "stack", "language")):
+            raise NotImplementedError("Chronos-3 PCC uses --input and --horizon")
         from .models.chronos3_pcc import command
 
         return command(a)
     if any(getattr(a, k, None) is not None for k in ("input", "horizon", "base")):
         raise NotImplementedError("forecast PCC options require Chronos-3")
+    if any(getattr(a, k, None) for k in ("audio", "stack", "language")):
+        if getattr(a, "image", None) or getattr(a, "max_seq", None) is not None:
+            raise NotImplementedError("Whisper pcc supports --layers and --greedy")
+        from . import whisper_pcc
+        from .export import Export
+
+        ex = Export(a.export)
+        try:
+            return whisper_pcc.check(ex, a)
+        finally:
+            ex.close()
     _check_pcc_args(a)
     if a.image:
         from .qwen3_vl_pcc import image_pcc
 
         return image_pcc(a)
-    import ttnn
 
     from . import pcc
     from .device import info, open_device
@@ -362,6 +402,9 @@ def cmd_pcc(a):
                     raise NotImplementedError(f"Nemotron-H does not support --{flag}")
         check_modes(ex, speculative=a.mtp or a.spec or a.verify)
         layers = sorted(ints(a.layers)) if a.layers else None
+        _text_only(ex)
+        import ttnn
+
         if a.window and ex.model_type == "qwen2":
             raise NotImplementedError("Qwen2 does not support pcc --window")
         if a.window and ex.model_type in ("qwen3_vl", "qwen3_vl_text"):
@@ -508,15 +551,73 @@ class Stream:
         self.prefix, self.read = self.read, len(self.ids)
 
 
+def _text_only(ex):
+    if getattr(ex, "model_type", None) == "whisper":
+        raise NotImplementedError("Whisper requires transcribe or pcc --audio")
+
+
 def _generation_export(a):
     from .export import Export
 
     ex = Export(a.export)
-    if getattr(ex, "model_type", None) == "chronos3":
+    try:
+        if getattr(ex, "model_type", None) == "chronos3":
+            raise NotImplementedError("Chronos-3 supports forecast and forecast PCC commands")
+        _text_only(ex)
+        check_modes(ex, trace=getattr(a, "trace", False))
+    except BaseException:
         ex.close()
-        raise NotImplementedError("Chronos-3 supports forecast and forecast PCC commands")
-    check_modes(ex, trace=getattr(a, "trace", False))
+        raise
     return ex
+
+
+def cmd_transcribe(a):
+    from .device import open_device
+    from .export import Export
+    from .generate import tokenizer
+    from .models import load
+    from .models.whisper_config import Generation, settings
+    from .whisper_audio import windows
+
+    if (
+        a.do_sample
+        or a.num_beams != 1
+        or a.task != "transcribe"
+        or a.timestamps
+        or a.previous
+        or a.prompt_ids is not None
+        or a.spec
+    ):
+        raise NotImplementedError(
+            "Whisper supports greedy transcription with independent windows and no timestamps"
+        )
+    ex = Export(a.export)
+    dev = None
+    try:
+        if ex.model_type != "whisper":
+            raise NotImplementedError("transcribe requires a Whisper export")
+        generation = Generation(settings(ex.root, "generation_config.json"))
+        if a.language is not None:
+            generation.language(a.language)
+        for waveform in windows(a.wav):
+            if dev is None:
+                dev = open_device(a.device_id)
+                model = load(ex, dev)
+                tok = tokenizer(ex)
+            ids = model.free_tokens(waveform, a.language)
+            decoded = tok.decode([i for i in ids if i < generation.eos], skip_special_tokens=True)
+            text = " ".join(decoded.splitlines()).strip()
+            if text:
+                print(text, flush=True)
+    finally:
+        try:
+            if dev is not None:
+                import ttnn
+
+                ttnn.close_device(dev)
+        finally:
+            ex.close()
+    return 0
 
 
 def _open_model(a, ex=None):
@@ -529,6 +630,7 @@ def _open_model(a, ex=None):
     try:
         if trace and getattr(ex, "model_type", None) == "glm4_moe_lite":
             raise NotImplementedError("glm4_moe_lite: traced decode is unsupported")
+        _text_only(ex)
         dev = open_device(a.device_id, trace_region_size=a.trace_mb << 20 if trace else 0)
         print(f"device: {info(dev)}", flush=True)
         t0 = time.monotonic()
@@ -600,12 +702,12 @@ def cmd_run(a):
 
 
 def cmd_chat(a):
-    import ttnn
-
     from . import generate as g
 
     ex, dev, model = _open_model(a)
     msgs = [{"role": "system", "content": a.system}] if a.system else []
+    import ttnn
+
     try:
         tok, stop = g.tokenizer(ex), g.stop_ids(ex)
         while True:
@@ -638,8 +740,6 @@ def cmd_bench(a):
     tg as tg_n decode steps after a pp of the depth)."""
     import statistics
 
-    import ttnn
-
     from . import generate as g
 
     pps, depths = sorted(ints(a.pp)), sorted(ints(a.depth))
@@ -655,6 +755,8 @@ def cmd_bench(a):
             if value < minimum:
                 raise SystemExit(f"--{option} {value}: must be at least {minimum}")
     ex = _generation_export(a)
+    import ttnn
+
     tok = g.tokenizer(ex)
     text = " ".join(["The quick brown fox jumps over the lazy dog."] * 400)
     ids = tok.encode(text, add_special_tokens=False).ids
@@ -723,13 +825,14 @@ def _trace_args(p):
     p.add_argument("--trace-mb", type=int, default=64, help="the device's trace region, MiB")
 
 
-def _image_arg(p):
+def _image_arg(p, *, allow_audio=False):
     p.add_argument("--image", action="append", metavar="FILE", help="one still image for Qwen3-VL")
 
     def unsupported_media(_):
         raise NotImplementedError("video and audio inputs are unsupported")
 
-    p.add_argument("--video", "--audio", type=unsupported_media, help=argparse.SUPPRESS)
+    flags = ("--video",) if allow_audio else ("--video", "--audio")
+    p.add_argument(*flags, type=unsupported_media, help=argparse.SUPPRESS)
 
 
 class _DefaultsParser(argparse.ArgumentParser):
@@ -774,8 +877,11 @@ def main(argv=None):
     )
     p.set_defaults(fn=cmd_check)
     p = sub.add_parser("pcc", help="layers and greedy tokens against transformers (the ref extra)")
-    _image_arg(p)
+    _image_arg(p, allow_audio=True)
     p.add_argument("export", help="the export's directory")
+    p.add_argument("--audio", help="Whisper reference WAV, one window")
+    p.add_argument("--language", help="Whisper language code")
+    p.add_argument("--stack", choices=("encoder", "decoder"), help="Whisper tower for layer checks")
     p.add_argument("--layers", help="comma-separated layers to compare one by one")
     p.add_argument("--input", help="Chronos-3 history CSV")
     p.add_argument("--horizon", type=int, help="Chronos-3 future steps")
@@ -783,7 +889,7 @@ def main(argv=None):
     p.add_argument(
         "--prefill",
         type=int,
-        help="prompt rows (text default 32, image default the whole expanded prompt)",
+        help="prompt rows (text default 32, Whisper audio 4, image the whole expanded prompt)",
     )
     p.add_argument("--decode", type=int, default=2, help="decode steps after the prompt")
     p.add_argument(
@@ -838,6 +944,20 @@ def main(argv=None):
     for option in ("grouped", "covariates", "text", "aggregation"):
         p.add_argument(f"--{option}", nargs="?", const=True, help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_forecast)
+    p = sub.add_parser("transcribe", help="transcribe consecutive 30-second WAV windows")
+    p.add_argument("export")
+    p.add_argument("wav")
+    p.add_argument("--language", help="language code (default: detect for each window)")
+    p.add_argument("--device-id", type=int, default=0)
+    p.add_argument("--task", default="transcribe")
+    p.add_argument("--num-beams", type=int, default=1)
+    p.add_argument("--do-sample", action="store_true")
+    p.add_argument("--timestamps", "--return-timestamps", action="store_true")
+    p.add_argument("--condition-on-prev-tokens", dest="previous", action="store_true")
+    p.add_argument("--prompt-ids", help="previous-window prompts are unsupported")
+    p.add_argument("--spec", action="store_true")
+    _kernel_args(p)
+    p.set_defaults(fn=cmd_transcribe)
     for name, fn, what in (
         ("run", cmd_run, "one prompt, greedy, printed as it is decoded"),
         ("chat", cmd_chat, "a conversation on the terminal (each turn prefills the whole history)"),
@@ -883,6 +1003,8 @@ def main(argv=None):
         a.kernels = os.environ.get("TENSIX_KERNELS")
     if a.cmd in ("run", "chat", "bench") and is_chronos3(a.export):
         raise NotImplementedError("Chronos-3 supports forecast and forecast PCC commands")
+    if a.cmd == "pcc" and a.prefill is None and not a.image:
+        a.prefill = 4 if a.audio else 32
     if getattr(a, "kernels", None):
         if a.cmd == "forecast" or is_chronos3(a.export):
             raise NotImplementedError("Chronos-3 does not support --kernels")

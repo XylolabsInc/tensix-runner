@@ -60,6 +60,8 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | Chronos-3 | chronos-3-small (BFP4) | Blackhole | layers |
 | Chronos-3 | chronos-3-base (BFP4) | Blackhole | layers |
 | Chronos-3 | chronos-3-large (BFP4) | Blackhole | layers |
+| Whisper | whisper-large-v3 (BFP4) | Blackhole | full model (transcription) |
+| Whisper | whisper-large-v3-turbo (BFP4) | Blackhole | layers |
 
 ## Install
 
@@ -181,6 +183,7 @@ All commands accept `-h` for help. `EXPORT` is an export directory; `NAME` ident
 | `chat EXPORT` | `--system TEXT` (none), `--think`, `--trace` (off), `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--kernels PATH` |
 | `bench EXPORT` | `--pp 512`, `--tg 128`, `--depth 0`, `--repeat 3`, `--max-seq 4096`, `--trace` (off), `--trace-mb 64`, `--device-id 0`, `--kernels PATH` |
 | `forecast EXPORT --input FILE.csv --horizon H` | `--device-id 0`. The CSV has a `value` column and an optional `series_id` column. |
+| `transcribe EXPORT FILE.wav` | `--language CODE` (default: detected for each 30-second window), `--device-id 0`. Prints each window's text in order. |
 
 For `pcc`, `--greedy`, `--spec` and `--window` are nonnegative. `--verify` is zero or 2 to 32 (2 to 8 with kernels);
 `--mtp` requires `--prefill` 2 to 32 (2 to 8 with kernels). For `bench`, `--pp`, `--tg` and `--repeat` are positive,

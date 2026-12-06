@@ -84,6 +84,32 @@ def sdpa_config(device, k_chunk=32):
     )
 
 
+def split_qkv(qkv, heads, kv_heads, decode_memory=None):
+    """Split contiguous projected Q, K and V in channel order, with untransposed prefill keys."""
+    import ttnn
+
+    if decode_memory is not None:
+        return ttnn.experimental.nlp_create_qkv_heads_decode(
+            qkv, num_heads=heads, num_kv_heads=kv_heads, memory_config=decode_memory
+        )
+    return ttnn.experimental.nlp_create_qkv_heads(
+        qkv,
+        num_heads=heads,
+        num_kv_heads=kv_heads,
+        transpose_k_heads=False,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
+def join_heads(attention, decode_heads=None):
+    """Restore the projected channel order after sequence attention or a sharded decode step."""
+    import ttnn
+
+    if decode_heads is not None:
+        return ttnn.experimental.nlp_concat_heads_decode(attention, num_heads=decode_heads)
+    return ttnn.experimental.nlp_concat_heads(attention, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+
 def matrix(device, w, fmt, kernel=True, *, interleaved=False):
     """A PyTorch [out, in] weight on the device as [in, out] at fmt, in DRAM (packed exactly): a
     dense-reader weight when the tensix-kernels path is on (kernels.py) and kernel is True, else a

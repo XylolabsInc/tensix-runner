@@ -22,6 +22,7 @@
 - The worker's `generate` takes an optional `image` path for Qwen3-VL and expands the prompt's one image
   placeholder; `hello` lists the worker's `features`.
 - Forecast independent time series from CSV with Chronos-3 using `tensix-runner forecast`.
+- Whisper large-v3 and large-v3-turbo transcribe WAV audio in 30-second windows with `tensix-runner transcribe`.
 
 ### Fixed
 - `run --raw` and the `pcc` prompt start with BOS for an export without a chat template when its tokenizer's

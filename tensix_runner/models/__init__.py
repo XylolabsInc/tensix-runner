@@ -4,6 +4,7 @@
 
 FAMILIES = {
     "chronos3": "chronos3",
+    "whisper": "whisper",
     "qwen2": "qwen2",
     "nemotron_h": "nemotron_h",
     "qwen3": "qwen3",
@@ -52,6 +53,12 @@ def load(export, device, **kw):
         from .chronos3 import Chronos3
 
         return Chronos3(export, device, **kw)
+    if family == "whisper":
+        from .whisper import Whisper
+
+        if "max_seq" in kw or "trace" in kw:
+            raise NotImplementedError("Whisper requires transcribe or pcc --audio")
+        return Whisper(export, device, **kw)
     if family == "qwen2":
         from .qwen2 import Qwen2
 
