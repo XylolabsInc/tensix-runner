@@ -116,6 +116,17 @@ def cmd_download(a):
     return 0
 
 
+def cmd_speak(a):
+    from .export import Export
+    from .models.qwen3_tts import speak
+
+    ex = Export(a.export)
+    try:
+        return speak(ex, a)
+    finally:
+        ex.close()
+
+
 def cmd_info(a):
     from importlib.metadata import version
 
@@ -183,6 +194,10 @@ def cmd_check(a):
     try:
         layers = ints(a.layers) if a.layers else None
         _check_layers(ex, layers)
+        if getattr(ex, "model_type", None) == "qwen3_tts":
+            from .speech_export import check
+
+            return check(ex, a, layers)
         if getattr(ex, "model_type", None) == "chronos3":
             if getattr(a, "kernels", None):
                 raise NotImplementedError("Chronos-3 does not support --kernels")
@@ -308,7 +323,13 @@ def _check_pcc_args(a):
     if a.prefill is None and not a.image:
         a.prefill = 32
     if a.prefill is not None and (
-        a.prefill < 1 or (not a.image and (a.layers or a.drift) and a.prefill % 32)
+        a.prefill < 1
+        or (
+            not a.image
+            and not getattr(a, "component", None)
+            and (a.layers or a.drift)
+            and a.prefill % 32
+        )
     ):
         raise SystemExit(
             f"--prefill is {a.prefill}: it must be positive and a multiple of 32 for layer checks"
@@ -323,6 +344,8 @@ def _check_pcc_args(a):
         raise SystemExit("--mtp requires --prefill between 2 and the supported row limit")
     if a.greedy < 0:
         raise SystemExit(f"--greedy is {a.greedy}: it must be 0 or more")
+    if getattr(a, "out", None) and not a.greedy:
+        raise SystemExit("--out requires a speech --greedy check")
     if not math.isfinite(a.bar):
         raise SystemExit(f"--bar is {a.bar}: it must be a finite number")
     # one primary check a run (--greedy runs after it): --layers only selects for --spec and --verify
@@ -402,6 +425,14 @@ def cmd_pcc(a):
                     raise NotImplementedError(f"Nemotron-H does not support --{flag}")
         check_modes(ex, speculative=a.mtp or a.spec or a.verify)
         layers = sorted(ints(a.layers)) if a.layers else None
+        if getattr(ex, "model_type", None) == "qwen3_tts":
+            from .speech_pcc import check
+
+            return check(ex, a)
+        if getattr(a, "component", None):
+            raise NotImplementedError("--component is only supported for Qwen3-TTS")
+        if getattr(a, "out", None):
+            raise NotImplementedError("PCC WAV output requires Qwen3-TTS")
         _text_only(ex)
         import ttnn
 
@@ -554,6 +585,8 @@ class Stream:
 def _text_only(ex):
     if getattr(ex, "model_type", None) == "whisper":
         raise NotImplementedError("Whisper requires transcribe or pcc --audio")
+    if getattr(ex, "model_type", None) == "qwen3_tts":
+        raise NotImplementedError("use speak for Qwen3-TTS")
 
 
 def _generation_export(a):
@@ -863,6 +896,46 @@ def main(argv=None):
     p = sub.add_parser("info", help="what ttnn reports about the device")
     p.add_argument("--device-id", type=int, default=0, help="device index")
     p.set_defaults(fn=cmd_info)
+    p = sub.add_parser(
+        "speak",
+        help="synthesize one mono 24 kHz PCM16 WAV",
+        description="Use a Qwen3-TTS bfp4 or bfp8 precision folder as EXPORT.",
+    )
+    p.add_argument("export")
+    p.add_argument("text")
+    p.add_argument("--out", required=True, metavar="FILE.wav")
+    p.add_argument("--speaker", help="CustomVoice speaker (default Ryan)")
+    p.add_argument("--language", default="Auto", help="Auto or a language in the checkpoint config")
+    p.add_argument("--instruct", help="VoiceDesign description or 1.7B-CustomVoice style")
+    p.add_argument("--ref-audio", help="Base reference, mono 24 kHz PCM16 or float32 WAV")
+    p.add_argument("--ref-text", help="Base in-context reference transcript")
+    p.add_argument(
+        "--x-vector-only", action="store_true", help="use only the reference speaker vector"
+    )
+    alignment = p.add_mutually_exclusive_group()
+    alignment.add_argument("--full-text", dest="full", action="store_true")
+    alignment.add_argument("--staggered", dest="full", action="store_false")
+    p.set_defaults(full=None)
+    p.add_argument("--greedy", action="store_true", help="use argmax in both speech stacks")
+    p.add_argument("--seed", type=int, help="seed the device sampler across frames and groups")
+    p.add_argument(
+        "--max-new-tokens",
+        type=int,
+        help="talker selection cap (public default 8192, at most cap minus one completed frames)",
+    )
+    for name in (
+        "temperature",
+        "top-p",
+        "subtalker-temperature",
+        "subtalker-top-p",
+        "repetition-penalty",
+    ):
+        p.add_argument("--" + name, type=float)
+    for name in ("top-k", "subtalker-top-k"):
+        p.add_argument("--" + name, type=int)
+    p.add_argument("--device-id", type=int, default=0)
+    _kernel_args(p)
+    p.set_defaults(fn=cmd_speak)
     p = sub.add_parser("check", help="every matrix packs without moving a value")
     p.add_argument("export", help="the export's directory")
     g = p.add_mutually_exclusive_group()
@@ -886,6 +959,11 @@ def main(argv=None):
     p.add_argument("--input", help="Chronos-3 history CSV")
     p.add_argument("--horizon", type=int, help="Chronos-3 future steps")
     p.add_argument("--base", help="Chronos-3 public base checkpoint for a CPU rounding comparison")
+    p.add_argument(
+        "--component",
+        choices=("talker", "code-predictor", "codec-decoder"),
+        help="Qwen3-TTS component (default talker)",
+    )
     p.add_argument(
         "--prefill",
         type=int,
@@ -929,6 +1007,14 @@ def main(argv=None):
         type=int,
         default=0,
         help="a sliding window for this check, set on both sides (reaches the window's edge in a short prompt)",
+    )
+    p.add_argument("--ref-audio", help="Base speech reference for PCC")
+    p.add_argument("--ref-text", help="Base reference transcript for PCC")
+    p.add_argument(
+        "--out", metavar="FILE.wav", help="write the device WAV from a speech --greedy check"
+    )
+    p.add_argument(
+        "--x-vector-only", action="store_true", help="Base speaker-only PCC conditioning"
     )
     p.add_argument("--bar", type=float, default=0.99, help="the PCC every output must reach")
     p.add_argument("--device-id", type=int, default=0, help="device index")

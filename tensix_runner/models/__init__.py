@@ -10,6 +10,7 @@ FAMILIES = {
     "qwen3": "qwen3",
     "qwen3_vl": "qwen3_vl",
     "qwen3_vl_text": "qwen3_vl",
+    "qwen3_tts": "qwen3_tts",
     "llama": "llama",
     "mistral": "llama",
     "granite": "granite",
@@ -59,6 +60,8 @@ def load(export, device, **kw):
         if "max_seq" in kw or "trace" in kw:
             raise NotImplementedError("Whisper requires transcribe or pcc --audio")
         return Whisper(export, device, **kw)
+    if family == "qwen3_tts":
+        raise NotImplementedError("Qwen3-TTS requires the speak entry point")
     if family == "qwen2":
         from .qwen2 import Qwen2
 

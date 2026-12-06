@@ -58,12 +58,18 @@ class PagedKV:
         block its row falls in, all users at once: users whose rows share a block keep only one of
         their rows (on ttsim, the last user's). A verify's rows are one sequence's consecutive
         positions, so they are written one user at a time."""
+        self.write_rows(((k, self.k), (v, self.v)), pos, users)
+
+    def write_rows(self, rows_and_caches, pos, users):
+        """Write each set of decode rows into its cache using the sequence's shared pages."""
         import ttnn
 
         t = self.table(1)
         if users == 1:
-            ttnn.experimental.paged_update_cache(self.k, k, update_idxs_tensor=pos, page_table=t)
-            ttnn.experimental.paged_update_cache(self.v, v, update_idxs_tensor=pos, page_table=t)
+            for rows, cache in rows_and_caches:
+                ttnn.experimental.paged_update_cache(
+                    cache, rows, update_idxs_tensor=pos, page_table=t
+                )
             return
         if self._one is None:  # one user's row on one core
             core = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
@@ -75,7 +81,7 @@ class PagedKV:
                 use_height_and_width_as_shard_shape=True,
             )
         idx = [ttnn.slice(pos, [u], [u + 1]) for u in range(users)]
-        for rows, cache in ((k, self.k), (v, self.v)):
+        for rows, cache in rows_and_caches:
             flat = ttnn.sharded_to_interleaved(rows, ttnn.L1_MEMORY_CONFIG)
             h, d = flat.shape[2], flat.shape[3]
             for u in range(users):
@@ -90,7 +96,7 @@ class PagedKV:
         for i in idx:
             ttnn.deallocate(i)
 
-    def attend(self, q, pos, scale, ckc, users=1, window=None):
+    def attend(self, q, pos, scale, ckc, users=1, window=None, *, values=None):
         """Decode attention of q [1, users, heads (32), head_dim] over each user's positions up to
         and including its own in pos (with window, only the last window of them)."""
         import ttnn
@@ -98,7 +104,7 @@ class PagedKV:
         return ttnn.transformer.paged_scaled_dot_product_attention_decode(
             q,
             self.k,
-            self.v,
+            self.v if values is None else values,
             page_table_tensor=self.table(users),
             cur_pos_tensor=pos,
             scale=scale,

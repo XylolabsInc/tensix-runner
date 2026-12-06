@@ -50,7 +50,12 @@ def _unique_records(pairs):
 
 
 class Export:
-    def __init__(self, root):
+    # Defaults for objects built without __init__ (tests) and for every non-speech export.
+    speech = False
+    records = None
+    codec = None
+
+    def __init__(self, root, *, _tokenizer=False):
         self.root = Path(root).expanduser()
         cfg, man = self.root / "config.json", self.root / "quant4.json"
         if not cfg.is_file():
@@ -60,18 +65,26 @@ class Export:
             self.config = json.loads(cfg.read_text())
             if not isinstance(self.config, dict):
                 raise ExportError(f"{cfg}: expected a JSON object")
+            if _tokenizer and self.config.get("model_type") != "qwen3_tts_tokenizer_12hz":
+                raise NotImplementedError("unsupported speech tokenizer")
+            self.speech = self.config.get("model_type") in ("qwen3_tts", "qwen3_tts_tokenizer_12hz")
+            self.records = None
+            self.codec = None
             model_type = self.model_type
             glm = model_type == "glm4_moe_lite"
             chronos = model_type == "chronos3"
             whisper = model_type == "whisper"
             read_options = (
-                {"object_pairs_hook": _unique_records} if glm or chronos or whisper else {}
+                {"object_pairs_hook": _unique_records}
+                if glm or chronos or whisper or self.speech
+                else {}
             )
             if chronos:
                 self.config = json.loads(cfg.read_text(), **read_options)
             if raw is None:
                 if (
                     model_type in ("glm4_moe_lite", "gpt_oss", "nemotron_h", "chronos3", "whisper")
+                    or self.speech
                     or self.is_qwen35_moe
                     or (
                         FAMILIES.get(model_type) == "gemma4"
@@ -155,16 +168,35 @@ class Export:
             self.layout = Layout(self)
         else:
             self.prefix = self._prefix()
+        if self.speech:
+            from .speech_export import declarations, read_records
+
+            self.records = read_records(self)
+            self.tensor_formats = declarations(self)
+            if self.model_type == "qwen3_tts":
+                if self.config.get("tokenizer_type") != "qwen3_tts_tokenizer_12hz":
+                    raise NotImplementedError("Qwen3-TTS requires the 12 Hz speech tokenizer")
+                self.codec = Export(self.root / "speech_tokenizer", _tokenizer=True)
+                if self.codec.manifest.get("variant") != self.manifest.get("variant"):
+                    raise ExportError("speech tokenizer and talker precision variants disagree")
+                if (self.codec.records is None) != (self.records is None):
+                    raise ExportError("packed speech exports require tile records at both levels")
 
     @property
     def text_config(self):
         """The language model's config (multimodal checkpoints nest it as text_config)."""
+        if self.config.get("model_type") == "qwen3_tts":
+            return self.config["talker_config"]
+        if self.config.get("model_type") == "qwen3_tts_tokenizer_12hz":
+            return self.config["decoder_config"]
         return self.config.get("text_config", self.config)
 
     @property
     def model_type(self):
         if self.config.get("model_type") == "chronos3":
             return "chronos3"
+        if self.config.get("model_type") in ("qwen3_tts", "qwen3_tts_tokenizer_12hz"):
+            return self.config["model_type"]
         return self.text_config.get("model_type") or self.config.get("model_type")
 
     @property
@@ -202,16 +234,23 @@ class Export:
                     raise ExportError(
                         f"layer {layer} {proj}: format {fmt!r} is not one of {FORMATS}"
                     )
+                if info.get("online") and self.speech:
+                    raise NotImplementedError(f"layer {layer} {proj}: online weight rotation")
                 if info.get("online"):
                     if self.model_type == "glm4_moe_lite":
                         raise NotImplementedError(f"layer {layer} {proj}: online rotation")
                     raise ExportError(
                         f"layer {layer} {proj}: an online rotation, which this runner does not apply"
                     )
-                key = (i, proj.removesuffix(".weight"))
-                if key in out:
-                    raise ExportError(f"layer {layer}: duplicate format for {proj}")
-                out[key] = fmt
+                if self.speech:
+                    if (i, proj) in out:
+                        raise ExportError(f"duplicate speech projection {layer}/{proj}")
+                    out[(i, proj)] = fmt
+                else:
+                    key = (i, proj.removesuffix(".weight"))
+                    if key in out:
+                        raise ExportError(f"layer {layer}: duplicate format for {proj}")
+                    out[key] = fmt
         if not out:
             raise ExportError(f"{self.root}: quant4.json lists no layers")
         if self.is_qwen35_moe:
@@ -238,6 +277,11 @@ class Export:
     def _prefix(self):
         """The text model's tensor prefix: "model." (Qwen3) or "model.language_model." (the
         multimodal checkpoints of Qwen3.5 and Gemma 4)."""
+        if self.speech:
+            prefix = self.manifest.get("layer_prefix")
+            if not isinstance(prefix, str) or not prefix.endswith("layers."):
+                raise ExportError(f"{self.root}: missing layer_prefix")
+            return prefix.removesuffix("layers.")
         layer, proj = min(self.formats)
         qwen35_moe = self.is_qwen35_moe
         if (
@@ -470,12 +514,25 @@ class Export:
         from safetensors import SafetensorError
 
         try:
-            return self._handle(name).get_tensor(name)
+            tensor = self._handle(name).get_tensor(name)
         except SafetensorError as e:
             raise ExportError(f"{self.root}: cannot read indexed tensor {name}: {e}") from e
+        if self.records is not None and name in self.records:
+            from .speech_export import unpack
+
+            return unpack(name, tensor, self.records[name])
+        return tensor
+
+    def shape(self, name):
+        """The logical stored shape without materializing a bf16 or packed tensor."""
+        if self.records is not None and name in self.records:
+            return self.records[name]["stored_shape"]
+        return self.part(name).get_shape()
 
     def part(self, name):
         """A tensor to read in parts: indexing it (part(name)[:, a:b]) reads only those values."""
+        if self.records is not None and name in self.records:
+            return self.get(name)
         from safetensors import SafetensorError
 
         try:
@@ -485,6 +542,8 @@ class Export:
 
     def close(self):
         self._handles.clear()
+        if self.codec is not None:
+            self.codec.close()
 
 
 def _save_formats(path, formats):

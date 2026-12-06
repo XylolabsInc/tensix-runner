@@ -36,6 +36,8 @@ class Qwen3Layer:
     _pack_options = MappingProxyType({})
     _qk_norm_names = ("self_attn.q_norm", "self_attn.k_norm")
     _norm_after_rope = False
+    # The speech decoder scales each branch before its residual add and bounds its context.
+    attn_scale = mlp_scale = window = None
 
     def __init__(self, model, i):
         ex, dev, c = model.export, model.device, model.cfg
@@ -103,20 +105,55 @@ class Qwen3Layer:
         )
         return ttnn.to_memory_config(y, mc)
 
-    def _rotate_qk(self, q, k, cos, sin, decode):
-        """Rotate Q and K and apply any per-head norms in the checkpoint's order."""
+    def _rotate(self, x, cos, sin, decode):
+        """Rotate the prefill or decode heads using their matching cosine and sine rows."""
         import ttnn
 
+        return ttnn.experimental.rotary_embedding_hf(x, cos, sin, is_decode_mode=decode)
+
+    def _rotate_qk(self, q, k, cos, sin, decode):
+        """Rotate Q and K and apply any per-head norms in the checkpoint's order."""
         norm = self.model.cfg.qk_norm
         if norm and not self._norm_after_rope:
             q = self._head_norm(q, self.q_norm, decode)
             k = self._head_norm(k, self.k_norm, decode)
-        q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, is_decode_mode=decode)
-        k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, is_decode_mode=decode)
+        q = self._rotate(q, cos, sin, decode)
+        k = self._rotate(k, cos, sin, decode)
         if norm and self._norm_after_rope:
             q = self._head_norm(q, self.q_norm, decode)
             k = self._head_norm(k, self.k_norm, decode)
         return q, k
+
+    def _sdpa(self, q, k, v):
+        """Attend to the causal prefill context, applying this layer's window when configured."""
+        import ttnn
+
+        return ttnn.transformer.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            is_causal=True,
+            scale=self.model.cfg.attention_scale,
+            compute_kernel_config=ops.compute_config("hifi4"),
+            program_config=ops.sdpa_config(self.model.device),
+            **({"sliding_window_size": self.window} if self.window is not None else {}),
+        )
+
+    def _prefill_attention(self, q, k, v):
+        """Save the prefill keys and values for the following decode steps."""
+        self.kv.fill(k, v)
+        return self._sdpa(q, k, v)
+
+    def _decode_attention(self, q, k, v, pos, users):
+        """Write the new rows before attending through each user's current position."""
+        import ttnn
+
+        self.kv.update(k, v, pos, users)
+        ttnn.deallocate(k)
+        ttnn.deallocate(v)
+        return self.kv.attend(
+            q, pos, self.model.cfg.attention_scale, ops.compute_config("hifi4"), users
+        )
 
     def prefill(self, x, cos, sin, q_scale=None):
         """x [1, 1, T, dim] from position 0; fills the KV cache's first T rows."""
@@ -131,16 +168,7 @@ class Qwen3Layer:
         q, k = self._rotate_qk(q, k, cos, sin, False)
         if q_scale is not None:
             q = ttnn.multiply(q, q_scale)
-        self.kv.fill(k, v)
-        a = ttnn.transformer.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            is_causal=True,
-            scale=c.attention_scale,
-            compute_kernel_config=ops.compute_config("hifi4"),
-            program_config=ops.sdpa_config(self.model.device),
-        )
+        a = self._prefill_attention(q, k, v)
         for t in (q, k, v):
             ttnn.deallocate(t)
         o = ops.join_heads(a)
@@ -165,10 +193,7 @@ class Qwen3Layer:
             q = ttnn.to_memory_config(q, ttnn.L1_MEMORY_CONFIG)
             q = ttnn.multiply(q, q_scale, memory_config=ttnn.L1_MEMORY_CONFIG)
             q = ttnn.to_memory_config(q, mc)
-        self.kv.update(k, v, pos, users)
-        ttnn.deallocate(k)
-        ttnn.deallocate(v)
-        a = self.kv.attend(q, pos, c.attention_scale, ops.compute_config("hifi4"), users)
+        a = self._decode_attention(q, k, v, pos, users)
         ttnn.deallocate(q)
         a = ttnn.to_memory_config(a, mcs["sdpa_out"])
         o = ops.join_heads(a, c.heads)
@@ -185,12 +210,16 @@ class Qwen3Layer:
         y = ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt))
         y = ops.rows(ops.scale(y, c.residual_multiplier), n)
         ttnn.deallocate(o)
+        if self.attn_scale is not None:
+            y = ttnn.multiply(y, self.attn_scale)
         s = ttnn.add(x, y)
         ttnn.deallocate(y)
         ttnn.deallocate(x)  # the layer's input, made by the step before it
         h = ops.rms_norm(s, self.mlp_norm, c.eps)
         m = ops.rows(ops.scale(self.mlp(h), c.residual_multiplier), n)
         ttnn.deallocate(h)
+        if self.mlp_scale is not None:
+            m = ttnn.multiply(m, self.mlp_scale)
         out = ttnn.add(s, m)
         ttnn.deallocate(m)
         ttnn.deallocate(s)
