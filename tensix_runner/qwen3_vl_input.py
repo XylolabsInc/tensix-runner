@@ -115,6 +115,20 @@ def image_prompt(export, prompt, files, *, raw=False, thinking=False):
         raise NotImplementedError(f"{export.model_type} does not support image input")
     if len(files) != 1:
         raise NotImplementedError("Qwen3-VL supports exactly one image")
+    items = [{"type": "image"}, {"type": "text", "text": prompt}]
+    text = (
+        prompt
+        if raw
+        else generate.chat_prompt(export, [{"role": "user", "content": items}], thinking=thinking)
+    )
+    tokens = generate.tokenizer(export).encode(text, add_special_tokens=False).ids
+    if "<|audio_pad|>" in text:
+        raise NotImplementedError("video and audio inputs are unsupported")
+    return image_prompt_from_ids(export, tokens, files[0])
+
+
+def image_prompt_from_ids(export, tokens, path):
+    """Read one still image and replace the wrapped pad in the caller's encoded prompt."""
     processor_file = export.root / "preprocessor_config.json"
     if processor_file.is_file():
         processor = json.loads(processor_file.read_text())
@@ -133,26 +147,20 @@ def image_prompt(export, prompt, files, *, raw=False, thinking=False):
         }.items():
             if processor.get(field, expected) != expected:
                 raise NotImplementedError(f"unsupported image processor {field}")
-    path = Path(files[0])
+    path = Path(path)
     if path.suffix.lower() in VIDEO_SUFFIXES | AUDIO_SUFFIXES:
         raise NotImplementedError("video and audio inputs are unsupported")
-    with Image.open(path) as image:
-        pixels, grid = patch_rows(image)
-    items = [{"type": "image"}, {"type": "text", "text": prompt}]
-    text = (
-        prompt
-        if raw
-        else generate.chat_prompt(export, [{"role": "user", "content": items}], thinking=thinking)
-    )
-    tokens = generate.tokenizer(export).encode(text, add_special_tokens=False).ids
-    pad = export.config["image_token_id"]
-    if export.config.get("video_token_id") in tokens or "<|audio_pad|>" in text:
+    config = export.config
+    pad = config["image_token_id"]
+    if config.get("video_token_id") in tokens:
         raise NotImplementedError("video and audio inputs are unsupported")
-    if tokens.count(export.config["vision_start_token_id"]) > 1 and tokens.count(pad) > 1:
+    if tokens.count(config["vision_start_token_id"]) > 1 and tokens.count(pad) > 1:
         raise NotImplementedError("Qwen3-VL supports exactly one image")
     if tokens.count(pad) != 1:
         raise ValueError("expected one wrapped <|image_pad|> placeholder")
+    with Image.open(path) as image:
+        pixels, grid = patch_rows(image)
     request = ImagePrompt(pixels, grid, tokens.index(pad))
-    tokens[request.start : request.start + 1] = [pad] * request.count
-    request.validate(export.config, tokens)
-    return tokens, request
+    expanded = tokens[: request.start] + [pad] * request.count + tokens[request.start + 1 :]
+    request.validate(config, expanded)
+    return expanded, request

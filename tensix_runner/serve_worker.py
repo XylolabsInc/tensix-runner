@@ -166,7 +166,23 @@ def _parse_request(payload):
             return "error", _error(
                 "protocol", f"invalid or missing {name}", _generation_id(request)
             )
+    if request["type"] == "generate" and "image" in request and not _string(request["image"]):
+        return "error", _error("protocol", "invalid image", _generation_id(request))
     return "request", request
+
+
+def _cancel_before_generation(request_id, n_prompt):
+    """Report cancellation before the greedy loop starts."""
+    return {
+        "type": "done",
+        "id": request_id,
+        "reason": "cancel",
+        "n_prompt": n_prompt,
+        "n_new": 0,
+        "prefill_s": 0.0,
+        "decode_s": 0.0,
+        "cpu_s": 0.0,
+    }
 
 
 def _close(export, device_handle):
@@ -307,28 +323,39 @@ class _Worker:
                 _recover(_close, export, device_handle)
         return reply
 
+    def _image_prompt(self, tokens, path):
+        """Prepare and check the image prompt before the model runs."""
+        if not hasattr(self.model, "image_inputs"):
+            raise NotImplementedError("this model does not support image input")
+        if not os.path.isabs(path):
+            raise ValueError("image must be an absolute path")
+
+        from .qwen3_vl_input import image_prompt_from_ids
+
+        tokens, image = image_prompt_from_ids(self.export, tokens, path)
+        if len(tokens) > self.model.max_seq:
+            raise ValueError(
+                f"expanded image prompt has {len(tokens)} tokens, exceeding max_seq "
+                f"{self.model.max_seq}"
+            )
+        return tokens, image
+
     def _generate(self, request):
         request_id = request["id"]
         tokens = request["tokens"]
+        image_path = request.get("image")
         n_prompt = len(tokens)
         with self.cancel_lock:
             self.queued_ids[request_id] -= 1
             if not self.queued_ids[request_id]:
                 del self.queued_ids[request_id]
-            if request_id in self.pending_cancels:
+            queued_cancel = request_id in self.pending_cancels
+            if queued_cancel:
                 self.pending_cancels.remove(request_id)
-                return {
-                    "type": "done",
-                    "id": request_id,
-                    "reason": "cancel",
-                    "n_prompt": n_prompt,
-                    "n_new": 0,
-                    "prefill_s": 0.0,
-                    "decode_s": 0.0,
-                    "cpu_s": 0.0,
-                }
+                if image_path is None or self.model is None:
+                    return _cancel_before_generation(request_id, n_prompt)
             self.running_id = request_id
-            self.canceled = False
+            self.canceled = queued_cancel
 
         t1 = t2 = None
         try:
@@ -344,6 +371,19 @@ class _Worker:
                     }
 
             from .generate import generate
+
+            image_options = {}
+            if image_path is not None:
+                try:
+                    tokens, image = self._image_prompt(tokens, image_path)
+                except Exception as exc:  # noqa: BLE001 - Image input errors keep the model loaded.
+                    return _exception_reply("generate", exc, request_id)
+                n_prompt = len(tokens)
+                with self.cancel_lock:
+                    if self.canceled:
+                        return _cancel_before_generation(request_id, n_prompt)
+
+                image_options["image"] = image
 
             max_new, stop = request["max_new"], set(request["stop_ids"])
             fits = 0 < n_prompt <= self.model.max_seq
@@ -366,7 +406,9 @@ class _Worker:
             cpu_start = _cpu_seconds()
             t0 = time.perf_counter()
             try:
-                out, prefill_s, decode_s = generate(self.model, tokens, max_new, stop, on_token)
+                out, prefill_s, decode_s = generate(
+                    self.model, tokens, max_new, stop, on_token, **image_options
+                )
             except _Canceled:
                 pass
             except (_ReplyClosed, _ReplyTooLarge):
@@ -410,6 +452,7 @@ class _Worker:
             return {
                 "type": "hello",
                 "proto": 1,
+                "features": ["image"],
                 "tensix_runner": _version("tensix-runner", __version__),
                 "ttnn": _version("ttnn", None),
                 "device": self.device_info,

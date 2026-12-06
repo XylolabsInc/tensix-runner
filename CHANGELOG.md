@@ -19,6 +19,8 @@
 - Nemotron-H BFP4 exports with Mamba-2, attention and routed experts.
 - Hunyuan dense exports. If `quant4.json` is absent, the loader takes each decoder matrix's format from its stored values.
 - Qwen3-VL 4B and 8B BFP4 exports accept text and a still image as input and generate text.
+- The worker's `generate` takes an optional `image` path for Qwen3-VL and expands the prompt's one image
+  placeholder; `hello` lists the worker's `features`.
 - Forecast independent time series from CSV with Chronos-3 using `tensix-runner forecast`.
 
 ### Fixed

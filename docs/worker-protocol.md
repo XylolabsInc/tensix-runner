@@ -26,16 +26,16 @@ and cleanup. EOF between frames acts as `exit` after queued requests.
 
 ## Requests and replies
 
-All listed request fields are required. The worker ignores extra fields. Integer fields reject
-JSON booleans. A `max_seq` must be a positive multiple of 32. `device_id`, `trace_mb`, `max_new`,
-and token IDs must be nonnegative integers. `dir` must be a nonempty string. `id` is an opaque
-string that the client supplies.
+All listed request fields are required unless marked optional. The worker ignores extra fields.
+Integer fields reject JSON booleans. A `max_seq` must be a positive multiple of 32. `device_id`,
+`trace_mb`, `max_new`, and token IDs must be nonnegative integers. `dir` must be a nonempty
+string. `id` is an opaque string that the client supplies.
 
 | Request | Fields | Reply | Fields |
 |---|---|---|---|
-| `hello` | Integer `proto` equal to `1` | `hello` | Integer `proto` equal to `1`, versions `tensix_runner` and `ttnn`, and `device` as an object or `null` |
+| `hello` | Integer `proto` equal to `1` | `hello` | Integer `proto` equal to `1`, versions `tensix_runner` and `ttnn`, string array `features`, and `device` as an object or `null` |
 | `load` | String `dir`, integers `max_seq`, `trace_mb`, and `device_id`, and booleans `trace` and `kernels` | `loaded` | String `family`, integer `max_seq` from the model, number `seconds`, and object `device` |
-| `generate` | String `id`, integer arrays `tokens` and `stop_ids` with IDs below the loaded model's vocabulary size, and integer `max_new` | `token` for each new token, then `done` | Each `token` has string `id` and integer `t`. The `done` fields are listed below. |
+| `generate` | String `id`, integer arrays `tokens` and `stop_ids` with IDs below the loaded model's vocabulary size, integer `max_new`, and optional string `image` | `token` for each new token, then `done` | Each `token` has string `id` and integer `t`. The `done` fields are listed below. |
 | `cancel` | String `id` | None | |
 | `encode` | String `text` | `encoded` | Integer array `ids` |
 | `render` | Array `messages` of objects with string `role` and `content`, and boolean `think` | `rendered` | String `text` |
@@ -47,6 +47,8 @@ and `l1_bytes` (integers), and `simulator` (boolean). `hello` returns `null` for
 model has loaded and after it is unloaded.
 `hello` reports installed versions when available. If package metadata cannot be read, it uses
 `tensix_runner.__version__` for `tensix_runner` and `null` for `ttnn`.
+`hello` also reports `"features": ["image"]`. Clients can use this field before loading a model
+to detect whether the worker accepts `image`.
 
 ### Model and tokenizer
 
@@ -64,16 +66,23 @@ disabled. `unload` releases the model, tokenizer, device, and export, and is saf
 
 ### Generation and cancellation
 
-`generate` takes prompt IDs in `tokens` and uses `stop_ids` as its stop set. For a positive
-`max_new` and a nonempty prompt that fits, the worker caps the budget at
-`max_seq - len(tokens) + 1`. Prefill produces the first token, so a prompt that fills the cache
-can still produce one token. With a positive budget, an empty or overfull prompt is a `generate`
-error. A zero budget returns `length` with zero new tokens and zero prefill and decode seconds.
+`generate` takes prompt IDs in `tokens` and uses `stop_ids` as its stop set. On Qwen3-VL, the
+optional `image` field is an absolute path to one readable still image on the worker's filesystem.
+The client renders the prompt with exactly one adjacent
+`<|vision_start|><|image_pad|><|vision_end|>` span and sends its IDs with a single `<|image_pad|>`.
+The worker uses the same processor checks and pixel preparation as `tensix-runner run --image`
+and expands the pad to the number of image rows.
+
+For a positive `max_new` and a nonempty prompt that fits, the worker caps the budget at
+`max_seq - n_prompt + 1`, using the expanded length for images. Prefill produces the first
+token, so a prompt that fills the cache can still produce one token. With a positive budget,
+an empty or overfull prompt is a `generate` error. A zero budget returns `length` with zero new
+tokens and zero prefill and decode seconds after any image prompt validation.
 
 Every selected token, including the prefill token and any stop token, is sent as a `token` frame.
 The `done` frame has the request's string `id`, a string `reason`, integer `n_prompt` and `n_new`,
-and numeric `prefill_s`, `decode_s`, and `cpu_s`. `n_prompt` counts the input tokens and `n_new`
-counts the token frames sent.
+and numeric `prefill_s`, `decode_s`, and `cpu_s`. `n_prompt` counts the prompt tokens after any
+image expansion and `n_new` counts the token frames sent.
 
 | Reason | Condition |
 |---|---|
@@ -105,11 +114,15 @@ frame.
 | `state` | `generate`, `encode`, or `render` before a successful load or after unload, unless a queued `generate` was canceled. |
 | `oom` | `MemoryError`, an `OSError` with `ENOMEM`, or a backend `RuntimeError` with an allocation diagnostic containing `out of memory`, case-insensitively. This takes precedence over the operation's error kind. |
 | `load` | Other export, kernel setup, device initialization or inspection, or model loading errors. |
-| `generate` | A prompt or stop ID is outside the vocabulary, the greedy loop rejects the prompt, or prefill or decode fails. |
+| `generate` | A prompt or stop ID is outside the vocabulary, an image or prompt fails validation, or prefill or decode fails. |
 | `internal` | An oversize reply, a tokenizer, template, or cleanup failure, or another unexpected worker exception. |
 
+A model without image support, an invalid path, an unreadable or missing file, a video or audio
+suffix, an invalid placeholder span, or an expanded image prompt over `max_seq` produces a
+`generate` error.
+
 A failed load closes any device and export it opened. A generation failure during prefill or
-decode unloads the model so the client can load again. Prompt validation failures, oversize
-replies, and cancellation keep the model loaded. The worker stays available after recoverable
-request errors. It logs cleanup failures during recovery to stderr and replies with the error that
-triggered recovery.
+decode unloads the model so the client can load again. Prompt and image validation failures,
+oversize replies, and cancellation keep the model loaded. The worker stays available after
+recoverable request errors. It logs cleanup failures during recovery to stderr and replies with
+the error that triggered recovery.

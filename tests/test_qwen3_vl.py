@@ -14,7 +14,7 @@ import torch
 from conftest import write_export
 from PIL import Image
 
-from tensix_runner import rope
+from tensix_runner import rope, serve_worker
 from tensix_runner.export import Export, ExportError
 from tensix_runner.models import FAMILIES
 from tensix_runner.models.qwen3 import Qwen3
@@ -223,6 +223,157 @@ def test_unsupported_media(prompt_export):
     prompt_export.model_type = "qwen3"
     with pytest.raises(NotImplementedError, match="image"):
         image_prompt(prompt_export, "x", [PNG])
+
+
+@pytest.fixture
+def image_worker(prompt_export):
+    worker = serve_worker._Worker(None)
+    worker.export = prompt_export
+    worker.vocab_size = TEXT["vocab_size"]
+    worker.model = SimpleNamespace(max_seq=96, image_inputs=True)
+    return worker
+
+
+def _worker_generate(worker, **fields):
+    request = {
+        "type": "generate",
+        "id": "image-test",
+        "tokens": [2, 200, 202, 201, 0],
+        "max_new": 2,
+        "stop_ids": [],
+    } | fields
+    action, payload = serve_worker._parse_request(json.dumps(request).encode())
+    if action == "error":
+        return payload
+    worker.queued_ids[request["id"]] = 1
+    return worker._dispatch(payload)
+
+
+def test_worker_hello_advertises_images_before_load():
+    worker = serve_worker._Worker(None)
+    hello = worker._dispatch({"type": "hello", "proto": 1})
+    assert hello["features"] == ["image"]
+    assert hello["device"] is None
+
+
+def test_worker_uses_cli_image_rows_and_caps_expanded_budget(image_worker, tmp_path):
+    expected_ids, expected_image = image_prompt(image_worker.export, "x", [PNG])
+    path = tmp_path / "still.img"
+    path.write_bytes(PNG.read_bytes())
+    emitted = []
+    image_worker._send = emitted.append
+
+    def prefill(tokens, *, image):
+        assert tokens == expected_ids
+        assert (image.grid, image.start) == (expected_image.grid, expected_image.start)
+        assert torch.equal(image.pixels, expected_image.pixels)
+        return 1
+
+    def decode(token, position):
+        assert position == len(expected_ids) + token - 1
+        return token + 1
+
+    image_worker.model.prefill = prefill
+    image_worker.model.decode = decode
+    reply = _worker_generate(image_worker, image=str(path), max_new=20)
+    assert reply["type"] == "done" and reply["reason"] == "length"
+    assert reply["n_prompt"] == len(expected_ids) == 88
+    assert reply["n_new"] == 9
+    assert emitted == [{"type": "token", "id": "image-test", "t": t} for t in range(1, 10)]
+
+
+def test_worker_queued_image_cancel_reports_expanded_length(image_worker):
+    image_worker.pending_cancels.add("image-test")
+    assert _worker_generate(image_worker, image=str(PNG)) == {
+        "type": "done",
+        "id": "image-test",
+        "reason": "cancel",
+        "n_prompt": 88,
+        "n_new": 0,
+        "prefill_s": 0.0,
+        "decode_s": 0.0,
+        "cpu_s": 0.0,
+    }
+
+
+def _assert_worker_image_error(worker, match, **fields):
+    model = worker.model
+    reply = _worker_generate(worker, **fields)
+    assert (reply["type"], reply["kind"], reply["id"]) == ("error", "generate", "image-test")
+    assert match in reply["msg"]
+    assert worker.model is model
+
+
+def test_worker_rejects_image_on_text_model_and_still_generates_text(image_worker):
+    del image_worker.model.image_inputs
+    _assert_worker_image_error(image_worker, "does not support image", image=str(PNG))
+    emitted = []
+    image_worker._send = emitted.append
+
+    def prefill(tokens):
+        assert tokens == [2, 12]
+        return 7
+
+    image_worker.model.prefill = prefill
+    reply = _worker_generate(image_worker, tokens=[2, 12], stop_ids=[7])
+    assert reply["type"] == "done" and reply["reason"] == "stop"
+    assert reply["n_prompt"] == 2 and reply["n_new"] == 1
+    assert emitted == [{"type": "token", "id": "image-test", "t": 7}]
+
+
+@pytest.mark.parametrize("image", [None, True, 123, []])
+def test_worker_image_field_requires_string(image_worker, image):
+    reply = _worker_generate(image_worker, image=image)
+    assert (reply["type"], reply["kind"], reply["id"]) == ("error", "protocol", "image-test")
+    assert "image" in reply["msg"]
+
+
+def test_worker_image_path_must_be_absolute(image_worker):
+    _assert_worker_image_error(image_worker, "absolute path", image="tests/data/tensor.png")
+
+
+@pytest.mark.parametrize(
+    "name,match",
+    [
+        ("missing.png", "No such file"),
+        ("unreadable.img", "cannot identify image file"),
+        ("video.MP4", "video and audio"),
+        ("audio.wav", "video and audio"),
+    ],
+)
+def test_worker_rejects_bad_image_files(image_worker, tmp_path, name, match):
+    path = tmp_path / name
+    if name == "unreadable.img":
+        path.write_bytes(b"invalid image data")
+    _assert_worker_image_error(image_worker, match, image=str(path))
+
+
+@pytest.mark.parametrize(
+    "tokens,match",
+    [
+        ([2, 0], "placeholder"),
+        ([200, 202, 201, 200, 202, 201], "exactly one image"),
+        ([200, 202, 202, 201], "placeholder"),
+        ([200, 202, 0, 201], "span"),
+        ([200, 202, 201, 203], "video"),
+    ],
+)
+def test_worker_rejects_invalid_image_spans(image_worker, tokens, match):
+    _assert_worker_image_error(image_worker, match, image=str(PNG), tokens=tokens)
+
+
+@pytest.mark.parametrize("max_new", [0, 2])
+def test_worker_rejects_overfull_expanded_prompt(image_worker, max_new):
+    image_worker.model.max_seq = 64
+    _assert_worker_image_error(
+        image_worker, "exceeding max_seq 64", image=str(PNG), max_new=max_new
+    )
+
+
+def test_worker_checks_image_processor(image_worker):
+    processor = image_worker.export.root / "preprocessor_config.json"
+    processor.write_text(json.dumps({"merge_size": 4}))
+    _assert_worker_image_error(image_worker, "merge_size", image=str(PNG))
 
 
 @pytest.mark.parametrize(
