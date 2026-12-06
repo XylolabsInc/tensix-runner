@@ -19,6 +19,7 @@ tensix-runner bench EXPORT [--pp 512] [--tg 128] [--depth 0]        llama-bench'
 """
 
 import argparse
+import json
 import math
 import os
 import sys
@@ -42,11 +43,12 @@ def _check_layers(ex, layers):
     if getattr(ex, "model_type", None) == "whisper":
         ex.speech_config.select("encoder", layers)
         return
-    count = (
-        ex.chronos3.cfg.layers
-        if getattr(ex, "model_type", None) == "chronos3"
-        else ex.text_config["num_hidden_layers"]
-    )
+    if getattr(ex, "model_type", None) == "chronos3":
+        count = ex.chronos3.cfg.layers
+    elif ex.text_config.get("model_type") == "RLDX-1":
+        count = ex.text_config["select_layer"]
+    else:
+        count = ex.text_config["num_hidden_layers"]
     for layer in sorted(layers):
         if getattr(ex, "model_type", None) == "glm4_moe_lite" and layer == count:
             raise NotImplementedError(f"model.layers.{layer}: prediction is unsupported")
@@ -182,6 +184,98 @@ def _export_checks(ex, layers, head, check, device, host):
     return matrices(), ()
 
 
+def _validate_policy_assets(ex, processor, instruction):
+    """Validate local processor and export metadata before opening a Tensix device."""
+    from .models.rldx_io import JOINTS, prompt_ids, text_positions
+
+    vlm = {}
+    for name in ("config.json", "preprocessor_config.json"):
+        path = processor / name
+        if not path.is_file():
+            raise ValueError(f"{processor}: supply the local GR-1 backbone files with --processor")
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{path}: invalid JSON ({exc})") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"{path}: expected a JSON object")  # noqa: TRY004
+        if name == "config.json":
+            vlm = data
+    if not (processor / "tokenizer.json").is_file():
+        raise ValueError(
+            f"{processor}: missing tokenizer.json; serialize it from the processor directory first"
+        )
+    if not any((processor / n).is_file() for n in ("chat_template.jinja", "chat_template.json")):
+        tok_cfg = processor / "tokenizer_config.json"
+        if not tok_cfg.is_file():
+            raise ValueError(f"{processor}: missing chat template and tokenizer_config.json")
+        try:
+            cfg_data = json.loads(tok_cfg.read_text())
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{tok_cfg}: invalid JSON ({exc})") from exc
+        if not isinstance(cfg_data, dict) or not cfg_data.get("chat_template"):
+            raise ValueError(f"{tok_cfg}: missing chat_template")
+    ids = prompt_ids(processor, instruction)
+    if "image_token_id" not in vlm:
+        raise ValueError(f"{processor / 'config.json'}: missing image_token_id")
+    text_positions(ids, vlm["image_token_id"])
+    emb_path = ex.root / "processor" / "embodiment_id.json"
+    if not emb_path.is_file():
+        raise ValueError(f"{emb_path}: missing embodiment_id.json")
+    try:
+        emb = json.loads(emb_path.read_text())
+        category = emb["general_embodiment"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"{emb_path}: invalid embodiment_id.json ({exc})") from exc
+    if type(category) is not int:
+        raise ValueError(f"{emb_path}: general_embodiment must be an integer")
+    stats_path = ex.root / "processor" / "statistics.json"
+    if not stats_path.is_file():
+        raise ValueError(f"{stats_path}: missing statistics.json")
+    try:
+        stats = json.loads(stats_path.read_text())["general_embodiment"]
+        for field in ("state", "action"):
+            for q in ("q01", "q99"):
+                values = [v for joint in JOINTS for v in stats[field][joint][q]]
+                if len(values) != 29 or not all(
+                    isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                    for v in values
+                ):
+                    raise ValueError(f"{field}.{q} must contain 29 finite numbers")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"{stats_path}: invalid statistics.json ({exc})") from exc
+
+
+def cmd_policy(a):
+    """Run the GR-1 policy on a stored observation and write its joint trajectory."""
+    from safetensors.torch import save_file
+
+    from .device import open_device
+    from .models.rldx import Policy
+    from .models.rldx_io import PolicyExport, observation
+
+    ex = PolicyExport(a.export)
+    try:
+        obs = observation(a.observation)
+        processor = Path(a.processor) if a.processor else ex.root / "backbone_processor"
+        _validate_policy_assets(ex, processor, obs[2])
+        import ttnn
+
+        dev = open_device(a.device_id)
+        try:
+            model = Policy(ex, dev, processor)
+            action = ttnn.to_torch(model.run(obs)).float()
+            if tuple(action.shape) != (40, 29) or not action.isfinite().all():
+                raise ValueError("the GR-1 action chunk must contain 40 x 29 finite joint values")
+            save_file({"action": action.contiguous()}, a.output)
+            print(f"{a.output}: 40 steps, 29 joints")
+        finally:
+            ttnn.close_device(dev)
+    finally:
+        ex.close()
+    return 0
+
+
 def cmd_check(a):
     from .export import Export
 
@@ -194,6 +288,11 @@ def cmd_check(a):
     try:
         layers = ints(a.layers) if a.layers else None
         _check_layers(ex, layers)
+        if getattr(ex, "model_type", None) == "RLDX-1":
+            from .models.rldx_io import check_policy
+
+            ex.close()
+            return check_policy(a.export, layers, a.host, a.device, a.device_id)
         if getattr(ex, "model_type", None) == "qwen3_tts":
             from .speech_export import check
 
@@ -936,6 +1035,13 @@ def main(argv=None):
     p.add_argument("--device-id", type=int, default=0)
     _kernel_args(p)
     p.set_defaults(fn=cmd_speak)
+    p = sub.add_parser("policy", help="run an RLDX-1.1 GR-1 observation on one chip")
+    p.add_argument("export", help="the bfp8 or bfp4 folder")
+    p.add_argument("observation", help="RGB frames, joint state and instruction in safetensors")
+    p.add_argument("output", help="the 40 x 29 action chunk in safetensors")
+    p.add_argument("--processor", help="local backbone processor and config directory")
+    p.add_argument("--device-id", type=int, default=0, help="device index")
+    p.set_defaults(fn=cmd_policy)
     p = sub.add_parser("check", help="every matrix packs without moving a value")
     p.add_argument("export", help="the export's directory")
     g = p.add_mutually_exclusive_group()

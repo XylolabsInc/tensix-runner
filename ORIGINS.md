@@ -24,18 +24,25 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 40 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 42 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 124 | 0 | documentation |
+| `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
 | `docs/worker-protocol.md` | ours |  | 88 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 22 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
 | `scripts/install.sh` | ours |  | 37 | 1 |  |
+| `scripts/rldx_calibrate.py` | ours |  | 74 | 8 | GR-1 decoder calibration |
+| `scripts/rldx_cases.py` | ours |  | 51 | 4 | GR-1 observation extraction |
+| `scripts/rldx_precision.py` | ours |  | 84 | 9 | GR-1 precision recipe screening |
+| `scripts/rldx_reference.py` | ours |  | 239 | 7 | GR-1 reference and emulation stages |
+| `scripts/rldx_sim.py` | ours |  | 121 | 5 | GR-1 simulator stage comparisons |
+| `scripts/rldx_window_inputs.py` | ours |  | 94 | 5 | GR-1 stage window inputs |
 | `scripts/ttsim.sh` | ours |  | 11 | 4 |  |
 | `tensix_runner/__init__.py` | ours |  | 3 | 1 | tensix-runner: Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices through ttnn |
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
-| `tensix_runner/cli.py` | ours |  | 466 | 5 | tensix-runner's command line |
+| `tensix_runner/cli.py` | ours |  | 534 | 10 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 45 | 5 |  |
 | `tensix_runner/export.py` | ours |  | 290 | 4 |  |
 | `tensix_runner/forecast.py` | ours |  | 41 | 1 | CSV input and forecast output |
@@ -68,6 +75,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/qwen3_tts.py` | ours |  | 424 | 7 | Qwen3-TTS talker, code predictor and speech synthesis |
 | `tensix_runner/models/qwen3_vl.py` | ours |  | 157 | 3 | Qwen3-VL decoder, image embedding splice and multimodal RoPE |
 | `tensix_runner/models/qwen3_vl_vision.py` | ours |  | 187 | 10 | Qwen3-VL vision encoder, weight packing and memory planning |
+| `tensix_runner/models/rldx.py` | ours |  | 210 | 1 | RLDX-1.1 GR-1 policy graph |
+| `tensix_runner/models/rldx_action.py` | ours |  | 82 | 1 | GR-1 action flow and joint projections |
+| `tensix_runner/models/rldx_io.py` | ours |  | 124 | 5 | GR-1 export, observations and token positions |
 | `tensix_runner/models/speech_audio.py` | ours |  | 225 | 2 | The 12 Hz speech tokenizer's codec decoder and WAV input and output |
 | `tensix_runner/models/whisper.py` | ours |  | 158 | 7 | Whisper encoder and decoder with cross-attention and greedy transcription |
 | `tensix_runner/models/whisper_config.py` | ours |  | 112 | 5 | Whisper export declarations and audio front-end checks |
@@ -76,6 +86,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/qwen3_vl_check.py` | ours |  | 84 | 2 | Qwen3-VL tensor layout and packing checks |
 | `tensix_runner/qwen3_vl_input.py` | ours |  | 86 | 3 | Still-image preprocessing and Qwen3-VL prompt tokens |
 | `tensix_runner/qwen3_vl_pcc.py` | ours |  | 94 | 2 | Qwen3-VL image prompt checks against transformers |
+| `tensix_runner/rldx_check.py` | ours |  | 38 | 2 | GR-1 stage shapes and comparison metrics |
 | `tensix_runner/rope.py` | ours |  | 59 | 3 | Rotary position embedding in Hugging Face's layout (rotate_half: the first and second halves of each head pair up), for ttnn.experimental.rotary_embedding_hf |
 | `tensix_runner/serve_worker.py` | ours |  | 177 | 2 | stdin/stdout worker, protocol 1 |
 | `tensix_runner/speech_export.py` | ours |  | 113 | 2 | Speech export indices and BFP tile records |
@@ -118,6 +129,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_qwen3_tts.py` | ours |  | 346 | 9 | Speech manifests, frame scheduling, sampling and WAV handling |
 | `tests/test_qwen3_vl.py` | ours |  | 552 | 17 | Qwen3-VL image input, tensor layouts and layer checks |
 | `tests/test_review_fixes.py` | ours |  | 165 | 6 | Regression tests for the 2026-11-28 review fixes, mostly on the host with stand-ins for the device; the decode sharding and compute-config tests use ttnn (and ttsim) |
+| `tests/test_rldx.py` | ours |  | 177 | 4 | GR-1 policy layout, stage and command tests |
 | `tests/test_whisper.py` | ours |  | 263 | 4 | Whisper audio features, export checks and layer comparisons |
 
 ## Method
@@ -172,6 +184,7 @@ The files the Hunyuan dense change adds or touches were counted on 2026-12-05 us
 The text files the Qwen3-VL change adds or touches were counted on 2026-12-05 using the tt-metal v0.81.1 line index.
 The binary image fixture was matched by SHA-256.
 The files added or changed for Chronos-3 were counted on 2026-12-05 using the tt-metal v0.81.1 line index.
+The files added or changed for RLDX-1.1 GR-1 were counted on 2026-12-06 using the tt-metal v0.81.1 line index.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

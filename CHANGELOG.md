@@ -24,6 +24,8 @@
 - Forecast independent time series from CSV with Chronos-3 using `tensix-runner forecast`.
 - Whisper large-v3 and large-v3-turbo transcribe WAV audio in 30-second windows with `tensix-runner transcribe`.
 - Qwen3-TTS 12 Hz CustomVoice, VoiceDesign and Base exports synthesize speech to a WAV file with `tensix-runner speak`.
+- RLDX-1.1 GR-1 policy exports run observations with `tensix-runner policy`; host checks and reference scripts cover
+  the packed weights and policy stages.
 
 ### Fixed
 - `run --raw` and the `pcc` prompt start with BOS for an export without a chat template when its tokenizer's
