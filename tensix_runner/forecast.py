@@ -10,10 +10,10 @@ from collections import deque
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 
+from . import models
 from .device import open_device
 from .export import Export
-from .models import load
-from .models.chronos3 import check_horizon
+from .models import chronos3
 from .models.chronos3_export import CONTEXT, QUANTILES
 
 _DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
@@ -75,12 +75,26 @@ def _device_diagnostics():
         os.close(saved)
 
 
+def run(export, device, histories, horizon, *, canceled=None):
+    """Build and run Chronos-3 for one request's histories and horizon."""
+    chronos3.check_horizon(horizon)
+    if canceled is not None and canceled():
+        return None
+    model = models.load(export, device, lengths=[len(row) for row in histories], horizon=horizon)
+    try:
+        if canceled is not None and canceled():
+            return None
+        return model.forecast(histories)
+    finally:
+        model = None
+
+
 def command(args):
     """Forecast the histories in a CSV using the selected Chronos-3 export."""
     for mode in ("kernels", "trace", "grouped", "covariates", "text", "aggregation"):
         if getattr(args, mode, None):
             raise NotImplementedError(f"Chronos-3 forecast --{mode}")
-    check_horizon(args.horizon)
+    chronos3.check_horizon(args.horizon)
     series = read_csv(args.input)
     ex = Export(args.export)
     try:
@@ -91,10 +105,7 @@ def command(args):
 
             dev = open_device(args.device_id)
             try:
-                model = load(
-                    ex, dev, lengths=[len(row) for row in series.values()], horizon=args.horizon
-                )
-                results = model.forecast(list(series.values()))
+                results = run(ex, dev, list(series.values()), args.horizon)
             finally:
                 ttnn.close_device(dev)
     finally:

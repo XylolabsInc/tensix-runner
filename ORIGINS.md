@@ -24,11 +24,11 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 42 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 43 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 124 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
-| `docs/worker-protocol.md` | ours |  | 88 | 1 | the worker's wire contract, protocol 1 |
+| `docs/worker-protocol.md` | ours |  | 110 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 22 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
 | `scripts/install.sh` | ours |  | 37 | 1 |  |
@@ -45,7 +45,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/cli.py` | ours |  | 534 | 10 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 45 | 5 |  |
 | `tensix_runner/export.py` | ours |  | 290 | 4 |  |
-| `tensix_runner/forecast.py` | ours |  | 41 | 1 | CSV input and forecast output |
+| `tensix_runner/forecast.py` | ours |  | 47 | 1 | CSV input and forecast output |
 | `tensix_runner/generate.py` | ours |  | 105 | 2 | Prompts, stop tokens and the greedy loop |
 | `tensix_runner/kernels.py` | ours |  | 65 | 2 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 60 | 8 | A layer's paged KV cache for one sequence |
@@ -88,7 +88,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/qwen3_vl_pcc.py` | ours |  | 94 | 2 | Qwen3-VL image prompt checks against transformers |
 | `tensix_runner/rldx_check.py` | ours |  | 38 | 2 | GR-1 stage shapes and comparison metrics |
 | `tensix_runner/rope.py` | ours |  | 59 | 3 | Rotary position embedding in Hugging Face's layout (rotate_half: the first and second halves of each head pair up), for ttnn.experimental.rotary_embedding_hf |
-| `tensix_runner/serve_worker.py` | ours |  | 177 | 2 | stdin/stdout worker, protocol 1 |
+| `tensix_runner/serve_worker.py` | ours |  | 226 | 3 | stdin/stdout worker, protocol 1 |
 | `tensix_runner/speech_export.py` | ours |  | 113 | 2 | Speech export indices and BFP tile records |
 | `tensix_runner/speech_pcc.py` | ours |  | 138 | 1 | Speech layer comparison against the offline reference |
 | `tensix_runner/speech_reference.py` | ours |  | 129 | 5 | Reference layer rows recorded with the qwen-tts package |
@@ -106,6 +106,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_download.py` | ours |  | 59 | 3 | Download layout and CLI checks with Hugging Face calls stubbed |
 | `tests/test_export.py` | ours |  | 148 | 4 | Export loading on synthetic exports: formats, prefixes, the head's name and tie rules, refusals, and the host check |
 | `tests/test_export_device.py` | ours |  | 15 | 1 |  |
+| `tests/test_forecast_worker.py` | ours |  | 219 | 6 | Chronos-3 forecast requests in the worker, on the host |
 | `tests/test_gemma4.py` | ours |  | 111 | 15 | Gemma 4 on the host: which layer's KV cache each layer reads, the RoPE frequencies of both layer types (against transformers where it is installed), and gemma-4-12B's KV heads, keys as values and loading without per-layer inputs |
 | `tests/test_gemma4_moe.py` | ours |  | 418 | 13 | Gemma 4 expert packing, routing and memory layout tests |
 | `tests/test_generate.py` | ours |  | 87 | 3 | The chat template, the stop tokens and the greedy loop's bookkeeping, on the host |

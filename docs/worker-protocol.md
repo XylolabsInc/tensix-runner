@@ -14,15 +14,16 @@ many bytes of UTF-8 JSON. Each payload is an object with a string `type`. The pa
 16 MiB (16,777,216 bytes), inclusive, in both directions. The worker writes each reply immediately.
 
 The worker dispatches requests in arrival order. A reader thread handles valid `cancel` requests
-while the main thread runs generation. Other requests wait for generation to finish. The main
-thread owns the export, model, device, and reply stream.
+while the main thread runs generation or forecasting. Other requests wait for it to finish. The
+main thread owns the export, model, device, and reply stream.
 
 A complete frame with invalid UTF-8, JSON, or fields gets a recoverable `protocol` error. If a
 request exceeds the limit or stdin ends inside a frame, the worker cancels any running generation
-at its next token. After earlier queued requests, it sends a `protocol` error if the reply pipe is
-open, closes the device, and exits with a nonzero status. An oversize reply instead gets a
-recoverable `internal` error naming its size and the limit. A broken reply pipe triggers shutdown
-and cleanup. EOF between frames acts as `exit` after queued requests.
+at its next token or any running forecast before returning. After earlier queued requests, it sends
+a `protocol` error if the reply pipe is open, closes the device, and exits with a nonzero status.
+An oversize reply instead gets a recoverable `internal` error naming its size and the limit. A
+broken reply pipe triggers shutdown and cleanup. EOF between frames acts as `exit` after queued
+requests.
 
 ## Requests and replies
 
@@ -36,6 +37,7 @@ string. `id` is an opaque string that the client supplies.
 | `hello` | Integer `proto` equal to `1` | `hello` | Integer `proto` equal to `1`, versions `tensix_runner` and `ttnn`, string array `features`, and `device` as an object or `null` |
 | `load` | String `dir`, integers `max_seq`, `trace_mb`, and `device_id`, and booleans `trace` and `kernels` | `loaded` | String `family`, integer `max_seq` from the model, number `seconds`, and object `device` |
 | `generate` | String `id`, integer arrays `tokens` and `stop_ids` with IDs below the loaded model's vocabulary size, integer `max_new`, and optional string `image` | `token` for each new token, then `done` | Each `token` has string `id` and integer `t`. The `done` fields are listed below. |
+| `forecast` | String `id`, array `series` of 1 to 1,024 arrays of 1 to 8,192 finite FP32 numbers or `null` (oldest first, at least one non-null per series), and integer `horizon` (1 to 1,024) | `forecast_result` | String `id`, numeric arrays `levels`, `quantiles` (per series, per level, `horizon` long), `mean` (per series, `horizon` long), and number `seconds` |
 | `cancel` | String `id` | None | |
 | `encode` | String `text` | `encoded` | Integer array `ids` |
 | `render` | Array `messages` of objects with string `role` and `content`, and boolean `think` | `rendered` | String `text` |
@@ -47,8 +49,8 @@ and `l1_bytes` (integers), and `simulator` (boolean). `hello` returns `null` for
 model has loaded and after it is unloaded.
 `hello` reports installed versions when available. If package metadata cannot be read, it uses
 `tensix_runner.__version__` for `tensix_runner` and `null` for `ttnn`.
-`hello` also reports `"features": ["image"]`. Clients can use this field before loading a model
-to detect whether the worker accepts `image`.
+`hello` also reports `"features": ["image", "forecast"]`. Clients can use this field before
+loading a model to detect whether the worker accepts `image` and `forecast`.
 
 ### Model and tokenizer
 
@@ -58,6 +60,11 @@ zero bytes. When `kernels` is true, `TENSIX_KERNELS` must name a usable optional
 The worker rejects `trace` and `kernels` both being true with a `load` error before opening a device.
 `family` is the runner's family for the export's model type. `seconds` measures model loading
 with a monotonic clock, excluding device opening and inspection.
+
+For a Chronos-3 export, `load` rejects `trace` and `kernels` with a `load` error before opening a
+device. It reads the export and opens the device without planning for a fixed series length or
+horizon, returning `family` `"chronos3"` and `max_seq` `8192`. `encode` and `render` are
+unsupported while a Chronos-3 export is loaded.
 
 `render` applies the loaded export's chat template to `messages`, using `think` for the template's
 thinking option. `encode` encodes `text` with the loaded export's tokenizer with special tokens
@@ -102,19 +109,41 @@ cancellation after a token, `prefill_s` runs from the start of the loop to the f
 and `decode_s` from that callback to the cancellation boundary. `cpu_s` is the worker process's
 user plus system CPU time spent in the generation call up to return or cancellation.
 
+### Forecasting and cancellation
+
+`forecast` runs independent univariate Chronos-3 forecasts on the loaded Chronos-3 export and open
+device. `series` holds 1 to 1,024 arrays of 1 to 8,192 finite FP32 JSON numbers or `null` (missing
+observations), oldest first, with at least one non-null value in each series. The worker turns
+`null` into NaN before running the model, matching `tensix-runner forecast` on NaN CSV cells; JSON
+frames stay finite (no NaN or Infinity literals). `horizon` is an integer accepted by
+`chronos3.check_horizon` (1 to 1,024). The worker builds the model for the request's lengths and
+horizon as `tensix-runner forecast` does, runs it, releases the per-request tensors, and replies
+once with `forecast_result`: string `id`, `levels` (the quantile levels in order), `quantiles` (per
+series, per level, `horizon` numbers), `mean` (per series, `horizon` numbers), and numeric
+`seconds`.
+
+`generate` on a loaded Chronos-3 model returns a `generate` error and keeps the model loaded.
+`forecast` on any other loaded model returns a `forecast` error and keeps the model loaded.
+
+The worker accepts `cancel` for a queued or running forecast's `id`. If the forecast has not
+finished, it ends with an `error` reply of kind `cancel` carrying `id` and leaves the Chronos-3
+export and device loaded.
+
 ## Errors and recovery
 
-An `error` reply contains string `kind` and short string `msg`. When it ends a generation whose
-request includes a valid string `id`, it includes that `id` if it fits and serves as the terminal
-frame.
+An `error` reply contains string `kind` and short string `msg`. When it ends a generation or
+forecast whose request includes a valid string `id`, it includes that `id` if it fits and serves
+as the terminal frame.
 
 | Kind | Condition |
 |---|---|
 | `protocol` | Invalid frame or field, unknown request type, or unsupported `hello.proto`. |
-| `state` | `generate`, `encode`, or `render` before a successful load or after unload, unless a queued `generate` was canceled. |
+| `state` | `generate`, `forecast`, `encode`, or `render` before a successful load or after unload, unless a queued `generate` or `forecast` was canceled. |
 | `oom` | `MemoryError`, an `OSError` with `ENOMEM`, or a backend `RuntimeError` with an allocation diagnostic containing `out of memory`, case-insensitively. This takes precedence over the operation's error kind. |
 | `load` | Other export, kernel setup, device initialization or inspection, or model loading errors. |
-| `generate` | A prompt or stop ID is outside the vocabulary, an image or prompt fails validation, or prefill or decode fails. |
+| `generate` | A prompt or stop ID is outside the vocabulary, an image or prompt fails validation, `generate` on a Chronos-3 model, or prefill or decode fails. |
+| `forecast` | `forecast` on a non-Chronos-3 model, DRAM admission or other forecast validation failure, non-finite forecast output, or forecast execution failure. |
+| `cancel` | A queued or running `forecast` was canceled before finishing. |
 | `internal` | An oversize reply, a tokenizer, template, or cleanup failure, or another unexpected worker exception. |
 
 A model without image support, an invalid path, an unreadable or missing file, a video or audio
@@ -122,7 +151,8 @@ suffix, an invalid placeholder span, or an expanded image prompt over `max_seq` 
 `generate` error.
 
 A failed load closes any device and export it opened. A generation failure during prefill or
-decode unloads the model so the client can load again. Prompt and image validation failures,
+decode, or a backend failure during forecast execution, unloads the model so the client can load
+again. Prompt, image, and forecast validation failures, cross-mode `generate`/`forecast` errors,
 oversize replies, and cancellation keep the model loaded. The worker stays available after
 recoverable request errors. It logs cleanup failures during recovery to stderr and replies with
 the error that triggered recovery.

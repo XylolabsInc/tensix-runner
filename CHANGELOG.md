@@ -22,6 +22,7 @@
 - The worker's `generate` takes an optional `image` path for Qwen3-VL and expands the prompt's one image
   placeholder; `hello` lists the worker's `features`.
 - Forecast independent time series from CSV with Chronos-3 using `tensix-runner forecast`.
+- The worker accepts Chronos-3 exports and `forecast` requests with cancellation and advertises `"forecast"` in `hello.features`.
 - Whisper large-v3 and large-v3-turbo transcribe WAV audio in 30-second windows with `tensix-runner transcribe`.
 - Qwen3-TTS 12 Hz CustomVoice, VoiceDesign and Base exports synthesize speech to a WAV file with `tensix-runner speak`.
 - RLDX-1.1 GR-1 policy exports run observations with `tensix-runner policy`; host checks and reference scripts cover

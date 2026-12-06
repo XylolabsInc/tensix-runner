@@ -5,6 +5,7 @@
 import errno
 import json
 import logging
+import math
 import os
 import resource
 import signal
@@ -20,6 +21,9 @@ from .models import check_modes
 
 _LOG = logging.getLogger(__name__)
 _MAX_PAYLOAD = 16 * 2**20
+_FORECAST_MAX_SERIES = 1024
+_FORECAST_MAX_LENGTH = 8192
+_FP32_MAX = float.fromhex("0x1.fffffep127")
 
 
 class _FrameError(Exception):
@@ -115,6 +119,53 @@ def _messages(value):
     )
 
 
+def _finite_number(value):
+    if type(value) not in (int, float):
+        return False
+    try:
+        number = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(number) and abs(number) <= _FP32_MAX
+
+
+def _series_row(row):
+    if not isinstance(row, list) or len(row) < 1 or len(row) > _FORECAST_MAX_LENGTH:
+        return False
+    has_value = False
+    for item in row:
+        if item is None:
+            continue
+        if not _finite_number(item):
+            return False
+        has_value = True
+    return has_value
+
+
+def _series(value):
+    return (
+        isinstance(value, list)
+        and 1 <= len(value) <= _FORECAST_MAX_SERIES
+        and all(_series_row(row) for row in value)
+    )
+
+
+def _forecast_histories(series):
+    return [[math.nan if item is None else float(item) for item in row] for row in series]
+
+
+def _horizon(value):
+    if type(value) is not int:
+        return False
+    from .models.chronos3 import check_horizon
+
+    try:
+        check_horizon(value)
+    except (ValueError, NotImplementedError):
+        return False
+    return True
+
+
 _FIELDS = {
     "hello": {"proto": lambda value: type(value) is int and value == 1},
     "load": {
@@ -131,6 +182,11 @@ _FIELDS = {
         "max_new": _nonnegative,
         "stop_ids": _token_ids,
     },
+    "forecast": {
+        "id": _string,
+        "series": _series,
+        "horizon": _horizon,
+    },
     "cancel": {"id": _string},
     "encode": {"text": _string},
     "render": {"messages": _messages, "think": lambda value: isinstance(value, bool)},
@@ -139,8 +195,8 @@ _FIELDS = {
 }
 
 
-def _generation_id(request):
-    if request.get("type") == "generate" and _string(request.get("id")):
+def _request_id(request):
+    if request.get("type") in ("generate", "forecast") and _string(request.get("id")):
         return request["id"]
     return None
 
@@ -163,11 +219,9 @@ def _parse_request(payload):
         return "error", _error("protocol", "unknown request type")
     for name, valid in fields.items():
         if not valid(request.get(name)):
-            return "error", _error(
-                "protocol", f"invalid or missing {name}", _generation_id(request)
-            )
+            return "error", _error("protocol", f"invalid or missing {name}", _request_id(request))
     if request["type"] == "generate" and "image" in request and not _string(request["image"]):
-        return "error", _error("protocol", "invalid image", _generation_id(request))
+        return "error", _error("protocol", "invalid image", _request_id(request))
     return "request", request
 
 
@@ -220,6 +274,21 @@ def _version(package, fallback):
         return fallback
 
 
+def _as_list(values):
+    return values.tolist() if hasattr(values, "tolist") else values
+
+
+def _finite_outputs(quantiles, mean):
+    for row in quantiles:
+        for level in row:
+            if not all(type(value) in (int, float) and math.isfinite(value) for value in level):
+                return False
+    for row in mean:
+        if not all(type(value) in (int, float) and math.isfinite(value) for value in row):
+            return False
+    return True
+
+
 class _Worker:
     def __init__(self, reply_fd):
         self.reply_fd = reply_fd
@@ -231,6 +300,14 @@ class _Worker:
         self.canceled = False
         self.export = self.device_handle = self.model = self.device_info = self.tokenizer = None
         self.vocab_size = None
+
+    @property
+    def _loaded_chronos3(self):
+        return self.export is not None and getattr(self.export, "model_type", None) == "chronos3"
+
+    @property
+    def _loaded(self):
+        return self.model is not None or self._loaded_chronos3
 
     def _read_requests(self):
         try:
@@ -246,7 +323,7 @@ class _Worker:
                         continue
                     if request["type"] == "exit":
                         break
-                    if request["type"] == "generate":
+                    if request["type"] in ("generate", "forecast"):
                         with self.cancel_lock:
                             request_id = request["id"]
                             self.queued_ids[request_id] = self.queued_ids.get(request_id, 0) + 1
@@ -277,22 +354,33 @@ class _Worker:
         from .export import Export
 
         self._unload()
-        export = device_handle = model = None
+        export = device_handle = model = vocab_size = None
+        loaded = False
         try:
-            if is_chronos3(request["dir"]):
-                raise NotImplementedError("Chronos-3 supports forecast and forecast PCC commands")
             if request["trace"] and request["kernels"]:
                 raise ValueError("trace and kernels cannot be used together")
+            if is_chronos3(request["dir"]):
+                if request["kernels"]:
+                    raise NotImplementedError("Chronos-3 does not support kernels")
+                if request["trace"]:
+                    raise NotImplementedError("Chronos-3 does not support trace")
             if request["kernels"] and not kernels.enable(os.environ.get("TENSIX_KERNELS")):
                 raise FileNotFoundError("TENSIX_KERNELS names no checkout")
+            export_start = time.monotonic()
             export = Export(request["dir"])
-            if getattr(export, "model_type", None) == "whisper":
+            export_seconds = time.monotonic() - export_start
+            model_type = getattr(export, "model_type", None)
+            if model_type == "whisper":
                 raise NotImplementedError("Whisper requires transcribe or pcc --audio")
-            vocab_size = export.text_config["vocab_size"]
+            chronos = model_type == "chronos3"
+            if chronos and request["kernels"]:
+                raise NotImplementedError("Chronos-3 does not support kernels")
             trace = request["trace"]
-            if trace and getattr(export, "model_type", None) == "glm4_moe_lite":
+            if trace and model_type == "glm4_moe_lite":
                 raise NotImplementedError("glm4_moe_lite: traced decode is unsupported")
             check_modes(export, trace=trace)
+            if not chronos:
+                vocab_size = export.text_config["vocab_size"]
             trace_bytes = request["trace_mb"] * 2**20 if trace else 0
             device_handle = device.open_device(request["device_id"], trace_region_size=trace_bytes)
             info = device.info(device_handle)
@@ -303,24 +391,34 @@ class _Worker:
                 "l1_bytes": info.l1_bytes,
                 "simulator": info.simulator,
             }
-            start = time.monotonic()
-            model = models.load(export, device_handle, max_seq=request["max_seq"], trace=trace)
-            seconds = time.monotonic() - start
-            reply = {
-                "type": "loaded",
-                "family": models.FAMILIES[export.model_type],
-                "max_seq": model.max_seq,
-                "seconds": seconds,
-                "device": device_info,
-            }
+            if chronos:
+                reply = {
+                    "type": "loaded",
+                    "family": models.FAMILIES[model_type],
+                    "max_seq": _FORECAST_MAX_LENGTH,
+                    "seconds": export_seconds,
+                    "device": device_info,
+                }
+            else:
+                start = time.monotonic()
+                model = models.load(export, device_handle, max_seq=request["max_seq"], trace=trace)
+                seconds = time.monotonic() - start
+                reply = {
+                    "type": "loaded",
+                    "family": models.FAMILIES[export.model_type],
+                    "max_seq": model.max_seq,
+                    "seconds": seconds,
+                    "device": device_info,
+                }
         except Exception as exc:  # noqa: BLE001 - A failed load is a request error.
             reply = _exception_reply("load", exc)
         else:
             self.export, self.device_handle, self.model = export, device_handle, model
             self.device_info = device_info
             self.vocab_size = vocab_size
+            loaded = True
         finally:
-            if self.model is None:
+            if not loaded:
                 model = None
                 _recover(_close, export, device_handle)
         return reply
@@ -361,8 +459,12 @@ class _Worker:
 
         t1 = t2 = None
         try:
-            if self.model is None:
+            if not self._loaded:
                 return _error("state", "no model is loaded", request_id)
+            if self._loaded_chronos3:
+                return _error(
+                    "generate", "Chronos-3 models support forecast, not generate", request_id
+                )
             for token in chain(tokens, request["stop_ids"]):
                 if token >= self.vocab_size:
                     return {
@@ -446,6 +548,69 @@ class _Worker:
             "cpu_s": cpu_s,
         }
 
+    def _forecast(self, request):
+        request_id = request["id"]
+        series = request["series"]
+        horizon = request["horizon"]
+        with self.cancel_lock:
+            self.queued_ids[request_id] -= 1
+            if not self.queued_ids[request_id]:
+                del self.queued_ids[request_id]
+            queued_cancel = request_id in self.pending_cancels
+            if queued_cancel:
+                self.pending_cancels.remove(request_id)
+                return _error("cancel", "forecast canceled", request_id)
+            self.running_id = request_id
+            self.canceled = False
+
+        failure = None
+        results = None
+        start = time.monotonic()
+        try:
+            if not self._loaded:
+                return _error("state", "no model is loaded", request_id)
+            if not self._loaded_chronos3:
+                return _error("forecast", "this model does not support forecast", request_id)
+
+            from . import forecast
+            from .models.chronos3_export import QUANTILES
+
+            def is_canceled():
+                with self.cancel_lock:
+                    return self.canceled
+
+            histories = _forecast_histories(series)
+            try:
+                results = forecast.run(
+                    self.export, self.device_handle, histories, horizon, canceled=is_canceled
+                )
+            except Exception as exc:  # noqa: BLE001 - Forecast failures end this request.
+                failure = _exception_reply("forecast", exc, request_id)
+                if not isinstance(exc, (ValueError, NotImplementedError)):
+                    _recover(self._unload)
+        finally:
+            with self.cancel_lock:
+                canceled = self.canceled
+                self.running_id = None
+                self.canceled = False
+        if failure is not None:
+            return failure
+        if canceled or results is None:
+            return _error("cancel", "forecast canceled", request_id)
+        seconds = time.monotonic() - start
+        quantiles = [_as_list(q) for q, _ in results]
+        mean = [_as_list(m) for _, m in results]
+        if not _finite_outputs(quantiles, mean):
+            return _error("forecast", "Chronos-3 produced non-finite forecast values", request_id)
+        return {
+            "type": "forecast_result",
+            "id": request_id,
+            "levels": list(QUANTILES),
+            "quantiles": quantiles,
+            "mean": mean,
+            "seconds": seconds,
+        }
+
     def _dispatch(self, request):
         from . import generate
 
@@ -454,7 +619,7 @@ class _Worker:
             return {
                 "type": "hello",
                 "proto": 1,
-                "features": ["image"],
+                "features": ["image", "forecast"],
                 "tensix_runner": _version("tensix-runner", __version__),
                 "ttnn": _version("ttnn", None),
                 "device": self.device_info,
@@ -466,8 +631,12 @@ class _Worker:
             return {"type": "unloaded"}
         if kind == "generate":
             return self._generate(request)
-        if self.model is None:
-            return _error("state", "no model is loaded", _generation_id(request))
+        if kind == "forecast":
+            return self._forecast(request)
+        if not self._loaded:
+            return _error("state", "no model is loaded", _request_id(request))
+        if self._loaded_chronos3:
+            return _error("internal", "Chronos-3 models have no tokenizer")
         if kind == "encode":
             if self.tokenizer is None:
                 self.tokenizer = generate.tokenizer(self.export)
@@ -484,7 +653,7 @@ class _Worker:
                 action, request = self.requests.get()
                 if action == "exit":
                     return 0
-                request_id = request.get("id") if action == "error" else _generation_id(request)
+                request_id = request.get("id") if action == "error" else _request_id(request)
                 try:
                     try:
                         reply = self._dispatch(request) if action == "request" else request

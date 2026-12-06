@@ -252,7 +252,7 @@ def _worker_generate(worker, **fields):
 def test_worker_hello_advertises_images_before_load():
     worker = serve_worker._Worker(None)
     hello = worker._dispatch({"type": "hello", "proto": 1})
-    assert hello["features"] == ["image"]
+    assert "image" in hello["features"]
     assert hello["device"] is None
 
 
