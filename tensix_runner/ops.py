@@ -572,33 +572,37 @@ def linear(x, w, fidelity="hifi4", mc=None):
     )
 
 
-def fidelity_for(fmt):
-    """The matmul fidelity for a weight format: HiFi4 for every format. The fidelity phases split
-    the bf16 activations as well as the weights, so a narrow weight format does not make HiFi2
-    exact: with HiFi2 on the BFP4 matrices, Gemma 4 E2B's layer outputs in a whole prefill sat
-    about twice as far from transformers' float32 ones as with HiFi3 or HiFi4."""
+def fidelity_for(fmt, *, bfp4_lofi=False):
+    """The matmul fidelity for a weight format: HiFi4 by default; LoFi only for bfp4 when
+    bfp4_lofi is explicitly enabled (holding bfp8, bf16, norms, SDPA and routers at HiFi4)."""
+    if bfp4_lofi and fmt == "bfp4":
+        return "lofi"
     return "hifi4"
 
 
 class SwiGLU:
     """gate, up and down: down(silu(gate(x)) * up(x))."""
 
-    def __init__(self, device, gate, up, down, fmts, *, interleaved=False):
+    def __init__(self, device, gate, up, down, fmts, *, interleaved=False, bfp4_lofi=False):
         self.fmts = fmts
+        self.bfp4_lofi = bfp4_lofi
         layout = {"interleaved": True} if interleaved else {}
         self.gate = matrix(device, gate, fmts[0], **layout)
         self.up = matrix(device, up, fmts[1], **layout)
         self.down = matrix(device, down, fmts[2], **layout)
 
+    def _fidelity(self, fmt):
+        return fidelity_for(fmt, bfp4_lofi=True) if self.bfp4_lofi else fidelity_for(fmt)
+
     def __call__(self, x):
         import ttnn
 
-        g = linear(x, self.gate, fidelity_for(self.fmts[0]))
-        u = linear(x, self.up, fidelity_for(self.fmts[1]))
+        g = linear(x, self.gate, self._fidelity(self.fmts[0]))
+        u = linear(x, self.up, self._fidelity(self.fmts[1]))
         a = self._gated(g, u)
         ttnn.deallocate(g)
         ttnn.deallocate(u)
-        y = linear(a, self.down, fidelity_for(self.fmts[2]))
+        y = linear(a, self.down, self._fidelity(self.fmts[2]))
         ttnn.deallocate(a)
         return y
 

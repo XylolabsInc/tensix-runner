@@ -574,6 +574,7 @@ def cmd_pcc(a):
             if a.greedy or a.drift or ((a.verify or a.spec) and not layers)
             else layers or [],
             head=a.greedy > 0 or a.verify > 0 or a.spec > 0 or a.drift or a.mtp,
+            **_lofi_options(a),
         )
         print(f"loaded in {time.monotonic() - t0:.0f} s", flush=True)
         overrides = None
@@ -773,7 +774,7 @@ def _open_model(a, ex=None):
         dev = open_device(a.device_id, trace_region_size=a.trace_mb << 20 if trace else 0)
         print(f"device: {info(dev)}", flush=True)
         t0 = time.monotonic()
-        model = load(ex, dev, max_seq=a.max_seq, trace=trace)
+        model = load(ex, dev, max_seq=a.max_seq, trace=trace, **_lofi_options(a))
         print(f"{ex.root.name} loaded in {time.monotonic() - t0:.0f} s", flush=True)
         return ex, dev, model
     except BaseException:
@@ -976,6 +977,32 @@ def _kernel_args(p, help_text="a tensix-kernels checkout to run matrices with it
     )
 
 
+def _lofi_args(p):
+    p.add_argument(
+        "--bfp4-lofi",
+        action="store_true",
+        help="use LoFi math fidelity on bfloat4_b weights (Gemma 4 / MedGemma-2)",
+    )
+    p.add_argument(
+        "--head-lofi",
+        action="store_true",
+        help="use LoFi math fidelity on bfloat4_b vocabulary scan tables",
+    )
+    p.add_argument(
+        "--topk-swar",
+        action="store_true",
+        help="enable SWAR whole-row rejection in dense_reader top-k when supported",
+    )
+
+
+def _lofi_options(a):
+    opts = {}
+    for flag in ("bfp4_lofi", "head_lofi", "topk_swar"):
+        if getattr(a, flag, False):
+            opts[flag] = True
+    return opts
+
+
 def _trace_args(p):
     p.add_argument(
         "--trace",
@@ -1153,6 +1180,7 @@ def main(argv=None):
     p.add_argument("--bar", type=float, default=0.99, help="the PCC every output must reach")
     p.add_argument("--device-id", type=int, default=0, help="device index")
     _kernel_args(p)
+    _lofi_args(p)
     p.set_defaults(fn=cmd_pcc)
     p = sub.add_parser("forecast", help="forecast independent Chronos-3 series from CSV")
     p.add_argument("export", help="the export's directory")
@@ -1204,6 +1232,7 @@ def main(argv=None):
         _trace_args(p)
         p.add_argument("--device-id", type=int, default=0, help="device index")
         _kernel_args(p)
+        _lofi_args(p)
         p.set_defaults(fn=fn)
     p = sub.add_parser("bench", help="pp and tg in llama-bench's form, timed on this device")
     p.add_argument("export", help="the export's directory")
@@ -1217,6 +1246,7 @@ def main(argv=None):
     _trace_args(p)
     p.add_argument("--device-id", type=int, default=0, help="device index")
     _kernel_args(p)
+    _lofi_args(p)
     p.set_defaults(fn=cmd_bench)
     a = ap.parse_args(argv)
     if a.cmd == "check" and a.device and a.kernels is None:

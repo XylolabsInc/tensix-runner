@@ -13,6 +13,7 @@ matrix on its BFP grid is packed without moving a value. The LM head uses lm_hea
 reader at HiFi4 gives ttnn.linear's output at HiFi4 bit for bit at 1 and 32 rows; on the Wormhole
 it accumulates in fp32 where ttnn.linear here accumulates in bf16, so it is the closer of the two."""
 
+import inspect
 import os
 import sys
 from pathlib import Path
@@ -20,6 +21,56 @@ from pathlib import Path
 HEAD_ROWS = 8  # the head's rows a call (rows * k <= 64 per core, with k = 8)
 
 _STATE = {"dr": None, "path": None}
+
+
+def bf16_order_key(bits):
+    """Map a 16-bit BF16 pattern to a monotonic uint16 order key (-0.0 -> +0.0, NaN -> 0xFFFF)."""
+    b = bits & 0xFFFF
+    if b == 0x8000:
+        b = 0x0000
+    elif (b & 0x7F80) == 0x7F80 and (b & 0x007F) != 0:
+        b = 0x7FFF
+    flip = 0xFFFF if (b >> 15) else 0x8000
+    return (b ^ flip) & 0xFFFF
+
+
+def swar_row_may_exceed(words, floor):
+    """Branchless 2-lane SWAR whole-row pre-filter over packed BF16 uint32 words.
+
+    Returns False only when no BF16 lane in words can map to an order key strictly above floor
+    (0..0xFFFF), including -0.0, +0.0, +/-inf and +/-NaN.
+    """
+    if not 0 <= floor <= 0xFFFF:
+        raise ValueError(f"SWAR floor {floor!r} is outside 0..0xFFFF")
+    acc = 0
+    if floor >= 0x8000:
+        c2 = (0x7FFF - (floor - 0x8000)) * 0x00010001
+        for w in words:
+            w &= 0xFFFFFFFF
+            mag = w & 0x7FFF7FFF
+            nan_bits = mag + 0x007F007F
+            acc |= (((mag + c2) & (~w & 0xFFFFFFFF)) | nan_bits) & 0xFFFFFFFF
+    else:
+        c3 = min(floor + 1, 0x7FFF) * 0x00010001
+        for w in words:
+            w &= 0xFFFFFFFF
+            mag = w & 0x7FFF7FFF
+            nan_bits = mag + 0x007F007F
+            acc |= ((~(w & (mag + c3)) & 0xFFFFFFFF) | nan_bits) & 0xFFFFFFFF
+    return bool(acc & 0x80008000)
+
+
+def supports_topk_swar():
+    """Whether the loaded tensix-kernels dense_reader accepts topk_swar."""
+    dr = _STATE["dr"]
+    if dr is None:
+        return False
+    if hasattr(dr, "TOPK_SWAR"):
+        return True
+    try:
+        return "topk_swar" in inspect.signature(dr.matmul).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def enable(path=None):
@@ -108,10 +159,26 @@ class Head:
     the device in ttnn.embedding's layout (a tied embedding), else the head makes its own copy. Up
     to HEAD_ROWS (8) rows a call."""
 
-    def __init__(self, device, w, table=None, chunks=16, fmt="bf16", *, pack_blocks=False):
+    def __init__(
+        self,
+        device,
+        w,
+        table=None,
+        chunks=16,
+        fmt="bf16",
+        *,
+        pack_blocks=False,
+        head_lofi=False,
+        topk_swar=False,
+    ):
+        if head_lofi and fmt != "bfp4":
+            raise ValueError(f"head_lofi requires fmt='bfp4', got {fmt!r}")
         import torch
         from lm_head_topk import lmhead
 
+        self.fmt = fmt
+        self.head_lofi = bool(head_lofi)
+        self.topk_swar = bool(topk_swar and supports_topk_swar())
         vocab, dim = w.shape
         step = -(-vocab // (chunks * 32)) * 32  # vocabulary blocks of whole tiles
         padded = step * chunks
@@ -119,6 +186,10 @@ class Head:
             w = torch.cat([w, torch.zeros(padded - vocab, dim, dtype=w.dtype)])
             table = None  # the pick checks that a given table has every padded row
         kw = {}
+        if self.head_lofi:
+            kw["fidelity"] = "lofi"
+        if self.topk_swar:
+            kw["topk_swar"] = True
         if pack_blocks:
             import ttnn
             from dense_reader.linear import sharded_memcfg
@@ -159,6 +230,14 @@ class Head:
             valid=vocab if padded != vocab else None,
             **kw,
         )
+        if self.head_lofi:
+            import ttnn
+
+            blocks = getattr(self.head, "blocks", ())
+            if not blocks or any(
+                blk.dtype != ttnn.bfloat4_b or scale is not None for blk, scale in blocks
+            ):
+                raise ValueError("head_lofi requires unscaled bfloat4_b vocabulary scan blocks")
 
     def __call__(self, h, rows):
         """The ids of h's first rows (h normed, [1, 1, >= rows, dim] bf16 TILE), up to HEAD_ROWS."""

@@ -46,7 +46,7 @@ import math
 
 import torch
 
-from .. import ops
+from .. import kernels, ops
 from ..export import ExportError
 from ..kv import PagedKV
 from ..rope import HfRope, inv_freq
@@ -61,6 +61,7 @@ from .gemma4_moe import (
     check_moe_layer,
     check_shape,
     check_vectors,
+    validate_grouped_options,
 )
 from .qwen3 import TILE, Qwen3, head_for
 
@@ -302,6 +303,7 @@ class Gemma4Layer:
     def __init__(self, model, i):
         ex, dev, c = model.export, model.device, model.cfg
         self.model, self.i = model, i
+        self.bfp4_lofi = getattr(model, "bfp4_lofi", False)
         self.type, self.hd, self.src = c.types[i], c.head_dim_of(c.types[i]), c.source(i)
         self.kv_heads = c.kv_heads_of(self.type)
 
@@ -342,7 +344,16 @@ class Gemma4Layer:
             norms.append("post_per_layer_input_norm")
         if c.moe:
             norms.extend(BRANCH_NORMS)
-            self.experts = RoutedExperts(ex, i, c, dev, model.expert_workspace)
+            self.experts = RoutedExperts(
+                ex,
+                i,
+                c,
+                dev,
+                model.expert_workspace,
+                bfp4_lofi=self.bfp4_lofi,
+                moe_down_split_share=getattr(model, "moe_down_split_share", None),
+                moe_loaders=getattr(model, "moe_loaders", None),
+            )
         self.norms = {n: ops.norm_weight(dev, g(n)) for n in norms}
         self.mlp = ops.GeluTanhMLP(
             dev,
@@ -350,12 +361,18 @@ class Gemma4Layer:
             g("mlp.up_proj"),
             g("mlp.down_proj"),
             [fmt(f"mlp.{n}_proj") for n in ("gate", "up", "down")],
+            bfp4_lofi=self.bfp4_lofi,
         )
         if c.ple_dim:
             self.ple_fmts = [fmt(n) for n in ("per_layer_input_gate", "per_layer_projection")]
             self.ple_gate = ops.matrix(dev, g("per_layer_input_gate"), self.ple_fmts[0])
             self.ple_proj = ops.matrix(dev, g("per_layer_projection"), self.ple_fmts[1])
         self.scalar = float(g("layer_scalar").float().reshape(-1)[0])
+
+    def _fidelity(self, fmt):
+        if getattr(self, "bfp4_lofi", False):
+            return ops.fidelity_for(fmt, bfp4_lofi=True)
+        return ops.fidelity_for(fmt)
 
     @property
     def window(self):
@@ -368,7 +385,7 @@ class Gemma4Layer:
         """Project the attention heads. In the compact layout duplicate only the projected raw K."""
         import ttnn
 
-        qkv = ops.linear(h, self.wq, ops.fidelity_for(self.q_fmt), mc)
+        qkv = ops.linear(h, self.wq, self._fidelity(self.q_fmt), mc)
         if self.model.compact and self.type == FULL:
             start = self.model.cfg.heads * self.hd
             raw_k = ttnn.slice(qkv, [0, 0, 0, start], list(qkv.shape))
@@ -493,7 +510,7 @@ class Gemma4Layer:
             ttnn.deallocate(b)
             return out
 
-        y = ops.rows(ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt)), n)
+        y = ops.rows(ops.linear(o, self.wo, self._fidelity(self.o_fmt)), n)
         ttnn.deallocate(o)
         s = add(x, self._norm_free(y, "post_attention_layernorm"))
         h = self._norm(s, "pre_feedforward_layernorm")
@@ -507,19 +524,28 @@ class Gemma4Layer:
             m = add(dense, self._norm_free(routed, "post_feedforward_layernorm_2"))
         s = add(s, self._norm_free(m, "post_feedforward_layernorm"))
         if self.model.cfg.ple_dim:
-            gate = ops.rows(ops.linear(s, self.ple_gate, ops.fidelity_for(self.ple_fmts[0])), n)
+            gate = ops.rows(ops.linear(s, self.ple_gate, self._fidelity(self.ple_fmts[0])), n)
             a = ops.gelu_tanh(gate)
             ttnn.deallocate(gate)
             a2 = ttnn.multiply(a, ple)
             ttnn.deallocate(a)
             ttnn.deallocate(ple)
-            y = ops.rows(ops.linear(a2, self.ple_proj, ops.fidelity_for(self.ple_fmts[1])), n)
+            y = ops.rows(ops.linear(a2, self.ple_proj, self._fidelity(self.ple_fmts[1])), n)
             ttnn.deallocate(a2)
             s = add(s, self._norm_free(y, "post_per_layer_input_norm"))
         if self.scalar == 1.0:
             return s
-        out = ttnn.multiply(s, self.scalar)
+        orig_dtype = s.dtype
+        if orig_dtype == ttnn.float32:
+            out = ttnn.multiply(s, self.scalar)
+            ttnn.deallocate(s)
+            return out
+        s32 = ttnn.typecast(s, ttnn.float32)
         ttnn.deallocate(s)
+        scaled = ttnn.multiply(s32, self.scalar)
+        ttnn.deallocate(s32)
+        out = ttnn.typecast(scaled, orig_dtype)
+        ttnn.deallocate(scaled)
         return out
 
     def _norm_free(self, y, name):
@@ -530,24 +556,74 @@ class Gemma4Layer:
         return out
 
 
+def _tok_ring_module():
+    """Return tensix-kernels' ple.tok_advance_ring when available, else None."""
+    if not kernels.enabled():
+        return None
+    try:
+        from ple import tok_advance_ring
+    except ImportError:
+        return None
+    return tok_advance_ring
+
+
 class Gemma4(Qwen3):
     """Gemma 4 on one chip; the interface of Qwen3. layers: the decoder layers to load (default
     all), with the layers whose KV caches they attend over; the embedding and the per-layer input
     tables of those layers (where the model has per-layer inputs) always load, the final norm and
     the head with head=True."""
 
-    def __init__(self, export, device, max_seq=1024, layers=None, head=True, trace=False):
+    def __init__(
+        self,
+        export,
+        device,
+        max_seq=1024,
+        layers=None,
+        head=True,
+        trace=False,
+        *,
+        bfp4_lofi=False,
+        head_lofi=False,
+        topk_swar=False,
+        moe_grouped_mb=2,
+        moe_grouped_nocs=2,
+        moe_grouped_fidelity="auto",
+        moe_down_split_share=None,
+        moe_loaders=None,
+        ring_rows=128,
+    ):
         import ttnn
 
+        validate_grouped_options(
+            mb=moe_grouped_mb, nocs=moe_grouped_nocs, fidelity=moe_grouped_fidelity
+        )
+        if isinstance(ring_rows, bool) or not isinstance(ring_rows, int) or ring_rows < 1:
+            raise ValueError(f"ring_rows must be a positive integer, got {ring_rows!r}")
+        if head and head_lofi and export.head_format != "bfp4":
+            raise ValueError(f"head_lofi requires a bfp4 head, got {export.head_format!r}")
         self.export, self.device, self.max_seq = export, device, max_seq
         self.trace, self._trace = trace, None
+        self.bfp4_lofi = bool(bfp4_lofi)
+        self.head_lofi = bool(head_lofi)
+        self.topk_swar = bool(topk_swar)
+        self.moe_grouped_mb = moe_grouped_mb
+        self.moe_grouped_nocs = moe_grouped_nocs
+        self.moe_down_split_share = moe_down_split_share
+        self.moe_loaders = moe_loaders
+        self.ring_rows = ring_rows
         self.cfg = c = Config(export.text_config)
         assert max_seq % TILE == 0
         want = range(c.layers) if layers is None else layers
         ids = sorted(set(want) | {c.source(i) for i in want})
         self.compact = False
         self.norm_shard = None
-        self.expert_workspace = GroupedWorkspace() if c.moe else None
+        self.expert_workspace = (
+            GroupedWorkspace(
+                mb=moe_grouped_mb, nocs=moe_grouped_nocs, fidelity=moe_grouped_fidelity
+            )
+            if c.moe
+            else None
+        )
         if needs_memory_plan(export):
             validate_weights(export, c, ids, head)
             self.compact = choose_layout(
@@ -586,7 +662,21 @@ class Gemma4(Qwen3):
         if head:
             self.final_norm = ops.norm_weight(device, ex.get(f"{p}norm.weight"))
             if not self.compact:
-                self.head, self.khead = head_for(self, ex, device)
+                if kernels.enabled() and (
+                    self.head_lofi or self.topk_swar or ex.head_format != "bf16"
+                ):
+                    w = ex.get(ex.head_name)
+                    tied = ex.head_name == ex.embed_name or torch.equal(w, ex.get(ex.embed_name))
+                    self.khead = kernels.Head(
+                        device,
+                        w,
+                        self.embedding if tied else None,
+                        fmt=ex.head_format,
+                        head_lofi=self.head_lofi,
+                        topk_swar=self.topk_swar,
+                    )
+                else:
+                    self.head, self.khead = head_for(self, ex, device)
 
     def _hidden_norm(self, x, weight):
         """Normalize hidden rows with their stored affine weight. On 31B, split the width so
@@ -786,3 +876,54 @@ class Gemma4(Qwen3):
         out = ttnn.to_torch(t).float().reshape(-1, self.cfg.ple_dim)[: len(tokens)]
         ttnn.deallocate(t)
         return out
+
+    def decode_ring(self, first_token, start_pos, steps, *, stop=(), on_token=None, ring_rows=None):
+        """Decode up to `steps` tokens using `ple.tok_advance_ring` when provided by tensix-kernels
+        (allocating a persistent device history ring alongside pos, pos_u and tok), falling back
+        cleanly to eager decode otherwise."""
+        if steps <= 0:
+            return []
+        tok_ring = _tok_ring_module()
+        if tok_ring is None:
+            out = []
+            tok, pos = first_token, start_pos
+            for _ in range(steps):
+                tok = self.decode(tok, pos)
+                pos += 1
+                out.append(tok)
+                if on_token is not None:
+                    on_token(tok)
+                if tok in stop:
+                    break
+            return out
+
+        import ttnn
+
+        rows = self.ring_rows if ring_rows is None else ring_rows
+        if isinstance(rows, bool) or not isinstance(rows, int) or rows < 1:
+            raise ValueError(f"ring_rows must be a positive integer, got {rows!r}")
+        hist = tok_ring.history(self.device, rows)
+        pos, pos_u = self.position(start_pos)
+        tok = self.ids([first_token])
+        out = []
+        try:
+            remaining = steps
+            while remaining > 0:
+                chunk = min(remaining, rows)
+                for slot in range(chunk):
+                    picked = self._decode_step(tok, pos, pos_u)
+                    tok_ring.advance(picked, tok, pos, pos_u, hist, slot)
+                    ttnn.deallocate(picked)
+                raw = ttnn.to_torch(hist).reshape(-1)[:chunk].tolist()
+                for token_id in raw:
+                    token_id = int(token_id)
+                    out.append(token_id)
+                    if on_token is not None:
+                        on_token(token_id)
+                    if token_id in stop:
+                        return out
+                remaining -= chunk
+            return out
+        finally:
+            for tensor in (hist, pos, pos_u, tok):
+                ttnn.deallocate(tensor)

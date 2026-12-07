@@ -4,6 +4,7 @@
 pack holds up then gate as tile pairs. Indexed TT-NN matmuls use gate then up at the export's
 format. Both read the same folded down weights and return one weighted hidden row per token."""
 
+import inspect
 import math
 
 import torch
@@ -18,6 +19,21 @@ BRANCH_NORMS = (
     "post_feedforward_layernorm_2",
 )
 TILE = ops.TILE
+GROUPED_FIDELITIES = ("auto", "lofi", "hifi2", "hifi4")
+GROUPED_MBS = (1, 2, 4)
+GROUPED_NOCS = (1, 2)
+
+
+def validate_grouped_options(*, mb=2, nocs=2, fidelity="auto"):
+    """Validate grouped MoE prefill options before allocating device buffers."""
+    if isinstance(mb, bool) or mb not in GROUPED_MBS:
+        raise ValueError(f"GroupedWorkspace: mb must be one of {GROUPED_MBS}, got {mb!r}")
+    if isinstance(nocs, bool) or nocs not in GROUPED_NOCS:
+        raise ValueError(f"GroupedWorkspace: nocs must be one of {GROUPED_NOCS}, got {nocs!r}")
+    if fidelity not in GROUPED_FIDELITIES:
+        raise ValueError(
+            f"GroupedWorkspace: fidelity must be one of {GROUPED_FIDELITIES}, got {fidelity!r}"
+        )
 
 
 def check_shape(ex, name, shape, *, expert=False):
@@ -331,13 +347,23 @@ def _router_linear(x, w, device):
 
 
 class GroupedWorkspace:
-    """Share one padded chunk size across layers and prompts so the grouped buffers are reused."""
+    """Share one padded chunk size and mb across layers and prompts so grouped buffers are reused."""
 
-    def __init__(self):
+    def __init__(self, *, mb=2, nocs=2, fidelity="auto", limit=math.inf):
+        validate_grouped_options(mb=mb, nocs=nocs, fidelity=fidelity)
+        self.mb = mb
+        self.nocs = nocs
+        self.fidelity = fidelity
+        self.limit = limit
         self.rows = None
-        self.limit = math.inf
+        self.active_mb = None
 
-    def _chunks(self, z, logits, pack, c, block):
+    def resolve_fidelity(self, *, bfp4_lofi=False, all_bfp4=False):
+        if self.fidelity != "auto":
+            return self.fidelity
+        return "lofi" if bfp4_lofi and all_bfp4 else "hifi4"
+
+    def _chunks(self, z, logits, pack, c, block, mb, fidelity):
         import ttnn
         from moe import moe_grouped
 
@@ -358,58 +384,109 @@ class GroupedWorkspace:
                 pack,
                 padded(logits, start, stop),
                 c.top_k,
-                mb=1,
+                mb=mb,
                 nh=1,
                 act="gelu_tanh",
-                fidelity="hifi4",
+                fidelity=fidelity,
+                nocs=self.nocs,
                 rows_per_call=block,
                 route_kw={"kind": "softmax", "norm": True, "scale": 1.0, "experts": c.experts},
             )
             outputs.append(_rows(y, 0, stop - start))
         return outputs[0] if len(outputs) == 1 else ttnn.concat(outputs, dim=2)
 
-    def run(self, z, logits, pack, c, device):
-        """Return None when the grouped unit cannot fit, so the caller can use row tiles."""
+    def run(self, z, logits, pack, c, device, *, fidelity=None):
+        """Return None when no grouped config fits, so the caller can use 32-row tiles."""
         import ttnn
         from moe import moe_grouped
 
+        fid = self.resolve_fidelity() if fidelity is None else fidelity
         if self.rows is not None:
-            return self._chunks(z, logits, pack, c, self.rows) if self.rows else None
+            if not self.rows:
+                return None
+            return self._chunks(z, logits, pack, c, self.rows, self.active_mb or self.mb, fid)
         dram = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
         available = min(self.limit, dram.total_bytes_free_per_bank * dram.num_banks)
         largest = dram.largest_contiguous_bytes_free_per_bank * dram.num_banks
+        mb_candidates = [m for m in (4, 2, 1) if m <= self.mb]
         block = math.ceil(z.shape[-2] / TILE) * TILE
         while block >= TILE:
-            gathered = moe_grouped.n_max_rows(block, c.top_k, c.experts, 1)
-            partials = 4 * block * c.top_k * c.dim
-            gather_bytes = 2 * gathered * c.dim
-            # In addition to gathered rows and FP32 partials: plan/route indices and coefficients,
-            # BF16 output, and the input/logit copies needed to pad the last chunk.
-            scratch = (
-                partials + gather_bytes + 16 * gathered + block * (8 * c.dim + 16 * c.experts + 512)
-            )
-            largest_buffer = max(partials, gather_bytes, 4 * block * c.experts)
-            if gathered <= 65536 and scratch <= available and largest_buffer <= largest:
-                try:
-                    y = self._chunks(z, logits, pack, c, block)
-                except ValueError as error:
-                    if "of L1 free" not in str(error):
-                        raise
-                else:
-                    self.rows = block
-                    return y
+            for mb in mb_candidates:
+                gathered = moe_grouped.n_max_rows(block, c.top_k, c.experts, mb)
+                partials = 4 * block * c.top_k * c.dim
+                gather_bytes = 2 * gathered * c.dim
+                # In addition to gathered rows and FP32 partials: plan/route indices and
+                # coefficients, BF16 output, and input/logit copies needed to pad the last chunk.
+                scratch = (
+                    partials
+                    + gather_bytes
+                    + 16 * gathered
+                    + block * (8 * c.dim + 16 * c.experts + 512)
+                )
+                largest_buffer = max(partials, gather_bytes, 4 * block * c.experts)
+                if gathered <= 65536 and scratch <= available and largest_buffer <= largest:
+                    try:
+                        y = self._chunks(z, logits, pack, c, block, mb, fid)
+                    except ValueError as error:
+                        if "L1" not in str(error) and "of L1 free" not in str(error):
+                            raise
+                    else:
+                        self.rows = block
+                        self.active_mb = mb
+                        return y
             block = (block // (2 * TILE)) * TILE
         self.rows = 0
+        self.active_mb = None
         return None
+
+
+def _call_moe8_down(fn, *args, split_share=None, **kw):
+    """Invoke moe8.down or moe8.down_rows with optional split_share pass-through."""
+    if split_share is None:
+        return fn(*args, **kw)
+    from moe import moe8
+
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "split_share" in params:
+        return fn(*args, split_share=split_share, **kw)
+    if not hasattr(moe8, "SPLIT_SHARE"):
+        return fn(*args, **kw)
+    prev = moe8.SPLIT_SHARE
+    moe8.SPLIT_SHARE = split_share
+    try:
+        return fn(*args, **kw)
+    finally:
+        moe8.SPLIT_SHARE = prev
 
 
 class RoutedExperts:
     """Route the attention residual and run the selected experts on their separately normed rows."""
 
-    def __init__(self, ex, layer, c, device, workspace=None):
+    def __init__(
+        self,
+        ex,
+        layer,
+        c,
+        device,
+        workspace=None,
+        *,
+        bfp4_lofi=False,
+        moe_down_split_share=None,
+        moe_loaders=None,
+    ):
         import ttnn
 
         self.cfg, self.device = c, device
+        self.bfp4_lofi = bfp4_lofi
+        self.moe_down_split_share = moe_down_split_share
+        self.moe_loaders = moe_loaders
+        self.all_bfp4 = all(ex.formats[layer, proj] == "bfp4" for proj in (GU, DOWN))
+        self.expert_fidelity = (
+            ops.fidelity_for("bfp4", bfp4_lofi=True) if bfp4_lofi and self.all_bfp4 else "hifi4"
+        )
         self.workspace = workspace if workspace is not None else GroupedWorkspace()
         self.router = ops.matrix(device, ex.get(ex.name(layer, "router.proj")), "bf16")
         self.scale = ttnn.as_tensor(
@@ -445,6 +522,7 @@ class RoutedExperts:
 
         c = self.cfg
         ids = ttnn.to_layout(ids, ttnn.ROW_MAJOR_LAYOUT)
+        fid = self.expert_fidelity
 
         def project(a, b, compact):
             out = ttnn.sparse_matmul(
@@ -455,7 +533,7 @@ class RoutedExperts:
                 is_input_a_sparse=compact,
                 is_input_b_sparse=True,
                 program_config=self.programs[int(compact)],
-                compute_kernel_config=ops.compute_config(matmul=True, device=self.device),
+                compute_kernel_config=ops.compute_config(fid, matmul=True, device=self.device),
             )
             return ttnn.reshape(out, (1, c.top_k, 1, b.shape[-1]))
 
@@ -475,12 +553,36 @@ class RoutedExperts:
         if pack is not None:
             from moe import moe8
 
+            fid = self.expert_fidelity
+            extra = {"loaders": self.moe_loaders} if self.moe_loaders is not None else {}
             if rows == 1:
-                h = moe8.gate_up(z, pack, ids, w, c.top_k, act="gelu_tanh", fidelity="hifi4")
-                return moe8.down(h, pack, ids, c.top_k, fidelity="hifi4")
+                h = moe8.gate_up(z, pack, ids, w, c.top_k, act="gelu_tanh", fidelity=fid, **extra)
+                return _call_moe8_down(
+                    moe8.down,
+                    h,
+                    pack,
+                    ids,
+                    c.top_k,
+                    fidelity=fid,
+                    split_share=self.moe_down_split_share,
+                    **extra,
+                )
             z = ttnn.fill_implicit_tile_padding(z, 0.0)
-            h = moe8.gate_up_rows(z, pack, ids, w, c.top_k, rows, act="gelu_tanh", fidelity="hifi4")
-            return _rows(moe8.down_rows(h, pack, ids, c.top_k, rows, fidelity="hifi4"), 0, rows)
+            h = moe8.gate_up_rows(
+                z, pack, ids, w, c.top_k, rows, act="gelu_tanh", fidelity=fid, **extra
+            )
+            out = _call_moe8_down(
+                moe8.down_rows,
+                h,
+                pack,
+                ids,
+                c.top_k,
+                rows,
+                fidelity=fid,
+                split_share=self.moe_down_split_share,
+                **extra,
+            )
+            return _rows(out, 0, rows)
         ys = [
             self._sparse_row(_rows(z, r, r + 1), _rows(ids, r, r + 1), _rows(w, r, r + 1))
             for r in range(rows)
@@ -495,7 +597,8 @@ class RoutedExperts:
         if rows <= TILE:
             return self._tile(z, logits)
         if pack is not None and c.top_k <= 8:
-            y = self.workspace.run(z, logits, pack, c, self.device)
+            fid = self.workspace.resolve_fidelity(bfp4_lofi=self.bfp4_lofi, all_bfp4=self.all_bfp4)
+            y = self.workspace.run(z, logits, pack, c, self.device, fidelity=fid)
             if y is not None:
                 return y
         ys = []

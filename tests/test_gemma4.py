@@ -13,9 +13,9 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from tensix_runner import ops, weights
+from tensix_runner import kernels, ops, weights
 from tensix_runner.models import FAMILIES, load
-from tensix_runner.models.gemma4 import FULL, SLIDING, Config
+from tensix_runner.models.gemma4 import FULL, SLIDING, Config, Gemma4
 
 # gemma-4-E2B's text config, the values the runner reads
 E2B = {
@@ -232,3 +232,126 @@ def test_shared_layer(export_dir, device):
     res = pcc.check_layers(model, pcc.prompt_tokens(ex, 33), 32, [i], log=lambda s: None)
     assert {k[0] for k in res} == {c.source(i), i}
     assert all(r >= 0.99 for r, _ in res.values()), res
+
+
+def test_fidelity_for_policy_and_mixed_mlp(monkeypatch):
+    assert ops.fidelity_for("bfp4") == "hifi4"
+    assert ops.fidelity_for("bfp4", bfp4_lofi=True) == "lofi"
+    assert ops.fidelity_for("bfp8", bfp4_lofi=True) == "hifi4"
+    assert ops.fidelity_for("bf16", bfp4_lofi=True) == "hifi4"
+    seen = []
+    monkeypatch.setattr(ops, "matrix", lambda dev, w, fmt, **kw: w)
+    monkeypatch.setattr(ops, "linear", lambda x, w, fid="hifi4", mc=None: seen.append(fid) or x)
+    monkeypatch.setattr(ops, "gelu_tanh", lambda x: x)
+    fake_ttnn = MagicMock()
+    fake_ttnn.multiply.side_effect = lambda a, b: a
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
+    mlp = ops.GeluTanhMLP(None, "g", "u", "d", ["bfp4", "bfp8", "bfp4"], bfp4_lofi=True)
+    mlp("x")
+    assert seen == ["lofi", "hifi4", "lofi"]
+
+
+def test_bf16_swar_exhaustive_oracle():
+    """All 65,536 BF16 16-bit patterns across representative floors have zero false rejections."""
+    keys = [kernels.bf16_order_key(b) for b in range(0x10000)]
+    assert keys[0x8000] == keys[0x0000] == 0x8000  # -0.0 and +0.0 map identically
+    assert keys[0xFF80] == 0x007F  # -inf
+    assert keys[0x7F80] == 0xFF80  # +inf
+    assert keys[0x7FC0] == keys[0xFFC0] == 0xFFFF  # +NaN and -NaN
+    floors = (0x0000, 0x3F80, 0x7FFF, 0x8000, 0xBFFF, 0xFF7F, 0xFF80, 0xFFFF)
+    for floor in floors:
+        for lo in range(0, 0x10000, 2):
+            hi = lo + 1
+            word = lo | (hi << 16)
+            should_hit = keys[lo] > floor or keys[hi] > floor
+            got_hit = kernels.swar_row_may_exceed((word,), floor)
+            if should_hit:
+                assert got_hit, f"false rejection floor={floor:#06x} lo={lo:#06x} hi={hi:#06x}"
+        # Special values in both lanes independently
+        for special in (0x0000, 0x8000, 0x7F80, 0xFF80, 0x7FC0, 0xFFC0, 0x7FFF, 0xFFFF):
+            for word in (special | (0xFF80 << 16), 0xFF80 | (special << 16)):
+                if keys[special] > floor:
+                    assert kernels.swar_row_may_exceed((word,), floor)
+    with pytest.raises(ValueError, match="floor"):
+        kernels.swar_row_may_exceed((0,), 0x10000)
+
+
+def test_head_lofi_guard_and_topk_swar_fallback(monkeypatch):
+    with pytest.raises(ValueError, match="bfp4"):
+        kernels.Head(None, torch.zeros(32, 32), fmt="bf16", head_lofi=True)
+    with pytest.raises(ValueError, match="bfp4"):
+        kernels.Head(None, torch.zeros(32, 32), fmt="bfp8", head_lofi=True)
+
+    calls = []
+    fake_ttnn = SimpleNamespace(bfloat4_b="bfp4_dt")
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
+
+    class FakeDeviceHead:
+        def __init__(self, device, w, **kw):
+            calls.append(kw)
+            self.blocks = [(SimpleNamespace(dtype="bfp4_dt"), None)]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "lm_head_topk",
+        SimpleNamespace(lmhead=SimpleNamespace(DeviceHead=FakeDeviceHead)),
+    )
+    monkeypatch.setitem(
+        sys.modules, "lm_head_topk.lmhead", SimpleNamespace(DeviceHead=FakeDeviceHead)
+    )
+    # Without topk_swar support in dense_reader, topk_swar falls back cleanly.
+    monkeypatch.setitem(kernels._STATE, "dr", SimpleNamespace(matmul=lambda x, w: x))
+    h1 = kernels.Head(None, torch.zeros(512, 32), fmt="bfp4", head_lofi=True, topk_swar=True)
+    assert h1.head_lofi is True and h1.topk_swar is False
+    assert calls[-1]["fidelity"] == "lofi" and "topk_swar" not in calls[-1]
+    # With TOPK_SWAR support in dense_reader, topk_swar=True is forwarded.
+    monkeypatch.setitem(
+        kernels._STATE,
+        "dr",
+        SimpleNamespace(TOPK_SWAR=False, matmul=lambda x, w, topk_swar=None: x),
+    )
+    h2 = kernels.Head(None, torch.zeros(512, 32), fmt="bfp4", head_lofi=True, topk_swar=True)
+    assert h2.topk_swar is True and calls[-1]["topk_swar"] is True
+
+
+def test_gemma4_decode_ring_matches_eager_and_falls_back(monkeypatch):
+    model = object.__new__(Gemma4)
+    model.device = "dev"
+    model.ring_rows = 4
+    expected_stream = [11, 12, 13, 14, 15, 99]
+
+    def eager_decode(tok, pos):
+        return expected_stream[pos - 10]
+
+    model.decode = eager_decode
+    # Fallback when ple.tok_advance_ring is absent.
+    monkeypatch.setattr(kernels, "enabled", lambda: False)
+    assert model.decode_ring(5, 10, 6, stop={99}) == expected_stream
+
+    # Device ring path when ple.tok_advance_ring is present.
+    fake_ttnn = MagicMock()
+    fake_ttnn.to_torch.side_effect = lambda t: t
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
+    model.ids = lambda toks: torch.tensor([toks[0]], dtype=torch.int32)
+    model.position = lambda p: (torch.tensor([p]), torch.tensor([[p]]))
+    model._decode_step = lambda tok, pos, pos_u: torch.tensor([expected_stream[int(pos[0]) - 10]])
+
+    class FakeRing:
+        @staticmethod
+        def history(device, rows):
+            assert device == "dev" and rows == 4
+            return torch.zeros(rows, dtype=torch.int32)
+
+        @staticmethod
+        def advance(picked, tok, pos, pos_u, hist, slot):
+            hist[slot] = picked[0]
+            tok[0] = picked[0]
+            pos[0] += 1
+            pos_u[0, 0] += 1
+
+    monkeypatch.setattr(kernels, "enabled", lambda: True)
+    monkeypatch.setitem(sys.modules, "ple", SimpleNamespace(tok_advance_ring=FakeRing))
+    monkeypatch.setitem(sys.modules, "ple.tok_advance_ring", FakeRing)
+    seen = []
+    got = model.decode_ring(5, 10, 6, stop={99}, on_token=seen.append)
+    assert got == expected_stream and seen == expected_stream

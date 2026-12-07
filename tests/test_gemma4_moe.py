@@ -421,8 +421,10 @@ def test_router_keeps_fp32_partial_sums(torch_ops, monkeypatch):
 def test_grouped_chunk_padding_reuse_and_l1_fallback(torch_ops, monkeypatch):
     c = Config(TEXT)
     workspace = moe.GroupedWorkspace()
+    assert (workspace.mb, workspace.nocs, workspace.fidelity) == (2, 2, "auto")
     package = SimpleNamespace()
     records = []
+    attempts = []
 
     def grouped(x, pack, ls, k, **kw):
         n = x.shape[-2]
@@ -433,14 +435,15 @@ def test_grouped_chunk_padding_reuse_and_l1_fallback(torch_ops, monkeypatch):
             "scale": 1.0,
             "experts": c.experts,
         }
-        assert (kw["mb"], kw["nh"], kw["act"], kw["fidelity"]) == (1, 1, "gelu_tanh", "hifi4")
-        if n > 32:
+        assert (kw["nh"], kw["act"], kw["fidelity"], kw["nocs"]) == (1, "gelu_tanh", "hifi4", 2)
+        attempts.append((kw["mb"], n))
+        if n > 32 or kw["mb"] > 1:
             raise ValueError("moe_grouped plan: 100 B of circular buffers a core, 64 B of L1 free")
         records.append((x.clone(), ls.clone()))
         return x + ls[..., :1], {}
 
     package.moe = grouped
-    package.n_max_rows = lambda s, k, e, mb: s * k + 32 * e
+    package.n_max_rows = lambda s, k, e, mb: s * k + 32 * e * mb
     monkeypatch.setitem(sys.modules, "moe", SimpleNamespace(moe_grouped=package))
     torch_ops.get_memory_view.return_value = SimpleNamespace(
         num_banks=4, total_bytes_free_per_bank=2**28, largest_contiguous_bytes_free_per_bank=2**28
@@ -453,13 +456,85 @@ def test_grouped_chunk_padding_reuse_and_l1_fallback(torch_ops, monkeypatch):
     for n in (65, 33):
         y = workspace.run(z[:, :, :n], scores[:, :, :n], {}, c, None)
         assert torch.equal(y, (z + scores[..., :1])[:, :, :n])
-        assert workspace.rows == 32
+        assert (workspace.rows, workspace.active_mb) == (32, 1)
         assert all(torch.count_nonzero(t[:, :, 1:]) == 0 for t in records[-1])
+    # First run steps mb 2 -> 1 at block 96, then halves to block 32 and steps mb 2 -> 1.
+    assert attempts[:4] == [(2, 96), (1, 96), (2, 32), (1, 32)]
     assert len(records) == 5
     workspace = moe.GroupedWorkspace()
     workspace.limit = 1
     assert workspace.run(z, scores, {}, c, None) is None
-    assert len(records) == 5
+    assert workspace.rows == 0 and len(records) == 5
+
+
+def test_grouped_workspace_validation_and_fidelity_policy():
+    for bad in (
+        {"mb": 3},
+        {"mb": True},
+        {"nocs": 0},
+        {"nocs": 3},
+        {"fidelity": "fp16"},
+    ):
+        with pytest.raises(ValueError):
+            moe.GroupedWorkspace(**bad)
+    auto = moe.GroupedWorkspace()
+    assert auto.resolve_fidelity(bfp4_lofi=False, all_bfp4=True) == "hifi4"
+    assert auto.resolve_fidelity(bfp4_lofi=True, all_bfp4=False) == "hifi4"
+    assert auto.resolve_fidelity(bfp4_lofi=True, all_bfp4=True) == "lofi"
+    hifi2 = moe.GroupedWorkspace(fidelity="hifi2")
+    assert hifi2.resolve_fidelity(bfp4_lofi=True, all_bfp4=True) == "hifi2"
+
+
+def test_moe8_lofi_loaders_and_split_share_passthrough(tmp_path, torch_ops, monkeypatch):
+    ex = make_export(tmp_path, "bfp4")
+    c = Config(ex.text_config)
+    dev = MagicMock()
+    dev.dram_grid_size.return_value = SimpleNamespace(x=2, y=1)
+    dev.compute_with_storage_grid_size.return_value = SimpleNamespace(x=2, y=2)
+    seen = []
+
+    class FakeMoe8:
+        SPLIT_SHARE = 0.5
+
+        @staticmethod
+        def pack(*a, **kw):
+            return {"E": c.experts}
+
+        @staticmethod
+        def route(logits, ids, prob, k, **kw):
+            seen.append(("route", kw))
+
+        @staticmethod
+        def gate_up(z, pack, ids, w, k, **kw):
+            seen.append(("gate_up", kw))
+            return z
+
+        @staticmethod
+        def down(h, pack, ids, k, **kw):
+            seen.append(("down", kw, FakeMoe8.SPLIT_SHARE))
+            return h
+
+    monkeypatch.setattr(moe, "kernel_pack", lambda *a: True)
+    monkeypatch.setattr(moe, "kernel_route", lambda *a: True)
+    monkeypatch.setattr(
+        moe,
+        "_kernel_route",
+        lambda logits, cfg: (
+            seen.append(("route", cfg.top_k)) or torch.zeros(1, 1, 1, cfg.top_k),
+            torch.ones(1, 1, 1, cfg.top_k),
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "moe", SimpleNamespace(moe8=FakeMoe8))
+    experts = moe.RoutedExperts(
+        ex, 0, c, dev, bfp4_lofi=True, moe_down_split_share=0.25, moe_loaders=2
+    )
+    x = torch.randn(1, 1, 1, c.dim)
+    experts(x, x)
+    assert FakeMoe8.SPLIT_SHARE == 0.5
+    assert seen[0] == ("route", c.top_k)
+    assert seen[1][0] == "gate_up" and seen[1][1]["fidelity"] == "lofi"
+    assert seen[1][1]["loaders"] == 2
+    assert seen[2] == ("down", {"fidelity": "lofi", "loaders": 2}, 0.25)
 
 
 def test_compact_head_and_raw_key(torch_ops):
