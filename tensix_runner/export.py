@@ -84,7 +84,8 @@ class Export:
                 self.config = json.loads(cfg.read_text(), **read_options)
             if raw is None:
                 if (
-                    model_type in ("glm4_moe_lite", "gpt_oss", "nemotron_h", "chronos3", "whisper")
+                    model_type
+                    in ("glm4_moe_lite", "gpt_oss", "nemotron_h", "chronos3", "whisper", "flung")
                     or self.speech
                     or self.is_qwen35_moe
                     or (
@@ -179,6 +180,18 @@ class Export:
                 return
             self._signature = self._shard_signature()
             self.prefix, self._projections = self._find_projections()
+            return
+        if model_type == "flung":
+            from .models.flung import parse_flat_formats
+
+            self.prefix = ""
+            self.flung_formats = parse_flat_formats(self.manifest)
+            self.formats = {}
+            for name, fmt in self.flung_formats.items():
+                if name.startswith("blocks.") and name.endswith(".weight"):
+                    rest = name.removeprefix("blocks.").removesuffix(".weight")
+                    layer_str, proj = rest.split(".", 1)
+                    self.formats[(int(layer_str), proj)] = fmt
             return
         if whisper:
             from .models.whisper_config import Config, declarations, frontend
@@ -469,6 +482,8 @@ class Export:
             raise NotImplementedError("Chronos-3 takes series values")
         if self.model_type == "nemotron_h":
             return f"{self.prefix}embeddings.weight"
+        if self.model_type == "flung":
+            return "embed_table.weight"
         return f"{self.prefix}embed_tokens.weight"
 
     @property
@@ -487,6 +502,10 @@ class Export:
         else `lm_head.weight`, else the embedding where `tie_word_embeddings` is true."""
         if self.model_type == "chronos3":
             raise NotImplementedError("Chronos-3 has a forecast head")
+        if self.model_type == "flung":
+            if "output_head.proj.weight" not in self.weight_map:
+                raise ExportError(f"{self.root}: missing output_head.proj.weight")
+            return "output_head.proj.weight"
         declared = self.manifest.get("lm_head_tensor")
         if declared is not None and not isinstance(declared, str):  # null counts as absent
             raise ExportError(f"{self.root}: lm_head_tensor {declared!r} is not a tensor name")
@@ -522,6 +541,17 @@ class Export:
                 _, stack, _, index, suffix = name.split(".", 4)
                 if layers is None or int(index) in layers:
                     yield int(index), f"{stack}.{suffix.removesuffix('.weight')}", fmt, name
+            return
+        if self.model_type == "flung":
+            for name, fmt in sorted(self.flung_formats.items()):
+                if name.startswith("blocks.") and name.endswith(".weight"):
+                    rest = name.removeprefix("blocks.").removesuffix(".weight")
+                    layer_str, proj = rest.split(".", 1)
+                    layer = int(layer_str)
+                    if layers is None or layer in layers:
+                        yield layer, proj, fmt, name
+                elif layers is None:
+                    yield 0, name.removesuffix(".weight"), fmt, name
             return
         nemotron = self.model_type == "nemotron_h"
         for (layer, proj), fmt in sorted(self.formats.items()):

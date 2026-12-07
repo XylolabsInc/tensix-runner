@@ -1,0 +1,754 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+"""FLUNG-8B (FlungModel) bidirectional flow-matching Text-DiT on one Tensix chip.
+
+Implements 34 two-stage gated AdaLN FLUX-style blocks (SwiGLU MLP, per-head Q/K RMSNorm, 1-axis
+complex-pair RoPE), semi-AR 128-token block KV-cached prefill and denoising, flow-map velocity head,
+and SDE backtrack + Euler jump + stable-stop sampling matching upstream modeling_flung.py and
+generation_flung.py.
+"""
+
+import math
+from dataclasses import dataclass
+
+import torch
+import torch.nn.functional as F
+
+from .. import ops
+from ..device import info
+from ..export import ExportError
+
+TILE = 32
+BLOCK_SIZE = 128
+MAX_CONTEXT = 16384
+SDE_GAMMA = 5.0
+T_MIN = 0.01
+EPS_MIN = 0.001
+FLOW_RESIDUAL_SCALE = 1.0
+EMPTY_THINK = "<think>\n\n</think>\n\n"
+END_OF_TURN_ID = 151645
+LN_EPS = 1e-6
+
+
+@dataclass(frozen=True)
+class SamplerDefaults:
+    steps: int = 64
+    stable_stop: int = 4
+    temperature: float = 0.3
+    top_p: float = 0.9
+    max_new_tokens: int = 2048
+    seed: int = 1973
+
+
+class FlungConfig:
+    """Validated FLUNG-8B configuration with pre-allocation topology refusals."""
+
+    def __init__(self, cfg, *, max_seq=2048):
+        if cfg.get("model_type") != "flung":
+            raise ExportError(f"expected model_type='flung', got {cfg.get('model_type')!r}")
+        if not cfg.get("flow_map", False):
+            raise NotImplementedError("FLUNG requires flow_map=True")
+        if cfg.get("mlp_type", "swiglu") != "swiglu":
+            raise NotImplementedError(
+                f"FLUNG requires mlp_type='swiglu', got {cfg.get('mlp_type')!r}"
+            )
+        if cfg.get("rep_mode", "embedding") != "embedding":
+            raise NotImplementedError(
+                f"FLUNG requires rep_mode='embedding', got {cfg.get('rep_mode')!r}"
+            )
+        self.dim = int(cfg["d_model"])
+        self.depth = int(cfg["depth"])
+        self.heads = int(cfg["n_heads"])
+        if self.heads <= 0 or self.dim % self.heads != 0:
+            raise NotImplementedError(
+                f"FLUNG d_model={self.dim} must be divisible by n_heads={self.heads}"
+            )
+        self.head_dim = self.dim // self.heads
+        if self.dim % TILE != 0 or self.head_dim % TILE != 0:
+            raise NotImplementedError(
+                f"FLUNG requires d_model ({self.dim}) and head_dim ({self.head_dim}) multiples of 32"
+            )
+        if (
+            isinstance(max_seq, bool)
+            or not isinstance(max_seq, int)
+            or not 0 < max_seq <= MAX_CONTEXT
+        ):
+            raise NotImplementedError(
+                f"FLUNG context length {max_seq!r} must be in 1..{MAX_CONTEXT}"
+            )
+        self.vocab = int(cfg["vocab_size"])
+        self.embed_rep_dim = int(cfg.get("embed_rep_dim", self.dim))
+        self.embed_scale = float(cfg.get("embed_scale", 1.2))
+        self.rope_theta = float(cfg.get("rope_theta", 10000.0))
+        self.time_embed_dim = int(cfg.get("time_embed_dim", 256))
+        self.swiglu_mult = float(cfg.get("swiglu_mult", 8.0 / 3.0))
+        self.mlp_hidden = int(((self.swiglu_mult * self.dim + 63) // 64) * 64)
+        self.linear_bias = bool(cfg.get("linear_bias", False))
+        self.self_conditioning = bool(cfg.get("self_conditioning", True))
+        self.flow_map = True
+        self.eos_token_id = int(cfg.get("eos_token_id", 151643))
+        self.pad_token_id = int(cfg.get("pad_token_id", 151643))
+        gd = cfg.get("generation_defaults") or {}
+        self.defaults = SamplerDefaults(
+            steps=int(gd.get("steps", 64)),
+            stable_stop=int(gd.get("stable_stop", 4)),
+            temperature=float(gd.get("temperature", 0.3)),
+            top_p=float(gd.get("top_p", 0.9)),
+            max_new_tokens=int(gd.get("max_new_tokens", 2048)),
+            seed=int(gd.get("seed", 1973)),
+        )
+
+
+def parse_flat_formats(manifest):
+    """Parse quant4.json's flat 'formats' dict ('bfloat4_b' -> 'bfp4', 'bfloat8_b' -> 'bfp8')."""
+    raw = manifest.get("formats")
+    if not isinstance(raw, dict) or not raw:
+        raise ExportError("FLUNG quant4.json requires a non-empty 'formats' map")
+    mapping = {
+        "bfloat4_b": "bfp4",
+        "bfloat8_b": "bfp8",
+        "bfp4": "bfp4",
+        "bfp8": "bfp8",
+        "bf16": "bf16",
+    }
+    out = {}
+    for name, fmt in raw.items():
+        if fmt not in mapping:
+            raise ExportError(f"FLUNG manifest {name}: unsupported format {fmt!r}")
+        out[name] = mapping[fmt]
+    return out
+
+
+# --- Pure PyTorch math primitives (matching modeling_flung.py / generation_flung.py) -------------
+
+
+def paired_rope_cos_sin(positions, head_dim, theta=10000.0):
+    """1-axis complex-pair RoPE cos/sin tables [..., head_dim // 2] in float32."""
+    scale = torch.arange(0, head_dim, 2, dtype=torch.float64, device=positions.device) / head_dim
+    omega = 1.0 / (theta**scale)
+    angles = positions.to(torch.float64).unsqueeze(-1) * omega
+    return angles.cos().float(), angles.sin().float()
+
+
+def apply_paired_rope_torch(q, k, positions, theta=10000.0):
+    """Apply paired (2j, 2j+1) complex rotation matching modeling_flung.apply_rope."""
+    head_dim = q.shape[-1]
+    cos, sin = paired_rope_cos_sin(positions, head_dim, theta)
+    # Broadcast [B, 1, L, head_dim // 2]
+    while cos.ndim < q.ndim:
+        cos = cos.unsqueeze(1)
+        sin = sin.unsqueeze(1)
+
+    def rot(x):
+        xf = x.float()
+        even, odd = xf[..., 0::2], xf[..., 1::2]
+        out_even = even * cos - odd * sin
+        out_odd = even * sin + odd * cos
+        return torch.stack((out_even, out_odd), dim=-1).reshape_as(xf).to(x.dtype)
+
+    return rot(q), rot(k)
+
+
+def gated_activation_torch(x):
+    """FLUNG GatedActivation('silu'): SiLU(first_half) * second_half."""
+    x1, x2 = x.chunk(2, dim=-1)
+    return F.silu(x1) * x2
+
+
+def sinusoidal_time_embedding_torch(t, dim=256):
+    """Sinusoidal timestep embedding matching modeling_flung.sinusoidal_time_embedding."""
+    half = dim // 2
+    freqs = torch.exp(
+        -math.log(10000.0) * torch.arange(half, device=t.device, dtype=torch.float32) / half
+    )
+    args = t.float().unsqueeze(-1) * freqs
+    emb = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+    if dim % 2:
+        emb = F.pad(emb, (0, 1))
+    return emb
+
+
+def prompt_pad_offset(prompt_len, block_size=BLOCK_SIZE):
+    """Left offset aligning the reply start onto the 128-token semi-AR block grid."""
+    return (-prompt_len) % block_size
+
+
+def block_causal_mask(seq_len, block_size=BLOCK_SIZE):
+    """Boolean [seq_len, seq_len] semi-AR mask: bidirectional within each block, causal across blocks."""
+    blocks = torch.arange(seq_len) // block_size
+    return blocks[:, None] >= blocks[None, :]
+
+
+def time_grid(steps):
+    """steps + 1 linear noise levels from t=1.0 down to T_MIN=0.01."""
+    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 2:
+        raise ValueError(f"steps must be an int >= 2, got {steps!r}")
+    return torch.linspace(1.0, T_MIN, steps + 1, dtype=torch.float32)
+
+
+def sde_backtrack_step(x, t, t_next, z, *, gamma=SDE_GAMMA):
+    """Re-noise x_t to s = 1 - a(1 - t) with a = clip(1 - gamma * (t - t_next), 0, 1)."""
+    tf, tnf = float(t), float(t_next)
+    a = min(1.0, max(0.0, 1.0 - gamma * max(0.0, tf - tnf)))
+    s = 1.0 - a * (1.0 - tf)
+    std = math.sqrt(max(0.0, s * s - (a * tf) ** 2))
+    return a * x + std * z, s
+
+
+def top_p_filter(logits, top_p):
+    """Keep the smallest top-ranked token set whose cumulative probability reaches top_p."""
+    if top_p >= 1.0:
+        return logits
+    sorted_logits, sorted_idx = logits.sort(dim=-1, descending=True)
+    drop = sorted_logits.softmax(dim=-1).cumsum(dim=-1) > top_p
+    drop[..., 1:] = drop[..., :-1].clone()
+    drop[..., 0] = False
+    mask = torch.zeros_like(logits, dtype=torch.bool).scatter_(-1, sorted_idx, drop)
+    return logits.masked_fill(mask, float("-inf"))
+
+
+def sample_block_deterministic(
+    step_fn,
+    clean_est_fn,
+    shape,
+    noise_tensors,
+    *,
+    steps=64,
+    stable_stop=4,
+):
+    """Deterministic semi-AR block denoiser matching generation_flung.sample_block.
+
+    `noise_tensors` supplies [init_noise, (backtrack_noise_0, fresh_noise_0), ...] so host tests
+    can verify bit-for-bit agreement with generation_flung.py given fixed Gaussian draws.
+    Returns (committed_ids, forwards_used).
+    """
+    ts = time_grid(steps)
+    noise_iter = iter(noise_tensors)
+    x = next(noise_iter).float()
+    if tuple(x.shape) != tuple(shape):
+        raise ValueError(f"init noise shape {tuple(x.shape)} != expected {tuple(shape)}")
+    hint = torch.zeros_like(x)
+    prev_ids, unchanged = None, 0
+    for i in range(steps):
+        t = float(ts[i])
+        t_next = float(ts[i + 1])
+        if t > EPS_MIN:
+            x, t = sde_backtrack_step(x, t, t_next, next(noise_iter).float())
+        logits, r = step_fn(x, t, t_next, hint)
+        ids = logits.argmax(dim=-1)
+        if prev_ids is not None:
+            unchanged = unchanged + 1 if bool((ids == prev_ids).all()) else 0
+        if i == steps - 1:
+            return ids, steps
+        prev_ids = ids
+        x0 = hint = clean_est_fn(logits)
+        if t_next > EPS_MIN:
+            x = (1.0 - t_next) * x0 + t_next * next(noise_iter).float()
+        else:
+            x = x + ((x - x0) / max(t, EPS_MIN) + FLOW_RESIDUAL_SCALE * r.float()) * (t_next - t)
+        if stable_stop and unchanged >= stable_stop:
+            return ids, i + 1
+    raise AssertionError("unreachable")
+
+
+def strip_empty_think(text):
+    """Strip empty think blocks (<think>\n\n</think>\n\n) as generation_flung.py does."""
+    return text.replace(EMPTY_THINK, "")
+
+
+# --- On-device Flung runner ----------------------------------------------------------------------
+
+
+class FlungBlockDevice:
+    """One two-stage gated AdaLN FLUX block on a Tensix device."""
+
+    def __init__(self, model, i):
+        ex, dev = model.export, model.device
+        self.model, self.i = model, i
+        p = f"blocks.{i}."
+        fmts = model.tensor_formats
+
+        def mat(suffix):
+            name = p + suffix + ".weight"
+            fmt = fmts.get(name, "bf16")
+            return ops.matrix(dev, ex.get(name), fmt), fmt
+
+        self.mod1, self.mod1_fmt = mat("mod1.lin")
+        self.mod2, self.mod2_fmt = mat("mod2.lin")
+        self.qkv, self.qkv_fmt = mat("attn.qkv")
+        self.proj, self.proj_fmt = mat("attn.proj")
+        self.mlp0, self.mlp0_fmt = mat("mlp.0")
+        self.mlp2, self.mlp2_fmt = mat("mlp.2")
+        self.q_norm = ops.norm_weight(dev, ex.get(p + "attn.norm.query_norm.scale"))
+        self.k_norm = ops.norm_weight(dev, ex.get(p + "attn.norm.key_norm.scale"))
+
+    def _ln_mod(self, x, scale, shift):
+        import ttnn
+
+        ln = ttnn.layer_norm(x, epsilon=LN_EPS, compute_kernel_config=ops.compute_config("hifi4"))
+        return ttnn.add(ttnn.multiply(ln, ttnn.add(scale, 1.0)), shift)
+
+    def _mod3(self, c, w, fmt):
+        import ttnn
+
+        out = ops.linear(ttnn.silu(c), w, ops.fidelity_for(fmt))
+        d = self.model.cfg.dim
+        return (
+            out[..., :d],
+            out[..., d : 2 * d],
+            out[..., 2 * d : 3 * d],
+        )
+
+    def forward(self, x, c, rope_tables, *, past_kv=None, return_kv=False):
+        import ttnn
+
+        heads, hd = self.model.cfg.heads, self.model.cfg.head_dim
+        rows = x.shape[-2]
+        shift1, scale1, gate1 = self._mod3(c, self.mod1, self.mod1_fmt)
+        h = self._ln_mod(x, scale1, shift1)
+        qkv = ops.linear(h, self.qkv, ops.fidelity_for(self.qkv_fmt))
+        q, k, v = ops.split_qkv(qkv, heads, heads)
+        q = ops.rms_norm(q, self.q_norm, LN_EPS)
+        k = ops.rms_norm(k, self.k_norm, LN_EPS)
+        q = self.model._apply_paired_rope_device(q, rope_tables)
+        k = self.model._apply_paired_rope_device(k, rope_tables)
+        cur_kv = (k, v)
+        if past_kv is not None:
+            k_all = ttnn.concat([past_kv[0], k], dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            v_all = ttnn.concat([past_kv[1], v], dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        else:
+            k_all, v_all = k, v
+        a = ttnn.transformer.scaled_dot_product_attention(
+            q,
+            k_all,
+            v_all,
+            is_causal=False,
+            scale=hd**-0.5,
+            compute_kernel_config=ops.compute_config("hifi4"),
+            program_config=ops.sdpa_config(self.model.device),
+        )
+        o = ops.join_heads(a)
+        x = ttnn.add(
+            x, ttnn.multiply(gate1, ops.linear(o, self.proj, ops.fidelity_for(self.proj_fmt)))
+        )
+        shift2, scale2, gate2 = self._mod3(c, self.mod2, self.mod2_fmt)
+        h2 = self._ln_mod(x, scale2, shift2)
+        gu = ops.linear(h2, self.mlp0, ops.fidelity_for(self.mlp0_fmt))
+        mid = self.model.cfg.mlp_hidden
+        act = ttnn.multiply(ttnn.silu(gu[..., :mid]), gu[..., mid : 2 * mid])
+        m = ops.linear(act, self.mlp2, ops.fidelity_for(self.mlp2_fmt))
+        x = ttnn.add(x, ttnn.multiply(gate2, m))
+        if rows != x.shape[-2]:
+            x = ops.rows(x, rows)
+        return (x, cur_kv) if return_kv else x
+
+
+class Flung:
+    """FLUNG-8B semi-AR flow-matching model on one Tensix chip."""
+
+    def __init__(self, export, device, max_seq=2048, layers=None, head=True, trace=False):
+        import ttnn
+
+        if trace:
+            raise NotImplementedError("FLUNG does not support traced autoregressive decode")
+        self.export, self.device, self.max_seq = export, device, max_seq
+        self.trace = False
+        self.cfg = c = FlungConfig(export.config, max_seq=max_seq)
+        self.tensor_formats = parse_flat_formats(export.manifest)
+        self._check_dram()
+        ids = range(c.depth) if layers is None else sorted(layers)
+        self.layers = {i: FlungBlockDevice(self, i) for i in ids}
+
+        # Paired-RoPE swap indices and alternating signs on device
+        hd = c.head_dim
+        self._rope_swap = ttnn.as_tensor(
+            (torch.arange(hd, dtype=torch.int32) ^ 1).reshape(1, 1, 1, hd),
+            dtype=ttnn.uint32,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self._rope_sign = ttnn.as_tensor(
+            torch.tensor([-1.0, 1.0] * (hd // 2), dtype=torch.float32).reshape(1, 1, 1, hd),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+        # Conditioning modules
+        def linear_pair(prefix):
+            wname = prefix + ".weight"
+            w = ops.matrix(device, export.get(wname), self.tensor_formats.get(wname, "bf16"))
+            b = (
+                ttnn.as_tensor(
+                    export.get(prefix + ".bias").to(torch.bfloat16).reshape(1, 1, 1, -1),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                if (prefix + ".bias") in export.weight_map
+                else None
+            )
+            return w, b
+
+        self.self_cond = linear_pair("self_cond_proj") if c.self_conditioning else None
+        self.input_head = (
+            linear_pair("input_head.proj")
+            if "input_head.proj.weight" in export.weight_map
+            else None
+        )
+        self.t_in = linear_pair("time_embed.mlp.in_layer")
+        self.t_out = linear_pair("time_embed.mlp.out_layer")
+        self.rt_in = linear_pair("ref_time_embed.mlp.in_layer")
+        self.rt_out = linear_pair("ref_time_embed.mlp.out_layer")
+        self.flow_head = linear_pair("flow_velocity_head")
+
+        self.head = self.head_bias = self.embedding = self.embedding_norm_t = None
+        if head:
+            raw_emb = export.get("embed_table.weight")
+            norm_emb = (F.normalize(raw_emb.float(), dim=-1) * c.embed_scale).to(torch.bfloat16)
+            self.embedding = ttnn.as_tensor(
+                norm_emb.contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            self.embedding_norm_t = ttnn.as_tensor(
+                norm_emb.contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            self.head = ops.matrix(
+                device, export.get("output_head.proj.weight"), "bf16", kernel=False
+            )
+            self.head_bias = ttnn.as_tensor(
+                export.get("output_head.proj.bias").to(torch.bfloat16).reshape(1, 1, 1, -1),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        self._caches = None
+        self._offset = 0
+        self._prompt_len = 0
+        self._prefix_len = 0
+        self._block_buf = []
+        self._rng_step = 0
+
+    def _check_dram(self):
+        import ttnn
+
+        view = ttnn.get_memory_view(self.device, ttnn.BufferType.DRAM)
+        free = view.num_banks * view.total_bytes_free_per_bank
+        if free <= 0:
+            raise MemoryError(f"FLUNG-8B: no DRAM available on {info(self.device)}")
+
+    def _mlp_embed(self, t_tensor, in_pair, out_pair):
+        import ttnn
+
+        sin_emb = sinusoidal_time_embedding_torch(t_tensor, self.cfg.time_embed_dim)
+        x = ttnn.as_tensor(
+            sin_emb.to(torch.bfloat16).reshape(1, 1, -1, self.cfg.time_embed_dim),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        h = ops.linear(x, in_pair[0])
+        if in_pair[1] is not None:
+            h = ttnn.add(h, in_pair[1])
+        h = ttnn.silu(h)
+        y = ops.linear(h, out_pair[0])
+        if out_pair[1] is not None:
+            y = ttnn.add(y, out_pair[1])
+        return y
+
+    def _time_cond(self, t_tensor, t_ref_tensor=None):
+        import ttnn
+
+        c = self._mlp_embed(t_tensor, self.t_in, self.t_out)
+        if t_ref_tensor is not None:
+            mask = ttnn.as_tensor(
+                (t_tensor != 0).to(torch.bfloat16).reshape(1, 1, -1, 1),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            c = ttnn.add(
+                c, ttnn.multiply(self._mlp_embed(t_ref_tensor, self.rt_in, self.rt_out), mask)
+            )
+        return c
+
+    def _rope_device_tables(self, positions):
+        import ttnn
+
+        cos, sin = paired_rope_cos_sin(positions, self.cfg.head_dim, self.cfg.rope_theta)
+        cos_full = cos.repeat_interleave(2, dim=-1).reshape(1, 1, -1, self.cfg.head_dim)
+        sin_full = sin.repeat_interleave(2, dim=-1).reshape(1, 1, -1, self.cfg.head_dim)
+        c_dev = ttnn.as_tensor(
+            cos_full,
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        s_dev = ttnn.multiply(
+            ttnn.as_tensor(
+                sin_full,
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            ),
+            self._rope_sign,
+        )
+        return c_dev, s_dev
+
+    def _apply_paired_rope_device(self, x, rope_tables):
+        import ttnn
+
+        cos_dev, sin_signed = rope_tables
+        x32 = ttnn.typecast(x, ttnn.float32)
+        idx = ttnn.expand(self._rope_swap, list(x32.shape))
+        swapped = ttnn.gather(x32, 3, idx)
+        rotated = ttnn.add(ttnn.multiply(x32, cos_dev), ttnn.multiply(swapped, sin_signed))
+        return ttnn.typecast(rotated, ttnn.bfloat16)
+
+    def _embed_inputs(self, x_t, self_cond):
+        import ttnn
+
+        if self.self_cond is not None:
+            if self_cond is None:
+                self_cond = ttnn.zeros_like(x_t)
+            joined = ttnn.concat([x_t, self_cond], dim=-1)
+            x_t = ops.linear(joined, self.self_cond[0])
+            if self.self_cond[1] is not None:
+                x_t = ttnn.add(x_t, self.self_cond[1])
+        if self.input_head is not None:
+            x_t = ops.linear(x_t, self.input_head[0])
+            if self.input_head[1] is not None:
+                x_t = ttnn.add(x_t, self.input_head[1])
+        return x_t
+
+    def clean_state_from_ids(self, token_ids):
+        """Embed token IDs on device into normalized scaled embeddings [1, 1, L, D]."""
+        import ttnn
+
+        idx = ttnn.as_tensor(
+            torch.as_tensor(token_ids, dtype=torch.int32).reshape(1, -1).contiguous(),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        emb = ttnn.embedding(idx, self.embedding, layout=ttnn.TILE_LAYOUT)
+        return ttnn.reshape(emb, (1, 1, len(token_ids), self.cfg.embed_rep_dim))
+
+    def _append_kv(self, caches, cur_kvs):
+        import ttnn
+
+        if caches is None:
+            return dict(cur_kvs)
+        merged = {}
+        for i, (k, v) in cur_kvs.items():
+            if i in caches and caches[i] is not None:
+                pk, pv = caches[i]
+                merged[i] = (
+                    ttnn.concat([pk, k], dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG),
+                    ttnn.concat([pv, v], dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG),
+                )
+            else:
+                merged[i] = (k, v)
+        return merged
+
+    def prefill_prompt(self, prompt_ids):
+        """Left-pad prompt onto the 128-token block grid and commit clean KV caches on device."""
+        ids = list(prompt_ids)
+        offset = prompt_pad_offset(len(ids), BLOCK_SIZE)
+        padded = [self.cfg.pad_token_id] * offset + ids
+        caches = None
+        zero_t = torch.zeros(BLOCK_SIZE, dtype=torch.float32)
+        for start in range(0, len(padded), BLOCK_SIZE):
+            blk_ids = padded[start : start + BLOCK_SIZE]
+            x0 = self.clean_state_from_ids(blk_ids)
+            pos = torch.arange(start, start + BLOCK_SIZE, dtype=torch.float32)
+            _, cur_kvs = self.forward_block(x0, zero_t, pos, caches=caches)
+            caches = self._append_kv(caches, cur_kvs)
+        self._caches = caches
+        self._offset = offset
+        self._prompt_len = len(ids)
+        self._prefix_len = len(padded)
+        return caches
+
+    def _clean_estimate_device(self, logits, temperature):
+        """Compute clean embedding estimate on device: softmax(logits / T) @ norm_embed_table."""
+        import ttnn
+
+        if temperature > 0.0:
+            scaled = ttnn.multiply(logits, float(1.0 / temperature))
+            probs = ttnn.softmax(scaled, dim=-1, compute_kernel_config=ops.compute_config("hifi4"))
+            return ttnn.matmul(
+                ttnn.typecast(probs, ttnn.bfloat16),
+                self.embedding_norm_t,
+                compute_kernel_config=ops.compute_config("hifi4", matmul=True, device=self.device),
+            )
+        ids = ttnn.argmax(logits, dim=-1)
+        ids_rm = ttnn.reshape(ttnn.to_layout(ids, ttnn.ROW_MAJOR_LAYOUT), (1, BLOCK_SIZE))
+        return ttnn.reshape(
+            ttnn.embedding(ids_rm, self.embedding, layout=ttnn.TILE_LAYOUT),
+            (1, 1, BLOCK_SIZE, self.cfg.embed_rep_dim),
+        )
+
+    def denoise_block(
+        self,
+        start_pos=None,
+        *,
+        steps=None,
+        stable_stop=None,
+        temperature=None,
+        seed=None,
+    ):
+        """Denoise one 128-token semi-AR block on device and commit its clean KV cache."""
+        import ttnn
+
+        d = self.cfg.defaults
+        steps = d.steps if steps is None else steps
+        stable_stop = d.stable_stop if stable_stop is None else stable_stop
+        temperature = d.temperature if temperature is None else temperature
+        seed = d.seed if seed is None else seed
+        start = self._prefix_len if start_pos is None else start_pos
+
+        gen = torch.Generator().manual_seed(int(seed) + self._rng_step)
+        self._rng_step += 1
+
+        def gaussian():
+            z = torch.randn((1, 1, BLOCK_SIZE, self.cfg.embed_rep_dim), generator=gen)
+            return ttnn.as_tensor(
+                z.to(torch.bfloat16).contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+
+        ts = time_grid(steps)
+        pos = torch.arange(start, start + BLOCK_SIZE, dtype=torch.float32)
+        x = gaussian()
+        hint = ttnn.zeros_like(x)
+        prev_ids, unchanged = None, 0
+        committed = None
+        for i in range(steps):
+            t = float(ts[i])
+            t_next = float(ts[i + 1])
+            if t > EPS_MIN:
+                a = min(1.0, max(0.0, 1.0 - SDE_GAMMA * max(0.0, t - t_next)))
+                s = 1.0 - a * (1.0 - t)
+                std = math.sqrt(max(0.0, s * s - (a * t) ** 2))
+                x = ttnn.add(ttnn.multiply(x, float(a)), ttnn.multiply(gaussian(), float(std)))
+                t = s
+            t_vec = torch.full((BLOCK_SIZE,), t, dtype=torch.float32)
+            t_ref_vec = torch.full((BLOCK_SIZE,), t_next, dtype=torch.float32)
+            logits, _, r = self.forward_block(
+                x,
+                t_vec,
+                pos,
+                self_cond=hint,
+                caches=self._caches,
+                t_ref=t_ref_vec,
+                return_flow=True,
+            )
+            ids = ttnn.to_torch(ttnn.argmax(logits, dim=-1)).reshape(-1).to(torch.int64).tolist()
+            if prev_ids is not None:
+                unchanged = unchanged + 1 if ids == prev_ids else 0
+            if i == steps - 1:
+                committed = ids
+                break
+            prev_ids = ids
+            x0 = hint = self._clean_estimate_device(logits, temperature)
+            if t_next > EPS_MIN:
+                x = ttnn.add(
+                    ttnn.multiply(x0, float(1.0 - t_next)),
+                    ttnn.multiply(gaussian(), float(t_next)),
+                )
+            else:
+                dt = float(t_next - t)
+                inv_t = float(1.0 / max(t, EPS_MIN))
+                vel = ttnn.add(
+                    ttnn.multiply(ttnn.subtract(x, x0), inv_t),
+                    ttnn.multiply(r, FLOW_RESIDUAL_SCALE),
+                )
+                x = ttnn.add(x, ttnn.multiply(vel, dt))
+            if stable_stop and unchanged >= stable_stop:
+                committed = ids
+                break
+
+        # Commit clean (t=0) KV cache for the newly finalized 128-token block
+        x_clean = self.clean_state_from_ids(committed)
+        _, cur_kvs = self.forward_block(
+            x_clean, torch.zeros(BLOCK_SIZE, dtype=torch.float32), pos, caches=self._caches
+        )
+        self._caches = self._append_kv(self._caches, cur_kvs)
+        self._prefix_len = start + BLOCK_SIZE
+        return committed
+
+    def prefill(self, tokens):
+        """Prefill prompt blocks and denoise the first 128-token reply block; return first token."""
+        self.prefill_prompt(tokens)
+        self._block_buf = list(self.denoise_block())
+        return self._block_buf.pop(0)
+
+    def decode(self, token, pos):
+        """Return the next token from the committed semi-AR block, denoising a new block when empty."""
+        del token, pos
+        if not self._block_buf:
+            self._block_buf = list(self.denoise_block())
+        return self._block_buf.pop(0)
+
+    def forward_block(
+        self,
+        x_t,
+        t_tensor,
+        positions,
+        *,
+        self_cond=None,
+        caches=None,
+        t_ref=None,
+        return_flow=False,
+    ):
+        """Run all loaded FlungBlocks on one block [1, 1, L, D] and return (logits, cur_kvs[, r])."""
+        import ttnn
+
+        h = self._embed_inputs(x_t, self_cond)
+        c = self._time_cond(t_tensor, t_ref)
+        rope = self._rope_device_tables(positions)
+        cur_kvs = {}
+        for i in sorted(self.layers):
+            past = caches.get(i) if caches is not None else None
+            h, kv = self.layers[i].forward(h, c, rope, past_kv=past, return_kv=True)
+            cur_kvs[i] = kv
+        h_norm = ttnn.layer_norm(
+            h, epsilon=LN_EPS, compute_kernel_config=ops.compute_config("hifi4")
+        )
+        out = h_norm
+        if self.head is not None:
+            h_head = ttnn.layer_norm(
+                h_norm, epsilon=LN_EPS, compute_kernel_config=ops.compute_config("hifi4")
+            )
+            out = ttnn.add(ops.linear(h_head, self.head), self.head_bias)
+        if return_flow:
+            r = ops.linear(h_norm, self.flow_head[0])
+            if self.flow_head[1] is not None:
+                r = ttnn.add(r, self.flow_head[1])
+            return out, cur_kvs, r
+        return out, cur_kvs
+
+    def chat_answer(self, tok, out_ids):
+        """Decode reply tokens and strip empty think blocks as generation_flung.py does."""
+        text = tok.decode([t for t in out_ids if t != END_OF_TURN_ID], skip_special_tokens=True)
+        return strip_empty_think(text).strip()

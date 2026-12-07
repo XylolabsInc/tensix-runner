@@ -1,0 +1,198 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+"""Host unit tests for FLUNG-8B paired RoPE, SwiGLU chunk order, flat quant4.json, and sampling."""
+
+import json
+import math
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn.functional as F
+from safetensors.torch import save_file
+
+from tensix_runner import cli
+from tensix_runner.export import Export, ExportError
+from tensix_runner.models import FAMILIES, check_modes, flung
+
+
+def _cfg(**overrides):
+    base = {
+        "model_type": "flung",
+        "d_model": 3584,
+        "depth": 34,
+        "n_heads": 56,
+        "mlp_type": "swiglu",
+        "swiglu_mult": 8.0 / 3.0,
+        "linear_bias": False,
+        "vocab_size": 151936,
+        "embed_rep_dim": 3584,
+        "embed_scale": 1.2,
+        "rep_mode": "embedding",
+        "rope_theta": 10000.0,
+        "time_embed_dim": 256,
+        "flow_map": True,
+        "self_conditioning": True,
+        "eos_token_id": 151643,
+        "pad_token_id": 151643,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_config_and_refusals():
+    c = flung.FlungConfig(_cfg())
+    assert (c.dim, c.depth, c.heads, c.head_dim, c.mlp_hidden) == (3584, 34, 56, 64, 9600)
+    for bad in (
+        {"flow_map": False},
+        {"mlp_type": "gelu"},
+        {"rep_mode": "simplex"},
+        {"d_model": 3584, "n_heads": 64},  # head_dim = 56 not multiple of 32
+        {"d_model": 3500, "n_heads": 50},
+    ):
+        with pytest.raises(NotImplementedError):
+            flung.FlungConfig(_cfg(**bad))
+    with pytest.raises(NotImplementedError):
+        flung.FlungConfig(_cfg(), max_seq=16385)
+
+
+def test_paired_rope_matches_modeling_flung_apply_rope():
+    """Verify paired (2k, 2k+1) complex rotation matches upstream 2x2 matrix form exactly."""
+    gen = torch.Generator().manual_seed(7)
+    b, h, length, d = 1, 4, 16, 64
+    q = torch.randn(b, h, length, d, generator=gen)
+    k = torch.randn(b, h, length, d, generator=gen)
+    pos = torch.arange(100, 100 + length, dtype=torch.float32).unsqueeze(0)
+
+    # Reference 2x2 rotation matrix from modeling_flung.py
+    scale = torch.arange(0, d, 2, dtype=torch.float64) / d
+    omega = 1.0 / (10000.0**scale)
+    ang = torch.einsum("...n,d->...nd", pos.double(), omega)
+    mat = (
+        torch.stack([ang.cos(), -ang.sin(), ang.sin(), ang.cos()], dim=-1)
+        .reshape(*ang.shape, 2, 2)
+        .float()
+        .unsqueeze(1)
+    )
+
+    def ref_rot(x):
+        x_ = x.float().reshape(*x.shape[:-1], -1, 1, 2)
+        out = mat[..., 0] * x_[..., 0] + mat[..., 1] * x_[..., 1]
+        return out.reshape(*x.shape)
+
+    q_got, k_got = flung.apply_paired_rope_torch(q, k, pos, theta=10000.0)
+    torch.testing.assert_close(q_got, ref_rot(q), rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(k_got, ref_rot(k), rtol=1e-6, atol=1e-6)
+
+
+def test_gated_activation_chunk_order():
+    x = torch.tensor([[[1.5, -2.0, 3.0, 4.0]]])
+    got = flung.gated_activation_torch(x)
+    want = F.silu(x[..., :2]) * x[..., 2:]
+    torch.testing.assert_close(got, want, rtol=0, atol=0)
+    assert not torch.allclose(got, F.silu(x[..., 2:]) * x[..., :2])
+
+
+def test_parse_flat_quant4_formats():
+    manifest = {
+        "formats": {
+            "self_cond_proj.weight": "bfloat8_b",
+            "blocks.0.attn.qkv.weight": "bfloat4_b",
+        }
+    }
+    parsed = flung.parse_flat_formats(manifest)
+    assert parsed == {"self_cond_proj.weight": "bfp8", "blocks.0.attn.qkv.weight": "bfp4"}
+    with pytest.raises(ExportError):
+        flung.parse_flat_formats({})
+    with pytest.raises(ExportError):
+        flung.parse_flat_formats({"formats": {"x": "fp8"}})
+
+
+def test_semi_ar_block_padding_and_block_causal_mask():
+    assert flung.prompt_pad_offset(128) == 0
+    assert flung.prompt_pad_offset(1) == 127
+    assert flung.prompt_pad_offset(130) == 126
+    mask = flung.block_causal_mask(256, block_size=128)
+    assert mask[:128, :128].all()
+    assert not mask[:128, 128:].any()
+    assert mask[128:, :].all()
+
+
+def test_sde_backtrack_euler_and_stable_stop_deterministic():
+    """Match generation_flung.py's exact SDE backtrack, arrival/Euler update, and stable_stop."""
+    gen = torch.Generator().manual_seed(1973)
+    shape = (1, 4, 8)
+    steps = 6
+    # Prepare fixed Gaussian draws: init + per-step (backtrack, fresh)
+    draws = [torch.randn(shape, generator=gen) for _ in range(1 + 2 * steps)]
+    seen = []
+
+    def step_fn(x, t, t_next, hint):
+        seen.append((round(t, 6), round(t_next, 6), float(hint.abs().sum())))
+        # Deterministic logits that stabilize at step 2 onward (same argmax across steps 2,3,4,5)
+        step_idx = len(seen) - 1
+        logits = torch.zeros(1, 4, 10)
+        target = 1 if step_idx == 0 else 7
+        logits[..., target] = 5.0
+        r = torch.full_like(x, 0.25)
+        return logits, r
+
+    def clean_est(logits):
+        return torch.ones(shape) * float(logits.argmax(-1).float().mean())
+
+    ids, n_fwd = flung.sample_block_deterministic(
+        step_fn, clean_est, shape, draws, steps=steps, stable_stop=2
+    )
+    assert ids.tolist() == [[7, 7, 7, 7]]
+    # Step 0 -> 1, step 1 -> 7 (unchanged=0), step 2 -> 7 (unchanged=1), step 3 -> 7 (unchanged=2 => stop!)
+    assert n_fwd == 4
+    # First step has hint=0; subsequent steps have non-zero self-conditioning hint.
+    assert seen[0][2] == 0.0 and seen[1][2] > 0.0
+
+    # Verify exact SDE backtrack formula directly
+    x0 = torch.ones(1, 2, 4)
+    z = torch.full((1, 2, 4), 2.0)
+    xs, s = flung.sde_backtrack_step(x0, 0.5, 0.4, z, gamma=5.0)
+    a = 1.0 - 5.0 * 0.1
+    want_s = 1.0 - a * 0.5
+    want_std = math.sqrt(want_s * want_s - (a * 0.5) ** 2)
+    torch.testing.assert_close(xs, a * x0 + want_std * z)
+    assert math.isclose(s, want_s)
+    assert flung.strip_empty_think("<think>\n\n</think>\n\nHello") == "Hello"
+
+
+def test_export_and_cli_host_check_flung(tmp_path):
+    """Export reads flat FLUNG quant4.json and `tensix-runner check --host` verifies all grids."""
+    assert FAMILIES["flung"] == "flung"
+    with pytest.raises(NotImplementedError):
+        check_modes(SimpleNamespace(model_type="flung"), trace=True)
+    with pytest.raises(NotImplementedError):
+        check_modes(SimpleNamespace(model_type="flung"), speculative=True)
+
+    (tmp_path / "config.json").write_text(json.dumps(_cfg(depth=2)))
+    formats = {
+        "blocks.0.mod1.lin.weight": "bfloat4_b",
+        "blocks.0.attn.qkv.weight": "bfloat4_b",
+        "blocks.1.mlp.2.weight": "bfloat4_b",
+        "self_cond_proj.weight": "bfloat8_b",
+        "flow_velocity_head.weight": "bfloat8_b",
+    }
+    (tmp_path / "quant4.json").write_text(json.dumps({"variant": "bfp4", "formats": formats}))
+    tensors = {k: torch.ones((32, 32), dtype=torch.bfloat16) for k in formats}
+    tensors["embed_table.weight"] = torch.ones((64, 32), dtype=torch.bfloat16)
+    tensors["output_head.proj.weight"] = torch.ones((64, 32), dtype=torch.bfloat16)
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+
+    ex = Export(tmp_path)
+    try:
+        assert ex.model_type == "flung"
+        assert ex.embed_name == "embed_table.weight"
+        assert ex.head_name == "output_head.proj.weight"
+        assert ex.head_format == "bf16"
+        assert len(list(ex.matrices())) == len(formats)
+        assert len(list(ex.matrices({0}))) == 2
+    finally:
+        ex.close()
+
+    assert cli.main(["check", str(tmp_path), "--host"]) == 0
+    assert cli.main(["check", str(tmp_path), "--host", "--layers", "0"]) == 0

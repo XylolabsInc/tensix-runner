@@ -29,6 +29,7 @@ FAMILIES = {
     "gemma4_unified": "gemma4",
     "glm4_moe_lite": "glm47",
     "Gr00tN1d7": "gr00t_n17",
+    "flung": "flung",
 }
 
 
@@ -44,6 +45,9 @@ def check_modes(export, *, trace=False, speculative=False):
         raise NotImplementedError(f"qwen4_moe: {mode}")
     if speculative and getattr(export, "model_type", None) == "Gr00tN1d7":
         raise NotImplementedError("Gr00tN1d7 does not support speculative text decoding")
+    if (trace or speculative) and getattr(export, "model_type", None) == "flung":
+        mode = "trace" if trace else "speculative decode and MTP"
+        raise NotImplementedError(f"flung: {mode}")
 
 
 def load(export, device, **kw):
@@ -118,4 +122,8 @@ def load(export, device, **kw):
         from .gr00t_n17 import Gr00tN1d7
 
         return Gr00tN1d7(export, device, **kw)
+    if family == "flung":
+        from .flung import Flung
+
+        return Flung(export, device, **kw)
     raise AssertionError(mt)

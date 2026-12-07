@@ -47,6 +47,8 @@ def _check_layers(ex, layers):
         count = ex.chronos3.cfg.layers
     elif getattr(ex, "model_type", None) == "Gr00tN1d7":
         count = ex.config.get("select_layer", 16)
+    elif getattr(ex, "model_type", None) == "flung":
+        count = ex.config["depth"]
     elif ex.text_config.get("model_type") == "RLDX-1":
         count = ex.text_config["select_layer"]
     else:
@@ -658,8 +660,8 @@ def cmd_pcc(a):
                 "glm4_moe_lite: prediction, speculative verification and sliding attention "
                 "are unsupported"
             )
-        if a.window and getattr(ex, "model_type", None) == "ministral3":
-            raise NotImplementedError("ministral3 does not support --window")
+        if a.window and getattr(ex, "model_type", None) in ("ministral3", "flung"):
+            raise NotImplementedError(f"{ex.model_type} does not support --window")
         if getattr(ex, "model_type", None) == "nemotron_h":
             for flag in ("mtp", "spec", "verify", "window"):
                 if getattr(a, flag):
