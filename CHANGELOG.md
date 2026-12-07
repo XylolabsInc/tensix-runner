@@ -28,7 +28,15 @@
 - RLDX-1.1 GR-1 policy exports run observations with `tensix-runner policy`; host checks and reference scripts cover
   the packed weights and policy stages.
 
+### Changed
+- Pin TT-NN to 0.83.0 and SFPI to 7.96.0.
+- On TT-NN 0.83.0, the Qwen3-0.6B BFP4 greedy check matches 7 of 8 tokens against 8 of 8 on 0.81.1. At the second
+  generated token the BF16 head logits of the top two tokens are exactly equal (14.6875); 0.83.0 picks 6172, while
+  0.81.1 and transformers in BF16 and FP32 pick 6200. TT-NN 0.83.0's attention keeps an exact FP32 row maximum, which
+  moves these two logits to the tie.
+
 ### Fixed
+- The blocked RMSNorm scratch bound includes the four FP32 rows cached by TT-NN 0.83.0's row broadcast.
 - An export's index may name only shard files beside it: a name with a directory part (`../x.safetensors`) is
   refused instead of opened outside the export.
 - `scripts/install.sh` runs again over its environment with uv, as the README's `--ttsim` step does after the first

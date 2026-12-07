@@ -229,8 +229,8 @@ def test_norm_errors(allocator):
         with pytest.raises(NotImplementedError, match=r"7168.*requires BF16 TILE"):
             ops.rms_norm(x, w, 1e-6)
     x.dtype, x.layout = torch.bfloat16, "TILE"
-    normal.block_table = [_allocation(32767)]
-    with pytest.raises(NotImplementedError, match="32768 bytes, 32767 available"):
+    normal.block_table = [_allocation(33279)]
+    with pytest.raises(NotImplementedError, match="33280 bytes, 33279 available"):
         ops.rms_norm(x, w, 1e-6)
 
 
@@ -588,7 +588,10 @@ def test_device_norm_scratch_bound(device, tiles):
     finally:
         trace = tt.graph.end_graph_capture()
     peak = tt.graph.extract_resource_usage_per_core(trace).peak_total
-    assert 0 < peak <= ops._block_scratch(tiles, width, True, l1)
+    bound = ops._block_scratch(tiles, width, True, l1)
+    if l1.arch == "blackhole" and tiles == 1:
+        assert bound == 33_280
+    assert 0 < peak <= bound
 
 
 @pytest.mark.device

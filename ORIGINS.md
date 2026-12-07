@@ -24,14 +24,14 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 53 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 59 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 124 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
 | `docs/worker-protocol.md` | ours |  | 110 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 22 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
-| `scripts/install.sh` | ours |  | 38 | 1 |  |
+| `scripts/install.sh` | ours |  | 48 | 1 |  |
 | `scripts/rldx_calibrate.py` | ours |  | 74 | 8 | GR-1 decoder calibration |
 | `scripts/rldx_cases.py` | ours |  | 51 | 4 | GR-1 observation extraction |
 | `scripts/rldx_precision.py` | ours |  | 84 | 9 | GR-1 precision recipe screening |
@@ -81,7 +81,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/speech_audio.py` | ours |  | 225 | 2 | The 12 Hz speech tokenizer's codec decoder and WAV input and output |
 | `tensix_runner/models/whisper.py` | ours |  | 158 | 7 | Whisper encoder and decoder with cross-attention and greedy transcription |
 | `tensix_runner/models/whisper_config.py` | ours |  | 112 | 5 | Whisper export declarations and audio front-end checks |
-| `tensix_runner/ops.py` | ours |  | 306 | 19 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
+| `tensix_runner/ops.py` | ours |  | 308 | 19 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
 | `tensix_runner/pcc.py` | ours |  | 256 | 8 | Layer and model checks against transformers on the same export (the `ref` extra) |
 | `tensix_runner/qwen3_vl_check.py` | ours |  | 84 | 2 | Qwen3-VL tensor layout and packing checks |
 | `tensix_runner/qwen3_vl_input.py` | ours |  | 86 | 3 | Still-image preprocessing and Qwen3-VL prompt tokens |
@@ -119,7 +119,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_kernels.py` | ours |  | 33 | 2 |  |
 | `tests/test_kv.py` | ours |  | 57 | 10 |  |
 | `tests/test_nemotron_h.py` | ours |  | 381 | 6 | Nemotron-H layout, reference and mixer tests |
-| `tests/test_ops.py` | ours |  | 327 | 5 | compute_config's matmul accumulation: bf16 on ttsim's Wormhole only, fp32 everywhere else (needs the ttnn package, no device) |
+| `tests/test_ops.py` | ours |  | 328 | 5 | compute_config's matmul accumulation: bf16 on ttsim's Wormhole only, fp32 everywhere else (needs the ttnn package, no device) |
 | `tests/test_origins.py` | ours |  | 20 | 4 | every tracked file is listed in ORIGINS.md exactly once |
 | `tests/test_pcc.py` | ours |  | 46 | 1 | The greedy check's bookkeeping on the host: bfloat16's spacing and the tie rule |
 | `tests/test_phi4.py` | ours |  | 242 | 6 | Phi-4 loading, LongRoPE and DRAM fit checks |

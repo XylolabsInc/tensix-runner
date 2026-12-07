@@ -296,7 +296,8 @@ def _block_scratch(tiles, width, weighted, l1):
         return max(pre, post, reduce)
     batch = 4 if tiles >= 4 else 1
     reduce = (2 * batch + 3) * _FP32_TILE
-    broadcast = 8 * _FP32_TILE
+    # Row broadcast can cache four FP32 rows in addition to its tile buffers.
+    broadcast = 8 * _FP32_TILE + 4 * TILE * 4
     tilize = 2 * tiles * _BF16_TILE if weighted else 0
     if weighted and tiles > 32 and math.prod(l1.grid) > 1:
         tilize += tiles * TILE * 2 + 2 * l1.alignment

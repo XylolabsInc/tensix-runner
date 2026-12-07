@@ -9,13 +9,13 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.12-3776AB)](pyproject.toml)
-[![ttnn](https://img.shields.io/badge/ttnn-0.81.1-5B2C83)](https://github.com/tenstorrent/tt-metal/releases/tag/v0.81.1)
+[![ttnn](https://img.shields.io/badge/ttnn-0.83.0-5B2C83)](https://github.com/tenstorrent/tt-metal/releases/tag/v0.83.0)
 [![Hugging Face](https://img.shields.io/badge/Hugging%20Face-models-FFD21E)](https://huggingface.co/Xylolabs)
 
 </div>
 
 tensix-runner runs Xylolabs' Hugging Face exports of LLMs on a Tenstorrent Wormhole or Blackhole chip, through the
-public ttnn API of [tt-metal](https://github.com/tenstorrent/tt-metal) v0.81.1. The exports are quantized with GPTQ to
+public ttnn API of [tt-metal](https://github.com/tenstorrent/tt-metal) v0.83.0. The exports are quantized with GPTQ to
 TT-NN's block floating point formats `ttnn.bfloat4_b` (BFP4) and `ttnn.bfloat8_b` (BFP8) by
 [tensix-bfp-gptq](https://github.com/XylolabsInc/tensix-bfp-gptq). The embedding lookup, the LM head and its argmax,
 and the drafter of models with multi-token prediction run on the device; the host tokenizes and schedules.
@@ -71,7 +71,7 @@ Linux x86_64 with Python 3.12.
 
 ```
 git clone https://github.com/XylolabsInc/tensix-runner.git && cd tensix-runner
-scripts/install.sh                 # .venv with tensix-runner, ttnn 0.81.1, torch (CPU), transformers, pytest and SFPI 7.89.0
+scripts/install.sh                 # .venv with tensix-runner, ttnn 0.83.0, torch (CPU), transformers, pytest and SFPI 7.96.0
 source .venv/bin/activate
 ```
 
