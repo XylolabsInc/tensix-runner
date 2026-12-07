@@ -73,6 +73,19 @@ def test_refusals(tmp_path, layers, why):
         Export(d)
 
 
+@pytest.mark.parametrize(
+    "shard", ["../a.safetensors", "sub/a.safetensors", "/tmp/a.safetensors", ".."]
+)
+def test_index_shards_stay_in_the_export(tmp_path, shard):
+    t = {"model.layers.0.mlp.up_proj.weight": torch.zeros(32, 32, dtype=torch.bfloat16)}
+    d = write_export(tmp_path / "ex", t, {"0": {"mlp.up_proj": "bfp4"}}, {})
+    (d / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(t, shard)})
+    )
+    with pytest.raises(ExportError, match="beside it"):
+        Export(d)
+
+
 def test_not_an_export(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({}))
     with pytest.raises(ExportError, match="quant4.json"):

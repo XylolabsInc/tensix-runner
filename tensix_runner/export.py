@@ -127,6 +127,9 @@ class Export:
             isinstance(shard, str) for shard in self.weight_map.values()
         ):
             raise ExportError(f"{index}: expected tensor names mapped to shard names")
+        for shard in set(self.weight_map.values()):  # an index is untrusted input
+            if Path(shard).name != shard or shard in (".", "..") or "\\" in shard:
+                raise ExportError(f"{index}: shard {shard!r} is not a file name beside it")
         self.sha1 = hashlib.sha1(raw if raw is not None else index_bytes).hexdigest()
         self._handles = {}
         if chronos:

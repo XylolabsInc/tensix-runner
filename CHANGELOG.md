@@ -29,6 +29,8 @@
   the packed weights and policy stages.
 
 ### Fixed
+- An export's index may name only shard files beside it: a name with a directory part (`../x.safetensors`) is
+  refused instead of opened outside the export.
 - `scripts/install.sh` runs again over its environment with uv, as the README's `--ttsim` step does after the first
   install; uv refused the existing `.venv`.
 - `run` and `chat` also stop at the tokenizer's `eos_token`. Qwen3.5-0.8B to 9B exports have no
