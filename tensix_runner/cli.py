@@ -45,6 +45,8 @@ def _check_layers(ex, layers):
         return
     if getattr(ex, "model_type", None) == "chronos3":
         count = ex.chronos3.cfg.layers
+    elif getattr(ex, "model_type", None) == "Gr00tN1d7":
+        count = ex.config.get("select_layer", 16)
     elif ex.text_config.get("model_type") == "RLDX-1":
         count = ex.text_config["select_layer"]
     else:
@@ -246,6 +248,98 @@ def _validate_policy_assets(ex, processor, instruction):
         raise ValueError(f"{stats_path}: invalid statistics.json ({exc})") from exc
 
 
+def cmd_act(a):
+    """Run GR00T-N1.7-3B on a stored safetensors observation and write the action chunk."""
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    from .device import info, open_device
+    from .export import Export
+    from .models.gr00t_n17 import Gr00tN1d7, resolve_profile
+
+    resolve_profile(a.profile)
+    ex = Export(a.export)
+    dev = None
+    try:
+        if ex.model_type != "Gr00tN1d7":
+            raise NotImplementedError("act requires a GR00T-N1.7-3B (Gr00tN1d7) export")
+        with safe_open(a.observation, framework="pt") as f:
+            keys = set(f.keys())
+            state = f.get_tensor("state")
+            init_noise = f.get_tensor("init_noise")
+            pixel_values = f.get_tensor("pixel_values") if "pixel_values" in keys else None
+            input_ids = f.get_tensor("input_ids") if "input_ids" in keys else None
+            backbone_features = (
+                f.get_tensor("backbone_features") if "backbone_features" in keys else None
+            )
+            image_mask = (
+                f.get_tensor("image_token_mask").reshape(-1).to(torch.int64).tolist()
+                if "image_token_mask" in keys
+                else None
+            )
+        seq_len_vl = (
+            len(image_mask)
+            if image_mask is not None
+            else (
+                backbone_features.shape[-2]
+                if backbone_features is not None
+                else (input_ids.shape[-1] if input_ids is not None else 96)
+            )
+        )
+        import ttnn
+
+        dev = open_device(a.device_id, trace_region_size=a.trace_mb << 20 if a.trace else 0)
+        print(f"device: {info(dev)}", flush=True)
+        model = Gr00tN1d7(
+            ex,
+            dev,
+            eid=a.eid,
+            profile=a.profile,
+            seq_len_vl=seq_len_vl,
+            image_token_mask=image_mask,
+        )
+        try:
+            d_state = model._put(state.float(), ttnn.float32)
+            d_noise = model._put(init_noise.float(), ttnn.float32)
+            d_pix = (
+                model._put(pixel_values.float(), ttnn.float32) if pixel_values is not None else None
+            )
+            d_ids = (
+                model._put(input_ids.to(torch.int32).reshape(1, -1), ttnn.uint32, row_major=True)
+                if input_ids is not None
+                else None
+            )
+            d_bb = (
+                model._put(backbone_features.float(), ttnn.float32)
+                if backbone_features is not None
+                else None
+            )
+            fn = model.forward_traced if a.trace else model.forward
+            out = fn(
+                d_pix,
+                d_ids,
+                d_state,
+                d_noise,
+                eid=a.eid,
+                backbone_features=d_bb,
+            )
+            actions = ttnn.to_torch(out).float()
+            save_file({"actions": actions.contiguous()}, a.output)
+            print(f"{a.output}: {tuple(actions.shape)} ({a.profile}, eid={a.eid})")
+        finally:
+            model.release_trace()
+    finally:
+        try:
+            if dev is not None:
+                import ttnn
+
+                ttnn.close_device(dev)
+        finally:
+            ex.close()
+    return 0
+
+
 def cmd_policy(a):
     """Run the GR-1 policy on a stored observation and write its joint trajectory."""
     from safetensors.torch import save_file
@@ -293,6 +387,49 @@ def cmd_check(a):
 
             ex.close()
             return check_policy(a.export, layers, a.host, a.device, a.device_id)
+        if getattr(ex, "model_type", None) == "Gr00tN1d7":
+            from .models.gr00t_n17 import LANGUAGE, quantized_matrices
+
+            if a.host:
+                from .bfp import on_grid
+
+                def check_g(w, fmt):
+                    return on_grid(w, fmt)
+            else:
+                from . import weights
+
+                if a.device:
+                    from .device import info, open_device
+
+                    dev = open_device(a.device_id)
+                    print(f"device: {info(dev)}", flush=True)
+
+                def check_g(w, fmt):
+                    return weights.check(w, fmt, dev)
+
+            t0 = time.monotonic()
+            lm_prefix = LANGUAGE + "layers."
+            for label, fmt, name in quantized_matrices(ex):
+                if layers is not None:
+                    if not name.startswith(lm_prefix):
+                        continue
+                    layer_idx = int(name.removeprefix(lm_prefix).split(".", 1)[0])
+                    if layer_idx not in layers:
+                        continue
+                n += 1
+                if not check_g(ex.get(name), fmt):
+                    bad.append(f"{label} ({fmt})")
+                    print(f"MOVED {label} ({fmt})", flush=True)
+            how = (
+                "torch's grid check"
+                if a.host
+                else ("ttnn through DRAM" if a.device else "ttnn's packer")
+            )
+            print(
+                f"{ex.root.name}: {n - len(bad)} of {n} matrices exact ({how}) "
+                f"in {time.monotonic() - t0:.0f} s"
+            )
+            return int(bool(bad))
         if getattr(ex, "model_type", None) == "qwen3_tts":
             from .speech_export import check
 
@@ -694,6 +831,8 @@ def _text_only(ex):
         raise NotImplementedError("Whisper requires transcribe or pcc --audio")
     if getattr(ex, "model_type", None) == "qwen3_tts":
         raise NotImplementedError("use speak for Qwen3-TTS")
+    if getattr(ex, "model_type", None) == "Gr00tN1d7":
+        raise NotImplementedError("use act or check for GR00T-N1.7-3B")
 
 
 def _generation_export(a):
@@ -1090,6 +1229,20 @@ def main(argv=None):
     p.add_argument("--device-id", type=int, default=0)
     _kernel_args(p)
     p.set_defaults(fn=cmd_speak)
+    p = sub.add_parser("act", help="run a GR00T-N1.7-3B observation on one chip")
+    p.add_argument("export", help="the bfp8 or bfp4 folder")
+    p.add_argument("observation", help="safetensors with state, init_noise, and visual/text inputs")
+    p.add_argument("output", help="output safetensors for the predicted action chunk")
+    p.add_argument("--eid", type=int, default=0, help="embodiment id (0..31)")
+    p.add_argument(
+        "--profile",
+        choices=("safe", "lofi", "turbo"),
+        default="safe",
+        help="precision and fidelity profile",
+    )
+    _trace_args(p)
+    p.add_argument("--device-id", type=int, default=0, help="device index")
+    p.set_defaults(fn=cmd_act)
     p = sub.add_parser("policy", help="run an RLDX-1.1 GR-1 observation on one chip")
     p.add_argument("export", help="the bfp8 or bfp4 folder")
     p.add_argument("observation", help="RGB frames, joint state and instruction in safetensors")

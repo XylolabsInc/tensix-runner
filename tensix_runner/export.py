@@ -140,6 +140,26 @@ class Export:
             self.formats = self.chronos3.formats
             self.prefix = ""
             return
+        if model_type == "Gr00tN1d7":
+            from .models.gr00t_n17 import LANGUAGE, quantized_matrices
+
+            self._shards = sorted(set(self.weight_map.values()))
+            for shard in self._shards:
+                path = Path(shard)
+                if path.is_absolute() or ".." in path.parts or not shard.endswith(".safetensors"):
+                    raise ExportError(f"{self.root}: invalid weight index")
+                if not (self.root / path).is_file():
+                    raise ExportError(f"{self.root}: missing weight shard {shard}")
+            self.prefix = LANGUAGE
+            self.gr00t_formats = {name: fmt for _, fmt, name in quantized_matrices(self)}
+            lm_prefix = LANGUAGE + "layers."
+            self.formats = {}
+            for name, fmt in self.gr00t_formats.items():
+                if name.startswith(lm_prefix):
+                    rest = name.removeprefix(lm_prefix).removesuffix(".weight")
+                    layer_str, proj = rest.split(".", 1)
+                    self.formats[(int(layer_str), proj)] = fmt
+            return
         if raw is None:
             self._shards = sorted(set(self.weight_map.values()))
             if not self._shards:
