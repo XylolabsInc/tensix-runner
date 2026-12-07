@@ -2,6 +2,17 @@
 
 ## Unreleased
 ### Added
+- Qwen4 MoE (`qwen4_moe`, `qwen4_moe_text`) decoder with 4-stream manifold Hyper-Connections (mHC), sigmoid-gated
+  Gated DeltaNet, Per-Layer Embedding (PLE) with INT2-b32 sidecar tables and dilated causal conv ring, and optional
+  `tensix-kernels` integration (`mhc`, `ple`, `moe.router_fused`, sigmoid `gated_delta`).
+- Gemma 4 / MedGemma-2 grouped MoE prefill reuse, `--bfp4-lofi` and `--head-lofi` LoFi math fidelity controls on
+  `bfloat4_b` projections, and `--topk-swar` SWAR top-k forwarding to `dense_reader`.
+- GR00T-N1.7-3B (`Gr00tN1d7`) vision-language-action policy runner with zero-RM pure-TILE AlternateVLDiT and
+  `tensix-runner act` CLI command (`--eid`, `--profile safe|lofi|turbo`, `--trace`).
+- FLUNG-8B (`flung`) semi-AR flow-matching Text-DiT runner with 34 gated AdaLN blocks, paired 1-axis RoPE, and
+  deterministic SDE backtrack + Euler jump sampling.
+- Inkling-2 / Varloop (`inkling2_loop`, `inkling2_loop_text`) recurrent MoE runner with `export.json` loading,
+  block attention residuals, cross-pass controllers, and `--passes` CLI / worker support.
 - A stdin/stdout worker (protocol 1) with model loading, token streaming and cancellation.
 - The Llama family (Llama 3.x, Mistral): the Qwen3 decoder without q/k norms, with Llama 3 RoPE scaling where the
   config declares it.

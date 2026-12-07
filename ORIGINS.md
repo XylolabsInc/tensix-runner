@@ -24,9 +24,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 59 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 70 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 124 | 0 | documentation |
+| `README.md` | ours |  | 127 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
 | `docs/worker-protocol.md` | ours |  | 110 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 22 | 0 | package metadata |
@@ -42,28 +42,31 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/__init__.py` | ours |  | 3 | 1 | tensix-runner: Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices through ttnn |
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
-| `tensix_runner/cli.py` | ours |  | 537 | 10 | tensix-runner's command line |
+| `tensix_runner/cli.py` | ours |  | 604 | 12 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 45 | 5 |  |
-| `tensix_runner/export.py` | ours |  | 293 | 4 |  |
+| `tensix_runner/export.py` | ours |  | 365 | 4 |  |
 | `tensix_runner/forecast.py` | ours |  | 50 | 1 | CSV input and forecast output |
 | `tensix_runner/generate.py` | ours |  | 111 | 2 | Prompts, stop tokens and the greedy loop |
-| `tensix_runner/kernels.py` | ours |  | 65 | 2 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
+| `tensix_runner/kernels.py` | ours |  | 86 | 3 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 60 | 8 | A layer's paged KV cache for one sequence |
-| `tensix_runner/models/__init__.py` | ours |  | 36 | 1 | The model families, by the checkpoint's model_type |
+| `tensix_runner/models/__init__.py` | ours |  | 54 | 1 | The model families, by the checkpoint's model_type |
 | `tensix_runner/models/chronos3.py` | ours |  | 173 | 8 | Chronos-3 encoder and forecast head |
 | `tensix_runner/models/chronos3_export.py` | ours |  | 165 | 2 | Chronos-3 export validation and weight packing |
 | `tensix_runner/models/chronos3_inputs.py` | ours |  | 96 | 5 | Time series patches and forecast inputs |
 | `tensix_runner/models/chronos3_pcc.py` | ours |  | 117 | 3 | Forecast and layer comparison against the CPU reference |
-| `tensix_runner/models/gemma4.py` | ours |  | 373 | 22 | Gemma 4's text models (gemma-4-E2B, gemma-4-E4B with per-layer inputs; gemma-4-12B) on one chip |
+| `tensix_runner/models/flung.py` | ours |  | 317 | 17 | FLUNG-8B semi-AR flow-matching Text-DiT runner and sampling |
+| `tensix_runner/models/gemma4.py` | ours |  | 411 | 22 | Gemma 4's text models (gemma-4-E2B, gemma-4-E4B with per-layer inputs; gemma-4-12B) on one chip |
 | `tensix_runner/models/gemma4_memory.py` | ours |  | 112 | 3 | Gemma 4 DRAM planning and chunked LM head |
-| `tensix_runner/models/gemma4_moe.py` | ours |  | 229 | 8 | Gemma 4 expert packing, routing and grouped matmuls |
+| `tensix_runner/models/gemma4_moe.py` | ours |  | 256 | 10 | Gemma 4 expert packing, routing and grouped matmuls |
 | `tensix_runner/models/glm47.py` | ours |  | 149 | 12 | GLM-4.7-Flash decoder, latent attention and paged cache |
 | `tensix_runner/models/glm47_export.py` | ours |  | 186 | 3 | GLM tensor layout, weight packing and DRAM fit checks |
 | `tensix_runner/models/glm47_moe.py` | ours |  | 126 | 6 | GLM shared and routed experts with optional kernels |
 | `tensix_runner/models/gpt_oss.py` | ours |  | 281 | 11 | gpt-oss decoder, manifest checks and sink attention |
 | `tensix_runner/models/gpt_oss_moe.py` | ours |  | 142 | 4 | gpt-oss routed experts and BFP4 weight packing |
+| `tensix_runner/models/gr00t_n17.py` | ours |  | 683 | 13 | GR00T-N1.7-3B VLA policy runner with zero-RM pure-TILE AlternateVLDiT |
 | `tensix_runner/models/granite.py` | ours |  | 67 | 3 | Granite dense decoder and scaling |
 | `tensix_runner/models/hunyuan.py` | ours |  | 108 | 2 | Hunyuan dense decoder with NTK RoPE and post-rotation Q/K norms |
+| `tensix_runner/models/inkling2_loop.py` | ours |  | 268 | 5 | Inkling-2 / Varloop recurrent MoE runner and export.json loader |
 | `tensix_runner/models/llama_memory.py` | ours |  | 80 | 2 | Phi-4 DRAM fit checks for the Llama decoder |
 | `tensix_runner/models/ministral3.py` | ours |  | 116 | 6 | Ministral 3 text decoder with YaRN and position-dependent query scaling |
 | `tensix_runner/models/nemotron_h.py` | ours |  | 275 | 10 | Nemotron-H decoder with Mamba-2, attention and routed experts |
@@ -75,20 +78,21 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/qwen3_tts.py` | ours |  | 424 | 7 | Qwen3-TTS talker, code predictor and speech synthesis |
 | `tensix_runner/models/qwen3_vl.py` | ours |  | 157 | 3 | Qwen3-VL decoder, image embedding splice and multimodal RoPE |
 | `tensix_runner/models/qwen3_vl_vision.py` | ours |  | 187 | 10 | Qwen3-VL vision encoder, weight packing and memory planning |
+| `tensix_runner/models/qwen4_moe.py` | ours |  | 914 | 35 | Qwen4 MoE decoder with 4-stream mHC, PLE, sigmoid GDN and optional kernels |
 | `tensix_runner/models/rldx.py` | ours |  | 210 | 1 | RLDX-1.1 GR-1 policy graph |
 | `tensix_runner/models/rldx_action.py` | ours |  | 82 | 1 | GR-1 action flow and joint projections |
 | `tensix_runner/models/rldx_io.py` | ours |  | 124 | 5 | GR-1 export, observations and token positions |
 | `tensix_runner/models/speech_audio.py` | ours |  | 225 | 2 | The 12 Hz speech tokenizer's codec decoder and WAV input and output |
 | `tensix_runner/models/whisper.py` | ours |  | 158 | 7 | Whisper encoder and decoder with cross-attention and greedy transcription |
 | `tensix_runner/models/whisper_config.py` | ours |  | 112 | 5 | Whisper export declarations and audio front-end checks |
-| `tensix_runner/ops.py` | ours |  | 308 | 19 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
-| `tensix_runner/pcc.py` | ours |  | 256 | 8 | Layer and model checks against transformers on the same export (the `ref` extra) |
+| `tensix_runner/ops.py` | ours |  | 309 | 19 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
+| `tensix_runner/pcc.py` | ours |  | 265 | 8 | Layer and model checks against transformers on the same export (the `ref` extra) |
 | `tensix_runner/qwen3_vl_check.py` | ours |  | 84 | 2 | Qwen3-VL tensor layout and packing checks |
 | `tensix_runner/qwen3_vl_input.py` | ours |  | 86 | 3 | Still-image preprocessing and Qwen3-VL prompt tokens |
 | `tensix_runner/qwen3_vl_pcc.py` | ours |  | 94 | 2 | Qwen3-VL image prompt checks against transformers |
 | `tensix_runner/rldx_check.py` | ours |  | 38 | 2 | GR-1 stage shapes and comparison metrics |
 | `tensix_runner/rope.py` | ours |  | 59 | 3 | Rotary position embedding in Hugging Face's layout (rotate_half: the first and second halves of each head pair up), for ttnn.experimental.rotary_embedding_hf |
-| `tensix_runner/serve_worker.py` | ours |  | 226 | 3 | stdin/stdout worker, protocol 1 |
+| `tensix_runner/serve_worker.py` | ours |  | 229 | 3 | stdin/stdout worker, protocol 1 |
 | `tensix_runner/speech_export.py` | ours |  | 113 | 2 | Speech export indices and BFP tile records |
 | `tensix_runner/speech_pcc.py` | ours |  | 138 | 1 | Speech layer comparison against the offline reference |
 | `tensix_runner/speech_reference.py` | ours |  | 129 | 5 | Reference layer rows recorded with the qwen-tts package |
@@ -106,16 +110,19 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_download.py` | ours |  | 59 | 3 | Download layout and CLI checks with Hugging Face calls stubbed |
 | `tests/test_export.py` | ours |  | 155 | 4 | Export loading on synthetic exports: formats, prefixes, the head's name and tie rules, refusals, and the host check |
 | `tests/test_export_device.py` | ours |  | 15 | 1 |  |
+| `tests/test_flung.py` | ours |  | 102 | 10 | FLUNG-8B RoPE, SwiGLU, manifest, and sampling host tests |
 | `tests/test_forecast_worker.py` | ours |  | 219 | 6 | Chronos-3 forecast requests in the worker, on the host |
-| `tests/test_gemma4.py` | ours |  | 111 | 15 | Gemma 4 on the host: which layer's KV cache each layer reads, the RoPE frequencies of both layer types (against transformers where it is installed), and gemma-4-12B's KV heads, keys as values and loading without per-layer inputs |
-| `tests/test_gemma4_moe.py` | ours |  | 418 | 13 | Gemma 4 expert packing, routing and memory layout tests |
+| `tests/test_gemma4.py` | ours |  | 182 | 15 | Gemma 4 on the host: which layer's KV cache each layer reads, the RoPE frequencies of both layer types (against transformers where it is installed), and gemma-4-12B's KV heads, keys as values and loading without per-layer inputs |
+| `tests/test_gemma4_moe.py` | ours |  | 451 | 14 | Gemma 4 expert packing, routing and memory layout tests |
 | `tests/test_generate.py` | ours |  | 101 | 3 | The chat template, the stop tokens and the greedy loop's bookkeeping, on the host |
 | `tests/test_glm47_attention.py` | ours |  | 107 | 4 | Latent attention, cache and expert conversion tests |
 | `tests/test_glm47_export.py` | ours |  | 135 | 7 | GLM export layout, packing and prompt tests |
 | `tests/test_glm47_moe.py` | ours |  | 121 | 3 | Expert routing and kernel packing tests |
 | `tests/test_gpt_oss.py` | ours |  | 410 | 11 | gpt-oss export, routing and layer checks |
+| `tests/test_gr00t_n17.py` | ours |  | 199 | 8 | GR00T-N1.7-3B algebraic, trace cleanup, and CLI host tests |
 | `tests/test_granite.py` | ours |  | 254 | 4 | Granite config, loading, scaling and weight checks |
 | `tests/test_hunyuan.py` | ours |  | 282 | 6 | Hunyuan loading, format inference and weight checks |
+| `tests/test_inkling2_loop.py` | ours |  | 168 | 11 | Inkling-2 / Varloop export.json, loop schedule, and mixer host tests |
 | `tests/test_kernels.py` | ours |  | 33 | 2 |  |
 | `tests/test_kv.py` | ours |  | 57 | 10 |  |
 | `tests/test_nemotron_h.py` | ours |  | 381 | 6 | Nemotron-H layout, reference and mixer tests |
@@ -130,9 +137,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_qwen3_tts.py` | ours |  | 346 | 9 | Speech manifests, frame scheduling, sampling and WAV handling |
 | `tests/test_qwen3_vl.py` | ours |  | 552 | 17 | Qwen3-VL image input, tensor layouts and layer checks |
 | `tests/test_review_fixes.py` | ours |  | 167 | 6 | Regression tests for the 2026-11-28 review fixes, mostly on the host with stand-ins for the device; the decode sharding and compute-config tests use ttnn (and ttsim) |
+| `tests/test_qwen4_moe.py` | ours |  | 372 | 7 | Qwen4 MoE host tests, parity references, and Blackhole ttsim 3-layer check |
 | `tests/test_rldx.py` | ours |  | 177 | 4 | GR-1 policy layout, stage and command tests |
 | `tests/test_whisper.py` | ours |  | 263 | 4 | Whisper audio features, export checks and layer comparisons |
-
 ## Method
 
 All counts are from a run on 2026-11-25 over the files of this tree (on `40f9086` with this change), against the version
@@ -186,6 +193,7 @@ The text files the Qwen3-VL change adds or touches were counted on 2026-12-05 us
 The binary image fixture was matched by SHA-256.
 The files added or changed for Chronos-3 were counted on 2026-12-05 using the tt-metal v0.81.1 line index.
 The files added or changed for RLDX-1.1 GR-1 were counted on 2026-12-06 using the tt-metal v0.81.1 line index.
+The files added or changed for Qwen4 MoE, Gemma 4 / MedGemma-2 grouped MoE LoFi/SWAR, GR00T-N1.7-3B, FLUNG-8B and Inkling-2 / Varloop were counted on 2026-12-07 using the tt-metal v0.81.1 line index.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

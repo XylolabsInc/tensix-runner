@@ -134,7 +134,9 @@ export TENSIX_KERNELS=../tensix-kernels      # applies to pcc, run, chat and ben
 ```
 
 With a [tensix-kernels](https://github.com/XylolabsInc/tensix-kernels) checkout, every matrix runs through its dense
-reader and the LM head through its device head. `--trace` does not take the kernels' head.
+reader and the LM head through its device head (with `--topk-swar` enabling the SWAR row pre-filter when supported).
+Qwen4 MoE also picks up the optional `mhc`, `ple`, `moe.router_fused` and sigmoid `gated_delta` kernels when present.
+`--trace` does not take the kernels' head.
 
 ## Compare with transformers
 
@@ -180,10 +182,11 @@ All commands accept `-h` for help. `EXPORT` is an export directory; `NAME` ident
 | `download NAME` | `--repo ORG/NAME` (default `Xylolabs/NAME`), `--dir DIR` (default `exports/<repo name>`), `--variant FOLDER` (select a folder export) |
 | `info` | `--device-id 0` |
 | `check EXPORT` | `--host` or `--device` (default: packer only), `--layers` (comma-separated, default all), `--device-id 0` |
-| `pcc EXPORT` | `--layers` (default none), `--prefill 32` (positive; multiple of 32 for layers or drift), `--decode 2` (nonnegative), `--greedy 0`, `--mtp` (off), `--drift` (off), `--spec 0`, `--k 2`, `--verify 0`, `--window 0` (no override), `--bar 0.99`, `--device-id 0`, `--kernels PATH` (default `TENSIX_KERNELS`, else off) |
-| `run EXPORT PROMPT` | `--image FILE` (one still image for Qwen3-VL), `--raw`, `--think`, `--trace` (all off), `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--kernels PATH` |
-| `chat EXPORT` | `--system TEXT` (none), `--think`, `--trace` (off), `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--kernels PATH` |
-| `bench EXPORT` | `--pp 512`, `--tg 128`, `--depth 0`, `--repeat 3`, `--max-seq 4096`, `--trace` (off), `--trace-mb 64`, `--device-id 0`, `--kernels PATH` |
+| `pcc EXPORT` | `--layers` (default none), `--prefill 32` (positive; multiple of 32 for layers or drift), `--decode 2` (nonnegative), `--greedy 0`, `--mtp` (off), `--drift` (off), `--spec 0`, `--k 2`, `--verify 0`, `--window 0` (no override), `--bar 0.99`, `--device-id 0`, `--kernels PATH` (default `TENSIX_KERNELS`, else off), `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
+| `run EXPORT PROMPT` | `--image FILE` (one still image for Qwen3-VL), `--raw`, `--think`, `--trace` (all off), `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
+| `chat EXPORT` | `--system TEXT` (none), `--think`, `--trace` (off), `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
+| `bench EXPORT` | `--pp 512`, `--tg 128`, `--depth 0`, `--repeat 3`, `--max-seq 4096`, `--trace` (off), `--trace-mb 64`, `--device-id 0`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
+| `act EXPORT OBSERVATION OUTPUT` | `--eid 0`, `--profile safe\|lofi\|turbo` (default `safe`), `--trace` (off), `--trace-mb 64`, `--device-id 0`. Runs a GR00T-N1.7-3B observation and writes the action chunk to `OUTPUT`. |
 | `forecast EXPORT --input FILE.csv --horizon H` | `--device-id 0`. The CSV has a `value` column and an optional `series_id` column. |
 | `transcribe EXPORT FILE.wav` | `--language CODE` (default: detected for each 30-second window), `--device-id 0`. Prints each window's text in order. |
 | `speak EXPORT TEXT --out FILE.wav` | `--speaker NAME` (CustomVoice, default Ryan), `--language NAME` (default automatic), `--instruct TEXT`, `--ref-audio FILE.wav` with `--ref-text TEXT` (Base), `--greedy` or `--seed N`, `--device-id 0` |
