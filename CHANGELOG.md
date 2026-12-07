@@ -31,6 +31,8 @@
 ### Fixed
 - `run` and `chat` also stop at the tokenizer's `eos_token`. Qwen3.5-0.8B to 9B exports have no
   `generation_config.json`, so an answer ran on past its `<|im_end|>` up to `--max-new`.
+- `run` refuses a prompt longer than `--max-seq` allows, and `chat` an export without a chat template, before the
+  device opens and the weights load.
 - `forecast` writes only the CSV to standard output; device logs printed while the device closes or the
   process exits go to standard error.
 - `run --raw` and the `pcc` prompt start with BOS for an export without a chat template when its tokenizer's

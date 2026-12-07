@@ -306,7 +306,25 @@ def test_run_with_negative_max_new_is_refused(cli_env, monkeypatch):
     _run_env(cli_env, monkeypatch)
     with pytest.raises(ValueError, match="-1"):
         run_cli("run", "exp", "hi", "--max-new", "-1")
-    assert cli_env.model.calls == []
+    assert cli_env.model.calls == [] and cli_env.opened == []
+
+
+@pytest.mark.parametrize("argv", [["--max-seq", "64"], ["--max-new", "2000"]])
+def test_run_refuses_a_prompt_over_max_seq_before_the_device_opens(cli_env, monkeypatch, argv):
+    _run_env(cli_env, monkeypatch)  # a 100-token prompt
+    with pytest.raises(ValueError, match="100 prompt tokens"):
+        run_cli("run", "exp", "hi", *argv)
+    assert cli_env.opened == [] and cli_env.loads == [] and cli_env.closed == ["export"]
+
+
+def test_chat_refuses_a_base_model_before_the_device_opens(cli_env, monkeypatch):
+    def no_template(ex):
+        raise ValueError("no chat template (a base model takes run --raw)")
+
+    monkeypatch.setattr(g, "chat_template", no_template)
+    with pytest.raises(ValueError, match="run --raw"):
+        run_cli("chat", "exp")
+    assert cli_env.opened == [] and cli_env.closed == ["export"]
 
 
 @pytest.mark.parametrize("fn", ["generate", "speculate"])
@@ -360,6 +378,8 @@ def test_layer_selection_rejects_invalid_and_missing_layers():
 
 
 def test_load_failure_closes_export_even_if_device_close_fails(cli_env, monkeypatch, ttnn_stub):
+    _run_env(cli_env, monkeypatch)
+
     def fail_load(*args, **kwargs):
         raise ValueError("load failed")
 
@@ -386,6 +406,7 @@ def test_run_closes_export_even_if_device_close_fails(cli_env, monkeypatch, ttnn
 
 
 def test_load_failure_and_success_close_resources(cli_env, monkeypatch, ttnn_stub):
+    _run_env(cli_env, monkeypatch)
     devices = []
     monkeypatch.setattr(ttnn_stub, "close_device", devices.append)
     models = sys.modules["tensix_runner.models"]

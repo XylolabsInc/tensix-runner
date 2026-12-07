@@ -45,7 +45,7 @@ def chat_template(export):
     cfg = json.loads((root / "tokenizer_config.json").read_text())
     t = cfg.get("chat_template")
     if not t:
-        raise ValueError(f"{root}: no chat template")
+        raise ValueError(f"{root}: no chat template (a base model takes run --raw)")
     return t
 
 

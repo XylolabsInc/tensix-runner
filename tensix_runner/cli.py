@@ -787,6 +787,16 @@ def _summary(out, t_pf, t_dec, n_prompt, trace=False):
     return f"[{n_prompt} prompt tokens in {t_pf:.2f} s, {len(out)} new{rate}; {how}]"
 
 
+def _text_prompt(ex, tok, a):
+    """The token ids of run's text prompt, in the chat template or with --raw without it."""
+    from . import generate as g
+
+    if a.raw:
+        return g.template_bos(ex, tok) + tok.encode(a.prompt, add_special_tokens=False).ids
+    text = g.chat_prompt(ex, [{"role": "user", "content": a.prompt}], thinking=a.think)
+    return tok.encode(text, add_special_tokens=False).ids
+
+
 def cmd_run(a):
     from . import generate as g
 
@@ -804,23 +814,26 @@ def cmd_run(a):
         except BaseException:
             ex.close()
             raise
-        ex, dev, model = _open_model(a, ex)
     else:
-        ex, dev, model = _open_model(a)
+        ex = _generation_export(a)
+        try:  # a prompt that cannot run is refused before the device opens and the weights load
+            tok = g.tokenizer(ex)
+            ids = _text_prompt(ex, tok, a)
+            g.check_count(a.max_new)
+            if a.max_new and len(ids) + a.max_new - 1 > a.max_seq:
+                raise ValueError(
+                    f"{len(ids)} prompt tokens and --max-new {a.max_new} exceed --max-seq {a.max_seq}"
+                )
+        except BaseException:
+            ex.close()
+            raise
+    ex, dev, model = _open_model(a, ex)
     import ttnn
 
     try:
-        tok = g.tokenizer(ex)
+        if image is not None:
+            tok = g.tokenizer(ex)
         stop = g.stop_ids(ex, tok)
-        if image is None:
-            text = (
-                a.prompt
-                if a.raw
-                else g.chat_prompt(ex, [{"role": "user", "content": a.prompt}], thinking=a.think)
-            )
-            ids = tok.encode(text, add_special_tokens=False).ids
-            if a.raw:
-                ids = g.template_bos(ex, tok) + ids
         stream = Stream(tok, stop)
         options = {"image": image} if image is not None else {}
         out, t_pf, t_dec = g.generate(model, ids, a.max_new, stop, stream, **options)
@@ -837,7 +850,13 @@ def cmd_run(a):
 def cmd_chat(a):
     from . import generate as g
 
-    ex, dev, model = _open_model(a)
+    ex = _generation_export(a)
+    try:
+        g.chat_template(ex)  # refuse a base model before the device opens and the weights load
+    except BaseException:
+        ex.close()
+        raise
+    ex, dev, model = _open_model(a, ex)
     msgs = [{"role": "system", "content": a.system}] if a.system else []
     import ttnn
 

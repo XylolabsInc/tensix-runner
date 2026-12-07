@@ -199,16 +199,18 @@ def _fake_generate(model, ids, max_new, stop=(), on_token=None):
 
 
 def _patch_run(monkeypatch, fake_ttnn):
-    monkeypatch.setattr(cli, "_open_model", lambda a: (MagicMock(), object(), object()))
+    monkeypatch.setattr(cli, "_generation_export", lambda a: MagicMock())
+    monkeypatch.setattr(cli, "_open_model", lambda a, ex=None: (MagicMock(), object(), object()))
     monkeypatch.setattr(g, "tokenizer", lambda ex: _RunTok())
     monkeypatch.setattr(g, "stop_ids", lambda ex, tok=None: set())
+    monkeypatch.setattr(g, "chat_template", lambda ex: "")
     monkeypatch.setattr(g, "chat_prompt", lambda ex, msgs, thinking=False: str(len(msgs)))
     monkeypatch.setattr(g, "generate", _fake_generate)
 
 
 def test_run_prints_a_held_back_tail(fake_ttnn, monkeypatch, capsys):
     _patch_run(monkeypatch, fake_ttnn)
-    a = SimpleNamespace(prompt="hi", raw=False, think=False, max_new=2, trace=False)
+    a = SimpleNamespace(prompt="hi", raw=False, think=False, max_new=2, max_seq=64, trace=False)
     assert cli.cmd_run(a) == 0
     assert capsys.readouterr().out.startswith("Hello\ufffd\n")
 
