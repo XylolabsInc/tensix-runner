@@ -27,7 +27,7 @@ if [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
 	exit 1
 fi
 if command -v uv >/dev/null; then
-	uv venv --python 3.12 "$venv"
+	[ -x "$venv/bin/python" ] || uv venv --python 3.12 "$venv"  # uv refuses an existing environment
 	pip=(uv pip install --python "$venv/bin/python")
 else
 	python3.12 -m venv "$venv"

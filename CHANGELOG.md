@@ -29,6 +29,8 @@
   the packed weights and policy stages.
 
 ### Fixed
+- `scripts/install.sh` runs again over its environment with uv, as the README's `--ttsim` step does after the first
+  install; uv refused the existing `.venv`.
 - `run` and `chat` also stop at the tokenizer's `eos_token`. Qwen3.5-0.8B to 9B exports have no
   `generation_config.json`, so an answer ran on past its `<|im_end|>` up to `--max-new`.
 - `run` refuses a prompt longer than `--max-seq` allows, and `chat` an export without a chat template, before the
