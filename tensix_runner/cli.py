@@ -660,7 +660,12 @@ def cmd_pcc(a):
                 "glm4_moe_lite: prediction, speculative verification and sliding attention "
                 "are unsupported"
             )
-        if a.window and getattr(ex, "model_type", None) in ("ministral3", "flung"):
+        if a.window and getattr(ex, "model_type", None) in (
+            "ministral3",
+            "flung",
+            "inkling2_loop",
+            "inkling2_loop_text",
+        ):
             raise NotImplementedError(f"{ex.model_type} does not support --window")
         if getattr(ex, "model_type", None) == "nemotron_h":
             for flag in ("mtp", "spec", "verify", "window"):
@@ -1134,6 +1139,12 @@ def _lofi_args(p):
         action="store_true",
         help="enable SWAR whole-row rejection in dense_reader top-k when supported",
     )
+    p.add_argument(
+        "--passes",
+        type=int,
+        default=None,
+        help="recurrent core pass count (1..5) for varloop inkling2_loop exports",
+    )
 
 
 def _lofi_options(a):
@@ -1141,6 +1152,9 @@ def _lofi_options(a):
     for flag in ("bfp4_lofi", "head_lofi", "topk_swar"):
         if getattr(a, flag, False):
             opts[flag] = True
+    passes = getattr(a, "passes", None)
+    if passes is not None:
+        opts["passes"] = passes
     return opts
 
 

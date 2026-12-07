@@ -55,6 +55,7 @@ class Export:
     speech = False
     records = None
     codec = None
+    inkling = None
 
     def __init__(self, root, *, _tokenizer=False):
         self.root = Path(root).expanduser()
@@ -71,7 +72,27 @@ class Export:
             self.speech = self.config.get("model_type") in ("qwen3_tts", "qwen3_tts_tokenizer_12hz")
             self.records = None
             self.codec = None
+            self.inkling = None
             model_type = self.model_type
+            if (
+                model_type in ("inkling2_loop", "inkling2_loop_text")
+                and (self.root / "export.json").is_file()
+            ):
+                from .models.inkling2_loop import InklingExport
+
+                self.inkling = InklingExport(self.root)
+                self.manifest = self.inkling.manifest
+                self.weight_map = {k: shard for k, (shard, _) in self.inkling.weight_map.items()}
+                self.sha1 = hashlib.sha1((self.root / "export.json").read_bytes()).hexdigest()
+                self._handles = {}
+                self.prefix = ""
+                self.formats = {}
+                for key in self.weight_map:
+                    fmt = self.inkling.precision_of(key)
+                    if key.startswith("layers.") and fmt in FORMATS:
+                        _, layer_str, proj = key.split(".", 2)
+                        self.formats[(int(layer_str), proj)] = fmt
+                return
             glm = model_type == "glm4_moe_lite"
             chronos = model_type == "chronos3"
             whisper = model_type == "whisper"
@@ -343,6 +364,8 @@ class Export:
         """The LM head's format ("bf16" unless quant4.json or family defaults say otherwise)."""
         if self.model_type == "chronos3":
             raise NotImplementedError("Chronos-3 has a forecast head")
+        if self.inkling is not None:
+            return self.inkling.precision_of("unembed.weight")
         default = getattr(self, "_default_head_format", "bf16")
         fmt = self.manifest.get("lm_head", default)
         if fmt not in FORMATS:
@@ -484,6 +507,8 @@ class Export:
             return f"{self.prefix}embeddings.weight"
         if self.model_type == "flung":
             return "embed_table.weight"
+        if self.inkling is not None:
+            return "embed.weight"
         return f"{self.prefix}embed_tokens.weight"
 
     @property
@@ -506,6 +531,10 @@ class Export:
             if "output_head.proj.weight" not in self.weight_map:
                 raise ExportError(f"{self.root}: missing output_head.proj.weight")
             return "output_head.proj.weight"
+        if self.inkling is not None:
+            if "unembed.weight" not in self.weight_map:
+                raise ExportError(f"{self.root}: missing unembed.weight")
+            return "unembed.weight"
         declared = self.manifest.get("lm_head_tensor")
         if declared is not None and not isinstance(declared, str):  # null counts as absent
             raise ExportError(f"{self.root}: lm_head_tensor {declared!r} is not a tensor name")
@@ -542,6 +571,18 @@ class Export:
                 if layers is None or int(index) in layers:
                     yield int(index), f"{stack}.{suffix.removesuffix('.weight')}", fmt, name
             return
+        if self.inkling is not None:
+            from .models.inkling2_loop import check_inkling_matrices
+
+            for _label, fmt, key in check_inkling_matrices(self.inkling, layers):
+                if key == "unembed.weight":
+                    continue  # checked as the head matrix
+                if key.startswith("layers."):
+                    _, layer_str, proj = key.split(".", 2)
+                    yield int(layer_str), proj, fmt, key
+                else:
+                    yield 0, key, fmt, key
+            return
         if self.model_type == "flung":
             for name, fmt in sorted(self.flung_formats.items()):
                 if name.startswith("blocks.") and name.endswith(".weight"):
@@ -569,6 +610,14 @@ class Export:
     def projection_parts(self, layer, proj, name):
         """Labeled [out, in] matrices for a check, reading one expert at a time."""
         label = f"layer {layer}"
+        if self.inkling is not None:
+            w = self.get(name)
+            if w.ndim == 3:
+                for expert in range(w.shape[0]):
+                    yield f"{label} expert {expert} {proj}", w[expert]
+            else:
+                yield f"{label} {proj}", w
+            return
         if (self.is_qwen35_moe or self.is_qwen4_moe) and proj in (EXPERT_GATE_UP, EXPERT_DOWN):
             part = self.part(name)
             for expert in range(part.get_shape()[0]):
@@ -603,6 +652,8 @@ class Export:
 
     def get(self, name):
         """One tensor, as stored."""
+        if self.inkling is not None:
+            return self.inkling.get(name)
         from safetensors import SafetensorError
 
         try:
@@ -623,6 +674,8 @@ class Export:
 
     def part(self, name):
         """A tensor to read in parts: indexing it (part(name)[:, a:b]) reads only those values."""
+        if self.inkling is not None:
+            return self.inkling.get(name)
         if self.records is not None and name in self.records:
             return self.get(name)
         from safetensors import SafetensorError
@@ -636,6 +689,8 @@ class Export:
         self._handles.clear()
         if self.codec is not None:
             self.codec.close()
+        if self.inkling is not None:
+            self.inkling.close()
 
 
 def _save_formats(path, formats):

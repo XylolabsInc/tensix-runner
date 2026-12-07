@@ -222,6 +222,12 @@ def _parse_request(payload):
             return "error", _error("protocol", f"invalid or missing {name}", _request_id(request))
     if request["type"] == "generate" and "image" in request and not _string(request["image"]):
         return "error", _error("protocol", "invalid image", _request_id(request))
+    if (
+        request["type"] == "load"
+        and "passes" in request
+        and not (type(request["passes"]) is int and request["passes"] > 0)
+    ):
+        return "error", _error("protocol", "invalid passes")
     return "request", request
 
 
@@ -401,7 +407,10 @@ class _Worker:
                 }
             else:
                 start = time.monotonic()
-                model = models.load(export, device_handle, max_seq=request["max_seq"], trace=trace)
+                load_kw = {"passes": request["passes"]} if "passes" in request else {}
+                model = models.load(
+                    export, device_handle, max_seq=request["max_seq"], trace=trace, **load_kw
+                )
                 seconds = time.monotonic() - start
                 reply = {
                     "type": "loaded",

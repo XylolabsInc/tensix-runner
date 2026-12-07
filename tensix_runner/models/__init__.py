@@ -30,6 +30,8 @@ FAMILIES = {
     "glm4_moe_lite": "glm47",
     "Gr00tN1d7": "gr00t_n17",
     "flung": "flung",
+    "inkling2_loop": "inkling2_loop",
+    "inkling2_loop_text": "inkling2_loop",
 }
 
 
@@ -45,9 +47,13 @@ def check_modes(export, *, trace=False, speculative=False):
         raise NotImplementedError(f"qwen4_moe: {mode}")
     if speculative and getattr(export, "model_type", None) == "Gr00tN1d7":
         raise NotImplementedError("Gr00tN1d7 does not support speculative text decoding")
-    if (trace or speculative) and getattr(export, "model_type", None) == "flung":
+    if (trace or speculative) and getattr(export, "model_type", None) in (
+        "flung",
+        "inkling2_loop",
+        "inkling2_loop_text",
+    ):
         mode = "trace" if trace else "speculative decode and MTP"
-        raise NotImplementedError(f"flung: {mode}")
+        raise NotImplementedError(f"{export.model_type}: {mode}")
 
 
 def load(export, device, **kw):
@@ -126,4 +132,8 @@ def load(export, device, **kw):
         from .flung import Flung
 
         return Flung(export, device, **kw)
+    if family == "inkling2_loop":
+        from .inkling2_loop import Inkling2Loop
+
+        return Inkling2Loop(export, device, **kw)
     raise AssertionError(mt)
