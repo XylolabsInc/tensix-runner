@@ -810,7 +810,8 @@ def cmd_run(a):
     import ttnn
 
     try:
-        tok, stop = g.tokenizer(ex), g.stop_ids(ex)
+        tok = g.tokenizer(ex)
+        stop = g.stop_ids(ex, tok)
         if image is None:
             text = (
                 a.prompt
@@ -841,7 +842,8 @@ def cmd_chat(a):
     import ttnn
 
     try:
-        tok, stop = g.tokenizer(ex), g.stop_ids(ex)
+        tok = g.tokenizer(ex)
+        stop = g.stop_ids(ex, tok)
         while True:
             try:
                 line = input("> ")

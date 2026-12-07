@@ -135,6 +135,22 @@ def test_stop_ids_fall_back_to_model_config(tmp_path):
     assert g.stop_ids(ex) == {6}
 
 
+def test_stop_ids_add_the_tokenizers_eos(tmp_path):
+    """Qwen3.5-4B's files: no generation config, <|endoftext|> in the model config, and chat turns
+    that end with the tokenizer's eos_token."""
+    ids = {"<|endoftext|>": 248044, "<|im_end|>": 248046}
+    tok = types.SimpleNamespace(token_to_id=ids.get)
+    ex = types.SimpleNamespace(root=tmp_path, text_config={"eos_token_id": 248044}, config={})
+    assert g.stop_ids(ex, tok) == {248044}  # no tokenizer_config.json
+    cfg = tmp_path / "tokenizer_config.json"
+    cfg.write_text('{"eos_token": "<|im_end|>"}')
+    assert g.stop_ids(ex, tok) == {248044, 248046}
+    assert g.stop_ids(ex) == {248044}
+    for eos in (None, "<unknown>"):
+        cfg.write_text(json.dumps({"eos_token": eos}))
+        assert g.stop_ids(ex, tok) == {248044}
+
+
 @pytest.mark.export
 @pytest.mark.parametrize("multi_turn", [False, True])
 def test_ministral3_chat_matches_transformers(export_dir, multi_turn):

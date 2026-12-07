@@ -201,7 +201,7 @@ def _fake_generate(model, ids, max_new, stop=(), on_token=None):
 def _patch_run(monkeypatch, fake_ttnn):
     monkeypatch.setattr(cli, "_open_model", lambda a: (MagicMock(), object(), object()))
     monkeypatch.setattr(g, "tokenizer", lambda ex: _RunTok())
-    monkeypatch.setattr(g, "stop_ids", lambda ex: set())
+    monkeypatch.setattr(g, "stop_ids", lambda ex, tok=None: set())
     monkeypatch.setattr(g, "chat_prompt", lambda ex, msgs, thinking=False: str(len(msgs)))
     monkeypatch.setattr(g, "generate", _fake_generate)
 

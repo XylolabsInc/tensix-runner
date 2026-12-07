@@ -101,17 +101,24 @@ def template_bos(export, tok):
     return [bos_id] if text.startswith(bos) else []
 
 
-def stop_ids(export):
-    """EOS ids from generation config, then the model config (one id or a list)."""
+def stop_ids(export, tok=None):
+    """EOS ids from generation config, then the model config (one id or a list). With tok, also the
+    tokenizer's eos_token: Qwen3.5 exports have no generation config, and their model config names
+    <|endoftext|> while a chat turn ends with the tokenizer's <|im_end|>."""
     f = Path(export.root) / "generation_config.json"
     ids = json.loads(f.read_text()).get("eos_token_id") if f.exists() else None
     if ids is None:
         ids = export.text_config.get("eos_token_id")
     if ids is None:
         ids = export.config.get("eos_token_id")
-    if ids is None:
-        return set()
-    return set(ids) if isinstance(ids, list) else {ids}
+    stop = set() if ids is None else set(ids) if isinstance(ids, list) else {ids}
+    if tok is not None:
+        f = Path(export.root) / "tokenizer_config.json"
+        eos = json.loads(f.read_text()).get("eos_token") if f.exists() else None
+        eos = tok.token_to_id(eos) if isinstance(eos, str) else None
+        if eos is not None:
+            stop.add(eos)
+    return stop
 
 
 def check_count(max_new):

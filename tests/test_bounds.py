@@ -291,7 +291,7 @@ def test_bench_lengths_are_checked_before_timing(bench_env, capsys, argv, words)
 def _run_env(cli_env, monkeypatch):
     cli_env.model = Stub(max_seq=1000)
     monkeypatch.setattr(g, "tokenizer", lambda ex: FakeTok())
-    monkeypatch.setattr(g, "stop_ids", lambda ex: set())
+    monkeypatch.setattr(g, "stop_ids", lambda ex, tok=None: set())
     monkeypatch.setattr(g, "chat_prompt", lambda ex, msgs, thinking=False: "hi")
 
 
