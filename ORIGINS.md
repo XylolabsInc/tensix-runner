@@ -24,14 +24,14 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 45 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 53 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 124 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
 | `docs/worker-protocol.md` | ours |  | 110 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 22 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
-| `scripts/install.sh` | ours |  | 37 | 1 |  |
+| `scripts/install.sh` | ours |  | 38 | 1 |  |
 | `scripts/rldx_calibrate.py` | ours |  | 74 | 8 | GR-1 decoder calibration |
 | `scripts/rldx_cases.py` | ours |  | 51 | 4 | GR-1 observation extraction |
 | `scripts/rldx_precision.py` | ours |  | 84 | 9 | GR-1 precision recipe screening |
@@ -42,11 +42,11 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/__init__.py` | ours |  | 3 | 1 | tensix-runner: Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices through ttnn |
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
-| `tensix_runner/cli.py` | ours |  | 534 | 10 | tensix-runner's command line |
+| `tensix_runner/cli.py` | ours |  | 537 | 10 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 45 | 5 |  |
-| `tensix_runner/export.py` | ours |  | 290 | 4 |  |
+| `tensix_runner/export.py` | ours |  | 293 | 4 |  |
 | `tensix_runner/forecast.py` | ours |  | 50 | 1 | CSV input and forecast output |
-| `tensix_runner/generate.py` | ours |  | 105 | 2 | Prompts, stop tokens and the greedy loop |
+| `tensix_runner/generate.py` | ours |  | 111 | 2 | Prompts, stop tokens and the greedy loop |
 | `tensix_runner/kernels.py` | ours |  | 65 | 2 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 60 | 8 | A layer's paged KV cache for one sequence |
 | `tensix_runner/models/__init__.py` | ours |  | 36 | 1 | The model families, by the checkpoint's model_type |
@@ -99,17 +99,17 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/data/NOTICE` | ours |  | 2 | 1 | Attribution for the image fixture |
 | `tests/data/tensor.png` | adapted | Tenstorrent's tt-metal, `docs/source/ttnn/ttnn/images/tensor.png` at `v0.81.1`, Apache-2.0 | 0 | 0 | Unmodified binary image. Copyright 2026 Tenstorrent USA, Inc., in `tests/data/NOTICE`. SHA-256 `6112230de3507d7ca43ac9bc7bd79f12c8cf098b43592ee6cfecf77a1fe2fd3f` |
 | `tests/test_bfp.py` | ours |  | 21 | 2 | The torch grid check: bfp() on hand-computed blocks and on_grid() on rounded and raw weights |
-| `tests/test_bounds.py` | ours |  | 224 | 2 | Count and length checks before the runner runs: speculation's k, the greedy check's lengths and allocation, the benchmark's lengths, zero and negative generation counts, and a pcc command line that checks nothing |
+| `tests/test_bounds.py` | ours |  | 237 | 2 | Count and length checks before the runner runs: speculation's k, the greedy check's lengths and allocation, the benchmark's lengths, zero and negative generation counts, and a pcc command line that checks nothing |
 | `tests/test_chronos3.py` | ours |  | 159 | 14 | Chronos-3 input, export and forecast tests |
 | `tests/test_conftest_env.py` | ours |  | 10 | 1 | The conftest rule that turns off the instruction the simulator does not support |
 | `tests/test_device.py` | ours |  | 18 | 2 |  |
 | `tests/test_download.py` | ours |  | 59 | 3 | Download layout and CLI checks with Hugging Face calls stubbed |
-| `tests/test_export.py` | ours |  | 148 | 4 | Export loading on synthetic exports: formats, prefixes, the head's name and tie rules, refusals, and the host check |
+| `tests/test_export.py` | ours |  | 155 | 4 | Export loading on synthetic exports: formats, prefixes, the head's name and tie rules, refusals, and the host check |
 | `tests/test_export_device.py` | ours |  | 15 | 1 |  |
 | `tests/test_forecast_worker.py` | ours |  | 219 | 6 | Chronos-3 forecast requests in the worker, on the host |
 | `tests/test_gemma4.py` | ours |  | 111 | 15 | Gemma 4 on the host: which layer's KV cache each layer reads, the RoPE frequencies of both layer types (against transformers where it is installed), and gemma-4-12B's KV heads, keys as values and loading without per-layer inputs |
 | `tests/test_gemma4_moe.py` | ours |  | 418 | 13 | Gemma 4 expert packing, routing and memory layout tests |
-| `tests/test_generate.py` | ours |  | 87 | 3 | The chat template, the stop tokens and the greedy loop's bookkeeping, on the host |
+| `tests/test_generate.py` | ours |  | 101 | 3 | The chat template, the stop tokens and the greedy loop's bookkeeping, on the host |
 | `tests/test_glm47_attention.py` | ours |  | 107 | 4 | Latent attention, cache and expert conversion tests |
 | `tests/test_glm47_export.py` | ours |  | 135 | 7 | GLM export layout, packing and prompt tests |
 | `tests/test_glm47_moe.py` | ours |  | 121 | 3 | Expert routing and kernel packing tests |
@@ -129,7 +129,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_qwen35_moe.py` | ours |  | 307 | 5 | Qwen3.5 MoE export, packing and routing tests |
 | `tests/test_qwen3_tts.py` | ours |  | 346 | 9 | Speech manifests, frame scheduling, sampling and WAV handling |
 | `tests/test_qwen3_vl.py` | ours |  | 552 | 17 | Qwen3-VL image input, tensor layouts and layer checks |
-| `tests/test_review_fixes.py` | ours |  | 165 | 6 | Regression tests for the 2026-11-28 review fixes, mostly on the host with stand-ins for the device; the decode sharding and compute-config tests use ttnn (and ttsim) |
+| `tests/test_review_fixes.py` | ours |  | 167 | 6 | Regression tests for the 2026-11-28 review fixes, mostly on the host with stand-ins for the device; the decode sharding and compute-config tests use ttnn (and ttsim) |
 | `tests/test_rldx.py` | ours |  | 177 | 4 | GR-1 policy layout, stage and command tests |
 | `tests/test_whisper.py` | ours |  | 263 | 4 | Whisper audio features, export checks and layer comparisons |
 
