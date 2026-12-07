@@ -47,7 +47,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/export.py` | ours |  | 365 | 4 |  |
 | `tensix_runner/forecast.py` | ours |  | 50 | 1 | CSV input and forecast output |
 | `tensix_runner/generate.py` | ours |  | 111 | 2 | Prompts, stop tokens and the greedy loop |
-| `tensix_runner/kernels.py` | ours |  | 86 | 3 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
+| `tensix_runner/kernels.py` | ours |  | 89 | 3 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 60 | 8 | A layer's paged KV cache for one sequence |
 | `tensix_runner/models/__init__.py` | ours |  | 54 | 1 | The model families, by the checkpoint's model_type |
 | `tensix_runner/models/chronos3.py` | ours |  | 173 | 8 | Chronos-3 encoder and forecast head |

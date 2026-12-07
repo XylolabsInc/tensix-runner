@@ -86,6 +86,9 @@ def enable(path=None):
         )
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
+    gdn_dir = root / "gated_delta"
+    if gdn_dir.is_dir() and str(gdn_dir) not in sys.path:
+        sys.path.insert(0, str(gdn_dir))
     from dense_reader import linear as dr
 
     _STATE.update(dr=dr, path=root)
