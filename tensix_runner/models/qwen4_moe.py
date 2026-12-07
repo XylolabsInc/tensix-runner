@@ -1,0 +1,2271 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+"""Qwen4 MoE (`qwen4_moe`) on one Blackhole chip.
+
+Extends Qwen3.5 MoE's hybrid Gated DeltaNet + gated full attention + routed/shared SwiGLU MoE with:
+- four-stream manifold Hyper-Connections (mHC, `hc_count=4`) around every mixer and MoE sub-block
+  and a final `hyper_connection_mixer` collapse feeding `lm_head` directly,
+- sigmoid output gating on Gated DeltaNet (`output_gate_type="sigmoid"`),
+- Per-Layer N-Gram Embedding (PLE) on configured 1-indexed layers (layer 2 -> `layers.1.ple.*`)
+  with deterministic 64-bit EOS-reset hashing and a 9-slot dilated depthwise conv ring.
+
+Optional `tensix-kernels` v2 packages (`mhc`, `moe.router_fused`, `moe8.append_shared_expert`,
+`gated_delta` sigmoid gate, and `ple`) are dispatched automatically when installed, with a clean
+generic TT-NN fallback so the model runs both standalone and with the new kernels.
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import math
+from dataclasses import dataclass
+from math import ceil
+from pathlib import Path
+
+import torch
+
+from .. import kernels, ops, weights
+from ..device import info
+from ..export import EXPERT_DOWN, EXPERT_GATE_UP, ExportError
+from . import qwen35, qwen35_moe
+from .qwen3 import TILE, Qwen3, head_for
+
+GDN, ATTN = qwen35.GDN, qwen35.ATTN
+TILE_BYTES = qwen35_moe.TILE_BYTES
+SHARED = qwen35_moe.SHARED
+HC_SITES = ("attn_hyper_connection", "mlp_hyper_connection")
+HC_MIXER = "hyper_connection_mixer"
+
+PLE_PAGE_ROWS = 16
+PLE_ROW_DIM = 128
+PLE_BLOCK_SIZE = 32
+PLE_ROW_CODE_WORDS = 8
+PLE_ROW_SCALE_WORDS = 2
+PLE_ROW_WORDS = PLE_ROW_CODE_WORDS + PLE_ROW_SCALE_WORDS
+PLE_ROW_BYTES = PLE_ROW_WORDS * 4  # 40 B/row
+PLE_PAGE_WORDS = PLE_PAGE_ROWS * PLE_ROW_WORDS  # 160 uint32 words
+PLE_PAGE_BYTES = PLE_PAGE_ROWS * PLE_ROW_BYTES  # 640 B/page
+PLE_SIDECAR_BIN = "qwen4_ple_int2_b32_sym.bin"
+PLE_SIDECAR_JSON = "qwen4_ple_int2_b32_sym.json"
+
+
+# --- configuration & format contract ------------------------------------------------------------
+
+
+def _normalize_layer_types(tc):
+    layers = tc["num_hidden_layers"]
+    raw = tc.get("layer_types")
+    if raw is None:
+        interval = tc.get("full_attention_interval", 4)
+        return [GDN if (i + 1) % interval else ATTN for i in range(layers)]
+    if len(raw) != layers:
+        raise ExportError("layer_types length differs from num_hidden_layers")
+    out = []
+    for kind in raw:
+        if kind in (ATTN, "indexed_attention"):
+            out.append(ATTN)
+        elif kind == GDN:
+            out.append(GDN)
+        else:
+            raise NotImplementedError(f"layer_types: unsupported mixer {kind!r}")
+    return out
+
+
+class Config:
+    """Validated Qwen4 MoE text decoder configuration."""
+
+    def __init__(self, tc):
+        normalized_types = _normalize_layer_types(tc)
+        moe_tc = dict(tc, layer_types=normalized_types)
+        moe_tc.setdefault("attn_output_gate", True)
+        self.moe = qwen35_moe.MoeConfig(moe_tc)
+
+        self.dim = tc["hidden_size"]
+        self.layers = tc["num_hidden_layers"]
+        self.types = normalized_types
+        self.heads = tc["num_attention_heads"]
+        self.kv_heads = tc["num_key_value_heads"]
+        self.head_dim = tc["head_dim"]
+        rp = tc.get("rope_parameters") or {}
+        self.theta = rp.get("rope_theta", tc.get("rope_theta", 1e7))
+        partial = rp.get("partial_rotary_factor", tc.get("partial_rotary_factor", 1.0))
+        self.rotary = int(self.head_dim * partial)
+        self.eps = tc["rms_norm_eps"]
+        self.vocab = tc["vocab_size"]
+        self.k_heads = tc["linear_num_key_heads"]
+        self.v_heads = tc["linear_num_value_heads"]
+        self.k_dim = tc["linear_key_head_dim"]
+        self.v_dim = tc["linear_value_head_dim"]
+        self.conv = tc["linear_conv_kernel_dim"]
+
+        gate_type = tc.get("output_gate_type")
+        if gate_type != "sigmoid":
+            raise NotImplementedError(
+                f"output_gate_type={gate_type!r}: Qwen4 MoE requires 'sigmoid'"
+            )
+        self.output_gate_type = gate_type
+
+        hc_count = tc.get("hc_count", 4)
+        if type(hc_count) is not int or hc_count != 4:
+            raise NotImplementedError(f"hc_count={hc_count!r}: Qwen4 MoE requires 4")
+        self.hc_count = hc_count
+
+        hc_lowrank = tc.get("hc_lowrank", 256)
+        if type(hc_lowrank) is not int or hc_lowrank < TILE or hc_lowrank % TILE:
+            raise NotImplementedError(
+                f"hc_lowrank={hc_lowrank!r}: expected a positive multiple of {TILE}"
+            )
+        self.hc_lowrank = hc_lowrank
+
+        budget = tc.get("indexer_budget", 2048)
+        if type(budget) is not int or budget < TILE:
+            raise NotImplementedError(f"indexer_budget={budget!r}: expected integer >= {TILE}")
+        self.indexer_budget = budget
+
+        raw_ple = tc.get("ple_layer_ids")
+        if raw_ple is None:
+            raw_ple = []
+        if not isinstance(raw_ple, list) or any(
+            type(lid) is not int or not 1 <= lid <= self.layers for lid in raw_ple
+        ):
+            raise ExportError(
+                f"ple_layer_ids={raw_ple!r}: expected 1-indexed ids in 1..{self.layers}"
+            )
+        self.ple_layer_ids = sorted(set(raw_ple))
+        self.ple_layers = frozenset(lid - 1 for lid in self.ple_layer_ids)
+
+        self.ngram_size = tc.get("ngram_size", 3)
+        self.heads_per_ngram = tc.get("heads_per_ngram", 8)
+        self.ple_conv_kernel_size = tc.get("ple_conv_kernel_size", 4)
+        self.ple_embed_dim = tc.get("ple_embed_dim") or self.dim
+        self.split_ngram_parts = tc.get("split_ngram_parts", 128)
+        eos = tc.get("eos_token_id")
+        if isinstance(eos, list):
+            eos = eos[0] if eos else None
+        self.eos_token_id = eos
+
+        if self.ple_layers:
+            if type(self.ngram_size) is not int or self.ngram_size != 3:
+                raise NotImplementedError(f"ngram_size={self.ngram_size!r}: Qwen4 MoE requires 3")
+            if type(self.ple_conv_kernel_size) is not int or self.ple_conv_kernel_size != 4:
+                raise NotImplementedError(
+                    f"ple_conv_kernel_size={self.ple_conv_kernel_size!r}: Qwen4 MoE requires 4"
+                )
+            if type(self.heads_per_ngram) is not int or self.heads_per_ngram < 1:
+                raise NotImplementedError(
+                    f"heads_per_ngram={self.heads_per_ngram!r}: expected >= 1"
+                )
+            self.ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
+            if (
+                type(self.ple_embed_dim) is not int
+                or self.ple_embed_dim < TILE
+                or self.ple_embed_dim % TILE
+                or self.ple_embed_dim % self.ngram_heads
+            ):
+                raise NotImplementedError(
+                    f"ple_embed_dim={self.ple_embed_dim!r}: must be a multiple of {TILE} and "
+                    f"{self.ngram_heads}"
+                )
+            self.ple_head_dim = self.ple_embed_dim // self.ngram_heads
+            if type(self.eos_token_id) is not int or self.eos_token_id < 0:
+                raise ExportError("eos_token_id must be a non-negative integer when PLE is enabled")
+            self.ple_dilation = self.ngram_size
+            self.ple_conv_state_len = (self.ple_conv_kernel_size - 1) * self.ple_dilation
+        else:
+            self.ngram_heads = 0
+            self.ple_head_dim = 0
+            self.ple_dilation = 0
+            self.ple_conv_state_len = 0
+
+
+def layer_shapes(c: Config, i: int):
+    """Return `(projs, other)` of expected on-disk shapes for decoder layer `i`."""
+    m, h, hc = c.moe, c.dim, c.hc_count * c.dim
+    projs = {
+        EXPERT_GATE_UP: (m.experts, 2 * m.width, h),
+        EXPERT_DOWN: (m.experts, h, m.width),
+        "mlp.gate": (m.experts, h),
+        "mlp.shared_expert_gate": (1, h),
+        SHARED + "gate_proj": (m.shared, h),
+        SHARED + "up_proj": (m.shared, h),
+        SHARED + "down_proj": (h, m.shared),
+    }
+    other = {}
+    for site in HC_SITES:
+        projs[f"{site}.input_mix_weight_down"] = (c.hc_lowrank, hc)
+        projs[f"{site}.input_mix_weight_up"] = (hc, c.hc_lowrank)
+        projs[f"{site}.block_inject_weight"] = (c.hc_count, hc)
+        other[f"{site}.hc_norm.weight"] = (hc,)
+
+    if c.types[i] == ATTN:
+        q, kv = c.heads * c.head_dim, c.kv_heads * c.head_dim
+        for name, shape in zip("qkvo", [(2 * q, h), (kv, h), (kv, h), (h, q)], strict=True):
+            projs[f"self_attn.{name}_proj"] = shape
+        other["self_attn.q_norm.weight"] = (c.head_dim,)
+        other["self_attn.k_norm.weight"] = (c.head_dim,)
+    else:
+        v = c.v_heads * c.v_dim
+        conv = 2 * c.k_heads * c.k_dim + v
+        projs.update(
+            {
+                "linear_attn.in_proj_qkv": (conv, h),
+                "linear_attn.in_proj_z": (v, h),
+                "linear_attn.in_proj_a": (c.v_heads, h),
+                "linear_attn.in_proj_b": (c.v_heads, h),
+                "linear_attn.out_proj": (h, v),
+            }
+        )
+        other.update(
+            {
+                "linear_attn.A_log": (c.v_heads,),
+                "linear_attn.dt_bias": (c.v_heads,),
+                "linear_attn.conv1d.weight": (conv, 1, c.conv),
+                "linear_attn.norm.weight": (c.v_dim,),
+            }
+        )
+
+    if i in c.ple_layers:
+        projs["ple.key_proj"] = (hc, c.ple_embed_dim)
+        projs["ple.value_proj"] = (h, c.ple_embed_dim)
+        other.update(
+            {
+                "ple.norm_key.weight": (hc,),
+                "ple.norm_query.weight": (hc,),
+                "ple.norm_conv.weight": (hc,),
+                "ple.conv1d.weight": (hc, 1, c.ple_conv_kernel_size),
+                "ple.ple_embedding.layer_multipliers": (c.ngram_size,),
+                "ple.ple_embedding.ngram_heads_vocab_sizes": (c.ngram_heads,),
+                "ple.ple_embedding.ngram_heads_offsets": (c.ngram_heads,),
+            }
+        )
+    return projs, other
+
+
+def default_projection_format(proj: str) -> str:
+    """Default Qwen4 Tensix precision rule for a projection when `quant4.json` is absent."""
+    if proj in (EXPERT_GATE_UP, EXPERT_DOWN):
+        return "bfp4"
+    if proj in (
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+        "linear_attn.in_proj_qkv",
+        "linear_attn.in_proj_z",
+        "linear_attn.out_proj",
+        SHARED + "gate_proj",
+        SHARED + "up_proj",
+        SHARED + "down_proj",
+    ):
+        return "bfp8"
+    return "bf16"
+
+
+def default_formats(ex, c: Config | None = None) -> dict[tuple[int, str], str]:
+    """Derive {(layer, projection): format} from Qwen4 family rules when `quant4.json` is absent."""
+    cfg = c or Config(ex.text_config)
+    out = {}
+    for i in range(cfg.layers):
+        projs, _ = layer_shapes(cfg, i)
+        for proj in projs:
+            out[(i, proj)] = default_projection_format(proj)
+    return out
+
+
+def ple_sidecar_metadata(ex) -> dict | None:
+    """Read optional INT2-b32 PLE sidecar metadata from `quant4.json` or JSON sidecar file."""
+    meta = (ex.manifest or {}).get("ple_sidecar")
+    if isinstance(meta, dict):
+        return meta
+    sidecar_json = ex.root / PLE_SIDECAR_JSON
+    if sidecar_json.is_file():
+        data = json.loads(sidecar_json.read_text())
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def ple_table_info(ex, layer: int, c: Config) -> dict:
+    """Locate the PLE n-gram table (INT2-b32 sidecar, sharded safetensors, or single tensor)."""
+    prefix = f"{ex.prefix}layers.{layer}.ple.ple_embedding.ngram_embedding."
+    meta = ple_sidecar_metadata(ex)
+    if meta is not None:
+        bin_name = meta.get("file", PLE_SIDECAR_BIN)
+        bin_path = Path(bin_name)
+        if bin_path.is_absolute() or ".." in bin_path.parts:
+            raise ExportError(f"invalid PLE sidecar path {bin_name!r}")
+        full_bin = ex.root / bin_path
+        if full_bin.is_file():
+            total_rows = int(meta["total_rows"])
+            page_bytes = int(meta.get("page_bytes", PLE_PAGE_BYTES))
+            if page_bytes != PLE_PAGE_BYTES:
+                raise ExportError(
+                    f"{full_bin}: expected page_bytes={PLE_PAGE_BYTES}, got {page_bytes}"
+                )
+            expected_bytes = ceil(total_rows / PLE_PAGE_ROWS) * PLE_PAGE_BYTES
+            actual_bytes = full_bin.stat().st_size
+            if actual_bytes != expected_bytes:
+                raise ExportError(
+                    f"{full_bin}: expected {expected_bytes} bytes for {total_rows} rows, "
+                    f"got {actual_bytes}"
+                )
+            return {
+                "mode": "int2_sidecar",
+                "bin_path": full_bin,
+                "meta": meta,
+                "total_rows": total_rows,
+                "head_dim": int(meta.get("row_dim", c.ple_head_dim)),
+            }
+
+    single = prefix + "weight"
+    if single in ex.weight_map:
+        shape = tuple(ex.part(single).get_shape())
+        if len(shape) != 2 or shape[1] != c.ple_head_dim:
+            raise ExportError(f"{single}: expected (*, {c.ple_head_dim}), got {shape}")
+        return {
+            "mode": "single",
+            "names": [single],
+            "total_rows": shape[0],
+            "head_dim": shape[1],
+        }
+
+    shards = []
+    for k in ex.weight_map:
+        if k.startswith(prefix + "shard_") and k.endswith(".weight"):
+            idx_str = k[len(prefix + "shard_") : -len(".weight")]
+            if idx_str.isdecimal():
+                shards.append((int(idx_str), k))
+    shards.sort()
+    if shards:
+        indices = [idx for idx, _ in shards]
+        if indices != list(range(len(shards))):
+            raise ExportError(f"{prefix}: non-contiguous PLE shards {indices[:5]}..{indices[-5:]}")
+        total_rows = 0
+        names = []
+        for _, name in shards:
+            shape = tuple(ex.part(name).get_shape())
+            if len(shape) != 2 or shape[1] != c.ple_head_dim:
+                raise ExportError(f"{name}: expected (*, {c.ple_head_dim}), got {shape}")
+            total_rows += shape[0]
+            names.append(name)
+        return {
+            "mode": "sharded",
+            "names": names,
+            "total_rows": total_rows,
+            "head_dim": c.ple_head_dim,
+        }
+    raise ExportError(f"missing PLE n-gram embedding table under {prefix}")
+
+
+def validate_weights(ex, c: Config, layers, head: bool = False, *, require_bfp4_experts=False):
+    """Validate safetensors headers, shapes, dtypes, and formats before any device allocation."""
+    from safetensors import SafetensorError
+
+    def check(name, shape, bf16=False):
+        if name not in ex.weight_map:
+            raise ExportError(f"missing tensor {name}")
+        try:
+            part = ex.part(name)
+        except (OSError, SafetensorError) as err:
+            raise ExportError(f"{name} in {ex.weight_map[name]}: {err}") from err
+        if tuple(part.get_shape()) != shape:
+            raise ExportError(f"{name}: expected {shape}, got {part.get_shape()}")
+        if bf16 and part.get_dtype() != "BF16":
+            raise ExportError(f"{name}: expected BF16 storage, got {part.get_dtype()}")
+
+    for i in layers:
+        prefix = f"{ex.prefix}layers.{i}."
+        projs, other = layer_shapes(c, i)
+        for name in ex.weight_map:
+            if name.startswith((prefix + "mlp.", prefix + "self_attn.")) and name.endswith(
+                (".bias", "_bias")
+            ):
+                raise NotImplementedError(f"{name}: biased projections are unsupported")
+        for proj, shape in projs.items():
+            name = ex.name(i, proj)
+            fmt = ex.formats.get((i, proj))
+            if fmt is None:
+                raise ExportError(f"{name}: no format in manifest")
+            if proj in ("mlp.gate", "mlp.shared_expert_gate") and fmt != "bf16":
+                raise NotImplementedError(f"{name}: requires bf16, got {fmt}")
+            if require_bfp4_experts and proj in (EXPERT_GATE_UP, EXPERT_DOWN) and fmt != "bfp4":
+                raise NotImplementedError(f"{name}: kernel MoE pack requires bfp4, got {fmt}")
+            check(name, shape, bf16=True)
+        for suffix, shape in other.items():
+            check(prefix + suffix, shape)
+        if i in c.ple_layers:
+            ple_table_info(ex, i, c)
+
+    if head:
+        if ex.tied or ex.head_name == ex.embed_name:
+            raise NotImplementedError("tie_word_embeddings: Qwen4 MoE requires an untied head")
+        check(ex.head_name, (c.vocab, c.dim), bf16=True)
+        check(ex.embed_name, (c.vocab, c.dim), bf16=True)
+        hc = c.hc_count * c.dim
+        check(f"{ex.prefix}{HC_MIXER}.hc_norm.weight", (hc,))
+        check(f"{ex.prefix}{HC_MIXER}.input_mix_weight_down.weight", (c.hc_lowrank, hc), bf16=True)
+        check(f"{ex.prefix}{HC_MIXER}.input_mix_weight_up.weight", (hc, c.hc_lowrank), bf16=True)
+        _ = ex.head_format
+
+
+# --- pure-host math, hashing, INT2-b32 PLE packing & reference oracles --------------------------
+
+
+def ngram_row_ids(
+    token_ids,
+    multipliers: torch.Tensor,
+    vocab_sizes: torch.Tensor,
+    offsets: torch.Tensor,
+    *,
+    eos_token_id: int,
+    ngram_size: int = 3,
+    heads_per_ngram: int = 8,
+    prev_context: torch.Tensor | list[int] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Deterministic 64-bit n-gram hashing with EOS segment resets.
+
+    Matches upstream `Qwen4MoeTextNGramEmbedding` bit-for-bit across multi-token prefill and
+    step-by-step decode when `prev_context` is threaded between calls.
+
+    Returns `(row_ids_i64 [S, ngram_heads], next_prev_i64 [ngram_size - 1])`.
+    """
+    if ngram_size != 3:
+        raise NotImplementedError(f"ngram_size={ngram_size}: expected 3")
+    toks = torch.as_tensor(token_ids, dtype=torch.int64).reshape(-1)
+    ctx_len = ngram_size - 1
+    if prev_context is None:
+        prev = torch.full((ctx_len,), int(eos_token_id), dtype=torch.int64)
+    else:
+        prev = torch.as_tensor(prev_context, dtype=torch.int64).reshape(-1)
+        if prev.numel() != ctx_len:
+            raise ValueError(f"prev_context length {prev.numel()} != {ctx_len}")
+
+    history = torch.cat([prev, toks], dim=0)
+    next_prev = history[-ctx_len:].clone()
+
+    total_len = history.numel()
+    positions = torch.arange(total_len, dtype=torch.int64)
+    eos_pos = torch.where(history == eos_token_id, positions, torch.full_like(positions, -1))
+    prev_eos_incl = torch.cummax(eos_pos, dim=0).values
+    prev_eos = torch.cat([torch.tensor([-1], dtype=torch.int64), prev_eos_incl[:-1]], dim=0)
+    seg_start = prev_eos + 1
+    pos_in_seg = positions - seg_start
+
+    shifted = []
+    for shift in range(ngram_size):
+        if shift == 0:
+            shifted.append(history)
+            continue
+        src = positions - shift
+        gathered = history.gather(0, src.clamp_min(0))
+        valid = (pos_in_seg >= shift) & (src >= 0)
+        shifted.append(torch.where(valid, gathered, torch.full_like(gathered, eos_token_id)))
+
+    mult = multipliers.to(torch.int64)
+    vs = vocab_sizes.to(torch.int64)
+    off = offsets.to(torch.int64)
+
+    s0, s1, s2 = (t[-toks.numel() :] for t in shifted)
+    mix2 = torch.bitwise_xor(s0 * mult[0], s1 * mult[1])
+    mix3 = torch.bitwise_xor(mix2, s2 * mult[2])
+
+    h = heads_per_ngram
+    ids2 = torch.remainder(mix2.unsqueeze(-1), vs[:h].unsqueeze(0)) + off[:h].unsqueeze(0)
+    ids3 = torch.remainder(mix3.unsqueeze(-1), vs[h : 2 * h].unsqueeze(0)) + off[
+        h : 2 * h
+    ].unsqueeze(0)
+    return torch.cat([ids2, ids3], dim=-1), next_prev
+
+
+def pack_ple_int2_b32_sym(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack `[rows, 128]` weights into INT2-b32 symmetric codes `[rows, 8]` int32 + `[rows, 4]` BF16.
+
+    Each 128-element row splits into four 32-element blocks. Each block fits a BF16 scale via 3
+    alternating least-squares iterations over symmetric codepoints `{-1.5, -0.5, +0.5, +1.5} * s`.
+    """
+    if w_bf16.ndim != 2 or w_bf16.shape[1] != PLE_ROW_DIM:
+        raise ValueError(f"expected shape [rows, {PLE_ROW_DIM}], got {tuple(w_bf16.shape)}")
+    rows = w_bf16.shape[0]
+    x = w_bf16.float().reshape(rows, 4, PLE_BLOCK_SIZE)
+    amax = x.abs().amax(dim=-1, keepdim=True)
+    nonzero = amax > 0
+    s = (amax / 1.85).clamp_min(1e-8)
+    for _ in range(3):
+        q = torch.floor(x / s + 2.0).clamp(0.0, 3.0)
+        c = q - 1.5
+        num = (x * c).sum(dim=-1, keepdim=True)
+        den = (c * c).sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        s = (num / den).clamp_min(1e-8)
+    s = torch.where(nonzero, s, torch.zeros_like(s))
+    scales_bf16 = s.squeeze(-1).to(torch.bfloat16)
+    s_eff = scales_bf16.float().unsqueeze(-1).clamp_min(1e-8)
+    q = torch.floor(x / s_eff + 2.0).clamp(0.0, 3.0).to(torch.int32)
+    q = torch.where(nonzero, q, torch.zeros_like(q))
+
+    # Pack 16 little-endian 2-bit codes per int32 word -> [rows, 8] int32.
+    q_words = q.reshape(rows, PLE_ROW_CODE_WORDS, 16)
+    shifts = (torch.arange(16, device=q.device, dtype=torch.int32) * 2).view(1, 1, 16)
+    packed = torch.zeros((rows, PLE_ROW_CODE_WORDS), device=q.device, dtype=torch.int32)
+    for j in range(16):
+        packed = packed | ((q_words[:, :, j] & 3) << shifts[:, :, j])
+    return packed.contiguous(), scales_bf16.contiguous()
+
+
+def dequant_ple_int2_b32_sym(packed_i32: torch.Tensor, scales_bf16: torch.Tensor) -> torch.Tensor:
+    """Dequantize `[rows, 8]` int32 codes and `[rows, 4]` BF16 scales back to `[rows, 128]` BF16."""
+    if packed_i32.ndim != 2 or packed_i32.shape[1] != PLE_ROW_CODE_WORDS:
+        raise ValueError(f"expected packed shape [rows, {PLE_ROW_CODE_WORDS}]")
+    rows = packed_i32.shape[0]
+    if tuple(scales_bf16.shape) != (rows, 4):
+        raise ValueError(f"expected scales shape ({rows}, 4), got {tuple(scales_bf16.shape)}")
+    shifts = (torch.arange(16, device=packed_i32.device, dtype=torch.int32) * 2).view(1, 1, 16)
+    q = ((packed_i32.unsqueeze(-1) >> shifts) & 3).reshape(rows, 4, PLE_BLOCK_SIZE)
+    vals = (q.float() - 1.5) * scales_bf16.float().unsqueeze(-1)
+    return vals.reshape(rows, PLE_ROW_DIM).to(torch.bfloat16)
+
+
+def pack_ple_int2_pages(packed_i32: torch.Tensor, scales_bf16: torch.Tensor) -> torch.Tensor:
+    """Pack `[rows, 8]` int32 codes + `[rows, 4]` BF16 scales into `[pages, 160]` int32 (640 B)."""
+    rows = packed_i32.shape[0]
+    scale_u16 = scales_bf16.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+    scale_words = torch.stack(
+        [
+            scale_u16[:, 0] | (scale_u16[:, 1] << 16),
+            scale_u16[:, 2] | (scale_u16[:, 3] << 16),
+        ],
+        dim=1,
+    )
+    row_words = torch.cat([packed_i32.to(torch.int32), scale_words], dim=1)  # [rows, 10]
+    pad = (-rows) % PLE_PAGE_ROWS
+    if pad:
+        row_words = torch.nn.functional.pad(row_words, (0, 0, 0, pad))
+    return row_words.reshape(-1, PLE_PAGE_WORDS).contiguous()
+
+
+def unpack_ple_int2_pages(
+    pages_i32: torch.Tensor, total_rows: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Inverse of `pack_ple_int2_pages`, slicing the first `total_rows` rows."""
+    row_words = pages_i32.reshape(-1, PLE_ROW_WORDS)[:total_rows]
+    packed_i32 = row_words[:, :PLE_ROW_CODE_WORDS].contiguous()
+    sw = row_words[:, PLE_ROW_CODE_WORDS:]
+    s0 = (sw[:, 0] & 0xFFFF).to(torch.int16)
+    s1 = ((sw[:, 0] >> 16) & 0xFFFF).to(torch.int16)
+    s2 = (sw[:, 1] & 0xFFFF).to(torch.int16)
+    s3 = ((sw[:, 1] >> 16) & 0xFFFF).to(torch.int16)
+    scales = torch.stack([s0, s1, s2, s3], dim=1).contiguous().view(torch.bfloat16)
+    return packed_i32, scales
+
+
+def validate_ple_regions(
+    total_rows: int, primary_rows: int, overflow_rows: int = 0, overflow_bytes: int = 0
+) -> None:
+    """Enforce the two-region PLE boundary invariants before device load."""
+    if total_rows < 1 or primary_rows < 0 or overflow_rows < 0 or overflow_bytes < 0:
+        raise ValueError("PLE region sizes must be non-negative (total_rows >= 1)")
+    if primary_rows % PLE_PAGE_ROWS != 0:
+        raise ValueError(
+            f"primary_rows={primary_rows} must be a multiple of {PLE_PAGE_ROWS} (640 B page)"
+        )
+    if overflow_rows * PLE_ROW_BYTES > overflow_bytes:
+        raise ValueError(
+            f"overflow_rows * {PLE_ROW_BYTES} ({overflow_rows * PLE_ROW_BYTES}) "
+            f"exceeds overflow_bytes ({overflow_bytes})"
+        )
+    if primary_rows + overflow_rows < total_rows:
+        raise ValueError(
+            f"primary_rows + overflow_rows ({primary_rows + overflow_rows}) < "
+            f"total_rows ({total_rows})"
+        )
+
+
+def mhc_forward_ref(
+    hyper: torch.Tensor,
+    hc_norm_w: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    w_inject: torch.Tensor | None = None,
+    *,
+    hc_count: int = 4,
+    eps: float = 1e-6,
+):
+    """FP32 reference for `Qwen4MoeTextGatedResidual` over `hyper [..., hc_count * H]`."""
+    x = hyper.float()
+    h = x.shape[-1] // hc_count
+    g = x.unflatten(-1, (hc_count, h))
+    normed = (g * torch.rsqrt(g.pow(2).mean(-1, keepdim=True) + eps)).flatten(-2)
+    normed = normed * (1.0 + hc_norm_w.float())
+    act = torch.nn.functional.silu(torch.nn.functional.linear(normed, w_down.float()) / hc_count)
+    mix_w = torch.sigmoid(torch.nn.functional.linear(act, w_up.float())).unflatten(
+        -1, (hc_count, h)
+    )
+    mixed = (mix_w * normed.unflatten(-1, (hc_count, h))).mean(dim=-2)
+    if w_inject is None:
+        return mixed
+    inject = 2.0 * torch.sigmoid(torch.nn.functional.linear(normed, w_inject.float()) / hc_count)
+    return mixed, inject
+
+
+def ple_forward_ref(
+    hyper: torch.Tensor,
+    emb: torch.Tensor,
+    key_w: torch.Tensor,
+    val_w: torch.Tensor,
+    norm_k_w: torch.Tensor,
+    norm_q_w: torch.Tensor,
+    norm_c_w: torch.Tensor,
+    conv_w: torch.Tensor,
+    *,
+    conv_state: torch.Tensor | None = None,
+    hc_count: int = 4,
+    eps: float = 1e-6,
+    dilation: int = 3,
+):
+    """FP32 reference for `Qwen4MoeTextPLELayer` over `hyper [S, 4*H]` and `emb [S, ple_dim]`."""
+    s, hc = hyper.shape
+    h = hc // hc_count
+    k_size = conv_w.shape[-1]
+    state_len = (k_size - 1) * dilation
+
+    def gnorm(t, w):
+        g = t.float().unflatten(-1, (hc_count, h))
+        n = (g * torch.rsqrt(g.pow(2).mean(-1, keepdim=True) + eps)).flatten(-2)
+        return n * (1.0 + w.float())
+
+    k = gnorm(torch.nn.functional.linear(emb.float(), key_w.float()), norm_k_w).unflatten(
+        -1, (hc_count, h)
+    )
+    v = torch.nn.functional.linear(emb.float(), val_w.float())
+    q = gnorm(hyper.float(), norm_q_w).unflatten(-1, (hc_count, h))
+    gate = (k * q).sum(dim=-1, keepdim=True) / math.sqrt(h)
+    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+    gated = (torch.sigmoid(gate) * v.unsqueeze(-2)).flatten(-2)
+    gn = gnorm(gated, norm_c_w)
+
+    prev = (
+        torch.zeros(state_len, hc, dtype=torch.float32)
+        if conv_state is None
+        else conv_state.float()
+    )
+    win = torch.cat([prev, gn], dim=0)  # [state_len + S, hc]
+    next_state = win[-state_len:].clone()
+    w = conv_w.float().reshape(hc, k_size)
+    conv_out = torch.zeros(s, hc, dtype=torch.float32)
+    for j in range(k_size):
+        shift = (k_size - 1 - j) * dilation
+        start = state_len - shift
+        conv_out = conv_out + win[start : start + s] * w[:, j].unsqueeze(0)
+    delta = gated + torch.nn.functional.silu(conv_out)
+    return hyper.float() + delta, next_state
+
+
+# --- optional tensix-kernels v2 discovery -------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class OptionalKernels:
+    """Optional `tensix-kernels` v2 packages probed at load time (None when absent)."""
+
+    mhc: object = None
+    router_fused: object = None
+    append_shared_expert: object = None
+    gdn_scan: object = None
+    gdn_decode: object = None
+    ple_gather: object = None
+    ple_fused: object = None
+
+
+def _has_param(fn, name: str) -> bool:
+    if fn is None:
+        return False
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def probe_optional_kernels() -> OptionalKernels:
+    """Detect optional `tensix-kernels` v2 packages without failing when absent."""
+    if not kernels.enabled():
+        return OptionalKernels()
+
+    mhc_mod = None
+    try:
+        from mhc import mhc4 as _mhc4
+
+        if all(
+            hasattr(_mhc4, attr)
+            for attr in (
+                "pack_w_down_splitk",
+                "pack_w_up_grouped",
+                "mhc_pre",
+                "mhc_inject_pre",
+                "mhc_down_up",
+            )
+        ):
+            mhc_mod = _mhc4
+    except ImportError:
+        pass
+
+    router_fused_mod = None
+    try:
+        from moe import router_fused as _rf
+
+        if hasattr(_rf, "pack_router_splitk") and hasattr(_rf, "moe_router_fused"):
+            router_fused_mod = _rf
+    except ImportError:
+        pass
+
+    append_shared = None
+    try:
+        from moe import moe8 as _moe8
+
+        append_shared = getattr(_moe8, "append_shared_expert", None)
+    except ImportError:
+        pass
+
+    gdn_scan_mod = gdn_decode_mod = None
+    try:
+        from gated_delta import gdn_decode as _gd_dec
+        from gated_delta import gdn_scan as _gd_scan
+
+        if _has_param(getattr(_gd_scan, "gated_delta_rule", None), "output_gate_type"):
+            gdn_scan_mod = _gd_scan
+        if _has_param(getattr(_gd_dec, "gated_delta_decode", None), "output_gate_type"):
+            gdn_decode_mod = _gd_dec
+    except ImportError:
+        pass
+
+    ple_gather_mod = ple_fused_mod = None
+    try:
+        from ple import gather as _pg
+
+        if hasattr(_pg, "PleTable") and hasattr(_pg, "ple_gather_int2"):
+            ple_gather_mod = _pg
+    except ImportError:
+        pass
+    try:
+        from ple import fused as _pf
+
+        if hasattr(_pf, "ple_gate_fused") and hasattr(_pf, "ple_conv_ring_add_fused"):
+            ple_fused_mod = _pf
+    except ImportError:
+        pass
+
+    return OptionalKernels(
+        mhc=mhc_mod,
+        router_fused=router_fused_mod,
+        append_shared_expert=append_shared,
+        gdn_scan=gdn_scan_mod,
+        gdn_decode=gdn_decode_mod,
+        ple_gather=ple_gather_mod,
+        ple_fused=ple_fused_mod,
+    )
+
+
+# --- DRAM planning ------------------------------------------------------------------------------
+
+
+def check_dram_budget(ex, c: Config, layers, head, max_seq, dev_info, view, *, use_int2_ple: bool):
+    """Estimate DRAM bytes per bank and fail cleanly before uploading weights if tight."""
+    banks = dev_info.dram_banks
+    h, hc = c.dim, c.hc_count * c.dim
+    total_per_bank = 0
+
+    def add_interleaved(n_bytes):
+        nonlocal total_per_bank
+        total_per_bank += ceil(n_bytes / banks)
+
+    def add_mat(out_dim, in_dim, fmt):
+        nonlocal total_per_bank
+        tiles = ceil(out_dim / TILE) * ceil(in_dim / TILE)
+        add_interleaved(tiles * TILE_BYTES[fmt])
+
+    for i in layers:
+        projs, _ = layer_shapes(c, i)
+        for proj, shape in projs.items():
+            fmt = ex.formats[i, proj]
+            if len(shape) == 3:
+                e, out_d, in_d = shape
+                add_mat(out_d, in_d, fmt)
+                # Multiply by expert count
+                total_per_bank += (e - 1) * ceil(
+                    ceil(out_d / TILE) * ceil(in_d / TILE) * TILE_BYTES[fmt] / banks
+                )
+            else:
+                add_mat(shape[0], shape[1], fmt)
+        if c.types[i] == ATTN:
+            add_interleaved(2 * max_seq * c.kv_heads * c.head_dim * 2)
+        else:
+            add_interleaved(c.v_heads * c.k_dim * c.v_dim * 4)
+        if i in c.ple_layers:
+            info_ple = ple_table_info(ex, i, c)
+            if use_int2_ple:
+                add_interleaved(ceil(info_ple["total_rows"] / PLE_PAGE_ROWS) * PLE_PAGE_BYTES)
+            else:
+                add_interleaved(info_ple["total_rows"] * info_ple["head_dim"] * 2)
+            add_interleaved(c.ple_conv_state_len * hc * 2)
+
+    if head:
+        add_interleaved(c.vocab * h * 2)
+        add_mat(c.vocab, h, ex.head_format)
+        add_mat(c.hc_lowrank, hc, "bf16")
+        add_mat(hc, c.hc_lowrank, "bf16")
+
+    free = view.total_bytes_free_per_bank
+    if total_per_bank > free:
+        raise MemoryError(
+            f"Qwen4 MoE needs ~{total_per_bank} bytes/bank for {len(layers)} layers "
+            f"(head={head}, max_seq={max_seq}, int2_ple={use_int2_ple}), "
+            f"only {free} bytes/bank free in DRAM"
+        )
+
+
+# --- device helper ops --------------------------------------------------------------------------
+
+
+def _as_tile_4h(device, vec_4h: torch.Tensor, offset: float = 1.0):
+    """Pack a `[4*H]` norm vector as `[1, 1, 4, H]` BF16 TILE holding `offset + w`."""
+    import ttnn
+
+    hc = vec_4h.numel()
+    w = (vec_4h.float() + offset).to(torch.bfloat16).reshape(1, 1, 4, hc // 4)
+    return ttnn.as_tensor(
+        w.contiguous(),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
+def _split_streams_prefill(x, hc_count: int, dim: int):
+    """Split `[1, 1, T, hc_count * H]` TILE into `hc_count` `[1, 1, T, H]` TILE tensors."""
+    import ttnn
+
+    t = x.shape[-2]
+    return tuple(
+        ttnn.slice(x, [0, 0, 0, s * dim], [1, 1, t, (s + 1) * dim]) for s in range(hc_count)
+    )
+
+
+def _flat_decode_to_4h(x, hc_count: int, dim: int):
+    """Convert `[1, 1, 1, 4*H]` TILE to `[1, 1, 4, H]` TILE."""
+    import ttnn
+
+    rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+    rm = ttnn.reshape(rm, (1, 1, hc_count, dim))
+    out = ttnn.to_layout(rm, ttnn.TILE_LAYOUT)
+    ttnn.deallocate(rm)
+    return out
+
+
+def _4h_to_flat_decode(x, hc_count: int, dim: int):
+    """Convert `[1, 1, 4, H]` TILE to `[1, 1, 1, 4*H]` TILE."""
+    import ttnn
+
+    rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+    rm = ttnn.reshape(rm, (1, 1, 1, hc_count * dim))
+    out = ttnn.to_layout(rm, ttnn.TILE_LAYOUT)
+    ttnn.deallocate(rm)
+    return out
+
+
+def _outer_4x1_1xh(col_4x1, row_1xh):
+    """Compute `[1, 1, 4, 1] @ [1, 1, 1, H] -> [1, 1, 4, H]` cleanly on device."""
+    import ttnn
+
+    c = ttnn.fill_implicit_tile_padding(col_4x1, 0.0)
+    r = ttnn.fill_implicit_tile_padding(row_1xh, 0.0)
+    return ttnn.matmul(
+        c,
+        r,
+        compute_kernel_config=ops.compute_config("hifi4", matmul=True, device=row_1xh.device()),
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
+# --- four-stream manifold Hyper-Connections (mHC) -----------------------------------------------
+
+
+class HyperConnection:
+    """One 4-stream manifold Hyper-Connection site (attn, mlp, or final mixer)."""
+
+    def __init__(self, model, prefix: str, fmt_fn, *, use_combine: bool = True):
+        ex, dev, c = model.export, model.device, model.cfg
+        self.model = model
+        self.dim = c.dim
+        self.hc_count = c.hc_count
+        self.lowrank = c.hc_lowrank
+        self.eps = c.eps
+        self.use_combine = use_combine
+
+        norm_w = ex.get(prefix + "hc_norm.weight")
+        self.stream_norms = [
+            model.offset_norm(norm_w[s * c.dim : (s + 1) * c.dim]) for s in range(c.hc_count)
+        ]
+        self.gamma_4h = _as_tile_4h(dev, norm_w, 1.0)
+
+        w_down_raw = ex.get(prefix + "input_mix_weight_down.weight")
+        w_up_raw = ex.get(prefix + "input_mix_weight_up.weight")
+        self.down_fmt = fmt_fn("input_mix_weight_down")
+        self.up_fmt = fmt_fn("input_mix_weight_up")
+        self.w_down = model.matrix(dev, w_down_raw, self.down_fmt)
+        self.w_up = model.matrix(dev, w_up_raw, self.up_fmt)
+
+        w_inj_raw = None
+        self.inj_fmt = "bf16"
+        self.w_inject = None
+        if use_combine:
+            w_inj_raw = ex.get(prefix + "block_inject_weight.weight")
+            self.inj_fmt = fmt_fn("block_inject_weight")
+            # Width is hc_count (4 < TILE); keep interleaved DRAM so dense-reader bank width never pads.
+            self.w_inject = ops.matrix(dev, w_inj_raw, self.inj_fmt, kernel=False)
+
+        # Optional tensix-kernels v2 mHC decode path.
+        self.mhc_k = None
+        self.w_down_sk = self.w_up_grp = None
+        self.mhc_banks = self.mhc_cpb = None
+        mhc = model.opt_kernels.mhc
+        if mhc is not None:
+            self._init_mhc_kernels(mhc, dev, w_down_raw, w_up_raw, w_inj_raw)
+
+    def _init_mhc_kernels(self, mhc, dev, w_down_raw, w_up_raw, w_inj_raw):
+        wt = self.dim // TILE
+        nt = self.lowrank // TILE + (1 if self.use_combine else 0)
+        banks = self.model.device_info.dram_banks
+        # Pick the largest (banks, cpb) <= device banks dividing wt with banks * cpb >= nt.
+        chosen = None
+        for b in range(min(banks, wt), 0, -1):
+            if wt % b:
+                continue
+            per_b = wt // b
+            for cpb in (2, 1):
+                if per_b % cpb == 0 and b * cpb >= nt:
+                    chosen = (b, cpb)
+                    break
+            if chosen is not None:
+                break
+        if chosen is None:
+            return
+        b, cpb = chosen
+        w_down_t = w_down_raw.T.contiguous()
+        if self.use_combine:
+            pad_cols = TILE - self.hc_count
+            inj_t = w_inj_raw.T.contiguous()
+            zeros = inj_t.new_zeros((w_down_t.shape[0], pad_cols))
+            w_down_full_t = torch.cat([w_down_t, inj_t, zeros], dim=1).contiguous()
+        else:
+            w_down_full_t = w_down_t
+        w_up_t = w_up_raw.T.contiguous()
+        try:
+            self.w_down_sk = mhc.pack_w_down_splitk(
+                dev, w_down_full_t, weights.dtype(self.down_fmt), banks=b, cores_per_bank=cpb
+            )
+            self.w_up_grp = mhc.pack_w_up_grouped(dev, w_up_t, weights.dtype(self.up_fmt), banks=b)
+        except (ValueError, RuntimeError):
+            self.w_down_sk = self.w_up_grp = None
+            return
+        self.mhc_k = mhc
+        self.mhc_banks, self.mhc_cpb = b, cpb
+
+    def prefill(self, streams):
+        """Prefill mHC over 4 `[1, 1, T, H]` streams. Returns `(mixed, inj_cols)` or `mixed`."""
+        import ttnn
+
+        t = streams[0].shape[-2]
+        normed = [ops.rms_norm(streams[s], self.stream_norms[s], self.eps) for s in range(4)]
+        normed_flat = ttnn.concat(normed, dim=3)
+
+        d_lr = ops.linear(normed_flat, self.w_down, ops.fidelity_for(self.down_fmt))
+        act_lr = ttnn.silu(ttnn.multiply(d_lr, 1.0 / self.hc_count))
+        ttnn.deallocate(d_lr)
+
+        up_logits = ops.linear(act_lr, self.w_up, ops.fidelity_for(self.up_fmt))
+        ttnn.deallocate(act_lr)
+        up = ttnn.sigmoid(up_logits)
+        ttnn.deallocate(up_logits)
+
+        mixed = None
+        for s in range(self.hc_count):
+            u_s = ttnn.slice(up, [0, 0, 0, s * self.dim], [1, 1, t, (s + 1) * self.dim])
+            term = ttnn.multiply(u_s, normed[s])
+            ttnn.deallocate(u_s)
+            ttnn.deallocate(normed[s])
+            if mixed is None:
+                mixed = term
+            else:
+                nxt = ttnn.add(mixed, term)
+                ttnn.deallocate(mixed)
+                ttnn.deallocate(term)
+                mixed = nxt
+        ttnn.deallocate(up)
+        mixed_out = ttnn.multiply(mixed, 1.0 / self.hc_count)
+        ttnn.deallocate(mixed)
+
+        if not self.use_combine:
+            ttnn.deallocate(normed_flat)
+            return mixed_out
+
+        d_inj = ops.linear(normed_flat, self.w_inject, ops.fidelity_for(self.inj_fmt))
+        ttnn.deallocate(normed_flat)
+        inj = ttnn.multiply(ttnn.sigmoid(ttnn.multiply(d_inj, 1.0 / self.hc_count)), 2.0)
+        ttnn.deallocate(d_inj)
+        inj_rm = ttnn.to_layout(inj, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(inj)
+        inj_cols = []
+        for s in range(self.hc_count):
+            col_rm = ttnn.slice(inj_rm, [0, 0, 0, s], [1, 1, t, s + 1])
+            inj_cols.append(ttnn.to_layout(col_rm, ttnn.TILE_LAYOUT))
+            ttnn.deallocate(col_rm)
+        ttnn.deallocate(inj_rm)
+        return mixed_out, tuple(inj_cols)
+
+    @staticmethod
+    def inject_prefill(streams, branch_out, inj_cols):
+        """Update the 4 `[1, 1, T, H]` streams with `h_s + branch_out * inj_s`."""
+        import ttnn
+
+        t = streams[0].shape[-2]
+        branch = ops.rows(branch_out, t)
+        out = []
+        for s in range(len(streams)):
+            scaled = ttnn.multiply(branch, inj_cols[s])
+            ttnn.deallocate(inj_cols[s])
+            updated = ttnn.add(streams[s], scaled)
+            ttnn.deallocate(scaled)
+            ttnn.deallocate(streams[s])
+            out.append(updated)
+        ttnn.deallocate(branch_out)
+        return tuple(out)
+
+    def decode_pre(self, hyper):
+        """RMSNorm `[1, 1, 4, H]` per stream with `1 + hc_norm.weight`."""
+        import ttnn
+
+        if self.mhc_k is not None:
+            return self.mhc_k.mhc_pre(hyper, self.gamma_4h, eps=self.eps)
+        unit = ops.rms_norm(hyper, None, self.eps)
+        normed = ttnn.multiply(unit, self.gamma_4h)
+        ttnn.deallocate(unit)
+        return normed
+
+    def decode_mix(self, normed):
+        """Map `[1, 1, 4, H]` normed streams to `(mixed [1,1,1,H], inject_col [1,1,4,1])`."""
+        import ttnn
+
+        if self.mhc_k is not None:
+            mixed, inject_col = self.mhc_k.mhc_down_up(
+                normed,
+                self.w_down_sk,
+                self.w_up_grp,
+                lowrank=self.lowrank,
+                hc_count=self.hc_count,
+                use_combine=self.use_combine,
+                banks=self.mhc_banks,
+                cores_per_bank=self.mhc_cpb,
+                out_mem=ttnn.DRAM_MEMORY_CONFIG,
+                inject_mem=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            return (mixed, inject_col) if self.use_combine else mixed
+
+        normed_flat = _4h_to_flat_decode(normed, self.hc_count, self.dim)
+        d_lr = ops.linear(normed_flat, self.w_down, ops.fidelity_for(self.down_fmt))
+        act_lr = ttnn.silu(ttnn.multiply(d_lr, 1.0 / self.hc_count))
+        ttnn.deallocate(d_lr)
+
+        up_logits = ops.linear(act_lr, self.w_up, ops.fidelity_for(self.up_fmt))
+        ttnn.deallocate(act_lr)
+        up_flat = ttnn.sigmoid(up_logits)
+        ttnn.deallocate(up_logits)
+        up_4h = _flat_decode_to_4h(up_flat, self.hc_count, self.dim)
+        ttnn.deallocate(up_flat)
+
+        prod = ttnn.fill_implicit_tile_padding(ttnn.multiply(up_4h, normed), 0.0)
+        ttnn.deallocate(up_4h)
+        summed = ttnn.sum(
+            prod,
+            dim=2,
+            keepdim=True,
+            compute_kernel_config=ops.compute_config("hifi4"),
+            fast_and_approximate_mode=False,
+        )
+        ttnn.deallocate(prod)
+        mixed = ops.rows(ttnn.multiply(summed, 1.0 / self.hc_count), 1)
+        ttnn.deallocate(summed)
+
+        if not self.use_combine:
+            ttnn.deallocate(normed_flat)
+            return mixed
+
+        d_inj = ops.linear(normed_flat, self.w_inject, ops.fidelity_for(self.inj_fmt))
+        ttnn.deallocate(normed_flat)
+        inj_row = ttnn.multiply(ttnn.sigmoid(ttnn.multiply(d_inj, 1.0 / self.hc_count)), 2.0)
+        ttnn.deallocate(d_inj)
+        inj_rm = ttnn.to_layout(inj_row, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(inj_row)
+        inj_col_rm = ttnn.reshape(
+            ttnn.slice(inj_rm, [0, 0, 0, 0], [1, 1, 1, self.hc_count]),
+            (1, 1, self.hc_count, 1),
+        )
+        ttnn.deallocate(inj_rm)
+        inject_col = ttnn.to_layout(inj_col_rm, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(inj_col_rm)
+        return mixed, inject_col
+
+    def inject_decode(self, hyper, branch_out, inject_col, next_hc: HyperConnection | None = None):
+        """Apply `hyper + inject_col @ branch_out`, fusing `next_hc.decode_pre` when available."""
+        import ttnn
+
+        if next_hc is not None and next_hc.mhc_k is not None:
+            h_out, normed_next = next_hc.mhc_k.mhc_inject_pre(
+                hyper,
+                ops.rows(branch_out, 1),
+                inject_col,
+                next_hc.gamma_4h,
+                eps=next_hc.eps,
+                hyper_mem=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(hyper)
+            ttnn.deallocate(branch_out)
+            ttnn.deallocate(inject_col)
+            return h_out, normed_next
+
+        delta = _outer_4x1_1xh(inject_col, ops.rows(branch_out, 1))
+        ttnn.deallocate(branch_out)
+        ttnn.deallocate(inject_col)
+        h_out = ttnn.add(hyper, delta)
+        ttnn.deallocate(delta)
+        ttnn.deallocate(hyper)
+        if next_hc is not None:
+            return h_out, next_hc.decode_pre(h_out)
+        return h_out
+
+
+# --- sigmoid Gated DeltaNet ---------------------------------------------------------------------
+
+
+class SigmoidGatedDeltaNet(qwen35.GatedDeltaNet):
+    """Qwen4's Gated DeltaNet: identical to Qwen3.5 except `sigmoid(z)` output gate.
+
+    Dispatches to `tensix-kernels/gated_delta` with `output_gate_type="sigmoid"` when installed
+    with matching keyword arguments, falling back to stock TT-NN Gated Delta Rule ops otherwise.
+    """
+
+    def _out(self, o, z):
+        import ttnn
+
+        c = self.model.cfg
+        y = ops.rms_norm(o, self.norm, c.eps)
+        y = ttnn.multiply(z, y, input_tensor_a_activations=[ttnn.UnaryOpType.SIGMOID])
+        rows = y.shape[1]
+        y = ttnn.reshape(y, (1, 1, rows, self.vd))
+        out = ops.linear(y, self.wout, ops.fidelity_for(self.out_fmt))
+        ttnn.deallocate(y)
+        return out
+
+    def _kernel_decode_sigmoid(self, q, k, v, gdec, beta, z):
+        """Try `gated_delta.gdn_decode.gated_delta_decode(..., output_gate_type='sigmoid')`."""
+        gd = self.model.opt_kernels.gdn_decode
+        if gd is None:
+            return None
+        fn = gd.gated_delta_decode
+        params = inspect.signature(fn).parameters
+        required = {"gate", "norm_weight", "norm_eps", "output_gate_type"}
+        if not required.issubset(params):
+            return None
+        return fn(
+            q,
+            k,
+            v,
+            gdec,
+            beta,
+            self.state,
+            gate=z,
+            norm_weight=self.norm,
+            norm_eps=self.model.cfg.eps,
+            output_gate_type="sigmoid",
+        )
+
+    def decode(self, h, cos, sin, pos, mcs):
+        if mcs["users"] == 1 and self.model.opt_kernels.gdn_decode is not None:
+            import ttnn
+
+            c = self.model.cfg
+            qkv = ops.linear(h, self.wqkv, ops.fidelity_for(self.qkv_fmt))
+            z = ops.linear(h, self.wz, ops.fidelity_for(self.z_fmt))
+            gdec, beta = self._gates(h, 1)
+            k_len = c.conv
+            qkv = ops.rows(qkv, 1)
+            acc = ttnn.multiply(qkv, self.taps[k_len - 1])
+            for j in range(k_len - 1):
+                acc = ttnn.add(acc, ttnn.multiply(self.conv_state[j], self.taps[j]))
+            for j in range(k_len - 2):
+                ttnn.copy(self.conv_state[j + 1], self.conv_state[j])
+            ttnn.copy(qkv, self.conv_state[k_len - 2])
+            ttnn.deallocate(qkv)
+            x = ttnn.silu(acc)
+            q = self._l2(ttnn.slice(x, [0, 0, 0, 0], [1, 1, 1, self.kd]), c.k_heads)
+            kk = self._l2(ttnn.slice(x, [0, 0, 0, self.kd], [1, 1, 1, 2 * self.kd]), c.k_heads)
+            v = ttnn.reshape(
+                ttnn.slice(x, [0, 0, 0, 2 * self.kd], [1, 1, 1, self.conv_dim]),
+                (1, 1, c.v_heads, c.v_dim),
+            )
+            z_4d = ttnn.reshape(z, (1, 1, c.v_heads, c.v_dim))
+            res = self._kernel_decode_sigmoid(q, kk, v, gdec, beta, z_4d)
+            if res is not None:
+                o = res[0] if isinstance(res, tuple) else res
+                y = ttnn.reshape(o, (1, 1, 1, self.vd))
+                out = ops.linear(y, self.wout, ops.fidelity_for(self.out_fmt))
+                ttnn.deallocate(y)
+                return out
+            o, st = ttnn.transformer.fused_recurrent_gated_delta_rule(
+                q, kk, v, gdec, beta, initial_state=self.state, output_final_state=True
+            )
+            ttnn.copy(st, self.state)
+            ttnn.deallocate(st)
+            o = ttnn.to_layout(ttnn.typecast(o, ttnn.bfloat16), ttnn.TILE_LAYOUT)
+            return self._out(o, z_4d)
+        return super().decode(h, cos, sin, pos, mcs)
+
+
+# --- sparse MoE (v2 kernels, base kernels, and standalone TT-NN fallback) -----------------------
+
+
+def _sparse_program(device, width: int):
+    import ttnn
+
+    grid = device.compute_with_storage_grid_size()
+    per_core = ceil((width // TILE) / (grid.x * grid.y))
+    return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(grid.x, grid.y),
+        in0_block_w=1,
+        out_subblock_h=1,
+        out_subblock_w=1,
+        out_block_h=1,
+        out_block_w=1,
+        per_core_M=1,
+        per_core_N=per_core,
+        fuse_batch=False,
+        fused_activation=None,
+        mcast_in0=True,
+    )
+
+
+class Qwen4SparseMLP:
+    """Routed + gated shared SwiGLU MoE with v2 kernel, base kernel, and stock TT-NN paths."""
+
+    def __init__(self, model, i: int):
+        import ttnn
+
+        ex, dev, c = model.export, model.device, model.cfg
+        self.model = model
+        self.cfg = m = c.moe
+        self.dim = c.dim
+        self.device = dev
+        self.layer = i
+        self.fused_router = None
+        self.router_sk = None
+        self.router_banks = self.router_cpb = None
+        self.shared_folded = False
+        self.base_mlp = None
+
+        if kernels.enabled():
+            self._init_kernel_path(model, i)
+            return
+
+        # Standalone generic TT-NN fallback (exact stored formats, zero host compute).
+        self.router = ops.matrix(dev, ex.get(ex.name(i, "mlp.gate")), "bf16", kernel=False)
+        self.shared_gate = ops.matrix(
+            dev, ex.get(ex.name(i, "mlp.shared_expert_gate")), "bf16", kernel=False
+        )
+        shared_fmts = [ex.formats[i, SHARED + p + "_proj"] for p in ("gate", "up", "down")]
+        self.shared_mlp = ops.SwiGLU(
+            dev,
+            ex.get(ex.name(i, SHARED + "gate_proj")),
+            ex.get(ex.name(i, SHARED + "up_proj")),
+            ex.get(ex.name(i, SHARED + "down_proj")),
+            shared_fmts,
+        )
+        gu_raw = ex.get(ex.name(i, EXPERT_GATE_UP))  # [E, 2*I, H]
+        down_raw = ex.get(ex.name(i, EXPERT_DOWN))  # [E, H, I]
+        gu_fmt = ex.formats[i, EXPERT_GATE_UP]
+        down_fmt = ex.formats[i, EXPERT_DOWN]
+        self.experts_gu = ttnn.as_tensor(
+            gu_raw.transpose(1, 2).contiguous().reshape(1, m.experts, c.dim, 2 * m.width),
+            dtype=weights.dtype(gu_fmt),
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.experts_down = ttnn.as_tensor(
+            down_raw.transpose(1, 2).contiguous().reshape(1, m.experts, m.width, c.dim),
+            dtype=weights.dtype(down_fmt),
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.sparsity = ttnn.zeros(
+            [1, 1, 1, m.experts],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.programs = (
+            _sparse_program(dev, 2 * m.width),
+            _sparse_program(dev, c.dim),
+        )
+
+    def _init_kernel_path(self, model, i: int):
+        ex, dev, c = model.export, model.device, model.cfg
+        m = c.moe
+        self.base_mlp = qwen35_moe.SparseMLP(model, i)
+
+        rf = model.opt_kernels.router_fused
+        append_shared = model.opt_kernels.append_shared_expert
+        shared_fmts = [ex.formats[i, SHARED + p + "_proj"] for p in ("gate", "up", "down")]
+        can_fold_shared = (
+            rf is not None
+            and append_shared is not None
+            and all(f == "bfp4" for f in shared_fmts)
+            and m.shared == m.width
+            and m.k + 1 <= 15
+        )
+        if rf is not None and m.experts <= 512 and 1 <= m.k <= 15:
+            kt = c.dim // TILE
+            nt = ceil((m.experts + (1 if can_fold_shared else 0)) / TILE)
+            banks = model.device_info.dram_banks
+            chosen = None
+            for b in range(min(banks, kt), 0, -1):
+                if kt % b:
+                    continue
+                per_b = kt // b
+                for cpb in (2, 1):
+                    if per_b % cpb == 0 and b * cpb >= nt:
+                        chosen = (b, cpb)
+                        break
+                if chosen is not None:
+                    break
+            if chosen is not None:
+                b, cpb = chosen
+                router_w = ex.get(ex.name(i, "mlp.gate"))
+                shared_g = ex.get(ex.name(i, "mlp.shared_expert_gate"))
+                try:
+                    self.router_sk = rf.pack_router_splitk(
+                        dev, router_w, shared_g, banks=b, cores_per_bank=cpb
+                    )
+                except (ValueError, RuntimeError):
+                    self.router_sk = None
+                else:
+                    self.fused_router = rf
+                    self.router_banks, self.router_cpb = b, cpb
+                    if can_fold_shared:
+                        moe8 = model.moe_kernels[1]
+                        gu, down = qwen35_moe.expert_matrices(ex, i)
+                        tiles = c.dim // TILE
+                        pb = min(tiles, moe8.resolve_banks(dev))
+                        host_pack = moe8.pack_host(
+                            gu, down, pb, cores_per_bank=min(3, tiles // pb), kblock=False
+                        )
+                        s_gate = ex.get(ex.name(i, SHARED + "gate_proj")).T
+                        s_up = ex.get(ex.name(i, SHARED + "up_proj")).T
+                        s_gu = torch.cat([s_up, s_gate], dim=1).contiguous()
+                        s_down = ex.get(ex.name(i, SHARED + "down_proj")).T.contiguous()
+                        host_pack = append_shared(host_pack, s_gu, s_down)
+                        self.folded_pack = moe8.pack_upload(dev, host_pack)
+                        self.shared_folded = True
+
+    def _decode_fused_router(self, x):
+        import ttnn
+
+        m = self.cfg
+        moe8 = self.model.moe_kernels[1]
+        k_eff = m.k + 1
+        ids = ttnn.allocate_tensor_on_device(
+            ttnn.Shape((1, 1, 1, k_eff)),
+            ttnn.uint16,
+            ttnn.TILE_LAYOUT,
+            self.device,
+            ttnn.DRAM_MEMORY_CONFIG,
+        )
+        w = ttnn.allocate_tensor_on_device(
+            ttnn.Shape((1, 1, 1, k_eff)),
+            ttnn.bfloat16,
+            ttnn.TILE_LAYOUT,
+            self.device,
+            ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.fused_router.moe_router_fused(
+            x,
+            self.router_sk,
+            ids,
+            w,
+            e=m.experts,
+            k=m.k,
+            slot_id=m.experts,
+            banks=self.router_banks,
+            cores_per_bank=self.router_cpb,
+        )
+        kw = {"fidelity": "hifi4", "memory_config": ttnn.DRAM_MEMORY_CONFIG}
+        if self.shared_folded:
+            h = moe8.gate_up(x, self.folded_pack, ids, w, k_eff, act="silu", **kw)
+            out = moe8.down(h, self.folded_pack, ids, k_eff, **kw)
+            return ops.rows(out, 1)
+        # Extract shared sigmoid scalar from slot `m.k` while running routed `m.k` slots at BFP4
+        # and the shared expert at its exact declared format (e.g. BFP8).
+        w_rm = ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT)
+        gate_rm = ttnn.slice(w_rm, [0, 0, 0, m.k], [1, 1, 1, m.k + 1])
+        gate = ttnn.to_layout(gate_rm, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(gate_rm)
+        ttnn.deallocate(w_rm)
+        h = moe8.gate_up(x, self.base_mlp.pack, ids, w, m.k, act="silu", **kw)
+        routed = ops.rows(moe8.down(h, self.base_mlp.pack, ids, m.k, **kw), 1)
+        shared = ops.linear(self.base_mlp._shared_glu(x), self.base_mlp.down)
+        scaled = ttnn.multiply(shared, gate)
+        ttnn.deallocate(shared)
+        ttnn.deallocate(gate)
+        out = ttnn.add(routed, scaled)
+        ttnn.deallocate(routed)
+        ttnn.deallocate(scaled)
+        return out
+
+    def _stock_row(self, x_row, ids_row, prob_row):
+        import ttnn
+
+        m = self.cfg
+        ids_rm = ttnn.to_layout(ids_row, ttnn.ROW_MAJOR_LAYOUT)
+
+        def project(a, b, compact):
+            out = ttnn.sparse_matmul(
+                a,
+                b,
+                sparsity=self.sparsity,
+                indices=ids_rm,
+                is_input_a_sparse=compact,
+                is_input_b_sparse=True,
+                program_config=self.programs[int(compact)],
+                compute_kernel_config=ops.compute_config(matmul=True, device=self.device),
+            )
+            return ttnn.reshape(out, (1, m.k, 1, b.shape[-1]))
+
+        gu = project(x_row, self.experts_gu, False)
+        g = ttnn.slice(gu, [0, 0, 0, 0], [1, m.k, 1, m.width])
+        u = ttnn.slice(gu, [0, 0, 0, m.width], [1, m.k, 1, 2 * m.width])
+        ttnn.deallocate(gu)
+        act = ttnn.multiply(g, u, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
+        ttnn.deallocate(g)
+        ttnn.deallocate(u)
+        d = project(act, self.experts_down, True)
+        ttnn.deallocate(act)
+        ttnn.deallocate(ids_rm)
+        prob_rm = ttnn.to_layout(prob_row, ttnn.ROW_MAJOR_LAYOUT)
+        w = ttnn.to_layout(
+            ttnn.reshape(ttnn.typecast(prob_rm, ttnn.float32), (1, m.k, 1, 1)),
+            ttnn.TILE_LAYOUT,
+        )
+        ttnn.deallocate(prob_rm)
+        weighted = ttnn.multiply(ttnn.typecast(d, ttnn.float32), w)
+        ttnn.deallocate(d)
+        ttnn.deallocate(w)
+        summed = ttnn.sum(
+            weighted,
+            dim=1,
+            keepdim=True,
+            compute_kernel_config=ops.compute_config("hifi4"),
+            fast_and_approximate_mode=False,
+        )
+        ttnn.deallocate(weighted)
+        out = ttnn.typecast(summed, ttnn.bfloat16)
+        ttnn.deallocate(summed)
+        return ops.rows(out, 1)
+
+    def _stock_call(self, x, n: int):
+        import ttnn
+
+        m = self.cfg
+        x_real = ttnn.slice(x, [0, 0, 0, 0], [1, 1, n, self.dim]) if n < x.shape[-2] else x
+        logits = ttnn.linear(
+            x_real,
+            self.router,
+            dtype=ttnn.float32,
+            compute_kernel_config=ops.compute_config("hifi4", matmul=True, device=self.device),
+        )
+        probs = ttnn.softmax(
+            logits, dim=-1, numeric_stable=True, compute_kernel_config=ops.compute_config("hifi4")
+        )
+        ttnn.deallocate(logits)
+        top_p, top_ids = ttnn.topk(probs, k=m.k, dim=-1, largest=True, sorted=True, stable=True)
+        ttnn.deallocate(probs)
+        top_p = ttnn.fill_implicit_tile_padding(top_p, 0.0)
+        denom = ttnn.sum(
+            top_p,
+            dim=-1,
+            keepdim=True,
+            compute_kernel_config=ops.compute_config("hifi4"),
+            fast_and_approximate_mode=False,
+        )
+        norm_p = ttnn.typecast(ttnn.div(top_p, denom), ttnn.bfloat16)
+        ttnn.deallocate(top_p)
+        ttnn.deallocate(denom)
+        ids_u16 = ttnn.typecast(top_ids, ttnn.uint16)
+        ttnn.deallocate(top_ids)
+
+        routed_rows = [
+            self._stock_row(
+                ttnn.slice(x_real, [0, 0, r, 0], [1, 1, r + 1, self.dim]),
+                ttnn.slice(ids_u16, [0, 0, r, 0], [1, 1, r + 1, m.k]),
+                ttnn.slice(norm_p, [0, 0, r, 0], [1, 1, r + 1, m.k]),
+            )
+            for r in range(n)
+        ]
+        ttnn.deallocate(ids_u16)
+        ttnn.deallocate(norm_p)
+        routed = routed_rows[0] if n == 1 else ttnn.concat(routed_rows, dim=2)
+
+        shared = self.shared_mlp(x_real)
+        sg_raw = ops.linear(x_real, self.shared_gate, "hifi4")
+        sg = ttnn.sigmoid(ops.rows(sg_raw, n))
+        ttnn.deallocate(sg_raw)
+        sg_scaled = ttnn.multiply(ops.rows(shared, n), sg)
+        ttnn.deallocate(shared)
+        ttnn.deallocate(sg)
+        out = ttnn.add(routed, sg_scaled)
+        ttnn.deallocate(routed)
+        ttnn.deallocate(sg_scaled)
+        if n < x.shape[-2]:
+            rm = ttnn.to_layout(out, ttnn.ROW_MAJOR_LAYOUT)
+            ttnn.deallocate(out)
+            rm = ttnn.pad(rm, [(0, 0), (0, 0), (0, x.shape[-2] - n), (0, 0)], 0.0)
+            out = ttnn.to_layout(rm, ttnn.TILE_LAYOUT)
+            ttnn.deallocate(rm)
+        return ops.rows(out, x.shape[-2])
+
+    def __call__(self, x, n: int):
+        if self.base_mlp is None:
+            return self._stock_call(x, n)
+        if n == 1 and self.fused_router is not None:
+            return self._decode_fused_router(ops.rows(x, 1))
+        return self.base_mlp(x, n)
+
+
+# --- Per-Layer N-Gram Embedding (PLE) -----------------------------------------------------------
+
+
+class PleLayer:
+    """Layer-1 Per-Layer N-Gram Embedding with optional v2 `ple` kernels and stock TT-NN path."""
+
+    def __init__(self, model, i: int):
+        import ttnn
+
+        ex, dev, c = model.export, model.device, model.cfg
+        self.model = model
+        self.device = dev
+        self.dim = c.dim
+        self.hc_count = c.hc_count
+        self.eps = c.eps
+        self.eos_token_id = c.eos_token_id
+        self.ngram_size = c.ngram_size
+        self.heads_per_ngram = c.heads_per_ngram
+        self.ngram_heads = c.ngram_heads
+        self.ple_embed_dim = c.ple_embed_dim
+        self.ple_head_dim = c.ple_head_dim
+        self.dilation = c.ple_dilation
+        self.kernel_size = c.ple_conv_kernel_size
+        self.state_len = c.ple_conv_state_len
+
+        p = f"{ex.prefix}layers.{i}.ple."
+        self.key_fmt = ex.formats[i, "ple.key_proj"]
+        self.val_fmt = ex.formats[i, "ple.value_proj"]
+        self.key_proj = model.matrix(dev, ex.get(p + "key_proj.weight"), self.key_fmt)
+        self.value_proj = model.matrix(dev, ex.get(p + "value_proj.weight"), self.val_fmt)
+
+        nk_w = ex.get(p + "norm_key.weight")
+        nq_w = ex.get(p + "norm_query.weight")
+        nc_w = ex.get(p + "norm_conv.weight")
+        self.norm_k_streams = [
+            model.offset_norm(nk_w[s * c.dim : (s + 1) * c.dim]) for s in range(c.hc_count)
+        ]
+        self.norm_q_streams = [
+            model.offset_norm(nq_w[s * c.dim : (s + 1) * c.dim]) for s in range(c.hc_count)
+        ]
+        self.norm_c_streams = [
+            model.offset_norm(nc_w[s * c.dim : (s + 1) * c.dim]) for s in range(c.hc_count)
+        ]
+        self.gamma_key = _as_tile_4h(dev, nk_w, 1.0)
+        self.gamma_query = _as_tile_4h(dev, nq_w, 1.0)
+        self.gamma_conv = _as_tile_4h(dev, nc_w, 1.0)
+
+        conv_w = ex.get(p + "conv1d.weight").float().reshape(c.hc_count, c.dim, self.kernel_size)
+        self.conv_taps_4h = [
+            ttnn.as_tensor(
+                conv_w[:, :, j].to(torch.bfloat16).reshape(1, 1, c.hc_count, c.dim).contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for j in range(self.kernel_size)
+        ]
+        self.conv_taps_stream = [
+            [
+                ttnn.as_tensor(
+                    conv_w[s, :, j].to(torch.bfloat16).reshape(1, 1, 1, c.dim).contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=dev,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                for j in range(self.kernel_size)
+            ]
+            for s in range(c.hc_count)
+        ]
+
+        ep = p + "ple_embedding."
+        self.multipliers = ex.get(ep + "layer_multipliers").to(torch.int64).cpu()
+        self.vocab_sizes = ex.get(ep + "ngram_heads_vocab_sizes").to(torch.int64).cpu()
+        self.offsets = ex.get(ep + "ngram_heads_offsets").to(torch.int64).cpu()
+
+        self.conv_ring = [
+            ttnn.zeros(
+                [1, 1, c.hc_count, c.dim],
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for _ in range(self.state_len)
+        ]
+        self.prev_context = torch.full((self.ngram_size - 1,), self.eos_token_id, dtype=torch.int64)
+
+        self.ple_gather_k = model.opt_kernels.ple_gather
+        self.ple_fused_k = model.opt_kernels.ple_fused
+        self.ple_table_k = None
+        self.ple_table_bf16 = None
+        self._load_table(ex, dev, i, c)
+
+    def _load_table(self, ex, dev, layer: int, c: Config):
+        import ttnn
+
+        tinfo = ple_table_info(ex, layer, c)
+        mode = tinfo["mode"]
+        if mode == "int2_sidecar":
+            if self.ple_gather_k is None:
+                raise NotImplementedError(
+                    f"INT2-b32 PLE sidecar {tinfo['bin_path'].name} requires tensix-kernels ple"
+                )
+            raw = torch.from_file(
+                str(tinfo["bin_path"]),
+                shared=False,
+                size=tinfo["bin_path"].stat().st_size // 4,
+                dtype=torch.int32,
+            ).reshape(-1, PLE_PAGE_WORDS)
+            pages = ttnn.as_tensor(
+                raw.contiguous(),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            self.ple_table_k = self.ple_gather_k.PleTable(
+                dev, pages, tinfo["total_rows"], eos_token_id=self.eos_token_id
+            )
+            return
+
+        if self.ple_gather_k is not None and self.ple_head_dim == PLE_ROW_DIM:
+            # Stream shard by shard to avoid holding full BF16 PLE table in host RAM.
+            packed_parts = []
+            scale_parts = []
+            for name in tinfo["names"]:
+                shard_w = ex.get(name)
+                p_i32, sc_bf16 = pack_ple_int2_b32_sym(shard_w)
+                del shard_w
+                packed_parts.append(p_i32)
+                scale_parts.append(sc_bf16)
+            pages_i32 = pack_ple_int2_pages(
+                torch.cat(packed_parts, dim=0), torch.cat(scale_parts, dim=0)
+            )
+            del packed_parts, scale_parts
+            pages = ttnn.as_tensor(
+                pages_i32,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            self.ple_table_k = self.ple_gather_k.PleTable(
+                dev, pages, tinfo["total_rows"], eos_token_id=self.eos_token_id
+            )
+            return
+
+        # Generic TT-NN fallback: BF16 ROW_MAJOR DRAM table gathered via ttnn.embedding.
+        parts = [ex.get(name).to(torch.bfloat16) for name in tinfo["names"]]
+        full = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+        self.ple_table_bf16 = ttnn.as_tensor(
+            full.contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    def _gather(self, row_ids: torch.Tensor, padded_rows: int):
+        """Gather `[1, 1, padded_rows, ple_embed_dim]` BF16 TILE embeddings on device."""
+        import ttnn
+
+        real_s = row_ids.shape[0]
+        if padded_rows > real_s:
+            pad = torch.zeros((padded_rows - real_s, self.ngram_heads), dtype=torch.int64)
+            ids_pad = torch.cat([row_ids, pad], dim=0)
+        else:
+            ids_pad = row_ids
+
+        if self.ple_table_k is not None:
+            ids_t = ttnn.from_torch(
+                ids_pad.to(torch.int32).reshape(1, 1, padded_rows, self.ngram_heads),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.device,
+            )
+            emb = self.ple_gather_k.ple_gather_int2(
+                self.ple_table_k, ids_t, seq_len=padded_rows, hash_mode=False, to_tile=True
+            )
+            ttnn.deallocate(ids_t)
+            return emb
+
+        # Stock TT-NN gather: pad id count to multiple of TILE, gather on device, slice, reshape.
+        flat_n = padded_rows * self.ngram_heads
+        flat_pad = ceil(flat_n / TILE) * TILE
+        flat_ids = torch.zeros((1, flat_pad), dtype=torch.int32)
+        flat_ids[0, :flat_n] = ids_pad.to(torch.int32).reshape(-1)
+        ids_t = ttnn.from_torch(
+            flat_ids,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.device,
+        )
+        gathered = ttnn.embedding(
+            ids_t,
+            self.ple_table_bf16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        ttnn.deallocate(ids_t)
+        trimmed = (
+            ttnn.slice(gathered, [0, 0, 0], [1, flat_n, self.ple_head_dim])
+            if flat_pad != flat_n
+            else gathered
+        )
+        reshaped = ttnn.reshape(trimmed, (1, 1, padded_rows, self.ple_embed_dim))
+        emb = ttnn.to_layout(reshaped, ttnn.TILE_LAYOUT)
+        if trimmed is not gathered:
+            ttnn.deallocate(trimmed)
+        ttnn.deallocate(gathered)
+        return emb
+
+    def _conv_prefill_stream(self, gn_rm, s: int, t: int):
+        """Causal dilated depthwise 4-tap conv (dilation=3) over one `[1, 1, T, H]` RM stream."""
+        import ttnn
+
+        pad = ttnn.zeros(
+            [1, 1, self.state_len, self.dim],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.device,
+        )
+        xp = ttnn.concat([pad, gn_rm], dim=2)
+        ttnn.deallocate(pad)
+        out = None
+        for j in range(self.kernel_size):
+            shift = (self.kernel_size - 1 - j) * self.dilation
+            start = self.state_len - shift
+            sl = ttnn.to_layout(
+                ttnn.slice(xp, [0, 0, start, 0], [1, 1, start + t, self.dim]),
+                ttnn.TILE_LAYOUT,
+            )
+            term = ttnn.multiply(sl, self.conv_taps_stream[s][j])
+            ttnn.deallocate(sl)
+            if out is None:
+                out = term
+            else:
+                nxt = ttnn.add(out, term)
+                ttnn.deallocate(out)
+                ttnn.deallocate(term)
+                out = nxt
+        ttnn.deallocate(xp)
+        act = ttnn.silu(out)
+        ttnn.deallocate(out)
+        return act
+
+    def prefill(self, streams, tokens, real_n: int):
+        """Apply PLE to 4 `[1, 1, T, H]` prefill streams and seed the 9-slot conv ring."""
+        import ttnn
+
+        t = streams[0].shape[-2]
+        row_ids, next_prev = ngram_row_ids(
+            tokens[:real_n],
+            self.multipliers,
+            self.vocab_sizes,
+            self.offsets,
+            eos_token_id=self.eos_token_id,
+            ngram_size=self.ngram_size,
+            heads_per_ngram=self.heads_per_ngram,
+            prev_context=None,
+        )
+        self.prev_context = next_prev
+        emb = self._gather(row_ids, t)
+
+        key_all = ops.linear(emb, self.key_proj, ops.fidelity_for(self.key_fmt))
+        val = ops.linear(emb, self.value_proj, ops.fidelity_for(self.val_fmt))
+        ttnn.deallocate(emb)
+
+        inv_sqrt_h = 1.0 / math.sqrt(self.dim)
+        gn_rm_streams = []
+        out_streams = []
+        for s in range(self.hc_count):
+            k_s = ttnn.slice(key_all, [0, 0, 0, s * self.dim], [1, 1, t, (s + 1) * self.dim])
+            kn = ops.rms_norm(k_s, self.norm_k_streams[s], self.eps)
+            ttnn.deallocate(k_s)
+            qn = ops.rms_norm(streams[s], self.norm_q_streams[s], self.eps)
+            prod = ttnn.multiply(kn, qn)
+            ttnn.deallocate(kn)
+            ttnn.deallocate(qn)
+            dot = ttnn.sum(
+                prod,
+                dim=3,
+                keepdim=True,
+                compute_kernel_config=ops.compute_config("hifi4"),
+                fast_and_approximate_mode=False,
+            )
+            ttnn.deallocate(prod)
+            raw_g = ttnn.multiply(dot, inv_sqrt_h)
+            ttnn.deallocate(dot)
+            mag = ttnn.sqrt(ttnn.clamp(ttnn.abs(raw_g), min=1e-6))
+            sig_g = ttnn.sigmoid(ttnn.multiply(mag, ttnn.sign(raw_g)))
+            ttnn.deallocate(raw_g)
+            ttnn.deallocate(mag)
+            gated = ttnn.multiply(val, sig_g)
+            ttnn.deallocate(sig_g)
+
+            gn = ops.rms_norm(gated, self.norm_c_streams[s], self.eps)
+            gn_rm = ttnn.to_layout(gn, ttnn.ROW_MAJOR_LAYOUT)
+            ttnn.deallocate(gn)
+            gn_rm_streams.append(gn_rm)
+
+            conv_s = self._conv_prefill_stream(gn_rm, s, t)
+            delta = ttnn.add(gated, conv_s)
+            ttnn.deallocate(gated)
+            ttnn.deallocate(conv_s)
+            updated = ttnn.add(streams[s], delta)
+            ttnn.deallocate(delta)
+            ttnn.deallocate(streams[s])
+            out_streams.append(updated)
+
+        ttnn.deallocate(key_all)
+        ttnn.deallocate(val)
+
+        # Save the last `state_len` (9) real rows into `self.conv_ring` (oldest at index 0).
+        for slot in range(self.state_len):
+            r = real_n - self.state_len + slot
+            if r >= 0:
+                rows_4 = [
+                    ttnn.slice(gn_rm_streams[s], [0, 0, r, 0], [1, 1, r + 1, self.dim])
+                    for s in range(self.hc_count)
+                ]
+                ring_rm = ttnn.concat(rows_4, dim=2)
+                for row_t in rows_4:
+                    ttnn.deallocate(row_t)
+                ring_tile = ttnn.to_layout(ring_rm, ttnn.TILE_LAYOUT)
+                ttnn.deallocate(ring_rm)
+                ttnn.copy(ring_tile, self.conv_ring[slot])
+                ttnn.deallocate(ring_tile)
+            else:
+                z = ttnn.zeros_like(self.conv_ring[slot])
+                ttnn.copy(z, self.conv_ring[slot])
+                ttnn.deallocate(z)
+
+        for gn_rm in gn_rm_streams:
+            ttnn.deallocate(gn_rm)
+        return tuple(out_streams)
+
+    def decode(self, hyper, token: int):
+        """Apply single-token PLE to `hyper [1, 1, 4, H]` and advance the 9-slot conv ring."""
+        import ttnn
+
+        row_ids, next_prev = ngram_row_ids(
+            [token],
+            self.multipliers,
+            self.vocab_sizes,
+            self.offsets,
+            eos_token_id=self.eos_token_id,
+            ngram_size=self.ngram_size,
+            heads_per_ngram=self.heads_per_ngram,
+            prev_context=self.prev_context,
+        )
+        self.prev_context = next_prev
+        emb = ops.rows(self._gather(row_ids, 1), 1)
+        key_flat = ops.rows(ops.linear(emb, self.key_proj, ops.fidelity_for(self.key_fmt)), 1)
+        val_row = ops.rows(ops.linear(emb, self.value_proj, ops.fidelity_for(self.val_fmt)), 1)
+        ttnn.deallocate(emb)
+
+        if self.ple_fused_k is not None:
+            sig_g = self.ple_fused_k.ple_gate_fused(
+                key_flat, hyper, self.gamma_key, self.gamma_query, eps=self.eps
+            )
+            ttnn.deallocate(key_flat)
+            out = self.ple_fused_k.ple_conv_ring_add_fused(
+                hyper,
+                val_row,
+                sig_g,
+                self.gamma_conv,
+                self.conv_taps_4h,
+                self.conv_ring,
+                eps=self.eps,
+                out_mem=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(val_row)
+            ttnn.deallocate(sig_g)
+            ttnn.deallocate(hyper)
+            return out
+
+        key_4h = _flat_decode_to_4h(key_flat, self.hc_count, self.dim)
+        ttnn.deallocate(key_flat)
+        kn_u = ops.rms_norm(key_4h, None, self.eps)
+        ttnn.deallocate(key_4h)
+        kn = ttnn.multiply(kn_u, self.gamma_key)
+        ttnn.deallocate(kn_u)
+
+        qn_u = ops.rms_norm(hyper, None, self.eps)
+        qn = ttnn.multiply(qn_u, self.gamma_query)
+        ttnn.deallocate(qn_u)
+
+        prod = ttnn.multiply(kn, qn)
+        ttnn.deallocate(kn)
+        ttnn.deallocate(qn)
+        dot = ttnn.sum(
+            prod,
+            dim=3,
+            keepdim=True,
+            compute_kernel_config=ops.compute_config("hifi4"),
+            fast_and_approximate_mode=False,
+        )
+        ttnn.deallocate(prod)
+        raw_g = ttnn.multiply(dot, 1.0 / math.sqrt(self.dim))
+        ttnn.deallocate(dot)
+        mag = ttnn.sqrt(ttnn.clamp(ttnn.abs(raw_g), min=1e-6))
+        sig_g = ttnn.sigmoid(ttnn.multiply(mag, ttnn.sign(raw_g)))
+        ttnn.deallocate(raw_g)
+        ttnn.deallocate(mag)
+
+        gated = _outer_4x1_1xh(sig_g, val_row)
+        ttnn.deallocate(sig_g)
+        ttnn.deallocate(val_row)
+
+        gn_u = ops.rms_norm(gated, None, self.eps)
+        gn = ttnn.multiply(gn_u, self.gamma_conv)
+        ttnn.deallocate(gn_u)
+
+        # Dilated 4-tap conv (dilation=3): taps at ring[0], ring[3], ring[6], current gn.
+        acc = ttnn.multiply(gn, self.conv_taps_4h[3])
+        for tap_idx, ring_idx in ((0, 0), (1, 3), (2, 6)):
+            term = ttnn.multiply(self.conv_ring[ring_idx], self.conv_taps_4h[tap_idx])
+            nxt = ttnn.add(acc, term)
+            ttnn.deallocate(acc)
+            ttnn.deallocate(term)
+            acc = nxt
+
+        # Shift 9-slot ring in place: ring[0..7] <- ring[1..8], ring[8] <- gn.
+        for slot in range(self.state_len - 1):
+            ttnn.copy(self.conv_ring[slot + 1], self.conv_ring[slot])
+        ttnn.copy(gn, self.conv_ring[self.state_len - 1])
+        ttnn.deallocate(gn)
+
+        conv_act = ttnn.silu(acc)
+        ttnn.deallocate(acc)
+        delta = ttnn.add(gated, conv_act)
+        ttnn.deallocate(gated)
+        ttnn.deallocate(conv_act)
+        out = ttnn.add(hyper, delta)
+        ttnn.deallocate(delta)
+        ttnn.deallocate(hyper)
+        return out
+
+
+# --- decoder layer & whole model ----------------------------------------------------------------
+
+
+class Qwen4Layer:
+    """One Qwen4 MoE decoder layer: optional PLE, attn mHC + mixer, mlp mHC + sparse MoE."""
+
+    def __init__(self, model, i: int):
+        ex, c = model.export, model.cfg
+        self.model = model
+        self.i = i
+        self.kind = c.types[i]
+        p = f"{ex.prefix}layers.{i}."
+
+        self.ple = PleLayer(model, i) if i in c.ple_layers else None
+        self.attn_hc = HyperConnection(
+            model,
+            p + "attn_hyper_connection.",
+            lambda name: ex.formats[i, f"attn_hyper_connection.{name}"],
+            use_combine=True,
+        )
+        self.mlp_hc = HyperConnection(
+            model,
+            p + "mlp_hyper_connection.",
+            lambda name: ex.formats[i, f"mlp_hyper_connection.{name}"],
+            use_combine=True,
+        )
+        if self.kind == GDN:
+            self.mix = SigmoidGatedDeltaNet(model, i)
+        else:
+            self.mix = qwen35.GatedAttention(model, i)
+        self.mlp = Qwen4SparseMLP(model, i)
+
+    def prefill(self, streams, cos, sin, tokens=None, real_n: int | None = None):
+        import ttnn
+
+        t = streams[0].shape[-2]
+        n = t if real_n is None else real_n
+        if self.ple is not None:
+            if tokens is None:
+                raise ValueError(f"layer {self.i}: PLE prefill requires token ids")
+            streams = self.ple.prefill(streams, tokens, n)
+
+        mixed_a, inj_a = self.attn_hc.prefill(streams)
+        y_a = self.mix.prefill(mixed_a, cos, sin, n)
+        ttnn.deallocate(mixed_a)
+        streams = HyperConnection.inject_prefill(streams, y_a, inj_a)
+
+        mixed_m, inj_m = self.mlp_hc.prefill(streams)
+        y_m = self.mlp(mixed_m, n)
+        ttnn.deallocate(mixed_m)
+        return HyperConnection.inject_prefill(streams, y_m, inj_m)
+
+    def decode(self, hyper, cos, sin, pos, mcs, token: int | None = None, *, normed_a=None):
+        import ttnn
+
+        if self.ple is not None:
+            if token is None:
+                raise ValueError(f"layer {self.i}: PLE decode requires the current token id")
+            if normed_a is not None:
+                ttnn.deallocate(normed_a)
+                normed_a = None
+            hyper = self.ple.decode(hyper, token)
+
+        if normed_a is None:
+            normed_a = self.attn_hc.decode_pre(hyper)
+        mixed_a, inj_a = self.attn_hc.decode_mix(normed_a)
+        ttnn.deallocate(normed_a)
+
+        y_a = self.mix.decode(ops.rows(mixed_a, 1), cos, sin, pos, mcs)
+        ttnn.deallocate(mixed_a)
+        hyper, normed_m = self.attn_hc.inject_decode(hyper, y_a, inj_a, next_hc=self.mlp_hc)
+
+        mixed_m, inj_m = self.mlp_hc.decode_mix(normed_m)
+        ttnn.deallocate(normed_m)
+
+        y_m = self.mlp(ops.rows(mixed_m, 1), 1)
+        ttnn.deallocate(mixed_m)
+        return self.mlp_hc.inject_decode(hyper, y_m, inj_m)
+
+
+class Qwen4Moe:
+    """Qwen4 MoE on one Blackhole chip (prefill, decode, and per-layer PCC interface)."""
+
+    def __init__(self, export, device, max_seq=1024, layers=None, head=True, trace=False):
+        if trace:
+            raise NotImplementedError("Qwen4 MoE traced decode is not supported yet")
+
+        import ttnn
+
+        if device.arch() != ttnn.device.Arch.BLACKHOLE:
+            raise NotImplementedError("Qwen4 MoE runs on Blackhole only")
+
+        self.export, self.device, self.max_seq = export, device, max_seq
+        self.trace, self._trace = trace, None
+        self.cfg = c = Config(export.text_config)
+        if type(max_seq) is not int or max_seq <= 0 or max_seq % TILE:
+            raise ValueError(f"max_seq {max_seq!r} must be a positive multiple of {TILE}")
+        if max_seq > c.indexer_budget:
+            raise NotImplementedError(
+                f"max_seq={max_seq} exceeds indexer_budget={c.indexer_budget}; "
+                "sparse QSA indexer attention is not implemented yet"
+            )
+
+        ids = list(range(c.layers)) if layers is None else sorted(set(layers))
+        self.device_info = info(device)
+        self.opt_kernels = probe_optional_kernels()
+        self.moe_kernels = qwen35_moe.kernel_modules() if kernels.enabled() else None
+        validate_weights(export, c, ids, head, require_bfp4_experts=kernels.enabled())
+
+        dram_view = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
+        has_sidecar = any(
+            ple_table_info(export, i, c)["mode"] == "int2_sidecar" for i in ids if i in c.ple_layers
+        )
+        use_int2_ple = has_sidecar or (
+            self.opt_kernels.ple_gather is not None and c.ple_head_dim == PLE_ROW_DIM
+        )
+        check_dram_budget(
+            export, c, ids, head, max_seq, self.device_info, dram_view, use_int2_ple=use_int2_ple
+        )
+
+        self.matrix = ops.matrix
+        self.moe_rows = min(1024, max_seq)
+        if kernels.enabled():
+            self.matrix = qwen35_moe.ShardedWeight
+            # Choose the largest grouped prompt chunk fitting L1/DRAM.
+            grouped = self.moe_kernels[2]
+            for rows in range(min(1024, max_seq), 0, -TILE):
+                gathered = grouped.n_max_rows(rows, c.moe.k, c.moe.experts, 1)
+                if gathered > 65536:
+                    continue
+                if rows > TILE:
+                    row_tables = 3 * (rows // TILE) * 2048
+                    plan = (
+                        row_tables + 10 * gathered + 4 * (gathered // TILE + 1) + 8 * c.moe.experts
+                    )
+                    if ceil(plan / 64) * 64 + grouped.L1_MARGIN > self.device_info.l1_bytes:
+                        continue
+                self.moe_rows = rows
+                break
+
+        self.perm = qwen35.head_perm(c.head_dim, c.rotary)
+        self.rope = qwen35.Qwen35Rope(device, c, max_seq)
+        self.layers = {i: Qwen4Layer(self, i) for i in ids}
+        self._mcs = {}
+        self.mcs = self.decode_configs(1)
+        self.head = self.khead = self.hc_mixer = None
+        if head:
+            ex = export
+            self.embedding = ttnn.as_tensor(
+                ex.get(ex.embed_name).to(torch.bfloat16),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            self.hc_mixer = HyperConnection(
+                self,
+                f"{ex.prefix}{HC_MIXER}.",
+                lambda _name: "bf16",
+                use_combine=False,
+            )
+            if kernels.enabled():
+                self.khead = kernels.Head(device, ex.get(ex.head_name), fmt=ex.head_format)
+            else:
+                self.head, self.khead = head_for(self, ex, device)
+
+    def offset_norm(self, w):
+        """Zero-centered `(1 + w)` RMSNorm scale sticks on device."""
+        import ttnn
+
+        rows = ttnn.as_tensor(
+            w.reshape(1, 1, -1, TILE),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        return ttnn.to_layout(
+            ttnn.typecast(ttnn.add(rows, 1.0), ttnn.bfloat16), ttnn.ROW_MAJOR_LAYOUT
+        )
+
+    def prefill_layers(self, streams, tokens, real_n=None):
+        cos, sin = self.rope.prefill(0, streams[0].shape[-2])
+        for i in sorted(self.layers):
+            streams = self.layers[i].prefill(streams, cos, sin, tokens=tokens, real_n=real_n)
+        return streams
+
+    def prefill(self, tokens):
+        """Prefill prompt tokens and return the greedy next token id."""
+        import ttnn
+
+        n = len(tokens)
+        e = self.embed(self.ids(tokens))
+        streams = (e, *(ttnn.clone(e) for _ in range(self.cfg.hc_count - 1)))
+        streams = self.prefill_layers(streams, tokens, real_n=n)
+        mixed = self.hc_mixer.prefill(streams)
+        for s in streams:
+            ttnn.deallocate(s)
+        row = ttnn.slice(mixed, [0, 0, n - 1, 0], [1, 1, n, self.cfg.dim])
+        out = self.greedy_normed(row, 1)[0]
+        ttnn.deallocate(mixed)
+        return out
+
+    def decode(self, token, pos):
+        """Decode one token at `pos` and return the greedy next token id."""
+        import ttnn
+
+        e = self.embed(self.ids([token]), rows=1)
+        e_rm = ttnn.to_layout(e, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(e)
+        h_rm = ttnn.concat([e_rm] * self.cfg.hc_count, dim=2)
+        ttnn.deallocate(e_rm)
+        hyper = ttnn.to_layout(h_rm, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(h_rm)
+
+        cur, idx = self.position(pos)
+        cos, sin = self.rope.decode(idx, self.mcs["rope"])
+        for i in sorted(self.layers):
+            hyper = self.layers[i].decode(hyper, cos, sin, cur, self.mcs, token=token)
+        ttnn.deallocate(cos)
+        ttnn.deallocate(sin)
+
+        normed = self.hc_mixer.decode_pre(hyper)
+        ttnn.deallocate(hyper)
+        mixed = self.hc_mixer.decode_mix(normed)
+        ttnn.deallocate(normed)
+        out = self.greedy_normed(mixed, 1)[0]
+        ttnn.deallocate(mixed)
+        return out
+
+    # pcc.py layer-check hooks -------------------------------------------------------------------
+
+    def check_prefill(self, i, x, tokens):
+        """Run layer `i` prefill on `[1, 1, T, 4*H]` and return `[1, 1, T, 4*H]`."""
+        import ttnn
+
+        streams = _split_streams_prefill(x, self.cfg.hc_count, self.cfg.dim)
+        cos, sin = self.rope.prefill(0, x.shape[-2])
+        out_streams = self.layers[i].prefill(streams, cos, sin, tokens=tokens, real_n=len(tokens))
+        out = ttnn.concat(list(out_streams), dim=3)
+        for s in out_streams:
+            ttnn.deallocate(s)
+        return out
+
+    def check_decode(self, i, x, token, p):
+        """Run layer `i` decode on `[1, 1, 1, 4*H]` at position `p` and return `[1, 1, 1, 4*H]`."""
+        import ttnn
+
+        hyper = _flat_decode_to_4h(x, self.cfg.hc_count, self.cfg.dim)
+        cur, idx = self.position(p)
+        cos, sin = self.rope.decode(idx, self.mcs["rope"])
+        hyper_out = self.layers[i].decode(hyper, cos, sin, cur, self.mcs, token=token)
+        ttnn.deallocate(cos)
+        ttnn.deallocate(sin)
+        out = _4h_to_flat_decode(hyper_out, self.cfg.hc_count, self.cfg.dim)
+        ttnn.deallocate(hyper_out)
+        return out
+
+    def verify(self, tokens, pos):
+        raise NotImplementedError("Qwen4 MoE does not support speculative verification")
+
+
+def _borrow():
+    for name in (
+        "ids",
+        "embed",
+        "position",
+        "_head_top1",
+        "greedy_normed",
+        "decode_configs",
+        "kv_source",
+        "release_trace",
+    ):
+        setattr(Qwen4Moe, name, getattr(Qwen3, name))
+
+
+_borrow()

@@ -162,15 +162,15 @@ def _export_checks(ex, layers, head, check, device, host):
             yield "head", head_fmt, resident.packed_equal(None, "head", head)
             return
 
-        qwen35_moe = ex.is_qwen35_moe
-        check_bf16 = host or qwen35_moe or ex.model_type == "hunyuan_v1_dense"
+        qwen_moe = ex.is_qwen35_moe or ex.is_qwen4_moe
+        check_bf16 = host or qwen_moe or ex.model_type == "hunyuan_v1_dense"
         for layer, proj, fmt, name in ex.matrices(layers):
             if fmt == "bf16" and not check_bf16:
                 continue  # bf16 packs as it is stored
             for label, w in ex.projection_parts(layer, proj, name):
                 yield label, fmt, check(w, fmt)
 
-        if qwen35_moe:
+        if qwen_moe:
             part = ex.part(head)
             # Whole output tiles preserve every exponent group while bounding memory use.
             exact = all(
@@ -320,11 +320,16 @@ def cmd_check(a):
 
             cfg = Config(ex.text_config, moe=True)
             validate_weights(ex, cfg, range(cfg.layers) if layers is None else layers, head=True)
+        elif ex.is_qwen4_moe:
+            from .models.qwen4_moe import Config, validate_weights
+
+            cfg = Config(ex.text_config)
+            validate_weights(ex, cfg, range(cfg.layers) if layers is None else layers, head=True)
         if a.host:
             from .bfp import on_grid
 
             def check_matrix(w, fmt):
-                if ex.is_qwen35_moe and fmt != "bf16" and w.shape[0] % 16:
+                if (ex.is_qwen35_moe or ex.is_qwen4_moe) and fmt != "bf16" and w.shape[0] % 16:
                     # A partial final exponent group is zero-filled in the packed tile.
                     from torch.nn.functional import pad
 
@@ -542,6 +547,8 @@ def cmd_pcc(a):
         _check_layers(ex, layers)
         if a.window and ex.model_type == "hunyuan_v1_dense":
             raise NotImplementedError("Hunyuan does not support a sliding window")
+        if a.window and getattr(ex, "is_qwen4_moe", False):
+            raise NotImplementedError("Qwen4 MoE does not support a sliding window")
         if (a.mtp or a.spec or a.verify) and getattr(ex, "is_qwen35_moe", False):
             raise NotImplementedError(
                 "MTP drafting and speculative verification are unsupported for Qwen3.5 MoE"

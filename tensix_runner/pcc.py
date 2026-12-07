@@ -106,16 +106,23 @@ def _hf_model(export, overrides=None, layers=None):
         return _nemotron_reference(export, None if layers is None else max(layers))
     kw = {}
     gpt_oss = model_type == "gpt_oss"
-    if gpt_oss:
+    qwen4_moe = getattr(export, "is_qwen4_moe", False)
+    if gpt_oss or qwen4_moe:
         kw.update(attn_implementation="eager", experts_implementation="eager")
-    if layers and (gpt_oss or getattr(export, "is_qwen35_moe", False)):
+    if layers and (gpt_oss or getattr(export, "is_qwen35_moe", False) or qwen4_moe):
         # Later decoder blocks cannot affect the selected layers' inputs or outputs.
         depth = max(layers) + 1
-        overrides = dict(
-            overrides or {},
-            num_hidden_layers=depth,
-            layer_types=export.text_config["layer_types"][:depth],
-        )
+        extra = {
+            "num_hidden_layers": depth,
+            "layer_types": export.text_config["layer_types"][:depth],
+        }
+        if qwen4_moe:
+            extra["layer_types"] = [
+                "indexed_attention" if t == "full_attention" else t for t in extra["layer_types"]
+            ]
+            ple_ids = export.text_config.get("ple_layer_ids") or []
+            extra["ple_layer_ids"] = [lid for lid in ple_ids if lid <= depth]
+        overrides = dict(overrides or {}, **extra)
     if overrides:
         cfg = AutoConfig.from_pretrained(str(export.root))
         tc = getattr(cfg, "text_config", cfg)
@@ -127,6 +134,14 @@ def _hf_model(export, overrides=None, layers=None):
         from transformers import Qwen3_5MoeForConditionalGeneration
 
         cls = Qwen3_5MoeForConditionalGeneration
+    elif export.config.get("model_type") == "qwen4_moe":
+        from transformers import Qwen4MoeForConditionalGeneration
+
+        cls = Qwen4MoeForConditionalGeneration
+    elif qwen4_moe:
+        from transformers import Qwen4MoeForCausalLM
+
+        cls = Qwen4MoeForCausalLM
     elif model_type in ("qwen3_vl", "qwen3_vl_text"):
         from transformers import Qwen3VLForConditionalGeneration
 

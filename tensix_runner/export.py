@@ -23,6 +23,7 @@ EXPERT_GU = "mlp.experts.gate_up_proj"
 EXPERT_GATE_UP = EXPERT_GU
 EXPERT_DOWN = "mlp.experts.down_proj"
 QWEN35_MOE = ("qwen3_5_moe", "qwen3_5_moe_text")
+QWEN4_MOE = ("qwen4_moe", "qwen4_moe_text")
 ROUTER_VECTORS = ("router.scale", "router.per_expert_scale")
 
 
@@ -149,6 +150,13 @@ class Export:
                     raise ExportError(f"{self.root}: invalid weight index")
                 if not (self.root / path).is_file():
                     raise ExportError(f"{self.root}: missing weight shard {shard}")
+            if self.is_qwen4_moe:
+                from .models.qwen4_moe import default_formats
+
+                self.prefix = self._qwen4_prefix()
+                self._default_head_format = "bfp8"
+                self.formats = default_formats(self)
+                return
             self._signature = self._shard_signature()
             self.prefix, self._projections = self._find_projections()
             return
@@ -206,6 +214,23 @@ class Export:
     def is_qwen35_moe(self):
         return self.model_type in QWEN35_MOE
 
+    @property
+    def is_qwen4_moe(self):
+        return self.model_type in QWEN4_MOE
+
+    def _qwen4_prefix(self):
+        for candidate in ("model.language_model.", "model."):
+            if f"{candidate}embed_tokens.weight" in self.weight_map:
+                return candidate
+        hits = [
+            key[: -len("embed_tokens.weight")]
+            for key in self.weight_map
+            if key.endswith("embed_tokens.weight") and "mtp." not in key and "visual." not in key
+        ]
+        if len(hits) != 1:
+            raise ExportError(f"{self.root}: expected one embed_tokens.weight for qwen4_moe")
+        return hits[0]
+
     def _formats(self):
         """{(layer, projection): format} from quant4.json, e.g. (0, "self_attn.q_proj"): "bfp4"."""
         if self.model_type in ("qwen3_vl", "qwen3_vl_text") and (
@@ -256,7 +281,7 @@ class Export:
                     out[key] = fmt
         if not out:
             raise ExportError(f"{self.root}: quant4.json lists no layers")
-        if self.is_qwen35_moe:
+        if self.is_qwen35_moe or self.is_qwen4_moe:
             for field in ("online_signs", "online_block"):
                 if self.manifest.get(field):
                     raise ExportError(f"{field}: this runner does not apply online rotations")
@@ -265,31 +290,45 @@ class Export:
                     raise NotImplementedError(f"mlp.gate requires router=bf16, got {setting}")
             for layer in {layer for layer, _ in out}:
                 out.setdefault((layer, "mlp.gate"), "bf16")
+                if self.is_qwen4_moe:
+                    out.setdefault((layer, "mlp.shared_expert_gate"), "bf16")
+                    for site in ("attn_hyper_connection", "mlp_hyper_connection"):
+                        for name in (
+                            "input_mix_weight_down",
+                            "input_mix_weight_up",
+                            "block_inject_weight",
+                        ):
+                            out.setdefault((layer, f"{site}.{name}"), "bf16")
+                    ple_ids = self.text_config.get("ple_layer_ids") or []
+                    if (layer + 1) in ple_ids:
+                        out.setdefault((layer, "ple.key_proj"), "bf16")
+                        out.setdefault((layer, "ple.value_proj"), "bf16")
         return out
 
     @property
     def head_format(self):
-        """The LM head's format ("bf16" unless quant4.json says otherwise)."""
+        """The LM head's format ("bf16" unless quant4.json or family defaults say otherwise)."""
         if self.model_type == "chronos3":
             raise NotImplementedError("Chronos-3 has a forecast head")
-        fmt = self.manifest.get("lm_head", "bf16")
+        default = getattr(self, "_default_head_format", "bf16")
+        fmt = self.manifest.get("lm_head", default)
         if fmt not in FORMATS:
             raise ExportError(f"lm_head: format {fmt!r} is not one of {FORMATS}")
         return fmt
 
     def _prefix(self):
         """The text model's tensor prefix: "model." (Qwen3) or "model.language_model." (the
-        multimodal checkpoints of Qwen3.5 and Gemma 4)."""
+        multimodal checkpoints of Qwen3.5, Qwen4 and Gemma 4)."""
         if self.speech:
             prefix = self.manifest.get("layer_prefix")
             if not isinstance(prefix, str) or not prefix.endswith("layers."):
                 raise ExportError(f"{self.root}: missing layer_prefix")
             return prefix.removesuffix("layers.")
         layer, proj = min(self.formats)
-        qwen35_moe = self.is_qwen35_moe
+        qwen_moe = self.is_qwen35_moe or self.is_qwen4_moe
         if (
             proj in (EXPERT_GU, EXPERT_DOWN)
-            and not qwen35_moe
+            and not qwen_moe
             and FAMILIES.get(self.model_type) != "gemma4"
         ):
             proj = "self_attn.q_proj"
@@ -297,7 +336,7 @@ class Export:
         hits = [
             key[: -len(tail)]
             for key in self.weight_map
-            if "mtp." not in key and not (qwen35_moe and "visual." in key)
+            if "mtp." not in key and not (qwen_moe and "visual." in key)
             for tail in tails
             if key == tail or key.endswith("." + tail)
         ]
@@ -480,7 +519,7 @@ class Export:
     def projection_parts(self, layer, proj, name):
         """Labeled [out, in] matrices for a check, reading one expert at a time."""
         label = f"layer {layer}"
-        if self.is_qwen35_moe and proj in (EXPERT_GATE_UP, EXPERT_DOWN):
+        if (self.is_qwen35_moe or self.is_qwen4_moe) and proj in (EXPERT_GATE_UP, EXPERT_DOWN):
             part = self.part(name)
             for expert in range(part.get_shape()[0]):
                 if proj == EXPERT_GATE_UP:

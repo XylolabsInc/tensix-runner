@@ -21,6 +21,8 @@ FAMILIES = {
     "qwen3_5": "qwen35",
     "qwen3_5_moe_text": "qwen35",
     "qwen3_5_moe": "qwen35",
+    "qwen4_moe_text": "qwen4_moe",
+    "qwen4_moe": "qwen4_moe",
     "gemma4_text": "gemma4",
     "gemma4": "gemma4",
     "gemma4_unified_text": "gemma4",
@@ -36,6 +38,9 @@ def check_modes(export, *, trace=False, speculative=False):
         raise NotImplementedError(f"gpt_oss: {mode}")
     if (trace or speculative) and getattr(export, "model_type", None) == "chronos3":
         raise NotImplementedError("Chronos-3 supports raw singleton forecasting")
+    if (trace or speculative) and getattr(export, "is_qwen4_moe", False):
+        mode = "trace" if trace else "speculative decode and MTP"
+        raise NotImplementedError(f"qwen4_moe: {mode}")
 
 
 def load(export, device, **kw):
@@ -90,6 +95,10 @@ def load(export, device, **kw):
         from .qwen35 import Qwen35
 
         return Qwen35(export, device, **kw)
+    if family == "qwen4_moe":
+        from .qwen4_moe import Qwen4Moe
+
+        return Qwen4Moe(export, device, **kw)
     if family == "gemma4":
         from .gemma4 import Gemma4
 
