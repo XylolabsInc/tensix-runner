@@ -867,7 +867,7 @@ def cmd_transcribe(a):
     from .generate import tokenizer
     from .models import load
     from .models.whisper_config import Generation, settings
-    from .whisper_audio import windows
+    from .whisper_audio import transcribe
 
     if (
         a.do_sample
@@ -887,18 +887,13 @@ def cmd_transcribe(a):
         if ex.model_type != "whisper":
             raise NotImplementedError("transcribe requires a Whisper export")
         generation = Generation(settings(ex.root, "generation_config.json"))
-        if a.language is not None:
-            generation.language(a.language)
-        for waveform in windows(a.wav):
-            if dev is None:
-                dev = open_device(a.device_id)
-                model = load(ex, dev)
-                tok = tokenizer(ex)
-            ids = model.free_tokens(waveform, a.language)
-            decoded = tok.decode([i for i in ids if i < generation.eos], skip_special_tokens=True)
-            text = " ".join(decoded.splitlines()).strip()
-            if text:
-                print(text, flush=True)
+
+        def load_model():
+            nonlocal dev
+            dev = open_device(a.device_id)
+            return load(ex, dev), tokenizer(ex)
+
+        transcribe(generation, a.wav, a.language, load_model, lambda text: print(text, flush=True))
     finally:
         try:
             if dev is not None:

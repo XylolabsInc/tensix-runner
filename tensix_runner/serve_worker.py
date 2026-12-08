@@ -11,12 +11,14 @@ import resource
 import signal
 import threading
 import time
+import wave
 from contextlib import nullcontext
 from functools import partial
 from importlib.metadata import version
 from itertools import chain
 from queue import SimpleQueue
 from select import POLLOUT, poll
+from types import SimpleNamespace
 
 from . import __version__, embedding
 from .export import is_chronos3
@@ -25,10 +27,11 @@ from .models import check_modes
 _LOG = logging.getLogger(__name__)
 _MAX_PAYLOAD = 16 * 2**20
 _MAX_EMBED_METADATA = 2048
-_JOB_TYPES = ("generate", "forecast", "embed")
 _FORECAST_MAX_SERIES = 1024
 _FORECAST_MAX_LENGTH = 8192
 _FP32_MAX = float.fromhex("0x1.fffffep127")
+_SPEECH_REQUESTS = {"whisper": "transcribe", "qwen3_tts": "speak"}
+_JOB_TYPES = ("generate", "forecast", "embed", *_SPEECH_REQUESTS.values())
 
 
 class _FrameError(Exception):
@@ -45,6 +48,10 @@ class _ReplyTooLarge(Exception):
 
 class _Canceled(Exception):
     """Stop inference at a safe boundary."""
+
+
+class _AudioError(Exception):
+    """An input WAV could not be read."""
 
 
 def _read_exact(size, *, between_frames=False):
@@ -135,6 +142,17 @@ def _embed_id(value):
         return len(value.encode("utf-8")) <= 128
     except UnicodeEncodeError:
         return False
+
+
+def _absolute_path(value):
+    return _string(value) and os.path.isabs(value)
+
+
+def _read_audio(read_wav, path):
+    try:
+        return read_wav(path)
+    except (OSError, ValueError, NotImplementedError) as exc:
+        raise _AudioError from exc
 
 
 def _nonnegative(value):
@@ -232,11 +250,30 @@ _FIELDS = {
         "max_tokens": lambda value: type(value) is int,
         "dtype": _string,
     },
+    "transcribe": {"id": _string, "audio": _absolute_path},
+    "speak": {"id": _string, "text": _string, "out": _absolute_path},
     "cancel": {"id": _string},
     "encode": {"text": _string},
     "render": {"messages": _messages, "think": lambda value: isinstance(value, bool)},
     "unload": {},
     "exit": {},
+}
+
+_OPTIONAL_FIELDS = {
+    "generate": {"image": _string},
+    "load": {"passes": lambda value: type(value) is int and value > 0},
+    "transcribe": {"language": _string, "notify_start": lambda value: isinstance(value, bool)},
+    "speak": {
+        "notify_start": lambda value: isinstance(value, bool),
+        "speaker": _string,
+        "language": _string,
+        "instruct": _string,
+        "ref_audio": _absolute_path,
+        "ref_text": _string,
+        "x_vector_only": lambda value: isinstance(value, bool),
+        "seed": lambda value: type(value) is int,
+        "greedy": lambda value: isinstance(value, bool),
+    },
 }
 
 
@@ -268,14 +305,9 @@ def _parse_request(payload):
     for name, valid in fields.items():
         if name not in request or not valid(request[name]):
             return "error", _error("protocol", f"invalid or missing {name}", _request_id(request))
-    if request["type"] == "generate" and "image" in request and not _string(request["image"]):
-        return "error", _error("protocol", "invalid image", _request_id(request))
-    if (
-        request["type"] == "load"
-        and "passes" in request
-        and not (type(request["passes"]) is int and request["passes"] > 0)
-    ):
-        return "error", _error("protocol", "invalid passes")
+    for name, valid in _OPTIONAL_FIELDS.get(request["type"], {}).items():
+        if name in request and not valid(request[name]):
+            return "error", _error("protocol", f"invalid {name}", _request_id(request))
     return "request", request
 
 
@@ -359,8 +391,12 @@ class _Worker:
         self.vocab_size = None
 
     @property
+    def _model_type(self):
+        return getattr(self.export, "model_type", None)
+
+    @property
     def _loaded_chronos3(self):
-        return self.export is not None and getattr(self.export, "model_type", None) == "chronos3"
+        return self._model_type == "chronos3"
 
     @property
     def _loaded(self):
@@ -425,6 +461,30 @@ class _Worker:
         else:
             self.requests.put(("exit", None))
 
+    def _begin_request(self, request_id, *, run_if_canceled=False):
+        with self.cancel_lock:
+            self.queued_ids[request_id] -= 1
+            if not self.queued_ids[request_id]:
+                del self.queued_ids[request_id]
+            queued_cancel = request_id in self.pending_cancels
+            self.pending_cancels.discard(request_id)
+            if not queued_cancel or run_if_canceled:
+                self.running_id = request_id
+                self.canceled = queued_cancel
+            return queued_cancel
+
+    def _finish_request(self):
+        with self.cancel_lock:
+            canceled = self.canceled
+            self.running_id = None
+            self.canceled = False
+            return canceled
+
+    def _check_canceled(self):
+        with self.cancel_lock:
+            if self.canceled:
+                raise _Canceled
+
     def _send(self, reply, *, on_written=None):
         lock = self.cancel_lock if on_written is not None else None
         _write_frame(self.reply_fd, reply, lock=lock, on_written=on_written)
@@ -445,7 +505,7 @@ class _Worker:
         _close(export, device_handle)
 
     def _load(self, request):
-        from . import device, kernels, models
+        from . import device, generate, kernels, models
         from .export import Export
 
         self._unload()
@@ -459,8 +519,6 @@ class _Worker:
                     raise NotImplementedError("Chronos-3 does not support kernels")
                 if request["trace"]:
                     raise NotImplementedError("Chronos-3 does not support trace")
-            if request["kernels"] and not kernels.enable(os.environ.get("TENSIX_KERNELS")):
-                raise FileNotFoundError("TENSIX_KERNELS names no checkout")
             export_start = time.monotonic()
             export = Export(request["dir"])
             export_seconds = time.monotonic() - export_start
@@ -470,16 +528,28 @@ class _Worker:
                 if request["trace"] or request["trace_mb"] or request["kernels"]:
                     raise ValueError("embedding requires trace:false, trace_mb:0 and kernels:false")
                 tok = embedding.tokenizer(export)
-            if model_type == "whisper":
-                raise NotImplementedError("Whisper requires transcribe or pcc --audio")
             chronos = model_type == "chronos3"
+            speech = model_type in _SPEECH_REQUESTS
+            trace = request["trace"]
+            if speech and (request["kernels"] or trace):
+                mode = "trace" if trace else "kernels"
+                raise NotImplementedError(f"{model_type} does not support {mode}")
             if chronos and request["kernels"]:
                 raise NotImplementedError("Chronos-3 does not support kernels")
-            trace = request["trace"]
+            if request["kernels"] and not kernels.enable(os.environ.get("TENSIX_KERNELS")):
+                raise FileNotFoundError("TENSIX_KERNELS names no checkout")
             if trace and model_type == "glm4_moe_lite":
                 raise NotImplementedError("glm4_moe_lite: traced decode is unsupported")
             check_modes(export, trace=trace)
-            if not chronos:
+            if model_type == "qwen3_tts":
+                from .models.qwen3_tts import SynthesisModel
+
+                model = SynthesisModel(export)
+                tok = model.tokenizer
+                export_seconds = time.monotonic() - export_start
+            elif model_type == "whisper":
+                tok = generate.tokenizer(export)
+            if not (chronos or speech):
                 vocab_size = export.text_config["vocab_size"]
             trace_bytes = request["trace_mb"] * 2**20 if trace else 0
             device_handle = device.open_device(request["device_id"], trace_region_size=trace_bytes)
@@ -491,32 +561,34 @@ class _Worker:
                 "l1_bytes": info.l1_bytes,
                 "simulator": info.simulator,
             }
+            seconds = export_seconds
             if chronos:
-                reply = {
-                    "type": "loaded",
-                    "family": models.FAMILIES[model_type],
-                    "max_seq": _FORECAST_MAX_LENGTH,
-                    "seconds": export_seconds,
-                    "device": device_info,
-                }
+                max_seq = _FORECAST_MAX_LENGTH
+            elif model_type == "qwen3_tts":
+                max_seq = export.text_config["max_position_embeddings"]
             else:
                 start = time.monotonic()
-                options = {"max_seq": request["max_seq"], "trace": trace}
-                if "passes" in request:
-                    options["passes"] = request["passes"]
-                if metadata is not None:
-                    options["embedding_only"] = True
-                model = models.load(export, device_handle, **options)
+                if model_type == "whisper":
+                    model = models.load(export, device_handle)
+                    max_seq = export.speech_config.target
+                else:
+                    options = {"max_seq": request["max_seq"], "trace": trace}
+                    if "passes" in request:
+                        options["passes"] = request["passes"]
+                    if metadata is not None:
+                        options["embedding_only"] = True
+                    model = models.load(export, device_handle, **options)
+                    max_seq = model.max_seq
                 seconds = time.monotonic() - start
-                reply = {
-                    "type": "loaded",
-                    "family": models.FAMILIES[export.model_type],
-                    "max_seq": model.max_seq,
-                    "seconds": seconds,
-                    "device": device_info,
-                }
-                if metadata is not None:
-                    reply["embedding"] = metadata
+            reply = {
+                "type": "loaded",
+                "family": models.FAMILIES[model_type],
+                "max_seq": max_seq,
+                "seconds": seconds,
+                "device": device_info,
+            }
+            if metadata is not None:
+                reply["embedding"] = metadata
         except Exception as exc:  # noqa: BLE001 - A failed load is a request error.
             reply = _exception_reply("load", exc)
         else:
@@ -553,17 +625,10 @@ class _Worker:
         tokens = request["tokens"]
         image_path = request.get("image")
         n_prompt = len(tokens)
-        with self.cancel_lock:
-            self.queued_ids[request_id] -= 1
-            if not self.queued_ids[request_id]:
-                del self.queued_ids[request_id]
-            queued_cancel = request_id in self.pending_cancels
-            if queued_cancel:
-                self.pending_cancels.remove(request_id)
-                if image_path is None or self.model is None:
-                    return _cancel_before_generation(request_id, n_prompt)
-            self.running_id = request_id
-            self.canceled = queued_cancel
+        validate_image = image_path is not None and self.model is not None
+        queued_cancel = self._begin_request(request_id, run_if_canceled=validate_image)
+        if queued_cancel and not validate_image:
+            return _cancel_before_generation(request_id, n_prompt)
 
         t1 = t2 = None
         try:
@@ -575,6 +640,10 @@ class _Worker:
                 )
             if getattr(self.export, "embedding", None) is not None:
                 return _error("generate", "this model supports embed", request_id, param="model")
+            if speech_request := _SPEECH_REQUESTS.get(self._model_type):
+                return _error(
+                    speech_request, f"{self._model_type} requires {speech_request}", request_id
+                )
             for token in chain(tokens, request["stop_ids"]):
                 if token >= self.vocab_size:
                     return {
@@ -632,12 +701,9 @@ class _Worker:
             if failure is None:
                 cpu_s = _cpu_seconds() - cpu_start
         finally:
-            with self.cancel_lock:
-                canceled = self.canceled
-                self.running_id = None
-                self.canceled = False
-                if canceled and t2 is None:
-                    t2 = time.perf_counter()
+            canceled = self._finish_request()
+            if canceled and t2 is None:
+                t2 = time.perf_counter()
         if failure is not None:
             if max_new and fits:
                 _recover(self._unload)
@@ -662,16 +728,8 @@ class _Worker:
         request_id = request["id"]
         series = request["series"]
         horizon = request["horizon"]
-        with self.cancel_lock:
-            self.queued_ids[request_id] -= 1
-            if not self.queued_ids[request_id]:
-                del self.queued_ids[request_id]
-            queued_cancel = request_id in self.pending_cancels
-            if queued_cancel:
-                self.pending_cancels.remove(request_id)
-                return _error("cancel", "forecast canceled", request_id)
-            self.running_id = request_id
-            self.canceled = False
+        if self._begin_request(request_id):
+            return _error("cancel", "forecast canceled", request_id)
 
         failure = None
         results = None
@@ -699,10 +757,7 @@ class _Worker:
                 if not isinstance(exc, (ValueError, NotImplementedError)):
                     _recover(self._unload)
         finally:
-            with self.cancel_lock:
-                canceled = self.canceled
-                self.running_id = None
-                self.canceled = False
+            canceled = self._finish_request()
         if failure is not None:
             return failure
         if canceled or results is None:
@@ -802,6 +857,75 @@ class _Worker:
         _recover(self._unload)
         return failure
 
+    def _transcribe(self, request):
+        from .whisper_audio import ResampleError, read_wav, transcribe
+
+        segments = []
+        try:
+            audio_seconds = transcribe(
+                self.model.generation,
+                request["audio"],
+                request.get("language"),
+                lambda: (self.model, self.tokenizer),
+                segments.append,
+                read_audio=partial(_read_audio, read_wav),
+                check_canceled=self._check_canceled,
+            )
+        except ResampleError as exc:
+            raise _AudioError from exc
+        return {"type": "transcript", "segments": segments, "audio_seconds": audio_seconds}
+
+    def _speak(self, request):
+        from .models.qwen3_tts import synthesize
+        from .models.speech_audio import RATE, read_reference_wav
+
+        options = {
+            name: request[name]
+            for name in _OPTIONAL_FIELDS["speak"]
+            if name != "notify_start" and name in request
+        }
+        args = SimpleNamespace(text=request["text"], out=request["out"], **options)
+        samples = synthesize(
+            self.model,
+            args,
+            lambda: self.device_handle,
+            read_reference=partial(_read_audio, read_reference_wav),
+            check_canceled=self._check_canceled,
+        )
+        return {"type": "speech_result", "samples": samples, "sample_rate": RATE}
+
+    def _audio(self, request):
+        kind, request_id = request["type"], request["id"]
+        if self._begin_request(request_id):
+            return _error("cancel", f"{kind} canceled", request_id)
+        try:
+            if not self._loaded:
+                reply = _error("state", "no model is loaded", request_id)
+            elif _SPEECH_REQUESTS.get(self._model_type) != kind:
+                reply = _error(kind, f"this model does not support {kind}", request_id)
+            else:
+                start = time.monotonic()
+                self._check_canceled()
+                if request.get("notify_start"):
+                    self._send({"type": "audio_start", "id": request_id})
+                reply = self._transcribe(request) if kind == "transcribe" else self._speak(request)
+                reply.update(id=request_id, seconds=time.monotonic() - start)
+        except _Canceled:
+            reply = None
+        except (_ReplyClosed, _ReplyTooLarge):
+            raise
+        except _AudioError as exc:
+            reply = _exception_reply("audio", exc.__cause__, request_id)
+        except (OSError, wave.Error) as exc:
+            reply = _exception_reply("internal", exc, request_id)
+        except Exception as exc:  # noqa: BLE001 - Audio request failures keep the model loaded.
+            reply = _exception_reply(kind, exc, request_id)
+        finally:
+            canceled = self._finish_request()
+        if canceled or reply is None:
+            return _error("cancel", f"{kind} canceled", request_id)
+        return reply
+
     def _dispatch(self, request):
         from . import generate
 
@@ -810,7 +934,7 @@ class _Worker:
             return {
                 "type": "hello",
                 "proto": 1,
-                "features": ["image", "forecast", "embed"],
+                "features": ["image", "forecast", "embed", "transcribe", "speech", "audio_start"],
                 "tensix_runner": _version("tensix-runner", __version__),
                 "ttnn": _version("ttnn", None),
                 "device": self.device_info,
@@ -826,6 +950,8 @@ class _Worker:
             return self._forecast(request)
         if kind == "embed":
             return self._embed(request)
+        if kind in ("transcribe", "speak"):
+            return self._audio(request)
         if not self._loaded:
             return _error("state", "no model is loaded", _request_id(request))
         if self._loaded_chronos3:

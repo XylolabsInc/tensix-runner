@@ -146,7 +146,14 @@ def test_worker_hello_advertises_forecast_before_load():
     worker = serve_worker._Worker(None)
     hello = _send_request(worker, {"type": "hello", "proto": 1})
     assert hello["type"] == "hello"
-    assert hello["features"] == ["image", "forecast", "embed"]
+    assert hello["features"] == [
+        "image",
+        "forecast",
+        "embed",
+        "transcribe",
+        "speech",
+        "audio_start",
+    ]
     assert hello["device"] is None
 
 

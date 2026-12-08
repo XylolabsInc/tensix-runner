@@ -14,6 +14,13 @@ from . import ops
 RATE = 16000
 WINDOW = 480000
 FRAMES = 3000
+MAX_RESAMPLE_TAPS = 1_000_001
+MAX_RESAMPLED_VALUES = 64 * 1024 * 1024  # 256 MiB of float32 samples, across all channels.
+RESAMPLE_BLOCK_VALUES = 65536
+
+
+class ResampleError(ValueError):
+    """The WAV would exceed a host allocation limit."""
 
 
 def read_wav(path):
@@ -28,13 +35,16 @@ def read_wav(path):
     while pos + 8 <= end:
         key, size = struct.unpack_from("<4sI", raw, pos)
         pos += 8
-        if size > end - pos:
+        next_chunk = pos + size + (size & 1)
+        if next_chunk > end:
             raise ValueError(f"{path}: truncated {key!r} chunk")
         if key == b"fmt ":
             fmt = raw[pos : pos + size]
         elif key == b"data":
             payload = memoryview(raw)[pos : pos + size]
-        pos += size + (size & 1)
+        pos = next_chunk
+    if pos != end:
+        raise ValueError(f"{path}: incomplete WAV chunk header")
     if fmt is None or len(fmt) < 16 or payload is None:
         raise ValueError(f"{path}: missing WAV fmt or data")
     code, channels, rate, _, align, bits = struct.unpack_from("<HHIIHH", fmt)
@@ -65,23 +75,37 @@ def read_wav(path):
     return values.reshape(-1, channels), rate
 
 
-def resample(samples, rate):
+def resample(samples, rate, *, check_canceled=None):
     """Delay-compensated polyphase sinc with a Kaiser(5) window and zero extension at both ends."""
-    if rate == RATE or not len(samples):
+    if not len(samples):
         return samples
     gcd = math.gcd(rate, RATE)
     up, down = RATE // gcd, rate // gcd
+    channels = samples.shape[1]
+    length = (len(samples) * up + down - 1) // down
+    if max(length, WINDOW) * channels > MAX_RESAMPLED_VALUES:
+        raise ResampleError("resampled WAV exceeds the host sample limit")
+    if rate == RATE:
+        return samples
     width = max(up, down)
     half = 10 * width
+    if 2 * half + 1 > MAX_RESAMPLE_TAPS:
+        raise ResampleError("WAV sample rate requires too many resampling filter taps")
+    radius = half // up + 1
+    values_per_frame = (2 * radius + 1) * channels
+    if values_per_frame > RESAMPLE_BLOCK_VALUES:
+        raise ResampleError("WAV sample rate and channel count exceed the resampling block limit")
+    if check_canceled is not None:
+        check_canceled()
     ticks = np.arange(-half, half + 1)
     taps = np.sinc(ticks / width) * np.kaiser(len(ticks), 5)
     taps *= up / taps.sum()
-    length = (len(samples) * up + down - 1) // down
-    out = np.empty((length, samples.shape[1]), np.float32)
-    offsets = np.arange(-(half // up) - 1, half // up + 2)
-    # Bound temporary tap and sample arrays even for multichannel input.
-    step = max(1, 65536 // (len(offsets) * samples.shape[1]))
+    out = np.empty((length, channels), np.float32)
+    offsets = np.arange(-radius, radius + 1)
+    step = RESAMPLE_BLOCK_VALUES // values_per_frame
     for start in range(0, length, step):
+        if check_canceled is not None:
+            check_canceled()
         times = np.arange(start, min(start + step, length))[:, None] * down
         index = times // up + offsets
         phase = half + times - index * up
@@ -95,12 +119,42 @@ def resample(samples, rate):
 
 def windows(path):
     """Resample each channel once and right-pad only the last partial 30-second window."""
-    samples = resample(*read_wav(path))
+    yield from _windows(*read_wav(path))
+
+
+def _windows(samples, rate, *, check_canceled=None):
+    samples = resample(samples, rate, check_canceled=check_canceled)
     for offset in range(0, len(samples), WINDOW):
         window = samples[offset : offset + WINDOW]
         yield (
             np.pad(window, ((0, WINDOW - len(window)), (0, 0))) if len(window) < WINDOW else window
         )
+
+
+def transcribe(
+    generation, path, language, load_model, on_segment, *, read_audio=None, check_canceled=None
+):
+    """Emit CLI-formatted segments from independent windows and return the input duration."""
+    if language is not None:
+        generation.language(language)
+    samples, rate = (read_wav if read_audio is None else read_audio)(path)
+    audio_seconds = len(samples) / rate
+    if check_canceled is not None:
+        check_canceled()
+    model = None
+    for waveform in _windows(samples, rate, check_canceled=check_canceled):
+        if check_canceled is not None:
+            check_canceled()
+        if model is None:
+            model, tok = load_model()
+        ids = model.free_tokens(waveform, language)
+        if check_canceled is not None:
+            check_canceled()
+        decoded = tok.decode([i for i in ids if i < generation.eos], skip_special_tokens=True)
+        text = " ".join(decoded.splitlines()).strip()
+        if text:
+            on_segment(text)
+    return audio_seconds
 
 
 def fp32_product(x, weight, *, linear=False):

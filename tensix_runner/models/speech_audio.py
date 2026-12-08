@@ -9,12 +9,15 @@ rows. A bounded decoder chunk can transiently reach 624,000 samples including it
 import math
 import struct
 import wave
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
 
 from .. import ops
 from .qwen3_tts import DeviceRope, Linear, SpeechStack, data_tensor, lookup, padded, rows, tile
+
+RATE = 24000
 
 
 def read_wav(path):
@@ -30,18 +33,30 @@ def read_wav(path):
     while pos + 8 <= end:
         tag, size = struct.unpack_from("<4sI", raw, pos)
         pos += 8
-        if pos + size > end:
+        next_chunk = pos + size + (size & 1)
+        if next_chunk > end:
             raise ValueError("truncated WAV chunk")
         if tag == b"fmt " and size >= 16:
             fmt = struct.unpack_from("<HHIIHH", raw, pos)
         elif tag == b"data":
             body = raw[pos : pos + size]
-        pos += size + (size & 1)
+        pos = next_chunk
+    if pos != end:
+        raise ValueError("incomplete reference WAV chunk header")
     if fmt not in ((1, 1, 24000, 48000, 2, 16), (3, 1, 24000, 96000, 4, 32)):
         raise NotImplementedError("reference WAV requires mono 24 kHz PCM16 or IEEE float32")
     if not body or len(body) % fmt[4]:
         raise ValueError("empty or incomplete reference WAV samples")
     return torch.frombuffer(bytearray(body), dtype=torch.int16 if fmt[0] == 1 else torch.float32)
+
+
+def read_reference_wav(path):
+    samples = read_wav(path)
+    # The speaker encoder reflects up to four mel frames on each side, at a 256-sample hop.
+    minimum = 5 * 256
+    if len(samples) < minimum:
+        raise ValueError(f"reference audio must contain at least {minimum} samples")
+    return samples
 
 
 def samples_on_device(device, samples):
@@ -70,8 +85,11 @@ def pcm_bytes(waveform):
 
 
 def write_wav(path, pcm):
-    with wave.open(path if hasattr(path, "write") else str(path), "wb") as out:
-        out.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+    with (
+        nullcontext(path) if hasattr(path, "write") else Path(path).open("wb") as stream,
+        wave.open(stream, "wb") as out,
+    ):
+        out.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
         out.writeframes(pcm)
 
 

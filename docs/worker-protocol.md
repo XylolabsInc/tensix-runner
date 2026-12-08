@@ -14,16 +14,14 @@ many bytes of UTF-8 JSON. Each payload is an object with a string `type`. The pa
 16 MiB (16,777,216 bytes), inclusive, in both directions. The worker writes each reply immediately.
 
 The worker dispatches requests in arrival order. A reader thread handles valid `cancel` requests
-while the main thread runs generation, forecasting, or embedding. Other requests wait for it to finish. The
-main thread owns the export, model, device, and reply stream.
+while the main thread runs generation, forecasting, embedding, transcription, or speech synthesis.
+Other requests wait for it to finish. The main thread owns the export, model, device, and reply stream.
 
 A complete frame with invalid UTF-8, JSON, or fields gets a recoverable `protocol` error. If a
 request exceeds the limit or stdin ends inside a frame, the worker cancels running work at the next
-safe boundary. After earlier queued requests, it sends
-a `protocol` error if the reply pipe is open, closes the device, and exits with a nonzero status.
+safe boundary. After earlier queued requests, it sends a `protocol` error if the reply pipe is open, closes the device, and exits with a nonzero status.
 An oversize reply instead gets a recoverable `internal` error with `reason:"reply_too_large"`
-naming its size and the limit. A
-broken reply pipe triggers shutdown and cleanup. EOF between frames acts as `exit` after queued
+naming its size and the limit. A broken reply pipe triggers shutdown and cleanup. EOF between frames acts as `exit` after queued
 requests.
 
 ## Requests and replies
@@ -40,6 +38,8 @@ string. `id` is an opaque string that the client supplies.
 | `generate` | String `id`, integer arrays `tokens` and `stop_ids` with IDs below the loaded model's vocabulary size, integer `max_new`, and optional string `image` | `token` for each new token, then `done` | Each `token` has string `id` and integer `t`. The `done` fields are listed below. |
 | `forecast` | String `id`, array `series` of 1 to 1,024 arrays of 1 to 8,192 finite FP32 numbers or `null` (oldest first, at least one non-null per series), and integer `horizon` (1 to 1,024) | `forecast_result` | String `id`, numeric arrays `levels`, `quantiles` (per series, per level, `horizon` long), `mean` (per series, `horizon` long), and number `seconds` |
 | `embed` | String `id`, string array `inputs`, strings `pooling` and `dtype`, booleans `normalize` and `truncate`, integer or `null` `dimensions`, and integer `max_tokens` | `embed_start` then `embed_result` | The embedding frames are listed below. |
+| `transcribe` | String `id`, absolute WAV path `audio`, and optional string `language` | `transcript` | String `id`, string array `segments`, and numbers `audio_seconds` and `seconds` |
+| `speak` | Strings `id` and `text`, absolute WAV path `out`, and the optional fields below | `speech_result` | String `id`, integers `samples` and `sample_rate`, and number `seconds` |
 | `cancel` | String `id` | None | |
 | `encode` | String `text` | `encoded` | Integer array `ids` |
 | `render` | Array `messages` of objects with string `role` and `content`, and boolean `think` | `rendered` | String `text` |
@@ -51,7 +51,8 @@ and `l1_bytes` (integers), and `simulator` (boolean). `hello` returns `null` for
 model has loaded and after it is unloaded.
 `hello` reports installed versions when available. If package metadata cannot be read, it uses
 `tensix_runner.__version__` for `tensix_runner` and `null` for `ttnn`.
-`hello` also reports `"features": ["image", "forecast", "embed"]`. These flags describe worker
+`hello` also reports `"features": ["image", "forecast", "embed", "transcribe", "speech", "audio_start"]`.
+These flags describe worker
 capabilities. `image` is image input for generation. Inspect `loaded.embedding` for a model's
 text embedding capability.
 
@@ -74,6 +75,13 @@ includes the root `embedding.json` object, after its checks. Version 1 uses `poo
 `dimensions` equal to the hidden width (1 to 16,384), and `min_dimensions` from 1 to that width.
 `reduction:"prefix"` allows any integer dimension in that range. With `reduction:"none"`, the
 minimum equals the native width. The context allocation in `loaded.max_seq` is a multiple of 32.
+
+For a Whisper export or a Qwen3-TTS precision folder, `load` rejects `trace` and `kernels`
+with a `load` error before opening a device. The request's `max_seq` is ignored and the reply
+reports the decoder position limit for `family` `"whisper"` or the talker position limit for
+`family` `"qwen3_tts"`. Both load their tokenizer with the model. Qwen3-TTS also reads the
+generation defaults and maps the talker and speech tokenizer weight shards during `load`.
+It sizes the generation cache for each utterance as `tensix-runner speak` does.
 
 `render` applies the loaded export's chat template to `messages`, using `think` for the template's
 thinking option. `encode` encodes `text` with the loaded export's tokenizer with special tokens
@@ -171,6 +179,39 @@ The terminal error serves as acknowledgment. The worker checks cancellation betw
 retains a healthy loaded model, and sends the committed terminal reply if cancellation arrives later.
 It ignores a cancel for an unknown id.
 
+### Transcription, speech synthesis, and cancellation
+
+`transcribe` reads the WAV at `audio` and resamples it as `tensix-runner transcribe` does.
+It rejects WAVs that exceed the resampling filter or host sample limits.
+Whisper transcribes independent 30-second windows greedily without timestamps. `language`
+is a Whisper language code. When omitted, the model detects the language in each window.
+The worker replies once with `transcript`. `segments` holds one string per window that
+produced text, in the same order and with the same text as the CLI lines. `audio_seconds`
+is the duration of the input WAV before resampling or padding and `seconds` is the elapsed
+request time.
+
+`speak` uses the same options and voice rules as `tensix-runner speak`. Optional fields are
+strings `speaker`, `language`, `instruct`, and `ref_text`, absolute WAV path `ref_audio`,
+booleans `x_vector_only` and `greedy`, and integer `seed`. `language` defaults to `"Auto"`.
+On CustomVoice, `speaker` is case-insensitive and defaults to Ryan. Style instructions are
+supported on 1.7B CustomVoice and VoiceDesign. Base requires a mono 24 kHz PCM16 or float32
+reference WAV with at least 1,280 samples. `ref_text` is also required on Base unless
+`x_vector_only` is true. `seed` seeds
+the device sampler and `greedy` selects argmax in both speech stacks. The worker writes one mono
+24 kHz PCM16 WAV at `out` and replies once with `speech_result`. `samples` is the number of samples
+written, `sample_rate` is `24000`, and `seconds` is the elapsed request time.
+
+When `hello.features` includes `audio_start`, either request accepts the optional boolean
+`notify_start`. If true, a worker about to run the audio operation flushes an `audio_start`
+frame with the request `id` before transcription, synthesis, or writes to the output WAV.
+This frame lets the client reload after a clean worker exit that occurs before the operation
+starts. Requests without `notify_start` get only their terminal reply.
+
+The worker accepts `cancel` for a queued or running `transcribe` or `speak` request's `id`.
+A canceled request ends with an `error` of kind `cancel`. A resampling block, window or frame in
+flight can finish before the worker stops. The worker leaves the model loaded and never deletes
+the client's input, reference, or output files.
+
 ## Errors and recovery
 
 An `error` reply contains string `kind` and short string `msg`. For a job with a valid id, it
@@ -180,14 +221,17 @@ offending `param`.
 | Kind | Condition |
 |---|---|
 | `protocol` | Invalid frame or field, unknown request type, or unsupported `hello.proto`. |
-| `state` | `generate`, `forecast`, `embed`, `encode`, or `render` before a successful load or after unload, unless a queued job was canceled. |
+| `state` | `generate`, `forecast`, `embed`, `transcribe`, `speak`, `encode`, or `render` before a successful load or after unload, unless a queued job was canceled. |
 | `oom` | `MemoryError`, an `OSError` with `ENOMEM`, or a backend `RuntimeError` with an allocation diagnostic containing `out of memory`, case-insensitively. This takes precedence over the operation's error kind. |
 | `load` | Other export, kernel setup, device initialization or inspection, or model loading errors. |
 | `generate` | A prompt or stop ID is outside the vocabulary, an image or prompt fails validation, `generate` on a Chronos-3 model, or prefill or decode fails. |
 | `forecast` | `forecast` on a non-Chronos-3 model, DRAM admission or other forecast validation failure, non-finite forecast output, or forecast execution failure. |
 | `embed` | A wrong model, unsupported field value, or input that fails the text or token limits. |
-| `cancel` | A queued or running `forecast` or `embed` was canceled before completion. |
-| `internal` | An oversize reply, invalid embedding vector, tokenizer, template, or cleanup failure, or another unexpected worker exception. |
+| `audio` | The input `audio` or `ref_audio` WAV is unreadable or unsupported. |
+| `transcribe` | `transcribe` with a refused option or on a model other than Whisper, `generate` on Whisper, or transcription fails. |
+| `speak` | `speak` with a refused option or on a model other than Qwen3-TTS, `generate` on Qwen3-TTS, or synthesis fails. |
+| `cancel` | A queued or running `forecast`, `embed`, `transcribe`, or `speak` was canceled before completion. |
+| `internal` | An oversize reply, invalid embedding vector, output WAV write failure, tokenizer, template, or cleanup failure, or another unexpected worker exception. |
 
 A model without image support, an invalid path, an unreadable or missing file, a video or audio
 suffix, an invalid placeholder span, or an expanded image prompt over `max_seq` produces a

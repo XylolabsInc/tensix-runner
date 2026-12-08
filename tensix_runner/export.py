@@ -692,6 +692,12 @@ class Export:
         except (OSError, SafetensorError) as e:
             raise ExportError(f"{self.root}: cannot read weight shard {shard}: {e}") from e
 
+    def open_weight_shards(self):
+        """Map every indexed shard while the export is being loaded."""
+        for shard in dict.fromkeys(self.weight_map.values()):
+            if shard not in self._handles:
+                self._handles[shard] = self._open_shard(shard)
+
     def _handle(self, name):
         shard = self.weight_map.get(name)
         if shard is None:

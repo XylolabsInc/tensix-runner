@@ -638,7 +638,12 @@ class Sampler:
 
 def generation_config(ex, overrides):
     """Read public speech defaults, then apply only the options the caller supplied."""
-    cfg = json.loads((ex.root / "generation_config.json").read_bytes())
+    defaults = json.loads((ex.root / "generation_config.json").read_bytes())
+    return _generation_options(defaults, overrides)
+
+
+def _generation_options(defaults, overrides):
+    cfg = defaults.copy()
     cfg.update({k: v for k, v in overrides.items() if v is not None})
     if type(cfg.get("max_new_tokens")) is not int or cfg["max_new_tokens"] < 1:
         raise ValueError("max_new_tokens must be a positive number of talker selections")
@@ -839,9 +844,11 @@ class Generator:
                 y = self.predictor.step(project(embed), j + 2)
         return ttnn.concat(codes, dim=3), ttnn.typecast(total, value.dtype)
 
-    def generate(self, turn, cap, speaker_vector=None, ref_codes=None):
+    def generate(self, turn, cap, speaker_vector=None, ref_codes=None, *, check_canceled=None):
         import ttnn
 
+        if check_canceled is not None:
+            check_canceled()
         prompt, tail, pad = self.build_prompt(turn, speaker_vector, ref_codes)
         n = prompt.shape[2]
         if n + cap - 1 > self.talker.max_seq:
@@ -849,6 +856,8 @@ class Generator:
         h = rows(self.talker.prompt(prompt), n - 1, n)
         frames, pages = [], []
         for step in range(cap):
+            if check_canceled is not None:
+                check_canceled()
             first = self.sampler.pick(self.head(h), step)
             if (
                 ttnn.to_torch(ttnn.eq(first, self.tc["codec_eos_token_id"])).item()
@@ -857,6 +866,8 @@ class Generator:
                 break
             self.sampler.remember(first)
             codes, value = self.residuals(h, first)
+            if check_canceled is not None:
+                check_canceled()
             frames.append(codes)
             if len(frames) == 32:
                 pages.append(ttnn.concat(frames, dim=2))
@@ -879,39 +890,53 @@ class Generator:
         self.predictor.layers.clear()
 
 
-def speak(ex, args):
-    """Synthesize one utterance and release the generation weights before decoding the waveform."""
+class SynthesisModel:
+    """Keep tokenizer, defaults, speaker tables and mapped weights from one loaded export."""
+
+    def __init__(self, export):
+        from ..generate import tokenizer
+
+        if export.model_type != "qwen3_tts":
+            raise NotImplementedError(f"speak does not support {export.model_type}")
+        validate_config(export)
+        self.export = export
+        self.tokenizer = tokenizer(export)
+        # Read at load so a later pull cannot change them; checked per request with the caller's options.
+        self.defaults = json.loads((export.root / "generation_config.json").read_bytes())
+        export.open_weight_shards()
+        export.codec.open_weight_shards()
+
+
+def synthesize(model, args, open_device, *, read_reference=None, check_canceled=None):
+    """Write one utterance and return the sample count, using the caller's device."""
     import ttnn
 
-    from ..device import open_device
-    from ..generate import tokenizer
     from .speech_audio import (
         ReferenceEncoder,
         SpeakerEncoder,
         Vocoder,
         pcm_bytes,
-        read_wav,
+        read_reference_wav,
         samples_on_device,
         write_wav,
     )
 
-    if ex.model_type != "qwen3_tts":
-        raise NotImplementedError(f"speak does not support {ex.model_type}")
-    validate_config(ex)
+    ex = model.export
+    ref_audio = getattr(args, "ref_audio", None)
     turn = turns(
         ex.config,
-        tokenizer(ex),
+        model.tokenizer,
         args.text,
-        speaker=args.speaker,
-        language=args.language,
-        instruct=args.instruct,
-        ref_audio=args.ref_audio,
-        ref_text=args.ref_text,
-        x_vector_only=args.x_vector_only,
-        full=args.full,
+        speaker=getattr(args, "speaker", None),
+        language=getattr(args, "language", "Auto"),
+        instruct=getattr(args, "instruct", None),
+        ref_audio=ref_audio,
+        ref_text=getattr(args, "ref_text", None),
+        x_vector_only=getattr(args, "x_vector_only", False),
+        full=getattr(args, "full", None),
     )
     options = {
-        k: getattr(args, k)
+        k: getattr(args, k, None)
         for k in (
             "max_new_tokens",
             "repetition_penalty",
@@ -923,44 +948,75 @@ def speak(ex, args):
             "subtalker_top_k",
         )
     }
-    options = generation_config(ex, options)
+    options = _generation_options(model.defaults, options)
     cap = options["max_new_tokens"]
-    samples = read_wav(args.ref_audio) if args.ref_audio is not None else None
+    reader = read_reference_wav if read_reference is None else read_reference
+    samples = reader(ref_audio) if ref_audio is not None else None
     n_samples = 0 if samples is None else len(samples)
     reference_frames = (n_samples + 1919) // 1920 if turn.reference else 0
     n = prompt_length(turn, reference_frames, speaker_vector=samples is not None)
     context = tile(n + cap - 1)
     if context > ex.text_config["max_position_embeddings"]:
         raise ValueError(f"prompt of {n} rows and {cap} selections exceed the talker context")
-    dev = open_device(args.device_id)
+
+    if check_canceled is not None:
+        check_canceled()
+    dev = open_device()
+    memory_budget(ex, dev, context, n_samples, cap - 1)
+    speaker = ref = None
+    if samples is not None:
+        audio = samples_on_device(dev, samples)
+        speaker = SpeakerEncoder(ex, dev)(audio)
+        if reference_frames:
+            ref = ReferenceEncoder(ex.codec, dev)(audio)
+        del audio
+    sampler = Sampler(dev, options, getattr(args, "greedy", False), getattr(args, "seed", None))
+    generator = Generator(ex, dev, context, sampler)
     try:
-        memory_budget(ex, dev, context, n_samples, cap - 1)
-        speaker = ref = None
-        if samples is not None:
-            audio = samples_on_device(dev, samples)
-            speaker = SpeakerEncoder(ex, dev)(audio)
-            if reference_frames:
-                ref = ReferenceEncoder(ex.codec, dev)(audio)
-            del audio
-        generator = Generator(ex, dev, context, Sampler(dev, options, args.greedy, args.seed))
-        try:
-            frames = generator.generate(turn, cap, speaker, ref)
-        finally:
-            generator.close()
-            del generator
-        pcm = b""
-        if frames is not None:
-            if ref is not None:
-                frames = ttnn.concat([ref, frames], dim=2)
-            decoder = Vocoder(ex, dev)
-            try:
-                pcm = b"".join(
-                    pcm_bytes(wave) for wave in decoder.waveforms(frames, drop=reference_frames)
-                )
-            finally:
-                decoder.stack.layers.clear()
-        write_wav(args.out, pcm)
-        print(f"{args.out}: {len(pcm) // 2} samples, mono 24000 Hz PCM16")
+        frames = generator.generate(turn, cap, speaker, ref, check_canceled=check_canceled)
     finally:
-        ttnn.close_device(dev)
+        generator.close()
+        del generator, sampler
+
+    if check_canceled is not None:
+        check_canceled()
+    chunks = []
+    if frames is not None:
+        if ref is not None:
+            frames = ttnn.concat([ref, frames], dim=2)
+        decoder = Vocoder(ex, dev)
+        try:
+            for waveform in decoder.waveforms(frames, drop=reference_frames):
+                chunks.append(pcm_bytes(waveform))
+                if check_canceled is not None:
+                    check_canceled()
+        finally:
+            decoder.stack.layers.clear()
+    pcm = b"".join(chunks)
+    if check_canceled is not None:
+        check_canceled()
+    write_wav(args.out, pcm)
+    return len(pcm) // 2
+
+
+def speak(ex, args):
+    """Synthesize one CLI utterance and report the written WAV."""
+    import ttnn
+
+    from ..device import open_device
+    from .speech_audio import RATE
+
+    dev = None
+
+    def open_speech_device():
+        nonlocal dev
+        dev = open_device(args.device_id)
+        return dev
+
+    try:
+        samples = synthesize(SynthesisModel(ex), args, open_speech_device)
+        print(f"{args.out}: {samples} samples, mono {RATE} Hz PCM16")
+    finally:
+        if dev is not None:
+            ttnn.close_device(dev)
     return 0

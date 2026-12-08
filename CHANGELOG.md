@@ -2,6 +2,8 @@
 
 ## Unreleased
 ### Added
+- Worker `transcribe` (Whisper) and `speak` (Qwen3-TTS) requests that share the CLI's inference paths, with an
+  optional `audio_start` frame that marks when the work began.
 - Qwen4 MoE (`qwen4_moe`, `qwen4_moe_text`) decoder with 4-stream manifold Hyper-Connections (mHC), sigmoid-gated
   Gated DeltaNet, Per-Layer Embedding (PLE) with INT2-b32 sidecar tables and dilated causal conv ring, and optional
   `tensix-kernels` integration (`mhc`, `ple`, `moe.router_fused`, sigmoid `gated_delta`).
