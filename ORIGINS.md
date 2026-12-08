@@ -24,9 +24,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 81 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 88 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 138 | 0 | documentation |
+| `README.md` | ours |  | 142 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
 | `docs/worker-protocol.md` | ours |  | 178 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 22 | 0 | package metadata |
@@ -50,11 +50,12 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/generate.py` | ours |  | 111 | 2 | Prompts, stop tokens and the greedy loop |
 | `tensix_runner/kernels.py` | ours |  | 97 | 3 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 60 | 8 | A layer's paged KV cache for one sequence |
-| `tensix_runner/models/__init__.py` | ours |  | 54 | 1 | The model families, by the checkpoint's model_type |
+| `tensix_runner/models/__init__.py` | ours |  | 69 | 1 | The model families, by the checkpoint's model_type |
 | `tensix_runner/models/chronos3.py` | ours |  | 173 | 8 | Chronos-3 encoder and forecast head |
 | `tensix_runner/models/chronos3_export.py` | ours |  | 165 | 2 | Chronos-3 export validation and weight packing |
 | `tensix_runner/models/chronos3_inputs.py` | ours |  | 96 | 5 | Time series patches and forecast inputs |
 | `tensix_runner/models/chronos3_pcc.py` | ours |  | 117 | 3 | Forecast and layer comparison against the CPU reference |
+| `tensix_runner/models/cohere_transcribe_v2.py` | ours |  | 293 | 6 | Cohere Transcribe 2.0 and 2.0-Nano Conformer ASR runner with single-bucket trace lifecycle and 10 ms alignment |
 | `tensix_runner/models/flung.py` | ours |  | 422 | 26 | FLUNG-8B semi-AR flow-matching Text-DiT runner and sampling |
 | `tensix_runner/models/gemma4.py` | ours |  | 411 | 22 | Gemma 4's text models (gemma-4-E2B, gemma-4-E4B with per-layer inputs; gemma-4-12B) on one chip |
 | `tensix_runner/models/gemma4_memory.py` | ours |  | 112 | 3 | Gemma 4 DRAM planning and chunked LM head |
@@ -64,10 +65,13 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/glm47_moe.py` | ours |  | 126 | 6 | GLM shared and routed experts with optional kernels |
 | `tensix_runner/models/gpt_oss.py` | ours |  | 282 | 11 | gpt-oss decoder, manifest checks and sink attention |
 | `tensix_runner/models/gpt_oss_moe.py` | ours |  | 142 | 4 | gpt-oss routed experts and BFP4 weight packing |
+| `tensix_runner/models/gr00t_eagle.py` | ours |  | 161 | 6 | GR00T-N1.6, N1.5, and N1-2B Eagle-backbone VLA pure-TILE DiT runner |
 | `tensix_runner/models/gr00t_n17.py` | ours |  | 683 | 13 | GR00T-N1.7-3B VLA policy runner with zero-RM pure-TILE AlternateVLDiT |
 | `tensix_runner/models/granite.py` | ours |  | 67 | 3 | Granite dense decoder and scaling |
 | `tensix_runner/models/hunyuan.py` | ours |  | 108 | 2 | Hunyuan dense decoder with NTK RoPE and post-rotation Q/K norms |
 | `tensix_runner/models/inkling2_loop.py` | ours |  | 268 | 5 | Inkling-2 / Varloop recurrent MoE runner and export.json loader |
+| `tensix_runner/models/kandinsky_sr2.py` | ours |  | 174 | 10 | Kandinsky-ImageSR-2.0 1-step flow-matching super-resolution visual DiT runner |
+| `tensix_runner/models/lemondecider.py` | ours |  | 236 | 11 | LemonDecider-4B prefill-only hybrid Gated DeltaNet and bidirectional attention classifier |
 | `tensix_runner/models/llama_memory.py` | ours |  | 80 | 2 | Phi-4 DRAM fit checks for the Llama decoder |
 | `tensix_runner/models/ministral3.py` | ours |  | 116 | 6 | Ministral 3 text decoder with YaRN and position-dependent query scaling |
 | `tensix_runner/models/nemotron_h.py` | ours |  | 276 | 10 | Nemotron-H decoder with Mamba-2, attention and routed experts |
@@ -106,6 +110,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_bfp.py` | ours |  | 21 | 2 | The torch grid check: bfp() on hand-computed blocks and on_grid() on rounded and raw weights |
 | `tests/test_bounds.py` | ours |  | 237 | 2 | Count and length checks before the runner runs: speculation's k, the greedy check's lengths and allocation, the benchmark's lengths, zero and negative generation counts, and a pcc command line that checks nothing |
 | `tests/test_chronos3.py` | ours |  | 159 | 14 | Chronos-3 input, export and forecast tests |
+| `tests/test_cohere_gr00t_kandinsky_lemon.py` | ours |  | 120 | 9 | Host tests for Cohere-Transcribe-2.0, GR00T-Eagle, Kandinsky-ImageSR-2.0, and LemonDecider-4B |
 | `tests/test_conftest_env.py` | ours |  | 10 | 1 | The conftest rule that turns off the instruction the simulator does not support |
 | `tests/test_device.py` | ours |  | 18 | 2 |  |
 | `tests/test_download.py` | ours |  | 59 | 3 | Download layout and CLI checks with Hugging Face calls stubbed |

@@ -62,6 +62,10 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | Chronos-3 | chronos-3-large (BFP4) | Blackhole | layers |
 | Whisper | whisper-large-v3 (BFP4) | Blackhole | full model (transcription) |
 | Whisper | whisper-large-v3-turbo (BFP4) | Blackhole | layers |
+| Cohere Transcribe 2.0 | Cohere-Transcribe-2.0 / 2.0-Nano (BFP8) | Blackhole | tiny end-to-end |
+| GR00T | GR00T-N1.7 / N1.6 / N1.5 / N1-2B (BFP8, BFP4) | Blackhole | tiny end-to-end |
+| Kandinsky ImageSR 2.0 | Kandinsky-ImageSR-2.0 (BFP8, BFP4) | Blackhole | tiny end-to-end |
+| LemonDecider | LemonDecider-4B-preview (BFP8, BFP4) | Blackhole | tiny end-to-end |
 | Qwen3-TTS | Qwen3-TTS-12Hz-0.6B-CustomVoice (BFP4) | Blackhole | full model (speech) |
 | Qwen3-TTS | Qwen3-TTS-12Hz-0.6B-CustomVoice (BFP8) | Blackhole | layers |
 

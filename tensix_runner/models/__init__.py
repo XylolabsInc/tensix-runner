@@ -29,6 +29,19 @@ FAMILIES = {
     "gemma4_unified": "gemma4",
     "glm4_moe_lite": "glm47",
     "Gr00tN1d7": "gr00t_n17",
+    "Gr00tN1d6": "gr00t_eagle",
+    "gr00t_n1_6": "gr00t_eagle",
+    "Gr00tN1d5": "gr00t_eagle",
+    "gr00t_n1_5": "gr00t_eagle",
+    "GR00T_N1": "gr00t_eagle",
+    "Gr00tN1": "gr00t_eagle",
+    "gr00t_n1": "gr00t_eagle",
+    "cohere_asr_v2": "cohere_transcribe_v2",
+    "cohere_transcribe_v2": "cohere_transcribe_v2",
+    "kandinsky_sr2": "kandinsky_sr2",
+    "kandinsky_imagesr_2": "kandinsky_sr2",
+    "lemondecider": "lemondecider",
+    "lemon_decider": "lemondecider",
     "flung": "flung",
     "inkling2_loop": "inkling2_loop",
     "inkling2_loop_text": "inkling2_loop",
@@ -45,12 +58,27 @@ def check_modes(export, *, trace=False, speculative=False):
     if (trace or speculative) and getattr(export, "is_qwen4_moe", False):
         mode = "trace" if trace else "speculative decode and MTP"
         raise NotImplementedError(f"qwen4_moe: {mode}")
-    if speculative and getattr(export, "model_type", None) == "Gr00tN1d7":
-        raise NotImplementedError("Gr00tN1d7 does not support speculative text decoding")
+    if speculative and getattr(export, "model_type", None) in (
+        "Gr00tN1d7",
+        "Gr00tN1d6",
+        "gr00t_n1_6",
+        "Gr00tN1d5",
+        "gr00t_n1_5",
+        "GR00T_N1",
+        "Gr00tN1",
+        "gr00t_n1",
+        "cohere_asr_v2",
+        "cohere_transcribe_v2",
+    ):
+        raise NotImplementedError(f"{export.model_type} does not support speculative text decoding")
     if (trace or speculative) and getattr(export, "model_type", None) in (
         "flung",
         "inkling2_loop",
         "inkling2_loop_text",
+        "kandinsky_sr2",
+        "kandinsky_imagesr_2",
+        "lemondecider",
+        "lemon_decider",
     ):
         mode = "trace" if trace else "speculative decode and MTP"
         raise NotImplementedError(f"{export.model_type}: {mode}")
@@ -128,6 +156,22 @@ def load(export, device, **kw):
         from .gr00t_n17 import Gr00tN1d7
 
         return Gr00tN1d7(export, device, **kw)
+    if family == "gr00t_eagle":
+        from .gr00t_eagle import Gr00tEagleDiT
+
+        return Gr00tEagleDiT(export, device, **kw)
+    if family == "cohere_transcribe_v2":
+        from .cohere_transcribe_v2 import CohereTranscribeV2
+
+        return CohereTranscribeV2(export, device, **kw)
+    if family == "kandinsky_sr2":
+        from .kandinsky_sr2 import KandinskySR2DiT
+
+        return KandinskySR2DiT(export, device, **kw)
+    if family == "lemondecider":
+        from .lemondecider import LemonDecider
+
+        return LemonDecider(export, device, **kw)
     if family == "flung":
         from .flung import Flung
 

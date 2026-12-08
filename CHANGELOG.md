@@ -13,7 +13,16 @@
 - Gemma 4 / MedGemma-2 grouped MoE prefill reuse, `--bfp4-lofi` and `--head-lofi` LoFi math fidelity controls on
   `bfloat4_b` projections, and `--topk-swar` SWAR top-k forwarding to `dense_reader`.
 - GR00T-N1.7-3B (`Gr00tN1d7`) vision-language-action policy runner with zero-RM pure-TILE AlternateVLDiT and
-  `tensix-runner act` CLI command (`--eid`, `--profile safe|lofi|turbo`, `--trace`).
+  `tensix-runner act` CLI command (`--eid`, `--profile safe|lofi|turbo`, `--trace`), plus Eagle-backbone
+  `Gr00tEagleDiT` (`Gr00tN1d6`, `Gr00tN1d5`, `GR00T_N1`) covering GR00T-N1.6-3B, GR00T-N1.5-3B, and GR00T-N1-2B.
+- Cohere Transcribe 2.0 and 2.0-Nano (`cohere_asr_v2`, `cohere_transcribe_v2`) Conformer ASR runner with native BF16
+  subsampling, `SingleBucketTrace` explicit-release trace lifecycle, 10 ms word-timestamp alignment heads, and
+  auto-LID prompt builder.
+- Kandinsky-ImageSR-2.0 (`kandinsky_sr2`, `kandinsky_imagesr_2`) 1-step flow-matching visual super-resolution DiT
+  runner with baked per-timestep modulation tables, static 3D RoPE, and pre-permuted `(ph, pw, C)` output layer.
+- LemonDecider-4B-preview (`lemondecider`, `lemon_decider`) prefill-only hybrid Gated DeltaNet + bidirectional
+  attention decision classifier with zero KV cache, BFP8 GDN gate retention under BFP4, and on-device 255-option
+  BF16 readout.
 - FLUNG-8B (`flung`) semi-AR flow-matching Text-DiT runner with 34 gated AdaLN blocks, fused HiFi4 AdaLN and
   `addcmul` residual gates, exact SDPA and Q/K RMSNorm, hybrid `p2_pareto` precision detection, 15/32/64-NFE
   denoising schedules, paired 1-axis RoPE, deterministic SDE backtrack + Euler jump sampling, and optional
