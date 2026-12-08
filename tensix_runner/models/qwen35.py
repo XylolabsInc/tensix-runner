@@ -380,7 +380,7 @@ class GatedDeltaNet:
         gdec, beta = self._gates(h, T)
         if n < T:  # padded positions: identity updates
             if c.moe:
-                pos = ttnn.moreh.arange(0, T, 1, h.device(), dtype=ttnn.float32)
+                pos = ttnn.moreh_arange(0, T, 1, h.device(), dtype=ttnn.float32)
                 m = ttnn.reshape(ttnn.lt(pos, n), (1, T, 1))
             else:
                 keep = torch.zeros(1, T, c.v_heads)

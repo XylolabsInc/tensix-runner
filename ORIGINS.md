@@ -24,7 +24,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 79 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 81 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 138 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
@@ -79,7 +79,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/qwen3_tts.py` | ours |  | 451 | 7 | Qwen3-TTS talker, code predictor and speech synthesis |
 | `tensix_runner/models/qwen3_vl.py` | ours |  | 157 | 3 | Qwen3-VL decoder, image embedding splice and multimodal RoPE |
 | `tensix_runner/models/qwen3_vl_vision.py` | ours |  | 187 | 10 | Qwen3-VL vision encoder, weight packing and memory planning |
-| `tensix_runner/models/qwen4_moe.py` | ours |  | 914 | 35 | Qwen4 MoE decoder with 4-stream mHC, PLE, sigmoid GDN and optional kernels |
+| `tensix_runner/models/qwen4_moe.py` | ours |  | 1114 | 48 | Qwen4 MoE decoder with 4-stream mHC, PLE, sigmoid GDN and optional kernels |
 | `tensix_runner/models/rldx.py` | ours |  | 210 | 1 | RLDX-1.1 GR-1 policy graph |
 | `tensix_runner/models/rldx_action.py` | ours |  | 82 | 1 | GR-1 action flow and joint projections |
 | `tensix_runner/models/rldx_io.py` | ours |  | 124 | 5 | GR-1 export, observations and token positions |
@@ -139,7 +139,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_qwen3_tts.py` | ours |  | 346 | 9 | Speech manifests, frame scheduling, sampling and WAV handling |
 | `tests/test_qwen3_vl.py` | ours |  | 552 | 17 | Qwen3-VL image input, tensor layouts and layer checks |
 | `tests/test_review_fixes.py` | ours |  | 167 | 6 | Regression tests for the 2026-11-28 review fixes, mostly on the host with stand-ins for the device; the decode sharding and compute-config tests use ttnn (and ttsim) |
-| `tests/test_qwen4_moe.py` | ours |  | 372 | 7 | Qwen4 MoE host tests, parity references, and Blackhole ttsim 3-layer check |
+| `tests/test_qwen4_moe.py` | ours |  | 402 | 7 | Qwen4 MoE host tests, parity references, and Blackhole ttsim 3-layer check |
 | `tests/test_rldx.py` | ours |  | 177 | 4 | GR-1 policy layout, stage and command tests |
 | `tests/test_speech_worker.py` | ours |  | 262 | 7 | Whisper and Qwen3-TTS worker requests on the host |
 | `tests/test_whisper.py` | ours |  | 263 | 4 | Whisper audio features, export checks and layer comparisons |

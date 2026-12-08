@@ -5,8 +5,11 @@
 - Worker `transcribe` (Whisper) and `speak` (Qwen3-TTS) requests that share the CLI's inference paths, with an
   optional `audio_start` frame that marks when the work began.
 - Qwen4 MoE (`qwen4_moe`, `qwen4_moe_text`) decoder with 4-stream manifold Hyper-Connections (mHC), sigmoid-gated
-  Gated DeltaNet, Per-Layer Embedding (PLE) with INT2-b32 sidecar tables and dilated causal conv ring, and optional
-  `tensix-kernels` integration (`mhc`, `ple`, `moe.router_fused`, sigmoid `gated_delta`).
+  Gated DeltaNet (forwarding `cold_os=True` when supported), Per-Layer Embedding (PLE) with INT2-b32 sidecar
+  tables and dilated causal conv ring, fused `[q | gate | k | v]` full-attention projection, and optional
+  `tensix-kernels` integration (`mhc.mega` single-dispatch with fused router and cross-layer inject fusion,
+  `mhc.mhc4`, `moe.moe_fast`, `moe.router_fused`, `attention.prep_kv`, `lm_head_topk.fast_head`, `ple`, and
+  sigmoid `gated_delta`).
 - Gemma 4 / MedGemma-2 grouped MoE prefill reuse, `--bfp4-lofi` and `--head-lofi` LoFi math fidelity controls on
   `bfloat4_b` projections, and `--topk-swar` SWAR top-k forwarding to `dense_reader`.
 - GR00T-N1.7-3B (`Gr00tN1d7`) vision-language-action policy runner with zero-RM pure-TILE AlternateVLDiT and

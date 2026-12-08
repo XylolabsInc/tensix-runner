@@ -665,15 +665,19 @@ def ple_forward_ref(
 
 @dataclass(frozen=True)
 class OptionalKernels:
-    """Optional `tensix-kernels` v2 packages probed at load time (None when absent)."""
+    """Optional `tensix-kernels` packages probed at load time (None when absent)."""
 
     mhc: object = None
+    mhc_mega: object = None
     router_fused: object = None
+    moe_fast: object = None
     append_shared_expert: object = None
+    attn_prep_kv: object = None
     gdn_scan: object = None
     gdn_decode: object = None
     ple_gather: object = None
     ple_fused: object = None
+    fast_head: object = None
 
 
 def _has_param(fn, name: str) -> bool:
@@ -708,6 +712,24 @@ def probe_optional_kernels() -> OptionalKernels:
     except ImportError:
         pass
 
+    mhc_mega_mod = None
+    try:
+        from mhc import mega as _mhc_mega
+
+        if all(
+            hasattr(_mhc_mega, attr)
+            for attr in (
+                "pack_w_down_mega",
+                "pack_w_up_mega",
+                "pack_gamma_mega",
+                "pack_router_mega",
+                "mhc_mega_op",
+            )
+        ):
+            mhc_mega_mod = _mhc_mega
+    except ImportError:
+        pass
+
     router_fused_mod = None
     try:
         from moe import router_fused as _rf
@@ -717,11 +739,29 @@ def probe_optional_kernels() -> OptionalKernels:
     except ImportError:
         pass
 
+    moe_fast_mod = None
+    try:
+        from moe import moe_fast as _mf
+
+        if hasattr(_mf, "gate_up_fast") and hasattr(_mf, "down_fast"):
+            moe_fast_mod = _mf
+    except ImportError:
+        pass
+
     append_shared = None
     try:
         from moe import moe8 as _moe8
 
         append_shared = getattr(_moe8, "append_shared_expert", None)
+    except ImportError:
+        pass
+
+    attn_prep_kv_mod = None
+    try:
+        from attention import prep_kv as _pkv
+
+        if hasattr(_pkv, "attn_prep_kv"):
+            attn_prep_kv_mod = _pkv
     except ImportError:
         pass
 
@@ -753,14 +793,27 @@ def probe_optional_kernels() -> OptionalKernels:
     except ImportError:
         pass
 
+    fast_head_mod = None
+    try:
+        from lm_head_topk import fast_head as _fh
+
+        if hasattr(_fh, "pack_lmhead_subblock") and hasattr(_fh, "FastDeviceHead"):
+            fast_head_mod = _fh
+    except ImportError:
+        pass
+
     return OptionalKernels(
         mhc=mhc_mod,
+        mhc_mega=mhc_mega_mod,
         router_fused=router_fused_mod,
+        moe_fast=moe_fast_mod,
         append_shared_expert=append_shared,
+        attn_prep_kv=attn_prep_kv_mod,
         gdn_scan=gdn_scan_mod,
         gdn_decode=gdn_decode_mod,
         ple_gather=ple_gather_mod,
         ple_fused=ple_fused_mod,
+        fast_head=fast_head_mod,
     )
 
 
@@ -889,10 +942,46 @@ def _outer_4x1_1xh(col_4x1, row_1xh):
 # --- four-stream manifold Hyper-Connections (mHC) -----------------------------------------------
 
 
+def _pick_mega_grid(dram_banks: int, wt: int, lr_t: int, *, use_combine: bool):
+    """Pick largest (banks, cpb) <= dram_banks satisfying mhc_mega_op core and tiles/core limits."""
+    nt = lr_t + (1 if use_combine else 0)
+    if not 2 <= nt <= 16:
+        return None
+    min_g = max(2 if use_combine else 1, lr_t)
+    best = None
+    for b in range(min(dram_banks, wt), 0, -1):
+        q_b, r_b = divmod(wt, b)
+        b_lens = [q_b + (1 if i < r_b else 0) for i in range(b)]
+        for cpb in (3, 2, 1):
+            g = b * cpb
+            if g < min_g or g > TILE:
+                continue
+            njs = []
+            for nb in b_lens:
+                qc, rc = divmod(nb, cpb)
+                njs.extend(qc + (1 if i < rc else 0) for i in range(cpb))
+            min_nj, max_nj = min(njs), max(njs)
+            if min_nj < 1 or max_nj > 6 or (max_nj > 4 and min_nj < 4):
+                continue
+            score = (max_nj <= 4, b, cpb)
+            if best is None or score > best[0]:
+                best = (score, (b, cpb))
+    return None if best is None else best[1]
+
+
 class HyperConnection:
     """One 4-stream manifold Hyper-Connection site (attn, mlp, or final mixer)."""
 
-    def __init__(self, model, prefix: str, fmt_fn, *, use_combine: bool = True):
+    def __init__(
+        self,
+        model,
+        prefix: str,
+        fmt_fn,
+        *,
+        use_combine: bool = True,
+        router_host: torch.Tensor | None = None,
+        shared_gate_host: torch.Tensor | None = None,
+    ):
         ex, dev, c = model.export, model.device, model.cfg
         self.model = model
         self.dim = c.dim
@@ -923,13 +1012,123 @@ class HyperConnection:
             # Width is hc_count (4 < TILE); keep interleaved DRAM so dense-reader bank width never pads.
             self.w_inject = ops.matrix(dev, w_inj_raw, self.inj_fmt, kernel=False)
 
-        # Optional tensix-kernels v2 mHC decode path.
+        # Optional tensix-kernels single-dispatch mhc.mega (preferred) or mhc.mhc4 decode path.
+        self.mega_k = None
+        self.mega_gamma = self.mega_w_down = self.mega_w_up = self.mega_router = None
+        self.mega_banks = self.mega_cpb = None
         self.mhc_k = None
         self.w_down_sk = self.w_up_grp = None
         self.mhc_banks = self.mhc_cpb = None
+
+        mega = model.opt_kernels.mhc_mega
+        if mega is not None:
+            self._init_mhc_mega(
+                mega, dev, norm_w, w_down_raw, w_up_raw, w_inj_raw, router_host, shared_gate_host
+            )
         mhc = model.opt_kernels.mhc
-        if mhc is not None:
+        if self.mega_k is None and mhc is not None:
             self._init_mhc_kernels(mhc, dev, w_down_raw, w_up_raw, w_inj_raw)
+
+    def _init_mhc_mega(
+        self, mega, dev, norm_w, w_down_raw, w_up_raw, w_inj_raw, router_host, shared_gate_host
+    ):
+        import ttnn
+
+        wt = self.dim // TILE
+        lr_t = self.lowrank // TILE
+        chosen = _pick_mega_grid(
+            self.model.device_info.dram_banks, wt, lr_t, use_combine=self.use_combine
+        )
+        if chosen is None:
+            return
+        b, cpb = chosen
+        gamma_4d = (norm_w.float() + 1.0).to(torch.bfloat16).reshape(1, 1, self.hc_count, self.dim)
+        w_down_t = w_down_raw.T.contiguous()
+        w_up_t = w_up_raw.T.contiguous()
+        w_inj_t = w_inj_raw.T.contiguous() if self.use_combine else None
+        try:
+            self.mega_gamma = mega.pack_gamma_mega(dev, gamma_4d, banks=b, compact=True)
+            self.mega_w_down = mega.pack_w_down_mega(
+                dev,
+                w_down_t,
+                w_inj_t,
+                dtype=weights.dtype(self.down_fmt),
+                banks=b,
+                cores_per_bank=cpb,
+            )
+            self.mega_w_up = mega.pack_w_up_mega(
+                dev, w_up_t, dtype=weights.dtype(self.up_fmt), banks=b
+            )
+        except (ValueError, RuntimeError):
+            self.mega_gamma = self.mega_w_down = self.mega_w_up = None
+            return
+
+        if router_host is not None and shared_gate_host is not None:
+            m = self.model.cfg.moe
+            g = b * cpb
+            if (
+                m.experts % TILE == 0
+                and 1 <= m.k <= 15
+                and m.experts // TILE + 1 <= g
+                and (m.experts // TILE) * 8 * m.k + 4 <= 2048
+            ):
+                try:
+                    self.mega_router = mega.pack_router_mega(
+                        dev,
+                        router_host,
+                        shared_gate_host,
+                        dtype=ttnn.bfloat16,
+                        banks=b,
+                        cores_per_bank=cpb,
+                    )
+                except (ValueError, RuntimeError):
+                    self.mega_router = None
+
+        self.mega_k = mega
+        self.mega_banks, self.mega_cpb = b, cpb
+
+    def decode_mega(
+        self,
+        hyper,
+        *,
+        branch_out=None,
+        inject_col=None,
+        ids_out=None,
+        w_out=None,
+    ):
+        """Run single-dispatch mhc_mega_op ([inject+]pre + down_up [+ router])."""
+        import ttnn
+
+        m = self.model.cfg.moe
+        use_router = self.mega_router is not None and ids_out is not None and w_out is not None
+        return self.mega_k.mhc_mega_op(
+            hyper,
+            self.mega_gamma,
+            self.mega_w_down,
+            self.mega_w_up,
+            branch_out=branch_out,
+            inject_col=inject_col,
+            use_combine=self.use_combine,
+            eps=self.eps,
+            lowrank=self.lowrank,
+            out_mem=ttnn.DRAM_MEMORY_CONFIG,
+            hyper_mem=ttnn.DRAM_MEMORY_CONFIG,
+            inject_mem=ttnn.DRAM_MEMORY_CONFIG,
+            router_sk=self.mega_router if use_router else None,
+            ids_out=ids_out if use_router else None,
+            w_out=w_out if use_router else None,
+            router_e=m.experts,
+            router_k=m.k,
+            router_slot_id=m.experts,
+            banks=self.mega_banks,
+            cores_per_bank=self.mega_cpb,
+            pack128=True,
+            dual_noc_comm=True,
+            fast_topk=2,
+            live_face=True,
+            local_const=True,
+            live_out=False,
+        )
 
     def _init_mhc_kernels(self, mhc, dev, w_down_raw, w_up_raw, w_inj_raw):
         wt = self.dim // TILE
@@ -1153,6 +1352,21 @@ class SigmoidGatedDeltaNet(qwen35.GatedDeltaNet):
     with matching keyword arguments, falling back to stock TT-NN Gated Delta Rule ops otherwise.
     """
 
+    def __init__(self, model, i: int):
+        super().__init__(model, i)
+        import ttnn
+
+        ex = model.export
+        p = f"{ex.prefix}layers.{i}.linear_attn."
+        nw = ex.get(p + "norm.weight").bfloat16().reshape(1, 1, 1, model.cfg.v_dim)
+        self.norm_tile = ttnn.as_tensor(
+            nw,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=model.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
     def _out(self, o, z):
         import ttnn
 
@@ -1165,28 +1379,42 @@ class SigmoidGatedDeltaNet(qwen35.GatedDeltaNet):
         ttnn.deallocate(y)
         return out
 
-    def _kernel_decode_sigmoid(self, q, k, v, gdec, beta, z):
+    def _kernel_decode_sigmoid(self, x, gdec, beta, z):
         """Try `gated_delta.gdn_decode.gated_delta_decode(..., output_gate_type='sigmoid')`."""
         gd = self.model.opt_kernels.gdn_decode
         if gd is None:
             return None
         fn = gd.gated_delta_decode
         params = inspect.signature(fn).parameters
-        required = {"gate", "norm_weight", "norm_eps", "output_gate_type"}
+        required = {
+            "num_heads",
+            "num_v_heads",
+            "head_k_dim",
+            "head_v_dim",
+            "gate",
+            "norm_weight",
+            "norm_eps",
+            "output_gate_type",
+        }
         if not required.issubset(params):
             return None
-        return fn(
-            q,
-            k,
-            v,
-            gdec,
-            beta,
-            self.state,
-            gate=z,
-            norm_weight=self.norm,
-            norm_eps=self.model.cfg.eps,
-            output_gate_type="sigmoid",
-        )
+        c = self.model.cfg
+        if c.k_dim != c.v_dim:
+            return None
+        kwargs = {
+            "num_heads": c.k_heads,
+            "num_v_heads": c.v_heads,
+            "head_k_dim": c.k_dim,
+            "head_v_dim": c.v_dim,
+            "cols": (0, self.kd // TILE, (2 * self.kd) // TILE),
+            "gate": z,
+            "norm_weight": self.norm_tile,
+            "norm_eps": c.eps,
+            "output_gate_type": "sigmoid",
+        }
+        if "cold_os" in params:
+            kwargs["cold_os"] = True
+        return fn(x, gdec, beta, self.state, **kwargs)
 
     def decode(self, h, cos, sin, pos, mcs):
         if mcs["users"] == 1 and self.model.opt_kernels.gdn_decode is not None:
@@ -1194,7 +1422,7 @@ class SigmoidGatedDeltaNet(qwen35.GatedDeltaNet):
 
             c = self.model.cfg
             qkv = ops.linear(h, self.wqkv, ops.fidelity_for(self.qkv_fmt))
-            z = ops.linear(h, self.wz, ops.fidelity_for(self.z_fmt))
+            z = ops.rows(ops.linear(h, self.wz, ops.fidelity_for(self.z_fmt)), 1)
             gdec, beta = self._gates(h, 1)
             k_len = c.conv
             qkv = ops.rows(qkv, 1)
@@ -1206,20 +1434,26 @@ class SigmoidGatedDeltaNet(qwen35.GatedDeltaNet):
             ttnn.copy(qkv, self.conv_state[k_len - 2])
             ttnn.deallocate(qkv)
             x = ttnn.silu(acc)
+            ttnn.deallocate(acc)
+            res = self._kernel_decode_sigmoid(x, gdec, beta, z)
+            if res is not None:
+                ttnn.deallocate(x)
+                ttnn.deallocate(z)
+                ttnn.deallocate(gdec)
+                ttnn.deallocate(beta)
+                o = res[0] if isinstance(res, tuple) else res
+                y = ttnn.reshape(o, (1, 1, 1, self.vd))
+                out = ops.linear(y, self.wout, ops.fidelity_for(self.out_fmt))
+                ttnn.deallocate(y)
+                return out
             q = self._l2(ttnn.slice(x, [0, 0, 0, 0], [1, 1, 1, self.kd]), c.k_heads)
             kk = self._l2(ttnn.slice(x, [0, 0, 0, self.kd], [1, 1, 1, 2 * self.kd]), c.k_heads)
             v = ttnn.reshape(
                 ttnn.slice(x, [0, 0, 0, 2 * self.kd], [1, 1, 1, self.conv_dim]),
                 (1, 1, c.v_heads, c.v_dim),
             )
+            ttnn.deallocate(x)
             z_4d = ttnn.reshape(z, (1, 1, c.v_heads, c.v_dim))
-            res = self._kernel_decode_sigmoid(q, kk, v, gdec, beta, z_4d)
-            if res is not None:
-                o = res[0] if isinstance(res, tuple) else res
-                y = ttnn.reshape(o, (1, 1, 1, self.vd))
-                out = ops.linear(y, self.wout, ops.fidelity_for(self.out_fmt))
-                ttnn.deallocate(y)
-                return out
             o, st = ttnn.transformer.fused_recurrent_gated_delta_rule(
                 q, kk, v, gdec, beta, initial_state=self.state, output_final_state=True
             )
@@ -1230,6 +1464,186 @@ class SigmoidGatedDeltaNet(qwen35.GatedDeltaNet):
         return super().decode(h, cos, sin, pos, mcs)
 
 
+# --- fused QKV + single-dispatch attention prep & BFP8 paged KV update --------------------------
+
+
+class Qwen4GatedAttention(qwen35.GatedAttention):
+    """Gated full attention with optional fused [q | gate | k | v] linear + attn_prep_kv."""
+
+    def __init__(self, model, i: int):
+        import ttnn
+
+        ex, dev, c = model.export, model.device, model.cfg
+        apkv = model.opt_kernels.attn_prep_kv
+        fmts = [ex.formats[(i, f"self_attn.{n}_proj")] for n in "qkv"]
+        self.prep_kv = None
+        self.wqkv_fused = None
+        self.q_norm_tile = self.k_norm_tile = None
+
+        can_fuse = (
+            apkv is not None
+            and len(set(fmts)) == 1
+            and 1 <= c.heads <= TILE
+            and 1 <= c.kv_heads <= TILE
+            and c.head_dim % (2 * TILE) == 0
+        )
+        if not can_fuse:
+            super().__init__(model, i)
+            return
+
+        self.model = model
+        p = f"{ex.prefix}layers.{i}.self_attn."
+        self.qkv_fmt = fmts[0]
+        self.o_fmt = ex.formats[(i, "self_attn.o_proj")]
+        d, perm = c.head_dim, model.perm
+        qg = ex.get(p + "q_proj.weight").reshape(c.heads, 2, d, -1)
+        q = qwen35.permute_heads(qg[:, 0].reshape(c.heads * d, -1), d, perm)
+        gate = qg[:, 1].reshape(c.heads * d, -1).contiguous()
+        k = qwen35.permute_heads(ex.get(p + "k_proj.weight"), d, perm)
+        v = ex.get(p + "v_proj.weight")
+
+        # Single fused projection [q | gate | k | v] serves both prefill and single-dispatch decode.
+        self.wqkv_fused = model.matrix(dev, torch.cat([q, gate, k, v], 0), self.qkv_fmt)
+        self.wo = model.matrix(dev, ex.get(p + "o_proj.weight"), self.o_fmt)
+        qn_raw = ex.get(p + "q_norm.weight")[perm]
+        kn_raw = ex.get(p + "k_norm.weight")[perm]
+        self.q_norm = model.offset_norm(qn_raw)
+        self.k_norm = model.offset_norm(kn_raw)
+        self.q_norm_tile = ttnn.as_tensor(
+            (qn_raw.float() + 1.0).to(torch.bfloat16).reshape(1, 1, 1, d).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.k_norm_tile = ttnn.as_tensor(
+            (kn_raw.float() + 1.0).to(torch.bfloat16).reshape(1, 1, 1, d).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.kv = qwen35.PagedKV(dev, c.kv_heads, d, model.max_seq)
+        # Switch paged KV cache buffers to bfloat8_b so attn_prep_kv patches rows directly in place.
+        k_shape = list(self.kv.k.shape)
+        ttnn.deallocate(self.kv.k)
+        ttnn.deallocate(self.kv.v)
+        self.kv.k = ttnn.zeros(
+            k_shape,
+            dtype=ttnn.bfloat8_b,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.kv.v = ttnn.zeros(
+            k_shape,
+            dtype=ttnn.bfloat8_b,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.prep_kv = apkv
+
+    def prefill(self, h, cos, sin, n):
+        if self.prep_kv is None:
+            return super().prefill(h, cos, sin, n)
+        import ttnn
+
+        c = self.model.cfg
+        t = h.shape[-2]
+        qd = c.heads * c.head_dim
+        kvd = c.kv_heads * c.head_dim
+        raw = ops.linear(h, self.wqkv_fused, ops.fidelity_for(self.qkv_fmt))
+        q_part = ttnn.slice(raw, [0, 0, 0, 0], [1, 1, t, qd])
+        gate = ttnn.slice(raw, [0, 0, 0, qd], [1, 1, t, 2 * qd])
+        kv_part = ttnn.slice(raw, [0, 0, 0, 2 * qd], [1, 1, t, 2 * qd + 2 * kvd])
+        ttnn.deallocate(raw)
+        qkv = ttnn.concat([q_part, kv_part], dim=3)
+        ttnn.deallocate(q_part)
+        ttnn.deallocate(kv_part)
+
+        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+            qkv,
+            num_heads=c.heads,
+            num_kv_heads=c.kv_heads,
+            transpose_k_heads=False,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        ttnn.deallocate(qkv)
+        q = ttnn.experimental.rotary_embedding_hf(
+            self._head_norm(q, self.q_norm, False), cos, sin, is_decode_mode=False
+        )
+        k = ttnn.experimental.rotary_embedding_hf(
+            self._head_norm(k, self.k_norm, False), cos, sin, is_decode_mode=False
+        )
+        k8 = ttnn.typecast(k, ttnn.bfloat8_b)
+        v8 = ttnn.typecast(v, ttnn.bfloat8_b)
+        self.kv.fill(k8, v8)
+        ttnn.deallocate(k8)
+        ttnn.deallocate(v8)
+        a = ttnn.transformer.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            is_causal=True,
+            scale=1.0 / math.sqrt(c.head_dim),
+            compute_kernel_config=ops.compute_config("hifi4"),
+            program_config=ops.sdpa_config(self.model.device),
+        )
+        for tmp in (q, k, v):
+            ttnn.deallocate(tmp)
+        o = ttnn.experimental.nlp_concat_heads(a, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(a)
+        y = ttnn.multiply(gate, o, input_tensor_a_activations=[ttnn.UnaryOpType.SIGMOID])
+        ttnn.deallocate(gate)
+        ttnn.deallocate(o)
+        out = ops.linear(y, self.wo, ops.fidelity_for(self.o_fmt))
+        ttnn.deallocate(y)
+        return out
+
+    def decode(self, h, cos, sin, pos, mcs):
+        if self.prep_kv is None or mcs["users"] != 1:
+            return super().decode(h, cos, sin, pos, mcs)
+        import ttnn
+
+        c = self.model.cfg
+        raw = ops.linear(h, self.wqkv_fused, ops.fidelity_for(self.qkv_fmt), ttnn.L1_MEMORY_CONFIG)
+        q_dram, gate_l1 = self.prep_kv.attn_prep_kv(
+            raw,
+            self.q_norm_tile,
+            self.k_norm_tile,
+            cos,
+            sin,
+            self.kv.k,
+            self.kv.v,
+            pos,
+            self.kv.table(1),
+            kv_src=None,
+            eps=c.eps,
+            heads=c.heads,
+            kv_heads=c.kv_heads,
+            head_dim=c.head_dim,
+            rotary_dim=c.head_dim,
+            q_then_gate=True,
+            batch4=True,
+        )
+        ttnn.deallocate(raw)
+        a = self.kv.attend(q_dram, pos, 1.0 / math.sqrt(c.head_dim), ops.compute_config("hifi4"), 1)
+        ttnn.deallocate(q_dram)
+        a = ttnn.to_memory_config(a, mcs["sdpa_out"])
+        o = ttnn.experimental.nlp_concat_heads_decode(a, num_heads=c.heads)
+        ttnn.deallocate(a)
+        o = ops.rows(ttnn.to_memory_config(o, ttnn.DRAM_MEMORY_CONFIG), 1)
+        gate = ttnn.to_memory_config(gate_l1, ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(gate_l1)
+        y = ttnn.multiply(gate, o, input_tensor_a_activations=[ttnn.UnaryOpType.SIGMOID])
+        ttnn.deallocate(gate)
+        ttnn.deallocate(o)
+        out = ops.linear(y, self.wo, ops.fidelity_for(self.o_fmt))
+        ttnn.deallocate(y)
+        return out
+
+
 # --- sparse MoE (v2 kernels, base kernels, and standalone TT-NN fallback) -----------------------
 
 
@@ -1237,9 +1651,20 @@ def _sparse_program(device, width: int):
     import ttnn
 
     grid = device.compute_with_storage_grid_size()
-    per_core = ceil((width // TILE) / (grid.x * grid.y))
+    nt = width // TILE
+    # Pick a rectangular core grid (gx, gy) whose core count equals num_cores_with_work
+    # (ceil(nt / per_core)) so 1D mcast_in0 satisfies num_cores_with_work == gx * gy.
+    best = (1, 1, nt)
+    for gx in range(min(nt, grid.x), 0, -1):
+        for gy in range(min(grid.y, nt // gx), 0, -1):
+            cores = gx * gy
+            per_core = ceil(nt / cores)
+            if ceil(nt / per_core) == cores and cores > best[0] * best[1]:
+                best = (gx, gy, per_core)
+                break
+    gx, gy, per_core = best
     return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-        compute_with_storage_grid_size=ttnn.CoreCoord(grid.x, grid.y),
+        compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy),
         in0_block_w=1,
         out_subblock_h=1,
         out_subblock_w=1,
@@ -1270,6 +1695,8 @@ class Qwen4SparseMLP:
         self.router_banks = self.router_cpb = None
         self.shared_folded = False
         self.base_mlp = None
+        self.moe_fast = model.opt_kernels.moe_fast
+        self.can_use_pre_routed = False
 
         if kernels.enabled():
             self._init_kernel_path(model, i)
@@ -1376,12 +1803,89 @@ class Qwen4SparseMLP:
                         host_pack = append_shared(host_pack, s_gu, s_down)
                         self.folded_pack = moe8.pack_upload(dev, host_pack)
                         self.shared_folded = True
+        self.can_use_pre_routed = True
+
+    def _run_pack_decode(self, x, pack, ids, w, k_run: int):
+        import ttnn
+
+        moe8 = self.model.moe_kernels[1]
+        mf = self.moe_fast
+        use_fast = False
+        if mf is not None and not pack.get("gu_bias", False) and not pack.get("kblock", False):
+            g_cnt, ncmax = moe8.gu_groups(pack["I"] // TILE, pack["banks"])
+            if g_cnt == 1 and ncmax <= 8 and not pack.get("dn8", False) and 1 <= k_run <= 16:
+                use_fast = True
+
+        if use_fast:
+            kt = pack["H"] // TILE
+            it = pack["I"] // TILE
+            kw_gu = max(v for v in (8, 4, 2, 1) if kt % v == 0)
+            kw_dn = max(v for v in (8, 4, 2, 1) if it % v == 0)
+            cpb = pack["cpb"]
+            split_last = cpb == 2 and (k_run % 2 == 1)
+            h = mf.gate_up_fast(
+                x,
+                pack,
+                ids,
+                w,
+                k_run,
+                cpb=cpb,
+                kw=kw_gu,
+                ring=2,
+                xrows=0,
+                fidelity="lofi",
+                act="silu",
+                split_last=split_last,
+                compact=True,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
+            out = mf.down_fast(
+                h,
+                pack,
+                ids,
+                k_run,
+                kw=kw_dn,
+                ring=2,
+                xrows=1,
+                fidelity="lofi",
+                compact=True,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(h)
+            return ops.rows(out, 1)
+
+        kw = {"fidelity": "hifi4", "memory_config": ttnn.DRAM_MEMORY_CONFIG}
+        h = moe8.gate_up(x, pack, ids, w, k_run, act="silu", **kw)
+        out = moe8.down(h, pack, ids, k_run, **kw)
+        ttnn.deallocate(h)
+        return ops.rows(out, 1)
+
+    def decode_routed(self, x, ids, w):
+        """Run decode MoE given pre-routed `(ids, w)` tensors (k routed slots + shared gate slot)."""
+        import ttnn
+
+        m = self.cfg
+        if self.shared_folded:
+            return self._run_pack_decode(x, self.folded_pack, ids, w, m.k + 1)
+        w_rm = ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT)
+        gate_rm = ttnn.slice(w_rm, [0, 0, 0, m.k], [1, 1, 1, m.k + 1])
+        gate = ttnn.to_layout(gate_rm, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(gate_rm)
+        ttnn.deallocate(w_rm)
+        routed = self._run_pack_decode(x, self.base_mlp.pack, ids, w, m.k)
+        shared = ops.linear(self.base_mlp._shared_glu(x), self.base_mlp.down)
+        scaled = ttnn.multiply(shared, gate)
+        ttnn.deallocate(shared)
+        ttnn.deallocate(gate)
+        out = ttnn.add(routed, scaled)
+        ttnn.deallocate(routed)
+        ttnn.deallocate(scaled)
+        return out
 
     def _decode_fused_router(self, x):
         import ttnn
 
         m = self.cfg
-        moe8 = self.model.moe_kernels[1]
         k_eff = m.k + 1
         ids = ttnn.allocate_tensor_on_device(
             ttnn.Shape((1, 1, 1, k_eff)),
@@ -1408,27 +1912,9 @@ class Qwen4SparseMLP:
             banks=self.router_banks,
             cores_per_bank=self.router_cpb,
         )
-        kw = {"fidelity": "hifi4", "memory_config": ttnn.DRAM_MEMORY_CONFIG}
-        if self.shared_folded:
-            h = moe8.gate_up(x, self.folded_pack, ids, w, k_eff, act="silu", **kw)
-            out = moe8.down(h, self.folded_pack, ids, k_eff, **kw)
-            return ops.rows(out, 1)
-        # Extract shared sigmoid scalar from slot `m.k` while running routed `m.k` slots at BFP4
-        # and the shared expert at its exact declared format (e.g. BFP8).
-        w_rm = ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT)
-        gate_rm = ttnn.slice(w_rm, [0, 0, 0, m.k], [1, 1, 1, m.k + 1])
-        gate = ttnn.to_layout(gate_rm, ttnn.TILE_LAYOUT)
-        ttnn.deallocate(gate_rm)
-        ttnn.deallocate(w_rm)
-        h = moe8.gate_up(x, self.base_mlp.pack, ids, w, m.k, act="silu", **kw)
-        routed = ops.rows(moe8.down(h, self.base_mlp.pack, ids, m.k, **kw), 1)
-        shared = ops.linear(self.base_mlp._shared_glu(x), self.base_mlp.down)
-        scaled = ttnn.multiply(shared, gate)
-        ttnn.deallocate(shared)
-        ttnn.deallocate(gate)
-        out = ttnn.add(routed, scaled)
-        ttnn.deallocate(routed)
-        ttnn.deallocate(scaled)
+        out = self.decode_routed(x, ids, w)
+        ttnn.deallocate(ids)
+        ttnn.deallocate(w)
         return out
 
     def _stock_row(self, x_row, ids_row, prob_row):
@@ -2012,16 +2498,24 @@ class Qwen4Layer:
             lambda name: ex.formats[i, f"attn_hyper_connection.{name}"],
             use_combine=True,
         )
+        router_w = (
+            ex.get(ex.name(i, "mlp.gate"))
+            if model.opt_kernels.mhc_mega is not None and kernels.enabled()
+            else None
+        )
+        shared_g = ex.get(ex.name(i, "mlp.shared_expert_gate")) if router_w is not None else None
         self.mlp_hc = HyperConnection(
             model,
             p + "mlp_hyper_connection.",
             lambda name: ex.formats[i, f"mlp_hyper_connection.{name}"],
             use_combine=True,
+            router_host=router_w,
+            shared_gate_host=shared_g,
         )
         if self.kind == GDN:
             self.mix = SigmoidGatedDeltaNet(model, i)
         else:
-            self.mix = qwen35.GatedAttention(model, i)
+            self.mix = Qwen4GatedAttention(model, i)
         self.mlp = Qwen4SparseMLP(model, i)
 
     def prefill(self, streams, cos, sin, tokens=None, real_n: int | None = None):
@@ -2044,16 +2538,98 @@ class Qwen4Layer:
         ttnn.deallocate(mixed_m)
         return HyperConnection.inject_prefill(streams, y_m, inj_m)
 
-    def decode(self, hyper, cos, sin, pos, mcs, token: int | None = None, *, normed_a=None):
+    def decode(
+        self,
+        hyper,
+        cos,
+        sin,
+        pos,
+        mcs,
+        token: int | None = None,
+        *,
+        normed_a=None,
+        pending_inject=None,
+        defer_inject: bool = False,
+    ):
         import ttnn
 
         if self.ple is not None:
             if token is None:
                 raise ValueError(f"layer {self.i}: PLE decode requires the current token id")
+            if pending_inject is not None:
+                prev_hc, prev_y, prev_inj = pending_inject
+                hyper = prev_hc.inject_decode(hyper, prev_y, prev_inj)
+                pending_inject = None
             if normed_a is not None:
                 ttnn.deallocate(normed_a)
                 normed_a = None
             hyper = self.ple.decode(hyper, token)
+
+        if self.attn_hc.mega_k is not None and self.mlp_hc.mega_k is not None and normed_a is None:
+            if pending_inject is not None:
+                _prev_hc, prev_y, prev_inj = pending_inject
+                mixed_a, inj_a, h_new = self.attn_hc.decode_mega(
+                    hyper, branch_out=prev_y, inject_col=prev_inj
+                )
+                ttnn.deallocate(hyper)
+                ttnn.deallocate(prev_y)
+                ttnn.deallocate(prev_inj)
+                hyper = h_new
+            else:
+                mixed_a, inj_a, _ = self.attn_hc.decode_mega(hyper)
+
+            y_a = self.mix.decode(ops.rows(mixed_a, 1), cos, sin, pos, mcs)
+            ttnn.deallocate(mixed_a)
+
+            if self.mlp_hc.mega_router is not None and self.mlp.can_use_pre_routed:
+                k_eff = self.model.cfg.moe.k + 1
+                ids_t = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape((1, 1, 1, k_eff)),
+                    ttnn.uint16,
+                    ttnn.TILE_LAYOUT,
+                    self.model.device,
+                    ttnn.DRAM_MEMORY_CONFIG,
+                )
+                w_t = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape((1, 1, 1, k_eff)),
+                    ttnn.bfloat16,
+                    ttnn.TILE_LAYOUT,
+                    self.model.device,
+                    ttnn.DRAM_MEMORY_CONFIG,
+                )
+                mixed_m, inj_m, h_new = self.mlp_hc.decode_mega(
+                    hyper,
+                    branch_out=ops.rows(y_a, 1),
+                    inject_col=inj_a,
+                    ids_out=ids_t,
+                    w_out=w_t,
+                )
+                ttnn.deallocate(hyper)
+                ttnn.deallocate(y_a)
+                ttnn.deallocate(inj_a)
+                hyper = h_new
+                y_m = self.mlp.decode_routed(ops.rows(mixed_m, 1), ids_t, w_t)
+                ttnn.deallocate(ids_t)
+                ttnn.deallocate(w_t)
+                ttnn.deallocate(mixed_m)
+            else:
+                mixed_m, inj_m, h_new = self.mlp_hc.decode_mega(
+                    hyper, branch_out=ops.rows(y_a, 1), inject_col=inj_a
+                )
+                ttnn.deallocate(hyper)
+                ttnn.deallocate(y_a)
+                ttnn.deallocate(inj_a)
+                hyper = h_new
+                y_m = self.mlp(ops.rows(mixed_m, 1), 1)
+                ttnn.deallocate(mixed_m)
+
+            if defer_inject:
+                return hyper, (self.mlp_hc, ops.rows(y_m, 1), inj_m)
+            return self.mlp_hc.inject_decode(hyper, y_m, inj_m)
+
+        if pending_inject is not None:
+            prev_hc, prev_y, prev_inj = pending_inject
+            hyper = prev_hc.inject_decode(hyper, prev_y, prev_inj)
 
         if normed_a is None:
             normed_a = self.attn_hc.decode_pre(hyper)
@@ -2069,7 +2645,22 @@ class Qwen4Layer:
 
         y_m = self.mlp(ops.rows(mixed_m, 1), 1)
         ttnn.deallocate(mixed_m)
+        if defer_inject:
+            return hyper, (self.mlp_hc, ops.rows(y_m, 1), inj_m)
         return self.mlp_hc.inject_decode(hyper, y_m, inj_m)
+
+
+class _FastHeadAdapter:
+    """Adapt `lm_head_topk.fast_head.FastDeviceHead` to return `list[int]` like `kernels.Head`."""
+
+    def __init__(self, inner):
+        self._head = inner
+
+    def __call__(self, x, rows: int = 1):
+        return [int(v) for v in self._head(x, rows=rows).reshape(-1).tolist()]
+
+    def deallocate(self):
+        self._head.deallocate()
 
 
 class Qwen4Moe:
@@ -2154,7 +2745,20 @@ class Qwen4Moe:
                 use_combine=False,
             )
             if kernels.enabled():
-                self.khead = kernels.Head(device, ex.get(ex.head_name), fmt=ex.head_format)
+                fh = self.opt_kernels.fast_head
+                head_w = ex.get(ex.head_name)
+                if fh is not None and ex.head_format == "bfp4" and c.dim % TILE == 0:
+                    grid = device.compute_with_storage_grid_size()
+                    cpb = 2 if self.device_info.dram_banks * 2 <= grid.x * grid.y else 1
+                    kw = max(v for v in (8, 4, 2, 1) if (c.dim // TILE) % v == 0)
+                    try:
+                        self.khead = _FastHeadAdapter(
+                            fh.FastDeviceHead(device, head_w, device_pick=True, cpb=cpb, kw=kw)
+                        )
+                    except (ValueError, RuntimeError):
+                        self.khead = kernels.Head(device, head_w, fmt=ex.head_format)
+                else:
+                    self.khead = kernels.Head(device, head_w, fmt=ex.head_format)
             else:
                 self.head, self.khead = head_for(self, ex, device)
 
@@ -2209,15 +2813,65 @@ class Qwen4Moe:
 
         cur, idx = self.position(pos)
         cos, sin = self.rope.decode(idx, self.mcs["rope"])
-        for i in sorted(self.layers):
-            hyper = self.layers[i].decode(hyper, cos, sin, cur, self.mcs, token=token)
+        pending = None
+        layer_ids = sorted(self.layers)
+        for pos_idx, i in enumerate(layer_ids):
+            has_next = pos_idx + 1 < len(layer_ids)
+            next_can_fuse = (
+                (
+                    self.layers[layer_ids[pos_idx + 1]].ple is None
+                    and self.layers[layer_ids[pos_idx + 1]].attn_hc.mega_k is not None
+                )
+                if has_next
+                else (self.hc_mixer is not None and self.hc_mixer.mega_k is not None)
+            )
+            if next_can_fuse:
+                hyper, pending = self.layers[i].decode(
+                    hyper,
+                    cos,
+                    sin,
+                    cur,
+                    self.mcs,
+                    token=token,
+                    pending_inject=pending,
+                    defer_inject=True,
+                )
+            else:
+                hyper = self.layers[i].decode(
+                    hyper,
+                    cos,
+                    sin,
+                    cur,
+                    self.mcs,
+                    token=token,
+                    pending_inject=pending,
+                    defer_inject=False,
+                )
+                pending = None
         ttnn.deallocate(cos)
         ttnn.deallocate(sin)
 
-        normed = self.hc_mixer.decode_pre(hyper)
-        ttnn.deallocate(hyper)
-        mixed = self.hc_mixer.decode_mix(normed)
-        ttnn.deallocate(normed)
+        if self.hc_mixer.mega_k is not None:
+            if pending is not None:
+                _prev_hc, prev_y, prev_inj = pending
+                mixed, _, h_new = self.hc_mixer.decode_mega(
+                    hyper, branch_out=prev_y, inject_col=prev_inj
+                )
+                ttnn.deallocate(hyper)
+                ttnn.deallocate(prev_y)
+                ttnn.deallocate(prev_inj)
+                ttnn.deallocate(h_new)
+            else:
+                mixed, _, _ = self.hc_mixer.decode_mega(hyper)
+                ttnn.deallocate(hyper)
+        else:
+            if pending is not None:
+                prev_hc, prev_y, prev_inj = pending
+                hyper = prev_hc.inject_decode(hyper, prev_y, prev_inj)
+            normed = self.hc_mixer.decode_pre(hyper)
+            ttnn.deallocate(hyper)
+            mixed = self.hc_mixer.decode_mix(normed)
+            ttnn.deallocate(normed)
         out = self.greedy_normed(mixed, 1)[0]
         ttnn.deallocate(mixed)
         return out

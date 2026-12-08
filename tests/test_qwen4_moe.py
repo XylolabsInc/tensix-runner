@@ -714,12 +714,63 @@ def test_optional_v2_kernel_probe(monkeypatch):
 
     got = qwen4_moe.probe_optional_kernels()
     assert got.mhc is mhc4_mod
+    assert got.mhc_mega is None
     assert got.router_fused is rf_mod
+    assert got.moe_fast is None
     assert got.append_shared_expert is moe8_mod.append_shared_expert
+    assert got.attn_prep_kv is None
     assert got.gdn_scan is gd_scan_mod
     assert got.gdn_decode is None  # rejected cleanly because output_gate_type is absent
     assert got.ple_gather is ple_g
     assert got.ple_fused is ple_f
+    assert got.fast_head is None
+
+    # Now add the fused single-dispatch kernels and confirm clean discovery.
+    mega_mod = SimpleNamespace(
+        pack_w_down_mega=lambda *a, **k: None,
+        pack_w_up_mega=lambda *a, **k: None,
+        pack_gamma_mega=lambda *a, **k: None,
+        pack_router_mega=lambda *a, **k: None,
+        mhc_mega_op=lambda *a, **k: None,
+    )
+    mhc_pkg.mega = mega_mod
+    mf_mod = SimpleNamespace(gate_up_fast=lambda *a, **k: None, down_fast=lambda *a, **k: None)
+    moe_pkg.moe_fast = mf_mod
+    attn_pkg = types.ModuleType("attention")
+    pkv_mod = SimpleNamespace(attn_prep_kv=lambda *a, **k: None)
+    attn_pkg.prep_kv = pkv_mod
+    lmh_pkg = types.ModuleType("lm_head_topk")
+    fh_mod = SimpleNamespace(pack_lmhead_subblock=lambda *a, **k: None, FastDeviceHead=object)
+    lmh_pkg.fast_head = fh_mod
+
+    for name, mod in (
+        ("mhc.mega", mega_mod),
+        ("moe.moe_fast", mf_mod),
+        ("attention", attn_pkg),
+        ("attention.prep_kv", pkv_mod),
+        ("lm_head_topk", lmh_pkg),
+        ("lm_head_topk.fast_head", fh_mod),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    got2 = qwen4_moe.probe_optional_kernels()
+    assert got2.mhc_mega is mega_mod
+    assert got2.moe_fast is mf_mod
+    assert got2.attn_prep_kv is pkv_mod
+    assert got2.fast_head is fh_mod
+
+
+def test_pick_mega_grid_and_fast_head_adapter():
+    # 8 DRAM banks with H=2048 (wt=64), lowrank=256 (lr_t=8): 8x3 grid (cpb=3) or 8x2 grid (cpb=2).
+    assert qwen4_moe._pick_mega_grid(8, 64, 8, use_combine=True) == (8, 3)
+    assert qwen4_moe._pick_mega_grid(8, 32, 8, use_combine=True) == (8, 3)
+    assert qwen4_moe._pick_mega_grid(8, 16, 8, use_combine=True) == (8, 2)
+    assert qwen4_moe._pick_mega_grid(8, 2, 1, use_combine=True) == (2, 1)
+    assert qwen4_moe._pick_mega_grid(8, 4, 8, use_combine=True) is None
+
+    # FastHeadAdapter converts 1D torch tensor output to list[int].
+    adapter = qwen4_moe._FastHeadAdapter(lambda _x, rows=1: torch.tensor([42], dtype=torch.int64))
+    assert adapter(None, 1) == [42]
 
 
 # --- Blackhole ttsim 3-layer PCC check ----------------------------------------------------------
