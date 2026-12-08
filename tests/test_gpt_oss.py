@@ -695,14 +695,20 @@ def test_banked_tile_and_bias_order(bfp4_checkpoint, monkeypatch):
     monkeypatch.setattr(weights, "pack", lambda w, fmt: bfp(w.T, MANTISSA_BITS[fmt]))
     damage = False
 
-    def pack(device, gu, dn, gu_bias, kblock):
-        host = moe8.pack_host(gu, dn, banks=2, cores_per_bank=2, gu_bias=gu_bias, kblock=kblock)
+    def upload(device, host):
+        banks = host["banks"]
+        assert all(width > 0 for shards in host["dn_core"] for _, width in shards)
         if damage:
             off = host["table"][7, 1]
             host["gu_data"][1, off + 64] ^= np.uint8(0x1)
 
         def interleave(array):
-            return torch.from_numpy(array).reshape(2, -1, 64).transpose(0, 1).reshape(-1, 128)
+            return (
+                torch.from_numpy(array)
+                .reshape(banks, -1, 64)
+                .transpose(0, 1)
+                .reshape(-1, banks * 64)
+            )
 
         return {
             **host,
@@ -711,12 +717,16 @@ def test_banked_tile_and_bias_order(bfp4_checkpoint, monkeypatch):
             "dn": interleave(host["dn_data"]),
         }
 
-    monkeypatch.setattr(moe8, "pack", pack)
+    monkeypatch.setattr(moe8, "pack_upload", upload)
+    dev = SimpleNamespace(
+        dram_grid_size=lambda: SimpleNamespace(x=8, y=1),
+        compute_with_storage_grid_size=lambda: SimpleNamespace(x=8, y=8),
+    )
     c = family.GptOssConfig(CONFIG)
-    moe.kernel_pack(ex, 1, c, None)
+    moe.kernel_pack(ex, 1, c, dev)
     damage = True
     with pytest.raises(ExportError, match="layer 1 expert 7 gate: inexact banked pack"):
-        moe.kernel_pack(ex, 1, c, None)
+        moe.kernel_pack(ex, 1, c, dev)
 
 
 @pytest.mark.parametrize(

@@ -24,7 +24,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 72 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 76 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 127 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
@@ -47,7 +47,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/export.py` | ours |  | 365 | 4 |  |
 | `tensix_runner/forecast.py` | ours |  | 50 | 1 | CSV input and forecast output |
 | `tensix_runner/generate.py` | ours |  | 111 | 2 | Prompts, stop tokens and the greedy loop |
-| `tensix_runner/kernels.py` | ours |  | 92 | 3 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
+| `tensix_runner/kernels.py` | ours |  | 97 | 3 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 60 | 8 | A layer's paged KV cache for one sequence |
 | `tensix_runner/models/__init__.py` | ours |  | 54 | 1 | The model families, by the checkpoint's model_type |
 | `tensix_runner/models/chronos3.py` | ours |  | 173 | 8 | Chronos-3 encoder and forecast head |
@@ -61,7 +61,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/glm47.py` | ours |  | 149 | 12 | GLM-4.7-Flash decoder, latent attention and paged cache |
 | `tensix_runner/models/glm47_export.py` | ours |  | 186 | 3 | GLM tensor layout, weight packing and DRAM fit checks |
 | `tensix_runner/models/glm47_moe.py` | ours |  | 126 | 6 | GLM shared and routed experts with optional kernels |
-| `tensix_runner/models/gpt_oss.py` | ours |  | 281 | 11 | gpt-oss decoder, manifest checks and sink attention |
+| `tensix_runner/models/gpt_oss.py` | ours |  | 282 | 11 | gpt-oss decoder, manifest checks and sink attention |
 | `tensix_runner/models/gpt_oss_moe.py` | ours |  | 142 | 4 | gpt-oss routed experts and BFP4 weight packing |
 | `tensix_runner/models/gr00t_n17.py` | ours |  | 683 | 13 | GR00T-N1.7-3B VLA policy runner with zero-RM pure-TILE AlternateVLDiT |
 | `tensix_runner/models/granite.py` | ours |  | 67 | 3 | Granite dense decoder and scaling |
@@ -69,7 +69,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/inkling2_loop.py` | ours |  | 268 | 5 | Inkling-2 / Varloop recurrent MoE runner and export.json loader |
 | `tensix_runner/models/llama_memory.py` | ours |  | 80 | 2 | Phi-4 DRAM fit checks for the Llama decoder |
 | `tensix_runner/models/ministral3.py` | ours |  | 116 | 6 | Ministral 3 text decoder with YaRN and position-dependent query scaling |
-| `tensix_runner/models/nemotron_h.py` | ours |  | 275 | 10 | Nemotron-H decoder with Mamba-2, attention and routed experts |
+| `tensix_runner/models/nemotron_h.py` | ours |  | 276 | 10 | Nemotron-H decoder with Mamba-2, attention and routed experts |
 | `tensix_runner/models/nemotron_h_export.py` | ours |  | 159 | 3 | Nemotron-H export validation and memory planning |
 | `tensix_runner/models/qwen2.py` | ours |  | 108 | 5 | Qwen2.5 dense on one chip: the Qwen3 decoder with a biased qkv projection |
 | `tensix_runner/models/qwen3.py` | ours |  | 319 | 11 | Qwen3 dense (Qwen3-0.6B to Qwen3-32B) and the Llama family (Llama 3.x, Mistral) on one chip |
@@ -113,7 +113,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_flung.py` | ours |  | 131 | 11 | FLUNG-8B RoPE, SwiGLU, manifest, and sampling host tests |
 | `tests/test_forecast_worker.py` | ours |  | 219 | 6 | Chronos-3 forecast requests in the worker, on the host |
 | `tests/test_gemma4.py` | ours |  | 182 | 15 | Gemma 4 on the host: which layer's KV cache each layer reads, the RoPE frequencies of both layer types (against transformers where it is installed), and gemma-4-12B's KV heads, keys as values and loading without per-layer inputs |
-| `tests/test_gemma4_moe.py` | ours |  | 451 | 14 | Gemma 4 expert packing, routing and memory layout tests |
+| `tests/test_gemma4_moe.py` | ours |  | 468 | 14 | Gemma 4 expert packing, routing and memory layout tests |
 | `tests/test_generate.py` | ours |  | 101 | 3 | The chat template, the stop tokens and the greedy loop's bookkeeping, on the host |
 | `tests/test_glm47_attention.py` | ours |  | 107 | 4 | Latent attention, cache and expert conversion tests |
 | `tests/test_glm47_export.py` | ours |  | 135 | 7 | GLM export layout, packing and prompt tests |
@@ -123,10 +123,10 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_granite.py` | ours |  | 254 | 4 | Granite config, loading, scaling and weight checks |
 | `tests/test_hunyuan.py` | ours |  | 282 | 6 | Hunyuan loading, format inference and weight checks |
 | `tests/test_inkling2_loop.py` | ours |  | 168 | 11 | Inkling-2 / Varloop export.json, loop schedule, and mixer host tests |
-| `tests/test_kernels.py` | ours |  | 33 | 2 |  |
+| `tests/test_kernels.py` | ours |  | 43 | 4 |  |
 | `tests/test_kv.py` | ours |  | 57 | 10 |  |
-| `tests/test_nemotron_h.py` | ours |  | 381 | 6 | Nemotron-H layout, reference and mixer tests |
-| `tests/test_ops.py` | ours |  | 328 | 5 | compute_config's matmul accumulation: bf16 on ttsim's Wormhole only, fp32 everywhere else (needs the ttnn package, no device) |
+| `tests/test_nemotron_h.py` | ours |  | 393 | 6 | Nemotron-H layout, reference and mixer tests |
+| `tests/test_ops.py` | ours |  | 348 | 5 | compute_config's matmul accumulation: bf16 on ttsim's Wormhole only, fp32 everywhere else (needs the ttnn package, no device) |
 | `tests/test_origins.py` | ours |  | 20 | 4 | every tracked file is listed in ORIGINS.md exactly once |
 | `tests/test_pcc.py` | ours |  | 46 | 1 | The greedy check's bookkeeping on the host: bfloat16's spacing and the tie rule |
 | `tests/test_phi4.py` | ours |  | 242 | 6 | Phi-4 loading, LongRoPE and DRAM fit checks |

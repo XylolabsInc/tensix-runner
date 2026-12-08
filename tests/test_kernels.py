@@ -5,6 +5,10 @@
 matrix already on its BFP grid, at 1 and 32 rows and with an out dimension that does not divide
 over the banks."""
 
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -19,6 +23,20 @@ def test_enable_refuses_other_directories(tmp_path):
 def test_enable_is_off_without_a_path(monkeypatch):
     monkeypatch.delenv("TENSIX_KERNELS", raising=False)
     assert kernels.enable(None) is False
+
+
+@pytest.mark.parametrize("tiles,banks,cores_per_bank", [(2, 2, 1), (17, 8, 2), (90, 8, 3)])
+def test_moe_pack_uses_nonempty_down_shards(monkeypatch, tiles, banks, cores_per_bank):
+    device, gate_up = object(), object()
+    down = SimpleNamespace(shape=(32, 96, tiles * 32))
+    pack = Mock()
+    moe8 = SimpleNamespace(TILE=32, resolve_banks=lambda _: 8, pack=pack)
+    monkeypatch.setitem(sys.modules, "moe", SimpleNamespace(moe8=moe8))
+
+    assert kernels.pack_moe(device, gate_up, down, kblock=True) is pack.return_value
+    pack.assert_called_once_with(
+        device, gate_up, down, banks=banks, cores_per_bank=cores_per_bank, kblock=True
+    )
 
 
 @pytest.mark.device

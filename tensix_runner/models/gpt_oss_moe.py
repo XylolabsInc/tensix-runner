@@ -109,8 +109,6 @@ def _verify_kernel_pack(pack, gate_up, down, gu_bias, layer):
 
 def kernel_pack(ex, layer, c, device):
     """Pack just this layer, putting all up columns before all gates for moe8.pack."""
-    from moe import moe8
-
     gu = torch.empty((c.experts, c.dim, 2 * c.intermediate), dtype=torch.bfloat16)
     down = torch.empty((c.experts, c.intermediate, c.dim), dtype=torch.bfloat16)
     name = ex.name(layer, EXPERT_GU)
@@ -122,7 +120,7 @@ def kernel_pack(ex, layer, c, device):
         down[e] = down_slice[e]
     b = ex.get(name + "_bias")
     gu_bias = torch.cat((b[:, 1::2], b[:, ::2]), dim=-1)
-    pack = moe8.pack(device, gu, down, gu_bias=gu_bias, kblock=True)
+    pack = kernels.pack_moe(device, gu, down, gu_bias=gu_bias, kblock=True)
     _verify_kernel_pack(pack, gu, down, gu_bias, layer)
     return pack
 

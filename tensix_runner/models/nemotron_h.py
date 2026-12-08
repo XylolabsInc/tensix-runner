@@ -59,7 +59,9 @@ def _linear(x, matrix, *, router=False):
         y = ops.linear(x, matrix)
     if y.shape[-2] != x.shape[-2]:
         y = ops.rows(y, x.shape[-2])
-    return y if len(y.shape) == len(x.shape) else ttnn.reshape(y, (*x.shape[:-1], matrix.shape[-1]))
+    if len(y.shape) == len(x.shape):
+        return y
+    return ttnn.reshape(y, (*tuple(x.shape)[:-1], matrix.shape[-1]))
 
 
 class LayerWeights:
@@ -167,8 +169,8 @@ class Mamba:
     def _scan(self, xd):
         """Use the package's conv and SSM components, or the stock on-device recurrence."""
         if kernels.enabled():
-            from gated_delta.gdn_conv import gated_conv_step
-            from gated_delta.gdn_verify import gated_delta_verify
+            from gdn_conv import gated_conv_step
+            from gdn_verify import gated_delta_verify
 
             c = self.cfg
             conv = gated_conv_step(xd, self.history, self.taps, self.bias, channels=c.conv, x_col=0)

@@ -125,10 +125,11 @@ def memory_budget(ex, c, ids, context, head, banks, alignment, compact=False, co
             if kernel_pack(ex, layer, c, banks):
                 # Each expert rotates its extra gate/up tile pairs to the next bank.
                 it, ht = i // 32, h // 32
-                base, extra = divmod(it, banks)
-                pairs = e * base + (e // banks) * extra + min(e % banks, extra)
-                b.pages(banks, pairs * 2 * ht * TILE_BYTES["bfp4"])
-                b.pages(banks, e * it * ceil_div(ht, banks) * TILE_BYTES["bfp4"])
+                pack_banks = min(ht, banks)
+                base, extra = divmod(it, pack_banks)
+                pairs = e * base + (e // pack_banks) * extra + min(e % pack_banks, extra)
+                b.pages(pack_banks, pairs * 2 * ht * TILE_BYTES["bfp4"])
+                b.pages(pack_banks, e * it * ceil_div(ht, pack_banks) * TILE_BYTES["bfp4"])
                 b.pages(e, 16 * 4)  # byte offsets into each bank
                 b.workspace(row * h, row * h, row * h, 4 * context * e, 2 * 32 * min(e, 32 * k) * i)
             else:

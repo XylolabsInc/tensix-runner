@@ -123,6 +123,17 @@ def where():
     return _STATE["path"]
 
 
+def pack_moe(device, gate_up, down, **kwargs):
+    """Pack experts with at least one down output tile per worker."""
+    from moe import moe8
+
+    tiles = down.shape[-1] // moe8.TILE
+    banks = min(tiles, moe8.resolve_banks(device))
+    return moe8.pack(
+        device, gate_up, down, banks=banks, cores_per_bank=min(3, tiles // banks), **kwargs
+    )
+
+
 class Weight:
     """A PyTorch [out, in] matrix as a dense-reader weight [1, 1, in, out] at fmt, DRAM
     width-sharded by default, or interleaved with the runner's exact packer."""

@@ -388,8 +388,8 @@ def _poisoned_input(tt, device, host):
     return tt.reshape(tile, tuple(host.shape), physical_shape), physical
 
 
-def _assert_oracle(tt, got, x, gamma, eps, mc):
-    """Compare BF16 outputs with float64 RMSNorm, checking constant-input rows bit for bit."""
+def _assert_oracle(tt, got, x, gamma, eps, mc, *, whole_row=False):
+    """Compare with float64 RMSNorm and check constant rows at the kernel's rounding points."""
     assert got.dtype == tt.bfloat16 and got.layout == tt.TILE_LAYOUT
     assert got.memory_config() == mc
     assert tuple(got.shape) == tuple(x.shape)
@@ -402,7 +402,8 @@ def _assert_oracle(tt, got, x, gamma, eps, mc):
     output = tt.to_torch(got).reshape(-1, x.shape[-1])
     y = output.double()
     x = x.double().reshape_as(y)
-    ref = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * gamma
+    normalized = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
+    ref = normalized * gamma
     assert y.isfinite().all()
     nonzero = ref.any(dim=-1)
     assert not y[~nonzero].count_nonzero()
@@ -410,9 +411,14 @@ def _assert_oracle(tt, got, x, gamma, eps, mc):
     assert (error <= 0.01).all(), error
     constant_input = (x.amax(dim=-1) - x.amin(dim=-1)) == 0
     # BF16 rounding alone can lower PCC when a constant input produces a nearly constant output.
-    assert torch.equal(
-        output[constant_input].view(torch.int16), ref[constant_input].bfloat16().view(torch.int16)
-    )
+    actual = output[constant_input].view(torch.int16)
+    constant_ref = ref[constant_input]
+    if whole_row:
+        # Stock RMSNorm packs normalized tiles to BF16 before multiplying by gamma.
+        constant_ref = normalized[constant_input].bfloat16().double() * gamma
+    expected = constant_ref.bfloat16().view(torch.int16)
+    both_zero = ((actual | expected) & 0x7FFF) == 0
+    assert ((actual == expected) | both_zero).all()
     variable = ~constant_input & (ref.amin(dim=-1) != ref.amax(dim=-1))
     a, b = y[variable], ref[variable]
     a, b = a - a.mean(-1, keepdim=True), b - b.mean(-1, keepdim=True)
@@ -430,6 +436,35 @@ def _assert_oracle(tt, got, x, gamma, eps, mc):
             f"{mismatches}/{x.shape[-1]} elements differ from that rounding"
         )
     return pcc.min().item() if pcc.numel() else 1.0, error.max().item() if error.numel() else 0.0
+
+
+def test_constant_norm_oracle_checks_rounding_and_signed_zero():
+    eps = 1e-6
+    x = torch.tensor([[0.0, 0.0], [math.sqrt(eps), math.sqrt(eps)]], dtype=torch.bfloat16)
+    gamma = torch.tensor([0.7265625, -0.7265625], dtype=torch.float64)
+    output = torch.tensor([[-0.0, 0.0], [0.51171875, -0.51171875]], dtype=torch.bfloat16)
+    got = SimpleNamespace(
+        dtype=torch.bfloat16,
+        layout="tile",
+        shape=x.shape,
+        padded_shape=(32, 32),
+        memory_config=lambda: None,
+        device=lambda: None,
+    )
+    tt = SimpleNamespace(
+        bfloat16=torch.bfloat16,
+        TILE_LAYOUT=got.layout,
+        to_torch=lambda _: output,
+        synchronize_device=lambda _: None,
+    )
+    _assert_oracle(tt, got, x, gamma, eps, None)
+    with pytest.raises(AssertionError):
+        _assert_oracle(tt, got, x, gamma, eps, None, whole_row=True)
+    # Rounding before gamma changes the expected result by one BF16 step.
+    output[1] = torch.tensor([0.515625, -0.515625], dtype=torch.bfloat16)
+    _assert_oracle(tt, got, x, gamma, eps, None, whole_row=True)
+    with pytest.raises(AssertionError):
+        _assert_oracle(tt, got, x, gamma, eps, None)
 
 
 def _observed_norm(monkeypatch, tt, x, weight, eps, mc=None):
@@ -464,7 +499,7 @@ def test_device_wide_norm(device, monkeypatch, width, rows):
     weight = ops.norm_weight(device, raw)
     l1 = devices.program_l1(device)
     got, path = _observed_norm(monkeypatch, tt, x, weight, eps)
-    pcc, error = _assert_oracle(tt, got, host, raw.double(), eps, mc)
+    pcc, error = _assert_oracle(tt, got, host, raw.double(), eps, mc, whole_row=path == "whole row")
     print(f"{tuple(x.shape)} {path}: min PCC {pcc:.8f}, max relative L2 {error:.8f}")
     if ops._norm_bytes(width) <= l1.physical:
         assert path == "whole row"
@@ -510,8 +545,8 @@ def test_device_partial_norm(device, monkeypatch, width, offset):
         gamma = gamma.double()
     # Exercise the final DRAM-to-L1 conversion on a blocked partial row as well.
     mc = tt.L1_MEMORY_CONFIG if offset == 0.0 else tt.DRAM_MEMORY_CONFIG
-    got, _ = _observed_norm(monkeypatch, tt, x, weight, eps, mc)
-    _assert_oracle(tt, got, host, gamma, eps, mc)
+    got, path = _observed_norm(monkeypatch, tt, x, weight, eps, mc)
+    _assert_oracle(tt, got, host, gamma, eps, mc, whole_row=path == "whole row")
     assert torch.equal(tt.to_torch(tt.reshape(x, x.padded_shape, x.padded_shape)), physical)
 
 
@@ -611,8 +646,9 @@ def test_device_export_final_norm(device, export_dir, monkeypatch):
         host = _sample((1, 1, 32, len(raw)), eps)
         x, _ = _poisoned_input(tt, device, host)
         y, route = _observed_norm(monkeypatch, tt, x, weight, eps)
+        gamma = (raw.float() + offset).bfloat16().double()
         _assert_oracle(
-            tt, y, host, (raw.float() + offset).bfloat16().double(), eps, tt.DRAM_MEMORY_CONFIG
+            tt, y, host, gamma, eps, tt.DRAM_MEMORY_CONFIG, whole_row=route == "whole row"
         )
         if route == "whole row":
             old = tt.rms_norm(

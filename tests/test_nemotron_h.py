@@ -337,6 +337,25 @@ def tensor_ops(monkeypatch):
     monkeypatch.setattr(family, "_linear", lambda x, w, **kw: x.float() @ w.float())
 
 
+def test_kernel_linear_restores_input_rank(monkeypatch):
+    class Shape(tuple):
+        def __getitem__(self, index):
+            if isinstance(index, slice):
+                raise TypeError("shape index must be an integer")
+            return super().__getitem__(index)
+
+    x = SimpleNamespace(shape=Shape((1, 3, 32)))
+    matrix = SimpleNamespace(shape=Shape((32, 64)))
+    projected = torch.arange(3 * 64).reshape(1, 1, 3, 64)
+    tt = SimpleNamespace(reshape=torch.reshape, unsqueeze_to_4D=lambda t: t)
+    reader = SimpleNamespace(linear=SimpleNamespace(matmul=lambda *args, **kw: projected))
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    monkeypatch.setitem(sys.modules, "dense_reader", reader)
+    monkeypatch.setattr(kernels, "enabled", lambda: True)
+
+    assert torch.equal(family._linear(x, matrix), projected[0])
+
+
 @pytest.mark.parametrize("grid", [(11, 10), (8, 8), (1, 1)])
 @pytest.mark.parametrize("width", [1856, 2688])
 def test_sparse_multicast_grid(width, grid):
@@ -661,7 +680,7 @@ def test_mixer_state_output_and_projected_history(device, device_backend):
         for n in chunks:
             rows = tile(xd[start : start + n])
             if device_backend:
-                from gated_delta.gdn_conv import gated_conv_step
+                from gdn_conv import gated_conv_step
 
                 gated_conv_step(rows, mixer.history, mixer.taps, mixer.bias, channels=c.conv)
             else:
@@ -673,7 +692,7 @@ def test_mixer_state_output_and_projected_history(device, device_backend):
     assert torch.equal(projected([29, 3])[0], xd[29:32, : c.conv])
 
     if device_backend:
-        from gated_delta.mamba2 import Mamba2Mixer
+        from mamba2 import Mamba2Mixer
 
         public = Mamba2Mixer(
             device,

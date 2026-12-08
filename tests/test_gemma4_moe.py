@@ -495,6 +495,11 @@ def test_moe8_lofi_loaders_and_split_share_passthrough(tmp_path, torch_ops, monk
 
     class FakeMoe8:
         SPLIT_SHARE = 0.5
+        TILE = moe.TILE
+
+        @staticmethod
+        def resolve_banks(_):
+            return 2
 
         @staticmethod
         def pack(*a, **kw):
@@ -814,6 +819,32 @@ def test_stock_bank_upload_format(tmp_path, monkeypatch, fmt):
     assert next(decoded, None) is None
 
 
+def _routing_weight_tolerance(scores, expected, native):
+    ulp = torch.exp2(torch.floor(expected.log2()) - 7)
+    if native:
+        # The native router truncates both the exponentials and the normalized weights in Q0.30.
+        return ulp + 2 * 2**-30
+    # A BF16 step in TT-NN softmax's max-shifted logits becomes a relative error after exp.
+    shifted = (scores - scores[..., :1]).abs()
+    score_ulp = torch.exp2(torch.floor(shifted.log2()) - 7)
+    return ulp + expected * torch.expm1(score_ulp)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_routing_weight_tolerance_covers_rounding(native):
+    scores = torch.tensor([[20.0, 20.0, 10.001, 10.0, 1.96]])
+    expected = scores.softmax(-1)
+    shifted = scores - scores[..., :1]
+    if native:
+        weights = (shifted.double().exp() * 2**30).floor()
+        prob = ((weights / weights.sum(-1, keepdim=True) * 2**30).floor() * 2**-30).bfloat16()
+    else:
+        prob = shifted.bfloat16().float().softmax(-1)
+    tolerance = _routing_weight_tolerance(scores, expected, native)
+    assert ((prob.float() - expected).abs() <= tolerance).all()
+    assert (tolerance < expected).all()
+
+
 @pytest.mark.device
 @pytest.mark.parametrize(
     "fmt,native", [("bfp8", False), ("bfp4", False), ("bfp4", True), ("bfp8", True)]
@@ -852,13 +883,14 @@ def test_device_experts(tmp_path, device, request, fmt, native):
         xd, ls = put(x, ttnn.bfloat16), put(scores, ttnn.float32)
         values, ids = torch.sort(scores, dim=-1, descending=True, stable=True)
         picks = ids[..., : c.top_k]
-        prob = values[..., : c.top_k].softmax(-1)
+        selected = values[..., : c.top_k]
+        prob = selected.softmax(-1)
         select = moe._kernel_route if native else lambda s, c: moe.stock_route(s, c.top_k)
         actual_ids, w = select(moe._rows(ls, 0, min(n, 32)), c)
         assert torch.equal(ttnn.to_torch(actual_ids).long(), picks[:, :, :32])
         expected = prob[:, :, :32]
-        ulp = torch.exp2(torch.floor(expected.log2()) - 7)
-        assert torch.all((ttnn.to_torch(w).float() - expected).abs() <= ulp)
+        tolerance = _routing_weight_tolerance(selected[:, :, :32], expected, native)
+        assert torch.all((ttnn.to_torch(w).float() - expected).abs() <= tolerance)
         experts.logits = lambda residual, scores=ls: scores
         got = ttnn.to_torch(experts(xd, xd)).float()
         want = torch.zeros_like(x, dtype=torch.float32)

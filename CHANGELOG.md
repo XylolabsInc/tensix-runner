@@ -49,6 +49,10 @@
   moves these two logits to the tie.
 
 ### Fixed
+- The Gemma 4 expert test allows TT-NN softmax rounding and native Q0.30 rounding in its routing weights.
+- GPT-OSS and Gemma 4 assign down-projection kernel workers only to nonempty shards.
+- Nemotron-H restores the input rank after kernel projections using tuple dimensions.
+- The RMSNorm test oracle accepts either sign of BF16 zero in constant rows.
 - The blocked RMSNorm scratch bound includes the four FP32 rows cached by TT-NN 0.83.0's row broadcast.
 - An export's index may name only shard files beside it: a name with a directory part (`../x.safetensors`) is
   refused instead of opened outside the export.

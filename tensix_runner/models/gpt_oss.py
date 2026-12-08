@@ -233,10 +233,11 @@ def dram_budget(c, fmts, max_seq, head, banks, kernel):
         matrix(q, h, 1088, kernel)
         matrix(h, e, 2048)
         if kernel and fmt == "bfp4":
-            # Each bank holds at most ceil(I-tiles/banks) gate/up tile pairs per expert.
-            pairs = math.ceil(d / (TILE * banks))
+            # Each pack bank holds at most ceil(I-tiles/pack-banks) gate/up pairs per expert.
+            pack_banks = min(banks, h // TILE)
+            pairs = math.ceil(d / (TILE * pack_banks))
             pages.append((2 * e * pairs * (h // TILE * t + 64), 1))
-            pages.append((e * (d // TILE) * math.ceil(h / (TILE * banks)) * t, 1))
+            pages.append((e * (d // TILE) * math.ceil(h / (TILE * pack_banks)) * t, 1))
             reserve(e, 64)
             matrix(e, h, 2048)
         else:

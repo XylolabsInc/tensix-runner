@@ -168,9 +168,7 @@ class ExpertBanks:
         self.pack = None
         banks = device.dram_grid_size()
         if kernel_pack(ex, layer, c, banks.x * banks.y):
-            from moe import moe8
-
-            self.pack = moe8.pack(
+            self.pack = kernels.pack_moe(
                 device,
                 _bank(ex, layer, GU, c, up_first=True),
                 _bank(ex, layer, DOWN, c, up_first=False),
