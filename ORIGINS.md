@@ -24,11 +24,11 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 76 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 77 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 127 | 0 | documentation |
+| `README.md` | ours |  | 138 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
-| `docs/worker-protocol.md` | ours |  | 110 | 1 | the worker's wire contract, protocol 1 |
+| `docs/worker-protocol.md` | ours |  | 142 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 22 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
 | `scripts/install.sh` | ours |  | 48 | 1 |  |
@@ -42,9 +42,10 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/__init__.py` | ours |  | 3 | 1 | tensix-runner: Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices through ttnn |
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
-| `tensix_runner/cli.py` | ours |  | 604 | 12 | tensix-runner's command line |
+| `tensix_runner/cli.py` | ours |  | 616 | 12 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 45 | 5 |  |
-| `tensix_runner/export.py` | ours |  | 365 | 4 |  |
+| `tensix_runner/embedding.py` | ours |  | 73 | 1 | Text embedding batches and CLI |
+| `tensix_runner/export.py` | ours |  | 403 | 4 |  |
 | `tensix_runner/forecast.py` | ours |  | 50 | 1 | CSV input and forecast output |
 | `tensix_runner/generate.py` | ours |  | 111 | 2 | Prompts, stop tokens and the greedy loop |
 | `tensix_runner/kernels.py` | ours |  | 97 | 3 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
@@ -72,7 +73,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/nemotron_h.py` | ours |  | 276 | 10 | Nemotron-H decoder with Mamba-2, attention and routed experts |
 | `tensix_runner/models/nemotron_h_export.py` | ours |  | 159 | 3 | Nemotron-H export validation and memory planning |
 | `tensix_runner/models/qwen2.py` | ours |  | 108 | 5 | Qwen2.5 dense on one chip: the Qwen3 decoder with a biased qkv projection |
-| `tensix_runner/models/qwen3.py` | ours |  | 319 | 11 | Qwen3 dense (Qwen3-0.6B to Qwen3-32B) and the Llama family (Llama 3.x, Mistral) on one chip |
+| `tensix_runner/models/qwen3.py` | ours |  | 336 | 13 | Qwen3 dense (Qwen3-0.6B to Qwen3-32B) and the Llama family (Llama 3.x, Mistral) on one chip |
 | `tensix_runner/models/qwen35.py` | ours |  | 386 | 12 | Qwen3.5 (Qwen3.5-0.8B to Qwen3.5-27B) on one chip: Gated DeltaNet and gated attention layers |
 | `tensix_runner/models/qwen35_moe.py` | ours |  | 244 | 4 | Qwen3.5 MoE routing, expert weights and device kernels |
 | `tensix_runner/models/qwen3_tts.py` | ours |  | 424 | 7 | Qwen3-TTS talker, code predictor and speech synthesis |
@@ -92,7 +93,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/qwen3_vl_pcc.py` | ours |  | 94 | 2 | Qwen3-VL image prompt checks against transformers |
 | `tensix_runner/rldx_check.py` | ours |  | 38 | 2 | GR-1 stage shapes and comparison metrics |
 | `tensix_runner/rope.py` | ours |  | 59 | 3 | Rotary position embedding in Hugging Face's layout (rotate_half: the first and second halves of each head pair up), for ttnn.experimental.rotary_embedding_hf |
-| `tensix_runner/serve_worker.py` | ours |  | 229 | 3 | stdin/stdout worker, protocol 1 |
+| `tensix_runner/serve_worker.py` | ours |  | 308 | 4 | stdin/stdout worker, protocol 1 |
 | `tensix_runner/speech_export.py` | ours |  | 113 | 2 | Speech export indices and BFP tile records |
 | `tensix_runner/speech_pcc.py` | ours |  | 138 | 1 | Speech layer comparison against the offline reference |
 | `tensix_runner/speech_reference.py` | ours |  | 129 | 5 | Reference layer rows recorded with the qwen-tts package |
@@ -108,6 +109,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_conftest_env.py` | ours |  | 10 | 1 | The conftest rule that turns off the instruction the simulator does not support |
 | `tests/test_device.py` | ours |  | 18 | 2 |  |
 | `tests/test_download.py` | ours |  | 59 | 3 | Download layout and CLI checks with Hugging Face calls stubbed |
+| `tests/test_embedding.py` | ours |  | 274 | 4 | Embedding metadata, tokenizer limits, worker frames and CLI output |
 | `tests/test_export.py` | ours |  | 155 | 4 | Export loading on synthetic exports: formats, prefixes, the head's name and tie rules, refusals, and the host check |
 | `tests/test_export_device.py` | ours |  | 15 | 1 |  |
 | `tests/test_flung.py` | ours |  | 131 | 11 | FLUNG-8B RoPE, SwiGLU, manifest, and sampling host tests |

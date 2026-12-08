@@ -56,6 +56,7 @@ class Export:
     records = None
     codec = None
     inkling = None
+    embedding = None
 
     def __init__(self, root, *, _tokenizer=False):
         self.root = Path(root).expanduser()
@@ -126,6 +127,7 @@ class Export:
             raise ExportError(f"{self.root}: invalid config.json or quant4.json: {e}") from e
         if not isinstance(self.manifest, dict):
             raise ExportError(f"{man}: expected a JSON object")
+        self.embedding = self._embedding_metadata(raw is not None)
         index = self.root / "model.safetensors.index.json"
         if index.is_file():
             index_bytes = index.read_bytes()
@@ -246,6 +248,58 @@ class Export:
                     raise ExportError("speech tokenizer and talker precision variants disagree")
                 if (self.codec.records is None) != (self.records is None):
                     raise ExportError("packed speech exports require tile records at both levels")
+
+    def _embedding_metadata(self, has_manifest):
+        path = self.root / "embedding.json"
+        try:
+            metadata = json.loads(
+                path.read_text(encoding="utf-8"), object_pairs_hook=_unique_records
+            )
+            json.dumps(metadata, allow_nan=False)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, RecursionError) as e:
+            raise ExportError(f"{path}: invalid embedding metadata: {e}") from e
+        if not isinstance(metadata, dict):
+            raise ExportError(f"{path}: expected a JSON object")
+        if type(metadata.get("version")) is not int or metadata["version"] != 1:
+            raise ExportError(f"{path}: expected version 1")
+        if metadata.get("pooling") != "last_token":
+            raise ExportError(f"{path}: expected last_token pooling")
+        width, minimum = metadata.get("dimensions"), metadata.get("min_dimensions")
+        if type(width) is not int or not 1 <= width <= 16_384:
+            raise ExportError(f"{path}: dimensions must be an integer from 1 to 16384")
+        if type(minimum) is not int or not 1 <= minimum <= width:
+            raise ExportError(f"{path}: min_dimensions must be an integer from 1 to dimensions")
+        reduction = metadata.get("reduction")
+        if reduction not in ("prefix", "none") or reduction == "none" and minimum != width:
+            raise ExportError(f"{path}: expected prefix reduction or none with equal dimensions")
+        if self.config.get("model_type") != "qwen3" or self.model_type != "qwen3":
+            raise ExportError(f"{path}: embedding requires a Qwen3 text export")
+        tc = self.text_config
+        if type(tc.get("hidden_size")) is not int or width != tc["hidden_size"]:
+            raise ExportError(f"{path}: dimensions must match the model's hidden_size")
+        limit = tc.get("max_position_embeddings")
+        if type(limit) is not int or limit <= 0:
+            raise ExportError(f"{path}: max_position_embeddings must be a positive integer")
+        layer_types = tc.get("layer_types")
+        rope = tc.get("rope_parameters") or tc.get("rope_scaling") or {}
+        if (
+            tc.get("is_causal", True) is not True
+            or tc.get("attention_bias")
+            or tc.get("use_sliding_window")
+            or layer_types is not None
+            and (
+                not isinstance(layer_types, list) or any(t != "full_attention" for t in layer_types)
+            )
+            or tc.get("hidden_act", "silu") != "silu"
+            or not isinstance(rope, dict)
+            or rope.get("rope_type", rope.get("type", "default")) != "default"
+        ):
+            raise ExportError(f"{path}: unsupported Qwen3 decoder configuration")
+        if not has_manifest or not (self.root / "tokenizer.json").is_file():
+            raise ExportError(f"{path}: embedding requires quant4.json and tokenizer.json")
+        return metadata
 
     @property
     def text_config(self):

@@ -68,9 +68,11 @@ class Qwen3Layer:
             [fmt(f"mlp.{n}_proj") for n in ("gate", "up", "down")],
             **self._pack_options,
         )
-        self.kv = PagedKV(dev, c.kv_heads, c.head_dim, model.max_seq)
-        if c.phi4:
-            self.kv.table()
+        self.kv = None
+        if not getattr(model, "_embedding_only", False):
+            self.kv = PagedKV(dev, c.kv_heads, c.head_dim, model.max_seq)
+            if c.phi4:
+                self.kv.table()
 
     def _projection_weight(self, prefix, proj):
         """Read one stored projection before packing it."""
@@ -141,7 +143,8 @@ class Qwen3Layer:
 
     def _prefill_attention(self, q, k, v):
         """Save the prefill keys and values for the following decode steps."""
-        self.kv.fill(k, v)
+        if self.kv is not None:
+            self.kv.fill(k, v)
         return self._sdpa(q, k, v)
 
     def _decode_attention(self, q, k, v, pos, users):
@@ -297,7 +300,7 @@ class Config:
     def _rope_config(self, tc, llama):
         if llama:
             return _llama_rope(tc)
-        rope = tc.get("rope_parameters", {})
+        rope = tc.get("rope_parameters") or {}
         return tc.get("rope_theta") or rope.get("rope_theta", 1e6), None
 
     def check_max_seq(self, max_seq):
@@ -347,14 +350,25 @@ def head_logits(model, h):
 
 class Qwen3:
     """The model on one chip. layers: the decoder layers to load (default all); the embedding, the
-    final norm and the head load with head=True."""
+    final norm and the head load with head=True. Embedding-only prefill needs no head or KV cache."""
 
     _layer_type = Qwen3Layer
     _memory = None
+    _embedding_only = False
 
     def __init__(
-        self, export, device, max_seq=1024, layers=None, head=True, trace=False, *, llama=False
+        self,
+        export,
+        device,
+        max_seq=1024,
+        layers=None,
+        head=True,
+        trace=False,
+        *,
+        llama=False,
+        embedding_only=False,
     ):
+        self._embedding_only = embedding_only
         c = Config(export.text_config, llama=llama)
         if llama:
             c.check_max_seq(max_seq)
@@ -379,7 +393,7 @@ class Qwen3:
         ids = range(config.layers) if layers is None else layers
         self.layers = {i: self._layer_type(self, i) for i in ids}
         self._mcs = {}
-        self.mcs = self.decode_configs(1)
+        self.mcs = None if self._embedding_only else self.decode_configs(1)
         self.head = self.khead = None
         if head:
             ex = export
@@ -391,7 +405,8 @@ class Qwen3:
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             self.final_norm = ops.norm_weight(device, ex.get(f"{ex.prefix}norm.weight"))
-            self.head, self.khead = self._load_head()
+            if not self._embedding_only:
+                self.head, self.khead = self._load_head()
 
     def _load_rope(self, inv, *, amplitude=None):
         """Upload the position tables shared by the decoder layers."""
@@ -585,6 +600,35 @@ class Qwen3:
         out = self.greedy(row, 1)[0]
         ttnn.deallocate(x)
         return out
+
+    def text_embedding(self, tokens, dimensions):
+        """Pool the last real token after the final RMSNorm and return its unit FP32 prefix."""
+        import ttnn
+
+        x = self.prefill_layers(self.embed(self.ids(tokens)))
+        hidden = ops.rms_norm(x, self.final_norm, self.cfg.eps)
+        ttnn.deallocate(x)
+        last = len(tokens) - 1
+        row = ttnn.slice(hidden, [0, 0, last, 0], [1, 1, last + 1, self.cfg.dim])
+        values = ttnn.typecast(row, ttnn.float32)
+        if dimensions != self.cfg.dim:
+            values = ttnn.slice(values, [0, 0, 0, 0], [1, 1, 1, dimensions])
+        if dimensions % TILE:
+            values = ttnn.fill_implicit_tile_padding(values, 0.0)
+        compute_config = ops.compute_config("hifi4")
+        scale = ttnn.max(
+            ttnn.abs(values), dim=-1, keepdim=True, compute_kernel_config=compute_config
+        )
+        scaled = ttnn.div(values, scale, fast_and_approximate_mode=False)
+        sum_squares = ttnn.sum(
+            ttnn.square(scaled),
+            dim=-1,
+            keepdim=True,
+            compute_kernel_config=compute_config,
+            fast_and_approximate_mode=False,
+        )
+        unit = ttnn.multiply(scaled, ttnn.rsqrt(sum_squares, fast_and_approximate_mode=False))
+        return ttnn.to_torch(unit).reshape(-1).tolist()
 
     def decode(self, token, pos):
         """The greedy token after token at pos (eager: ttsim runs only this)."""

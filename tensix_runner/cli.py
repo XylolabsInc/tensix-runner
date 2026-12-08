@@ -12,6 +12,8 @@ tensix-runner pcc EXPORT [--layers 0,17] [--prefill 32 --decode 2] [--greedy 8]
     device layers on transformers' inputs, and greedy tokens, against transformers on the CPU
 tensix-runner forecast EXPORT --input FILE.csv --horizon H
     independent univariate forecasts on the native Chronos-3 quantile grid
+tensix-runner embed EXPORT TEXT... [--max-seq 4096] [--dimensions N] [--truncate]
+    normalized text embeddings as a JSON array
 tensix-runner run EXPORT PROMPT [--max-new 256] [--raw] [--think]   one prompt, greedy
 tensix-runner chat EXPORT [--system TEXT]                           a conversation on the terminal
 tensix-runner transcribe EXPORT FILE.wav [--language CODE]   text from consecutive audio windows
@@ -847,6 +849,8 @@ def _generation_export(a):
 
     ex = Export(a.export)
     try:
+        if getattr(ex, "embedding", None) is not None:
+            raise NotImplementedError("this export supports embed")
         if getattr(ex, "model_type", None) == "chronos3":
             raise NotImplementedError("Chronos-3 supports forecast and forecast PCC commands")
         _text_only(ex)
@@ -1189,6 +1193,12 @@ def cmd_forecast(a):
     return command(a)
 
 
+def cmd_embed(a):
+    from .embedding import command
+
+    return command(a)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="tensix-runner", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True, parser_class=_DefaultsParser)
@@ -1361,6 +1371,18 @@ def main(argv=None):
     for option in ("grouped", "covariates", "text", "aggregation"):
         p.add_argument(f"--{option}", nargs="?", const=True, help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_forecast)
+    p = sub.add_parser(
+        "embed", help="embed texts with a Qwen3 embedding export", allow_abbrev=False
+    )
+    p.add_argument("export", help="the export's directory")
+    p.add_argument("text", nargs="+", help="1 to 64 input texts")
+    p.add_argument("--device-id", type=int, default=0, help="device index")
+    p.add_argument("--max-seq", type=int, default=4096, help="maximum input tokens per text")
+    p.add_argument("--dimensions", type=int, help="output dimensions (default: native width)")
+    p.add_argument(
+        "--truncate", action="store_true", help="truncate overlong inputs from the right"
+    )
+    p.set_defaults(fn=cmd_embed)
     p = sub.add_parser("transcribe", help="transcribe consecutive 30-second WAV windows")
     p.add_argument("export")
     p.add_argument("wav")

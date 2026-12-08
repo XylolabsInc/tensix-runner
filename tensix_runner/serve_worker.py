@@ -11,16 +11,21 @@ import resource
 import signal
 import threading
 import time
+from contextlib import nullcontext
+from functools import partial
 from importlib.metadata import version
 from itertools import chain
 from queue import SimpleQueue
+from select import POLLOUT, poll
 
-from . import __version__
+from . import __version__, embedding
 from .export import is_chronos3
 from .models import check_modes
 
 _LOG = logging.getLogger(__name__)
 _MAX_PAYLOAD = 16 * 2**20
+_MAX_EMBED_METADATA = 2048
+_JOB_TYPES = ("generate", "forecast", "embed")
 _FORECAST_MAX_SERIES = 1024
 _FORECAST_MAX_LENGTH = 8192
 _FP32_MAX = float.fromhex("0x1.fffffep127")
@@ -39,7 +44,7 @@ class _ReplyTooLarge(Exception):
 
 
 class _Canceled(Exception):
-    """Stop the greedy loop at a token boundary."""
+    """Stop inference at a safe boundary."""
 
 
 def _read_exact(size, *, between_frames=False):
@@ -64,15 +69,32 @@ def _read_frame():
     return _read_exact(size)
 
 
-def _write_frame(fd, reply):
+def _payload(reply):
     text = json.dumps(reply, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    payload = text.encode("utf-8", errors="backslashreplace")
+    return text.encode("utf-8", errors="backslashreplace")
+
+
+def _write_frame(fd, reply, *, lock=None, on_written=None):
+    payload = _payload(reply)
     if len(payload) > _MAX_PAYLOAD:
         raise _ReplyTooLarge(f"reply is {len(payload)} bytes; limit is {_MAX_PAYLOAD} bytes")
     remaining = memoryview(len(payload).to_bytes(4, "little") + payload)
+    guard = lock if lock is not None else nullcontext()
+    writable = None
     try:
         while remaining:
-            written = os.write(fd, remaining)
+            try:
+                with guard:
+                    written = os.write(fd, remaining)
+                    if written == len(remaining) and on_written is not None:
+                        on_written()
+            except BlockingIOError:
+                # The reader can admit requests and record cancels during pipe backpressure.
+                if writable is None:
+                    writable = poll()
+                    writable.register(fd, POLLOUT)
+                writable.poll()
+                continue
             if not written:
                 raise _ReplyClosed
             remaining = remaining[written:]
@@ -80,10 +102,14 @@ def _write_frame(fd, reply):
         raise _ReplyClosed from exc
 
 
-def _error(kind, message, request_id=None):
+def _error(kind, message, request_id=None, *, param=None, reason=None):
     reply = {"type": "error", "kind": kind, "msg": message.strip().partition("\n")[0][:240]}
     if request_id is not None:
         reply["id"] = request_id
+    if param is not None:
+        reply["param"] = param
+    if reason is not None:
+        reply["reason"] = reason
     return reply
 
 
@@ -100,6 +126,15 @@ def _exception_reply(kind, exc, request_id=None):
 
 def _string(value):
     return isinstance(value, str)
+
+
+def _embed_id(value):
+    if not isinstance(value, str) or not 1 <= len(value) <= 128:
+        return False
+    try:
+        return len(value.encode("utf-8")) <= 128
+    except UnicodeEncodeError:
+        return False
 
 
 def _nonnegative(value):
@@ -187,6 +222,16 @@ _FIELDS = {
         "series": _series,
         "horizon": _horizon,
     },
+    "embed": {
+        "id": _embed_id,
+        "inputs": lambda value: isinstance(value, list) and all(map(_string, value)),
+        "pooling": _string,
+        "normalize": lambda value: isinstance(value, bool),
+        "truncate": lambda value: isinstance(value, bool),
+        "dimensions": lambda value: value is None or type(value) is int,
+        "max_tokens": lambda value: type(value) is int,
+        "dtype": _string,
+    },
     "cancel": {"id": _string},
     "encode": {"text": _string},
     "render": {"messages": _messages, "think": lambda value: isinstance(value, bool)},
@@ -196,8 +241,11 @@ _FIELDS = {
 
 
 def _request_id(request):
-    if request.get("type") in ("generate", "forecast") and _string(request.get("id")):
-        return request["id"]
+    kind, request_id = request.get("type"), request.get("id")
+    if kind == "embed":
+        return request_id if _embed_id(request_id) else None
+    if kind in _JOB_TYPES and _string(request_id):
+        return request_id
     return None
 
 
@@ -218,7 +266,7 @@ def _parse_request(payload):
     if fields is None:
         return "error", _error("protocol", "unknown request type")
     for name, valid in fields.items():
-        if not valid(request.get(name)):
+        if name not in request or not valid(request[name]):
             return "error", _error("protocol", f"invalid or missing {name}", _request_id(request))
     if request["type"] == "generate" and "image" in request and not _string(request["image"]):
         return "error", _error("protocol", "invalid image", _request_id(request))
@@ -301,7 +349,10 @@ class _Worker:
         self.requests = SimpleQueue()
         self.cancel_lock = threading.Lock()
         self.queued_ids = {}
+        self.embed_ids = set()
+        self.error_ids = set()
         self.pending_cancels = set()
+        self.processing_id = None
         self.running_id = None
         self.canceled = False
         self.export = self.device_handle = self.model = self.device_info = self.tokenizer = None
@@ -319,7 +370,19 @@ class _Worker:
         try:
             while (payload := _read_frame()) is not None:
                 action, request = _parse_request(payload)
-                if action == "request":
+                if action == "error":
+                    request_id = request.get("id")
+                    if request_id is not None:
+                        with self.cancel_lock:
+                            if (
+                                request_id in self.error_ids
+                                or request_id in self.queued_ids
+                                or request_id == self.processing_id
+                            ):
+                                request = _error("protocol", "duplicate in-flight id")
+                            else:
+                                self.error_ids.add(request_id)
+                else:
                     if request["type"] == "cancel":
                         with self.cancel_lock:
                             if request["id"] == self.running_id:
@@ -329,9 +392,25 @@ class _Worker:
                         continue
                     if request["type"] == "exit":
                         break
-                    if request["type"] in ("generate", "forecast"):
+                    if request["type"] in _JOB_TYPES:
                         with self.cancel_lock:
                             request_id = request["id"]
+                            is_embed = request["type"] == "embed"
+                            if (
+                                request_id in self.error_ids
+                                or request_id in self.embed_ids
+                                or is_embed
+                                and (
+                                    request_id in self.queued_ids
+                                    or request_id == self.processing_id
+                                )
+                            ):
+                                self.requests.put(
+                                    ("error", _error("protocol", "duplicate in-flight id"))
+                                )
+                                continue
+                            if is_embed:
+                                self.embed_ids.add(request_id)
                             self.queued_ids[request_id] = self.queued_ids.get(request_id, 0) + 1
                             self.requests.put((action, request))
                         continue
@@ -346,8 +425,18 @@ class _Worker:
         else:
             self.requests.put(("exit", None))
 
-    def _send(self, reply):
-        _write_frame(self.reply_fd, reply)
+    def _send(self, reply, *, on_written=None):
+        lock = self.cancel_lock if on_written is not None else None
+        _write_frame(self.reply_fd, reply, lock=lock, on_written=on_written)
+
+    def _release_id(self, request_id, action, kind):
+        # The final write and release share the admission lock.
+        if action == "error":
+            self.error_ids.discard(request_id)
+        else:
+            self.processing_id = None
+            if kind == "embed":
+                self.embed_ids.discard(request_id)
 
     def _unload(self):
         self.model = self.tokenizer = self.device_info = self.vocab_size = None
@@ -360,7 +449,7 @@ class _Worker:
         from .export import Export
 
         self._unload()
-        export = device_handle = model = vocab_size = None
+        export = device_handle = model = vocab_size = tok = None
         loaded = False
         try:
             if request["trace"] and request["kernels"]:
@@ -376,6 +465,11 @@ class _Worker:
             export = Export(request["dir"])
             export_seconds = time.monotonic() - export_start
             model_type = getattr(export, "model_type", None)
+            metadata = getattr(export, "embedding", None)
+            if metadata is not None:
+                if request["trace"] or request["trace_mb"] or request["kernels"]:
+                    raise ValueError("embedding requires trace:false, trace_mb:0 and kernels:false")
+                tok = embedding.tokenizer(export)
             if model_type == "whisper":
                 raise NotImplementedError("Whisper requires transcribe or pcc --audio")
             chronos = model_type == "chronos3"
@@ -407,10 +501,12 @@ class _Worker:
                 }
             else:
                 start = time.monotonic()
-                load_kw = {"passes": request["passes"]} if "passes" in request else {}
-                model = models.load(
-                    export, device_handle, max_seq=request["max_seq"], trace=trace, **load_kw
-                )
+                options = {"max_seq": request["max_seq"], "trace": trace}
+                if "passes" in request:
+                    options["passes"] = request["passes"]
+                if metadata is not None:
+                    options["embedding_only"] = True
+                model = models.load(export, device_handle, **options)
                 seconds = time.monotonic() - start
                 reply = {
                     "type": "loaded",
@@ -419,12 +515,15 @@ class _Worker:
                     "seconds": seconds,
                     "device": device_info,
                 }
+                if metadata is not None:
+                    reply["embedding"] = metadata
         except Exception as exc:  # noqa: BLE001 - A failed load is a request error.
             reply = _exception_reply("load", exc)
         else:
             self.export, self.device_handle, self.model = export, device_handle, model
             self.device_info = device_info
             self.vocab_size = vocab_size
+            self.tokenizer = tok
             loaded = True
         finally:
             if not loaded:
@@ -474,6 +573,8 @@ class _Worker:
                 return _error(
                     "generate", "Chronos-3 models support forecast, not generate", request_id
                 )
+            if getattr(self.export, "embedding", None) is not None:
+                return _error("generate", "this model supports embed", request_id, param="model")
             for token in chain(tokens, request["stop_ids"]):
                 if token >= self.vocab_size:
                     return {
@@ -620,6 +721,87 @@ class _Worker:
             "seconds": seconds,
         }
 
+    def _embed(self, request):
+        request_id = request["id"]
+        with self.cancel_lock:
+            del self.queued_ids[request_id]
+            self.running_id = request_id
+            self.canceled = request_id in self.pending_cancels
+            self.pending_cancels.discard(request_id)
+
+        def check_cancel():
+            with self.cancel_lock:
+                if self.canceled:
+                    raise _Canceled
+
+        try:
+            check_cancel()
+            reply = self._compute_embeddings(request, check_cancel)
+        except _Canceled:
+            reply = _error("cancel", "embedding canceled", request_id)
+        except embedding.EmbeddingError as exc:
+            reply = _error("embed", str(exc), request_id, param=exc.param)
+        finally:
+            # Commit the outcome against the reader's next cancel.
+            with self.cancel_lock:
+                canceled = self.canceled
+                self.running_id = None
+                self.canceled = False
+        if canceled and reply.get("kind") not in ("internal", "oom"):
+            return _error("cancel", "embedding canceled", request_id)
+        return reply
+
+    def _compute_embeddings(self, request, check_cancel):
+        request_id = request["id"]
+        if not self._loaded:
+            return _error("state", "no model is loaded", request_id)
+        metadata = getattr(self.export, "embedding", None)
+        if metadata is None:
+            raise embedding.EmbeddingError("model", "this model does not support embed")
+        for field, expected in (("pooling", "model"), ("normalize", True), ("dtype", "f32")):
+            if request[field] != expected:
+                raise embedding.EmbeddingError(field, f"unsupported {field}")
+        dimensions = embedding.dimensions_for(metadata, request["dimensions"])
+        limit = min(self.export.text_config["max_position_embeddings"], self.model.max_seq)
+        max_tokens = request["max_tokens"]
+        if not 1 <= max_tokens <= limit:
+            raise embedding.EmbeddingError("max_tokens", f"max_tokens must be from 1 to {limit}")
+        prompts, count = embedding.prepare(
+            self.tokenizer,
+            request["inputs"],
+            max_tokens,
+            request["truncate"],
+            check_cancel=check_cancel,
+        )
+        check_cancel()
+        start = time.monotonic()
+        self._send({"type": "embed_start", "id": request_id})
+        try:
+            vectors = embedding.run(self.model, prompts, dimensions, check_cancel=check_cancel)
+        except _Canceled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - Device failures require a fresh model load.
+            failure = _exception_reply("internal", exc, request_id)
+        else:
+            check_cancel()
+            packed = [embedding.pack(vector) for vector in vectors]
+            reply = {
+                "type": "embed_result",
+                "id": request_id,
+                "dtype": "f32",
+                "encoding": "base64",
+                "dimensions": dimensions,
+                "embeddings": [""] * len(packed),
+                "prompt_tokens": count,
+                "seconds": time.monotonic() - start,
+            }
+            if len(_payload(reply)) > _MAX_EMBED_METADATA:
+                raise _ReplyTooLarge("embedding response metadata exceeds 2048 bytes")
+            reply["embeddings"] = packed
+            return reply
+        _recover(self._unload)
+        return failure
+
     def _dispatch(self, request):
         from . import generate
 
@@ -628,7 +810,7 @@ class _Worker:
             return {
                 "type": "hello",
                 "proto": 1,
-                "features": ["image", "forecast"],
+                "features": ["image", "forecast", "embed"],
                 "tensix_runner": _version("tensix-runner", __version__),
                 "ttnn": _version("ttnn", None),
                 "device": self.device_info,
@@ -642,6 +824,8 @@ class _Worker:
             return self._generate(request)
         if kind == "forecast":
             return self._forecast(request)
+        if kind == "embed":
+            return self._embed(request)
         if not self._loaded:
             return _error("state", "no model is loaded", _request_id(request))
         if self._loaded_chronos3:
@@ -655,14 +839,20 @@ class _Worker:
         return {"type": "rendered", "text": text}
 
     def run(self):
+        os.set_blocking(self.reply_fd, False)
         threading.Thread(target=self._read_requests, daemon=True).start()
-        request_id = None
         try:
             while True:
                 action, request = self.requests.get()
                 if action == "exit":
                     return 0
                 request_id = request.get("id") if action == "error" else _request_id(request)
+                on_written = None
+                if request_id is not None:
+                    on_written = partial(self._release_id, request_id, action, request["type"])
+                if action == "request" and request_id is not None:
+                    with self.cancel_lock:
+                        self.processing_id = request_id
                 try:
                     try:
                         reply = self._dispatch(request) if action == "request" else request
@@ -670,12 +860,18 @@ class _Worker:
                         raise
                     except Exception as exc:  # noqa: BLE001 - Keep the worker available.
                         reply = _exception_reply("internal", exc, request_id)
-                    self._send(reply)
+                    self._send(reply, on_written=on_written)
                 except _ReplyTooLarge as exc:
                     try:
-                        self._send(_error("internal", str(exc), request_id))
+                        self._send(
+                            _error("internal", str(exc), request_id, reason="reply_too_large"),
+                            on_written=on_written,
+                        )
                     except _ReplyTooLarge:
-                        self._send(_error("internal", str(exc)))
+                        self._send(
+                            _error("internal", str(exc), reason="reply_too_large"),
+                            on_written=on_written,
+                        )
                 if action == "fatal":
                     return 1
         except _ReplyClosed:

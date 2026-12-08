@@ -126,6 +126,23 @@ its prompt's tokens, and `--pp`, and `--depth` (at least 1) plus `--tg`, must fi
 `python -m tensix_runner.serve_worker` starts a worker that serves protocol 1 frames over stdin and stdout
 ([worker protocol](docs/worker-protocol.md)).
 
+## Embed text
+
+```
+tensix-runner embed EXPORT "hello" "한글 문장입니다."
+tensix-runner embed EXPORT "hello" --dimensions 256 --max-seq 512 --truncate
+```
+
+Use a Qwen3 text embedding export with `embedding.json` in its root. Pass 1 to 64 texts and put `--`
+before any text starting with `-`. The command writes one JSON array of normalized FP32 vectors
+in input order, followed by a newline. The model sees the text with its tokenizer's normal special
+tokens. Supply any instruction as part of the text.
+
+The defaults are device 0, a 4,096-token input limit bounded by the model's context, native output
+dimensions, and rejection of overlong texts. `--truncate` trims content from the right while
+reserving special tokens. `--dimensions` selects a prefix where the export allows it, and the device
+normalizes that prefix. Ctrl-C cancels and exits 130.
+
 ## Kernels (optional)
 
 ```
@@ -188,6 +205,7 @@ All commands accept `-h` for help. `EXPORT` is an export directory; `NAME` ident
 | `bench EXPORT` | `--pp 512`, `--tg 128`, `--depth 0`, `--repeat 3`, `--max-seq 4096`, `--trace` (off), `--trace-mb 64`, `--device-id 0`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
 | `act EXPORT OBSERVATION OUTPUT` | `--eid 0`, `--profile safe\|lofi\|turbo` (default `safe`), `--trace` (off), `--trace-mb 64`, `--device-id 0`. Runs a GR00T-N1.7-3B observation and writes the action chunk to `OUTPUT`. |
 | `forecast EXPORT --input FILE.csv --horizon H` | `--device-id 0`. The CSV has a `value` column and an optional `series_id` column. |
+| `embed EXPORT TEXT...` | `--device-id 0`, `--max-seq 4096`, `--dimensions N` (native by default), `--truncate`. |
 | `transcribe EXPORT FILE.wav` | `--language CODE` (default: detected for each 30-second window), `--device-id 0`. Prints each window's text in order. |
 | `speak EXPORT TEXT --out FILE.wav` | `--speaker NAME` (CustomVoice, default Ryan), `--language NAME` (default automatic), `--instruct TEXT`, `--ref-audio FILE.wav` with `--ref-text TEXT` (Base), `--greedy` or `--seed N`, `--device-id 0` |
 

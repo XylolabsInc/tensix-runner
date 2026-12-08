@@ -14,14 +14,15 @@ many bytes of UTF-8 JSON. Each payload is an object with a string `type`. The pa
 16 MiB (16,777,216 bytes), inclusive, in both directions. The worker writes each reply immediately.
 
 The worker dispatches requests in arrival order. A reader thread handles valid `cancel` requests
-while the main thread runs generation or forecasting. Other requests wait for it to finish. The
+while the main thread runs generation, forecasting, or embedding. Other requests wait for it to finish. The
 main thread owns the export, model, device, and reply stream.
 
 A complete frame with invalid UTF-8, JSON, or fields gets a recoverable `protocol` error. If a
-request exceeds the limit or stdin ends inside a frame, the worker cancels any running generation
-at its next token or any running forecast before returning. After earlier queued requests, it sends
+request exceeds the limit or stdin ends inside a frame, the worker cancels running work at the next
+safe boundary. After earlier queued requests, it sends
 a `protocol` error if the reply pipe is open, closes the device, and exits with a nonzero status.
-An oversize reply instead gets a recoverable `internal` error naming its size and the limit. A
+An oversize reply instead gets a recoverable `internal` error with `reason:"reply_too_large"`
+naming its size and the limit. A
 broken reply pipe triggers shutdown and cleanup. EOF between frames acts as `exit` after queued
 requests.
 
@@ -35,9 +36,10 @@ string. `id` is an opaque string that the client supplies.
 | Request | Fields | Reply | Fields |
 |---|---|---|---|
 | `hello` | Integer `proto` equal to `1` | `hello` | Integer `proto` equal to `1`, versions `tensix_runner` and `ttnn`, string array `features`, and `device` as an object or `null` |
-| `load` | String `dir`, integers `max_seq`, `trace_mb`, and `device_id`, and booleans `trace` and `kernels` | `loaded` | String `family`, integer `max_seq` from the model, number `seconds`, and object `device` |
+| `load` | String `dir`, integers `max_seq`, `trace_mb`, and `device_id`, and booleans `trace` and `kernels` | `loaded` | String `family`, integer `max_seq` from the model, number `seconds`, object `device`, and `embedding` for an embedding export |
 | `generate` | String `id`, integer arrays `tokens` and `stop_ids` with IDs below the loaded model's vocabulary size, integer `max_new`, and optional string `image` | `token` for each new token, then `done` | Each `token` has string `id` and integer `t`. The `done` fields are listed below. |
 | `forecast` | String `id`, array `series` of 1 to 1,024 arrays of 1 to 8,192 finite FP32 numbers or `null` (oldest first, at least one non-null per series), and integer `horizon` (1 to 1,024) | `forecast_result` | String `id`, numeric arrays `levels`, `quantiles` (per series, per level, `horizon` long), `mean` (per series, `horizon` long), and number `seconds` |
+| `embed` | String `id`, string array `inputs`, strings `pooling` and `dtype`, booleans `normalize` and `truncate`, integer or `null` `dimensions`, and integer `max_tokens` | `embed_start` then `embed_result` | The embedding frames are listed below. |
 | `cancel` | String `id` | None | |
 | `encode` | String `text` | `encoded` | Integer array `ids` |
 | `render` | Array `messages` of objects with string `role` and `content`, and boolean `think` | `rendered` | String `text` |
@@ -49,8 +51,9 @@ and `l1_bytes` (integers), and `simulator` (boolean). `hello` returns `null` for
 model has loaded and after it is unloaded.
 `hello` reports installed versions when available. If package metadata cannot be read, it uses
 `tensix_runner.__version__` for `tensix_runner` and `null` for `ttnn`.
-`hello` also reports `"features": ["image", "forecast"]`. Clients can use this field before
-loading a model to detect whether the worker accepts `image` and `forecast`.
+`hello` also reports `"features": ["image", "forecast", "embed"]`. These flags describe worker
+capabilities. `image` is image input for generation. Inspect `loaded.embedding` for a model's
+text embedding capability.
 
 ### Model and tokenizer
 
@@ -65,6 +68,12 @@ For a Chronos-3 export, `load` rejects `trace` and `kernels` with a `load` error
 device. It reads the export and opens the device without planning for a fixed series length or
 horizon, returning `family` `"chronos3"` and `max_seq` `8192`. `encode` and `render` are
 unsupported while a Chronos-3 export is loaded.
+
+For a Qwen3 embedding export, send `trace:false`, `trace_mb:0`, and `kernels:false`. `loaded`
+includes the root `embedding.json` object, after its checks. Version 1 uses `pooling:"last_token"`,
+`dimensions` equal to the hidden width (1 to 16,384), and `min_dimensions` from 1 to that width.
+`reduction:"prefix"` allows any integer dimension in that range. With `reduction:"none"`, the
+minimum equals the native width. The context allocation in `loaded.max_seq` is a multiple of 32.
 
 `render` applies the loaded export's chat template to `messages`, using `think` for the template's
 thinking option. `encode` encodes `text` with the loaded export's tokenizer with special tokens
@@ -129,30 +138,64 @@ The worker accepts `cancel` for a queued or running forecast's `id`. If the fore
 finished, it ends with an `error` reply of kind `cancel` carrying `id` and leaves the Chronos-3
 export and device loaded.
 
+### Text embeddings
+
+```json
+{"type":"embed","id":"r17","inputs":["hello","world"],"pooling":"model","normalize":true,"truncate":false,"dimensions":null,"max_tokens":4096,"dtype":"f32"}
+```
+
+Use an `id` of 1 to 128 UTF-8 bytes, unique among in-flight requests. `inputs` holds 1 to 64
+nonempty texts, with a total of up to 1 MiB of decoded UTF-8. The worker preserves input order and
+passes whitespace through to the export's tokenizer. `pooling:"model"`, `normalize:true`, and
+`dtype:"f32"` select the model's normalized FP32 embeddings. `dimensions:null` uses native width.
+
+Set `max_tokens` between 1 and the smaller of the model's context limit and `loaded.max_seq`.
+The client can set a lower limit when it reuses a larger allocation. Token counts include the
+tokenizer's normal single-text special tokens. `truncate:true` drops content tokens from the right
+while reserving those specials. With `truncate:false`, an overlong text fails the batch. Each text
+must yield at least one token and the batch is limited to 300,000 tokens after truncation.
+
+After validating the entire batch, the worker flushes one `{"type":"embed_start","id":"r17"}`
+before model computation. It pools the last non-padding token after the final RMSNorm, casts it to
+FP32, slices to the requested width, and L2-normalizes on the device. A terminal `embed_result`
+carries `id`, `dtype:"f32"`, `encoding:"base64"`, integer `dimensions`, ordered `embeddings`, integer
+`prompt_tokens`, and nonnegative monotonic elapsed `seconds` since start. Each vector is canonical
+RFC 4648 base64 of contiguous little-endian binary32 values. The response reserves at most 2,048
+bytes for JSON outside the vector data and fits in one frame. Check the reply's id, dimensions,
+vector count and decoded sizes, finite values, and unit norms within 0.001.
+
+`embed` on an export without embedding metadata returns an `embed` error with `param:"model"`.
+`generate` on an embedding export returns a `generate` error with `param:"model"`.
+Cancellation of queued or active embedding ends with one `cancel` error carrying the request id.
+The terminal error serves as acknowledgment. The worker checks cancellation between inputs,
+retains a healthy loaded model, and sends the committed terminal reply if cancellation arrives later.
+It ignores a cancel for an unknown id.
+
 ## Errors and recovery
 
-An `error` reply contains string `kind` and short string `msg`. When it ends a generation or
-forecast whose request includes a valid string `id`, it includes that `id` if it fits and serves
-as the terminal frame.
+An `error` reply contains string `kind` and short string `msg`. For a job with a valid id, it
+includes the id if it fits and serves as the terminal frame. An `embed` error also includes the
+offending `param`.
 
 | Kind | Condition |
 |---|---|
 | `protocol` | Invalid frame or field, unknown request type, or unsupported `hello.proto`. |
-| `state` | `generate`, `forecast`, `encode`, or `render` before a successful load or after unload, unless a queued `generate` or `forecast` was canceled. |
+| `state` | `generate`, `forecast`, `embed`, `encode`, or `render` before a successful load or after unload, unless a queued job was canceled. |
 | `oom` | `MemoryError`, an `OSError` with `ENOMEM`, or a backend `RuntimeError` with an allocation diagnostic containing `out of memory`, case-insensitively. This takes precedence over the operation's error kind. |
 | `load` | Other export, kernel setup, device initialization or inspection, or model loading errors. |
 | `generate` | A prompt or stop ID is outside the vocabulary, an image or prompt fails validation, `generate` on a Chronos-3 model, or prefill or decode fails. |
 | `forecast` | `forecast` on a non-Chronos-3 model, DRAM admission or other forecast validation failure, non-finite forecast output, or forecast execution failure. |
-| `cancel` | A queued or running `forecast` was canceled before finishing. |
-| `internal` | An oversize reply, a tokenizer, template, or cleanup failure, or another unexpected worker exception. |
+| `embed` | A wrong model, unsupported field value, or input that fails the text or token limits. |
+| `cancel` | A queued or running `forecast` or `embed` was canceled before completion. |
+| `internal` | An oversize reply, invalid embedding vector, tokenizer, template, or cleanup failure, or another unexpected worker exception. |
 
 A model without image support, an invalid path, an unreadable or missing file, a video or audio
 suffix, an invalid placeholder span, or an expanded image prompt over `max_seq` produces a
 `generate` error.
 
 A failed load closes any device and export it opened. A generation failure during prefill or
-decode, or a backend failure during forecast execution, unloads the model so the client can load
-again. Prompt, image, and forecast validation failures, cross-mode `generate`/`forecast` errors,
-oversize replies, and cancellation keep the model loaded. The worker stays available after
+decode, or a backend failure during forecasting or embedding, unloads the model so the client can
+load again. Input validation failures, wrong-model errors, oversize replies, and successful
+cancellation keep the model loaded. The worker stays available after
 recoverable request errors. It logs cleanup failures during recovery to stderr and replies with
 the error that triggered recovery.
