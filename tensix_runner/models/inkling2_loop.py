@@ -453,8 +453,6 @@ class Inkling2Loop:
     def __init__(
         self, export, device, max_seq=2048, layers=None, head=True, trace=False, *, passes=None
     ):
-        import ttnn
-
         if trace:
             raise NotImplementedError("inkling2_loop does not support traced decode yet")
         dev_info = info(device)
@@ -485,6 +483,8 @@ class Inkling2Loop:
                 self.kv_caches[app] = None
                 self.conv_states[app] = {}
         if head:
+            import ttnn
+
             self.embedding = ttnn.as_tensor(
                 self.export.get("embed.weight").to(torch.bfloat16).contiguous(),
                 dtype=ttnn.bfloat16,
