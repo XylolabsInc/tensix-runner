@@ -73,6 +73,20 @@ def supports_topk_swar():
         return False
 
 
+def flung_ops():
+    """Return (flung_kv_write, flung_swiglu_split, flung_mod_split6) when tensix-kernels provides flung."""
+    root = _STATE["path"]
+    if root is None or not (root / "flung" / "ops.py").is_file():
+        return None
+    from flung import ops as flung_k
+
+    return (
+        flung_k.flung_kv_write,
+        flung_k.flung_swiglu_split,
+        flung_k.flung_mod_split6,
+    )
+
+
 def enable(path=None):
     """Load the dense reader from a tensix-kernels checkout (path, else TENSIX_KERNELS). Returns
     whether the kernels are on."""

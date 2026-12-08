@@ -24,7 +24,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 70 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 72 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 127 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
@@ -47,14 +47,14 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/export.py` | ours |  | 365 | 4 |  |
 | `tensix_runner/forecast.py` | ours |  | 50 | 1 | CSV input and forecast output |
 | `tensix_runner/generate.py` | ours |  | 111 | 2 | Prompts, stop tokens and the greedy loop |
-| `tensix_runner/kernels.py` | ours |  | 89 | 3 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
+| `tensix_runner/kernels.py` | ours |  | 92 | 3 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 60 | 8 | A layer's paged KV cache for one sequence |
 | `tensix_runner/models/__init__.py` | ours |  | 54 | 1 | The model families, by the checkpoint's model_type |
 | `tensix_runner/models/chronos3.py` | ours |  | 173 | 8 | Chronos-3 encoder and forecast head |
 | `tensix_runner/models/chronos3_export.py` | ours |  | 165 | 2 | Chronos-3 export validation and weight packing |
 | `tensix_runner/models/chronos3_inputs.py` | ours |  | 96 | 5 | Time series patches and forecast inputs |
 | `tensix_runner/models/chronos3_pcc.py` | ours |  | 117 | 3 | Forecast and layer comparison against the CPU reference |
-| `tensix_runner/models/flung.py` | ours |  | 317 | 17 | FLUNG-8B semi-AR flow-matching Text-DiT runner and sampling |
+| `tensix_runner/models/flung.py` | ours |  | 422 | 26 | FLUNG-8B semi-AR flow-matching Text-DiT runner and sampling |
 | `tensix_runner/models/gemma4.py` | ours |  | 411 | 22 | Gemma 4's text models (gemma-4-E2B, gemma-4-E4B with per-layer inputs; gemma-4-12B) on one chip |
 | `tensix_runner/models/gemma4_memory.py` | ours |  | 112 | 3 | Gemma 4 DRAM planning and chunked LM head |
 | `tensix_runner/models/gemma4_moe.py` | ours |  | 256 | 10 | Gemma 4 expert packing, routing and grouped matmuls |
@@ -110,7 +110,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_download.py` | ours |  | 59 | 3 | Download layout and CLI checks with Hugging Face calls stubbed |
 | `tests/test_export.py` | ours |  | 155 | 4 | Export loading on synthetic exports: formats, prefixes, the head's name and tie rules, refusals, and the host check |
 | `tests/test_export_device.py` | ours |  | 15 | 1 |  |
-| `tests/test_flung.py` | ours |  | 102 | 10 | FLUNG-8B RoPE, SwiGLU, manifest, and sampling host tests |
+| `tests/test_flung.py` | ours |  | 131 | 11 | FLUNG-8B RoPE, SwiGLU, manifest, and sampling host tests |
 | `tests/test_forecast_worker.py` | ours |  | 219 | 6 | Chronos-3 forecast requests in the worker, on the host |
 | `tests/test_gemma4.py` | ours |  | 182 | 15 | Gemma 4 on the host: which layer's KV cache each layer reads, the RoPE frequencies of both layer types (against transformers where it is installed), and gemma-4-12B's KV heads, keys as values and loading without per-layer inputs |
 | `tests/test_gemma4_moe.py` | ours |  | 451 | 14 | Gemma 4 expert packing, routing and memory layout tests |

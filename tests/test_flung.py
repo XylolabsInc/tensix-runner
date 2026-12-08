@@ -196,3 +196,43 @@ def test_export_and_cli_host_check_flung(tmp_path):
 
     assert cli.main(["check", str(tmp_path), "--host"]) == 0
     assert cli.main(["check", str(tmp_path), "--host", "--layers", "0"]) == 0
+
+
+def test_denoise_schedules_sde_table_and_p2_pareto_detection():
+    assert flung.resolve_denoise_steps("fast") == 15
+    assert flung.resolve_denoise_steps("balanced") == 32
+    assert flung.resolve_denoise_steps("default") == 64
+    assert flung.resolve_denoise_steps(15) == 15
+    for bad in ("turbo", 1, 0, True):
+        with pytest.raises(ValueError):
+            flung.resolve_denoise_steps(bad)
+
+    for name, want in (("fast", 15), ("balanced", 32), ("default", 64)):
+        sched = flung.sde_schedule(name)
+        assert len(sched) == want + 1
+        assert sched[0] == (0.0, None)
+        assert sched[1][0] == pytest.approx(1.0)
+        assert sched[-1][1] == pytest.approx(flung.T_MIN)
+        tbl = flung.build_sde_coeff_table(name, 32)
+        assert tbl.shape == (want, 128) and tbl.dtype == torch.bfloat16
+        assert torch.isfinite(tbl.float()).all()
+
+    pareto_formats = {}
+    for i in range(34):
+        pareto_formats[f"blocks.{i}.attn.qkv.weight"] = "bfp8"
+        pareto_formats[f"blocks.{i}.attn.proj.weight"] = "bfp8"
+        mlp_fmt = "bfp8" if i in flung.P2_PARETO_BFP8_LAYERS else "bfp4"
+        pareto_formats[f"blocks.{i}.mlp.0.weight"] = mlp_fmt
+        pareto_formats[f"blocks.{i}.mlp.2.weight"] = mlp_fmt
+    assert flung.is_p2_pareto_formats(pareto_formats)
+    all_bfp8 = {k: "bfp8" for k in pareto_formats}
+    assert not flung.is_p2_pareto_formats(all_bfp8)
+    all_bfp4 = {k: "bfp4" for k in pareto_formats}
+    assert not flung.is_p2_pareto_formats(all_bfp4)
+
+
+def test_flung_kernels_helper_disabled():
+    from tensix_runner import kernels
+
+    kernels.disable()
+    assert kernels.flung_ops() is None

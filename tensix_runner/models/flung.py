@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from .. import ops
+from .. import kernels, ops
 from ..device import info
 from ..export import ExportError
 
@@ -28,6 +28,13 @@ FLOW_RESIDUAL_SCALE = 1.0
 EMPTY_THINK = "<think>\n\n</think>\n\n"
 END_OF_TURN_ID = 151645
 LN_EPS = 1e-6
+
+P2_PARETO_BFP8_LAYERS = frozenset({0, 1, 4, 31, 32, 33})
+DENOISE_SCHEDULES = {
+    "fast": 15,
+    "balanced": 32,
+    "default": 64,
+}
 
 
 @dataclass(frozen=True)
@@ -179,11 +186,80 @@ def block_causal_mask(seq_len, block_size=BLOCK_SIZE):
     return blocks[:, None] >= blocks[None, :]
 
 
+def resolve_denoise_steps(steps):
+    """Resolve an integer step count or named denoising schedule ('fast'=15, 'balanced'=32, 'default'=64)."""
+    if isinstance(steps, str):
+        key = steps.strip().lower()
+        if key not in DENOISE_SCHEDULES:
+            raise ValueError(
+                f"unknown FLUNG schedule {steps!r}; choose from {', '.join(DENOISE_SCHEDULES)} or an int >= 2"
+            )
+        return DENOISE_SCHEDULES[key]
+    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 2:
+        raise ValueError(f"steps must be an int >= 2 or schedule name, got {steps!r}")
+    return steps
+
+
 def time_grid(steps):
     """steps + 1 linear noise levels from t=1.0 down to T_MIN=0.01."""
-    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 2:
-        raise ValueError(f"steps must be an int >= 2, got {steps!r}")
+    steps = resolve_denoise_steps(steps)
     return torch.linspace(1.0, T_MIN, steps + 1, dtype=torch.float32)
+
+
+def sde_schedule(steps=64):
+    """Return [(0.0, None), (s_0, t_next_0), ...] of length steps + 1 with SDE backtrack effective times."""
+    ts = time_grid(steps)
+    pairs = [(0.0, None)]
+    for i in range(len(ts) - 1):
+        t = float(ts[i])
+        t_next = float(ts[i + 1])
+        if t > EPS_MIN:
+            a = min(1.0, max(0.0, 1.0 - SDE_GAMMA * max(0.0, t - t_next)))
+            t = 1.0 - a * (1.0 - t)
+        pairs.append((t, t_next))
+    return pairs
+
+
+def build_sde_coeff_table(steps, dim):
+    """Build [steps, 4 * dim] BF16 table packing [a | std | t_next | 1 - t_next] per denoising step."""
+    ts = time_grid(steps)
+    n = len(ts) - 1
+    tbl = torch.empty((n, 4 * dim), dtype=torch.bfloat16)
+    for i in range(n):
+        t_val = float(ts[i])
+        t_next = float(ts[i + 1])
+        if t_val > EPS_MIN:
+            a = min(1.0, max(0.0, 1.0 - SDE_GAMMA * max(0.0, t_val - t_next)))
+            s = 1.0 - a * (1.0 - t_val)
+            std = math.sqrt(max(0.0, s * s - (a * t_val) ** 2))
+        else:
+            a = 1.0
+            std = 0.0
+        tbl[i, 0 * dim : 1 * dim].fill_(a)
+        tbl[i, 1 * dim : 2 * dim].fill_(std)
+        tbl[i, 2 * dim : 3 * dim].fill_(t_next)
+        tbl[i, 3 * dim : 4 * dim].fill_(1.0 - t_next)
+    return tbl.contiguous()
+
+
+def is_p2_pareto_formats(formats, *, depth=34, bfp8_mlp_layers=P2_PARETO_BFP8_LAYERS):
+    """Return True when formats uses P2-Pareto hybrid precision (BFP8 attn + sensitive MLPs, BFP4 remaining MLPs)."""
+    has_bfp4_mlp = False
+    for i in range(depth):
+        qkv = formats.get(f"blocks.{i}.attn.qkv.weight")
+        proj = formats.get(f"blocks.{i}.attn.proj.weight")
+        m0 = formats.get(f"blocks.{i}.mlp.0.weight")
+        m2 = formats.get(f"blocks.{i}.mlp.2.weight")
+        if qkv is None and m0 is None:
+            continue
+        if qkv not in (None, "bfp8") or proj not in (None, "bfp8"):
+            return False
+        want_mlp = "bfp8" if i in bfp8_mlp_layers else "bfp4"
+        if m0 not in (None, want_mlp) or m2 not in (None, want_mlp):
+            return False
+        if want_mlp == "bfp4" and (m0 == "bfp4" or m2 == "bfp4"):
+            has_bfp4_mlp = True
+    return has_bfp4_mlp
 
 
 def sde_backtrack_step(x, t, t_next, z, *, gamma=SDE_GAMMA):
@@ -282,11 +358,30 @@ class FlungBlockDevice:
         self.q_norm = ops.norm_weight(dev, ex.get(p + "attn.norm.query_norm.scale"))
         self.k_norm = ops.norm_weight(dev, ex.get(p + "attn.norm.key_norm.scale"))
 
-    def _ln_mod(self, x, scale, shift):
+    def _ln_mod(self, x, scale_p1, shift):
         import ttnn
 
-        ln = ttnn.layer_norm(x, epsilon=LN_EPS, compute_kernel_config=ops.compute_config("hifi4"))
-        return ttnn.add(ttnn.multiply(ln, ttnn.add(scale, 1.0)), shift)
+        if int(scale_p1.shape[-2]) == 1 and int(shift.shape[-2]) == 1:
+            return ttnn.layer_norm(
+                x,
+                epsilon=LN_EPS,
+                weight=scale_p1,
+                bias=shift,
+                compute_kernel_config=ops.compute_config("hifi4"),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        ln = ttnn.layer_norm(
+            x,
+            epsilon=LN_EPS,
+            compute_kernel_config=ops.compute_config("hifi4"),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        return ttnn.add(ttnn.multiply(ln, scale_p1), shift)
+
+    def _res_gate(self, x, y, gate):
+        import ttnn
+
+        return ttnn.addcmul(x, y, gate, value=1.0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def _mod3(self, c, w, fmt):
         import ttnn
@@ -295,17 +390,52 @@ class FlungBlockDevice:
         d = self.model.cfg.dim
         return (
             out[..., :d],
-            out[..., d : 2 * d],
+            ttnn.add(out[..., d : 2 * d], 1.0),
             out[..., 2 * d : 3 * d],
         )
 
-    def forward(self, x, c, rope_tables, *, past_kv=None, return_kv=False):
+    def _sdpa_cfg(self, sq, sk):
+        import ttnn
+
+        q_chunk = 128 if (sq >= 128 and sq % 128 == 0) else 32
+        k_chunk = 128 if (sk >= 128 and sk % 128 == 0) else 32
+        return ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=self.model.device.compute_with_storage_grid_size(),
+            q_chunk_size=q_chunk,
+            k_chunk_size=k_chunk,
+            exp_approx_mode=False,
+        )
+
+    def forward(
+        self,
+        x,
+        c,
+        rope_tables,
+        *,
+        past_kv=None,
+        kv_work=None,
+        kv_write_offset=0,
+        kv_write_only=False,
+        step1_tt=None,
+        static_step0=False,
+        return_kv=False,
+    ):
         import ttnn
 
         heads, hd = self.model.cfg.heads, self.model.cfg.head_dim
         rows = x.shape[-2]
-        shift1, scale1, gate1 = self._mod3(c, self.mod1, self.mod1_fmt)
-        h = self._ln_mod(x, scale1, shift1)
+        fops = self.model._flung_ops
+        if static_step0 and self.i in self.model._mod_step0:
+            shift1, scale1_p1, gate1, shift2, scale2_p1, gate2 = self.model._mod_step0[self.i]
+        elif step1_tt is not None and fops is not None and self.i in self.model._mod_luts_rm:
+            slot = self.model._mod_scratch[self.i & 1]
+            fops[2](step1_tt, self.model._mod_luts_rm[self.i], slot)
+            shift1, scale1_p1, gate1, shift2, scale2_p1, gate2 = slot
+        else:
+            shift1, scale1_p1, gate1 = self._mod3(c, self.mod1, self.mod1_fmt)
+            shift2 = scale2_p1 = gate2 = None
+
+        h = self._ln_mod(x, scale1_p1, shift1)
         qkv = ops.linear(h, self.qkv, ops.fidelity_for(self.qkv_fmt))
         q, k, v = ops.split_qkv(qkv, heads, heads)
         q = ops.rms_norm(q, self.q_norm, LN_EPS)
@@ -313,11 +443,15 @@ class FlungBlockDevice:
         q = self.model._apply_paired_rope_device(q, rope_tables)
         k = self.model._apply_paired_rope_device(k, rope_tables)
         cur_kv = (k, v)
-        if past_kv is not None:
+        if kv_work is not None and fops is not None:
+            fops[0](k, v, kv_work[0], kv_work[1], past_len=kv_write_offset)
+            k_all, v_all = (k, v) if kv_write_only else kv_work
+        elif past_kv is not None:
             k_all = ttnn.concat([past_kv[0], k], dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             v_all = ttnn.concat([past_kv[1], v], dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         else:
             k_all, v_all = k, v
+        sq, sk = int(q.shape[2]), int(k_all.shape[2])
         a = ttnn.transformer.scaled_dot_product_attention(
             q,
             k_all,
@@ -325,19 +459,26 @@ class FlungBlockDevice:
             is_causal=False,
             scale=hd**-0.5,
             compute_kernel_config=ops.compute_config("hifi4"),
-            program_config=ops.sdpa_config(self.model.device),
+            program_config=self._sdpa_cfg(sq, sk),
         )
         o = ops.join_heads(a)
-        x = ttnn.add(
-            x, ttnn.multiply(gate1, ops.linear(o, self.proj, ops.fidelity_for(self.proj_fmt)))
-        )
-        shift2, scale2, gate2 = self._mod3(c, self.mod2, self.mod2_fmt)
-        h2 = self._ln_mod(x, scale2, shift2)
-        gu = ops.linear(h2, self.mlp0, ops.fidelity_for(self.mlp0_fmt))
-        mid = self.model.cfg.mlp_hidden
-        act = ttnn.multiply(ttnn.silu(gu[..., :mid]), gu[..., mid : 2 * mid])
-        m = ops.linear(act, self.mlp2, ops.fidelity_for(self.mlp2_fmt))
-        x = ttnn.add(x, ttnn.multiply(gate2, m))
+        x = self._res_gate(x, ops.linear(o, self.proj, ops.fidelity_for(self.proj_fmt)), gate1)
+        if shift2 is None:
+            shift2, scale2_p1, gate2 = self._mod3(c, self.mod2, self.mod2_fmt)
+        h2 = self._ln_mod(x, scale2_p1, shift2)
+        bfp4_lofi = self.model.bfp4_lofi
+        gu = ops.linear(h2, self.mlp0, ops.fidelity_for(self.mlp0_fmt, bfp4_lofi=bfp4_lofi))
+        if (
+            fops is not None
+            and int(gu.shape[-2]) % TILE == 0
+            and int(gu.shape[-1]) % (2 * TILE) == 0
+        ):
+            act = fops[1](gu)
+        else:
+            mid = self.model.cfg.mlp_hidden
+            act = ttnn.multiply(ttnn.silu(gu[..., :mid]), gu[..., mid : 2 * mid])
+        m = ops.linear(act, self.mlp2, ops.fidelity_for(self.mlp2_fmt, bfp4_lofi=bfp4_lofi))
+        x = self._res_gate(x, m, gate2)
         if rows != x.shape[-2]:
             x = ops.rows(x, rows)
         return (x, cur_kv) if return_kv else x
@@ -346,7 +487,18 @@ class FlungBlockDevice:
 class Flung:
     """FLUNG-8B semi-AR flow-matching model on one Tensix chip."""
 
-    def __init__(self, export, device, max_seq=2048, layers=None, head=True, trace=False):
+    def __init__(
+        self,
+        export,
+        device,
+        max_seq=2048,
+        layers=None,
+        head=True,
+        trace=False,
+        *,
+        bfp4_lofi=None,
+        use_flung_kernels=True,
+    ):
         import ttnn
 
         if trace:
@@ -355,9 +507,35 @@ class Flung:
         self.trace = False
         self.cfg = c = FlungConfig(export.config, max_seq=max_seq)
         self.tensor_formats = parse_flat_formats(export.manifest)
+        self.bfp4_lofi = (
+            is_p2_pareto_formats(self.tensor_formats, depth=c.depth)
+            if bfp4_lofi is None
+            else bool(bfp4_lofi)
+        )
+        self._flung_ops = kernels.flung_ops() if use_flung_kernels else None
         self._check_dram()
         ids = range(c.depth) if layers is None else sorted(layers)
         self.layers = {i: FlungBlockDevice(self, i) for i in ids}
+        self._mod_luts_rm = {}
+        self._mod_step0 = {}
+        self._mod_steps = None
+        self._mod_scratch = (
+            tuple(
+                tuple(
+                    ttnn.allocate_tensor_on_device(
+                        ttnn.Shape([1, 1, 1, c.dim]),
+                        ttnn.bfloat16,
+                        ttnn.TILE_LAYOUT,
+                        device,
+                        ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    for _ in range(6)
+                )
+                for _ in range(2)
+            )
+            if self._flung_ops is not None
+            else ()
+        )
 
         # Paired-RoPE swap indices and alternating signs on device
         hd = c.head_dim
@@ -471,6 +649,11 @@ class Flung:
     def _time_cond(self, t_tensor, t_ref_tensor=None):
         import ttnn
 
+        if t_tensor.numel() > 1 and bool((t_tensor == t_tensor.reshape(-1)[0]).all()):
+            if t_ref_tensor is None or bool((t_ref_tensor == t_ref_tensor.reshape(-1)[0]).all()):
+                t_tensor = t_tensor.reshape(-1)[:1]
+                if t_ref_tensor is not None:
+                    t_ref_tensor = t_ref_tensor.reshape(-1)[:1]
         c = self._mlp_embed(t_tensor, self.t_in, self.t_out)
         if t_ref_tensor is not None:
             mask = ttnn.as_tensor(
@@ -605,6 +788,93 @@ class Flung:
             (1, 1, BLOCK_SIZE, self.cfg.embed_rep_dim),
         )
 
+    def prepare_mod_luts(self, steps):
+        """Precompute per-layer [steps + 1, 6, dim] BF16 modulation LUTs (folding scale + 1) and static step-0 slices."""
+        import ttnn
+
+        steps = resolve_denoise_steps(steps)
+        if self._mod_steps == steps and self._mod_step0:
+            return
+        sched = sde_schedule(steps)
+        t_vals = torch.tensor([t for t, _ in sched], dtype=torch.float32)
+        t_ref_vals = torch.tensor(
+            [0.0 if tr is None else tr for _, tr in sched], dtype=torch.float32
+        )
+        c_all = self._time_cond(t_vals, t_ref_vals)
+        c_act = ttnn.silu(c_all)
+        dim = self.cfg.dim
+        n_rows = len(sched)
+
+        self._mod_luts_rm.clear()
+        self._mod_step0.clear()
+        for i, blk in self.layers.items():
+            m1 = ttnn.to_torch(ops.linear(c_act, blk.mod1, ops.fidelity_for(blk.mod1_fmt))).float()
+            m2 = ttnn.to_torch(ops.linear(c_act, blk.mod2, ops.fidelity_for(blk.mod2_fmt))).float()
+            m1 = m1.reshape(n_rows, 3, dim)
+            m2 = m2.reshape(n_rows, 3, dim)
+            lut = torch.empty((n_rows, 6, dim), dtype=torch.bfloat16)
+            lut[:, 0] = m1[:, 0].to(torch.bfloat16)
+            lut[:, 1] = (m1[:, 1] + 1.0).to(torch.bfloat16)
+            lut[:, 2] = m1[:, 2].to(torch.bfloat16)
+            lut[:, 3] = m2[:, 0].to(torch.bfloat16)
+            lut[:, 4] = (m2[:, 1] + 1.0).to(torch.bfloat16)
+            lut[:, 5] = m2[:, 2].to(torch.bfloat16)
+            self._mod_step0[i] = tuple(
+                ttnn.as_tensor(
+                    lut[0, j].reshape(1, 1, 1, dim).contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                for j in range(6)
+            )
+            if self._flung_ops is not None:
+                self._mod_luts_rm[i] = ttnn.as_tensor(
+                    lut.reshape(n_rows * 6, dim).contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=self.device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+        self._mod_steps = steps
+
+    def _alloc_kv_works(self, caches, active_len):
+        """Allocate persistent [1, H, past_len + active_len, D] KV buffers and copy committed prefix once."""
+        import ttnn
+
+        fops = self._flung_ops
+        if fops is None:
+            return None, 0
+        past_len = 0
+        if caches:
+            sample = next((v for v in caches.values() if v is not None), None)
+            if sample is not None:
+                past_len = int(sample[0].shape[2])
+        sk = past_len + active_len
+        works = {}
+        for i in sorted(self.layers):
+            kb = ttnn.full(
+                [1, self.cfg.heads, sk, self.cfg.head_dim],
+                0.0,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            vb = ttnn.full(
+                [1, self.cfg.heads, sk, self.cfg.head_dim],
+                0.0,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            if caches and i in caches and caches[i] is not None:
+                fops[0](caches[i][0], caches[i][1], kb, vb, past_len=0)
+            works[i] = (kb, vb)
+        return works, past_len
+
     def denoise_block(
         self,
         start_pos=None,
@@ -618,11 +888,15 @@ class Flung:
         import ttnn
 
         d = self.cfg.defaults
-        steps = d.steps if steps is None else steps
+        steps = resolve_denoise_steps(d.steps if steps is None else steps)
         stable_stop = d.stable_stop if stable_stop is None else stable_stop
         temperature = d.temperature if temperature is None else temperature
         seed = d.seed if seed is None else seed
         start = self._prefix_len if start_pos is None else start_pos
+
+        if self._flung_ops is not None:
+            self.prepare_mod_luts(steps)
+        kv_works, kv_offset = self._alloc_kv_works(self._caches, BLOCK_SIZE)
 
         gen = torch.Generator().manual_seed(int(seed) + self._rng_step)
         self._rng_step += 1
@@ -652,6 +926,17 @@ class Flung:
                 std = math.sqrt(max(0.0, s * s - (a * t) ** 2))
                 x = ttnn.add(ttnn.multiply(x, float(a)), ttnn.multiply(gaussian(), float(std)))
                 t = s
+            step1_tt = (
+                ttnn.as_tensor(
+                    torch.tensor([[i + 1]], dtype=torch.int32),
+                    dtype=ttnn.uint32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=self.device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                if self._flung_ops is not None and self._mod_luts_rm
+                else None
+            )
             t_vec = torch.full((BLOCK_SIZE,), t, dtype=torch.float32)
             t_ref_vec = torch.full((BLOCK_SIZE,), t_next, dtype=torch.float32)
             logits, _, r = self.forward_block(
@@ -659,7 +944,10 @@ class Flung:
                 t_vec,
                 pos,
                 self_cond=hint,
-                caches=self._caches,
+                caches=None if kv_works is not None else self._caches,
+                kv_works=kv_works,
+                kv_write_offset=kv_offset,
+                step1_tt=step1_tt,
                 t_ref=t_ref_vec,
                 return_flow=True,
             )
@@ -691,9 +979,15 @@ class Flung:
         # Commit clean (t=0) KV cache for the newly finalized 128-token block
         x_clean = self.clean_state_from_ids(committed)
         _, cur_kvs = self.forward_block(
-            x_clean, torch.zeros(BLOCK_SIZE, dtype=torch.float32), pos, caches=self._caches
+            x_clean,
+            torch.zeros(BLOCK_SIZE, dtype=torch.float32),
+            pos,
+            caches=None if kv_works is not None else self._caches,
+            kv_works=kv_works,
+            kv_write_offset=kv_offset,
+            static_step0=bool(self._mod_step0),
         )
-        self._caches = self._append_kv(self._caches, cur_kvs)
+        self._caches = kv_works if kv_works is not None else self._append_kv(self._caches, cur_kvs)
         self._prefix_len = start + BLOCK_SIZE
         return committed
 
@@ -718,6 +1012,11 @@ class Flung:
         *,
         self_cond=None,
         caches=None,
+        kv_works=None,
+        kv_write_offset=0,
+        kv_write_only=False,
+        step1_tt=None,
+        static_step0=False,
         t_ref=None,
         return_flow=False,
     ):
@@ -725,12 +1024,27 @@ class Flung:
         import ttnn
 
         h = self._embed_inputs(x_t, self_cond)
-        c = self._time_cond(t_tensor, t_ref)
+        use_lut = static_step0 or (
+            step1_tt is not None and self._flung_ops is not None and bool(self._mod_luts_rm)
+        )
+        c = None if use_lut else self._time_cond(t_tensor, t_ref)
         rope = self._rope_device_tables(positions)
         cur_kvs = {}
         for i in sorted(self.layers):
             past = caches.get(i) if caches is not None else None
-            h, kv = self.layers[i].forward(h, c, rope, past_kv=past, return_kv=True)
+            work = kv_works.get(i) if kv_works is not None else None
+            h, kv = self.layers[i].forward(
+                h,
+                c,
+                rope,
+                past_kv=past,
+                kv_work=work,
+                kv_write_offset=kv_write_offset,
+                kv_write_only=kv_write_only,
+                step1_tt=step1_tt,
+                static_step0=static_step0,
+                return_kv=True,
+            )
             cur_kvs[i] = kv
         h_norm = ttnn.layer_norm(
             h, epsilon=LN_EPS, compute_kernel_config=ops.compute_config("hifi4")

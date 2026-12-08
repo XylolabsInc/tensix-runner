@@ -9,8 +9,10 @@
   `bfloat4_b` projections, and `--topk-swar` SWAR top-k forwarding to `dense_reader`.
 - GR00T-N1.7-3B (`Gr00tN1d7`) vision-language-action policy runner with zero-RM pure-TILE AlternateVLDiT and
   `tensix-runner act` CLI command (`--eid`, `--profile safe|lofi|turbo`, `--trace`).
-- FLUNG-8B (`flung`) semi-AR flow-matching Text-DiT runner with 34 gated AdaLN blocks, paired 1-axis RoPE, and
-  deterministic SDE backtrack + Euler jump sampling.
+- FLUNG-8B (`flung`) semi-AR flow-matching Text-DiT runner with 34 gated AdaLN blocks, fused HiFi4 AdaLN and
+  `addcmul` residual gates, exact SDPA and Q/K RMSNorm, hybrid `p2_pareto` precision detection, 15/32/64-NFE
+  denoising schedules, paired 1-axis RoPE, deterministic SDE backtrack + Euler jump sampling, and optional
+  `tensix-kernels` (`flung_kv_write`, `flung_swiglu_split`, `flung_mod_split6`) integration.
 - Inkling-2 / Varloop (`inkling2_loop`, `inkling2_loop_text`) recurrent MoE runner with `export.json` loading,
   block attention residuals, cross-pass controllers, and `--passes` CLI / worker support.
 - A stdin/stdout worker (protocol 1) with model loading, token streaming and cancellation.
