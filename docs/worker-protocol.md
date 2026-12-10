@@ -169,7 +169,9 @@ must yield at least one token and the batch is limited to 300,000 tokens after t
 
 After validating the entire batch, the worker flushes one `{"type":"embed_start","id":"r17"}`
 before model computation. It pools the last non-padding token after the final RMSNorm, casts it to
-FP32, slices to the requested width, and L2-normalizes on the device. A terminal `embed_result`
+FP32, slices to the requested width, and L2-normalizes on the device. A granite_vision export
+(`embedding.json` with `pooling:"cls"`) pools the first token after the final LayerNorm instead and
+embeds each text as a document; its images, query expansion and token vectors are CLI-only. A terminal `embed_result`
 carries `id`, `dtype:"f32"`, `encoding:"base64"`, integer `dimensions`, ordered `embeddings`, integer
 `prompt_tokens`, and nonnegative monotonic elapsed `seconds` since start. Each vector is canonical
 RFC 4648 base64 of contiguous little-endian binary32 values. The response reserves at most 2,048

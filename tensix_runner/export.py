@@ -24,7 +24,11 @@ EXPERT_GATE_UP = EXPERT_GU
 EXPERT_DOWN = "mlp.experts.down_proj"
 QWEN35_MOE = ("qwen3_5_moe", "qwen3_5_moe_text")
 QWEN4_MOE = ("qwen4_moe", "qwen4_moe_text")
+GRANITE_VISION = "modernvbertr2_granite_naflex_qformer"
 ROUTER_VECTORS = ("router.scale", "router.per_expert_scale")
+
+
+_EMBEDDING_KEYS = ("version", "pooling", "dimensions", "min_dimensions", "reduction")
 
 
 class ExportError(ValueError):
@@ -115,7 +119,15 @@ class Export:
             if raw is None:
                 if (
                     model_type
-                    in ("glm4_moe_lite", "gpt_oss", "nemotron_h", "chronos3", "whisper", "flung")
+                    in (
+                        "glm4_moe_lite",
+                        "gpt_oss",
+                        "nemotron_h",
+                        "chronos3",
+                        "whisper",
+                        "flung",
+                        GRANITE_VISION,
+                    )
                     or self.speech
                     or self.is_qwen35_moe
                     or (
@@ -184,6 +196,17 @@ class Export:
             self.parakeet_config = Config.of(self)
             self.prefix = ""
             self.formats = {}
+            return
+        if model_type == GRANITE_VISION:
+            from .models.granite_vision import Config, formats
+
+            self.prefix = "text_model."
+            self.granite_formats = formats(self, Config.read(self.config))
+            self.formats = {}
+            for name, fmt in self.granite_formats.items():
+                if name.startswith("text_model.layers."):
+                    layer, proj = name.removeprefix("text_model.layers.").split(".", 1)
+                    self.formats[(int(layer), proj.removesuffix(".weight"))] = fmt
             return
         if model_type == "Gr00tN1d7":
             from .models.gr00t_n17 import LANGUAGE, quantized_matrices
@@ -285,8 +308,9 @@ class Export:
             raise ExportError(f"{path}: expected a JSON object")
         if type(metadata.get("version")) is not int or metadata["version"] != 1:
             raise ExportError(f"{path}: expected version 1")
-        if metadata.get("pooling") != "last_token":
-            raise ExportError(f"{path}: expected last_token pooling")
+        granite = self.model_type == GRANITE_VISION
+        if metadata.get("pooling") != ("cls" if granite else "last_token"):
+            raise ExportError(f"{path}: expected {'cls' if granite else 'last_token'} pooling")
         width, minimum = metadata.get("dimensions"), metadata.get("min_dimensions")
         if type(width) is not int or not 1 <= width <= 16_384:
             raise ExportError(f"{path}: dimensions must be an integer from 1 to 16384")
@@ -295,9 +319,22 @@ class Export:
         reduction = metadata.get("reduction")
         if reduction not in ("prefix", "none") or reduction == "none" and minimum != width:
             raise ExportError(f"{path}: expected prefix reduction or none with equal dimensions")
+        tc = self.text_config
+        if granite:
+            extra = metadata.get("multi_vector_dimensions")
+            if (
+                set(metadata) - {*_EMBEDDING_KEYS, "multi_vector_dimensions"}
+                or type(extra) is not int
+                or not 1 <= extra <= 16_384
+            ):
+                raise ExportError(f"{path}: expected multi_vector_dimensions from 1 to 16384")
+            if type(tc.get("hidden_size")) is not int or width != tc["hidden_size"]:
+                raise ExportError(f"{path}: dimensions must match the model's hidden_size")
+            if not has_manifest or not (self.root / "tokenizer.json").is_file():
+                raise ExportError(f"{path}: embedding requires quant4.json and tokenizer.json")
+            return metadata
         if self.config.get("model_type") != "qwen3" or self.model_type != "qwen3":
             raise ExportError(f"{path}: embedding requires a Qwen3 text export")
-        tc = self.text_config
         if type(tc.get("hidden_size")) is not int or width != tc["hidden_size"]:
             raise ExportError(f"{path}: dimensions must match the model's hidden_size")
         limit = tc.get("max_position_embeddings")
@@ -333,8 +370,8 @@ class Export:
 
     @property
     def model_type(self):
-        if self.config.get("model_type") == "chronos3":
-            return "chronos3"
+        if self.config.get("model_type") in ("chronos3", GRANITE_VISION):
+            return self.config["model_type"]
         if self.config.get("model_type") in ("qwen3_tts", "qwen3_tts_tokenizer_12hz"):
             return self.config["model_type"]
         return self.text_config.get("model_type") or self.config.get("model_type")

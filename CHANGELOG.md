@@ -2,6 +2,10 @@
 
 ## Unreleased
 ### Added
+- granite-embedding-748m-vision-r2 (`granite_vision`): bidirectional ModernBERT text encoder, SigLIP2 NaFlex vision tower
+  with its Q-Former, and single- or multi-vector embeddings through `embed` and the worker's `embed` frames; checked on
+  Blackhole ttsim (full model for texts, 4 of 27 vision layers for images). On Wormhole ttsim one token of a 208-token
+  document drifts in text layers 10-21 (PCC 0.964); the cause is not known.
 - Parakeet TDT 0.6B v3 (`parakeet_tdt`): FastConformer encoder and greedy token-and-duration decoding on the device for
   exports whose matrices are FP32 rounded to 9 mantissa bits, through `transcribe` and the worker's `transcribe` frames;
   checked per layer on Blackhole and Wormhole ttsim and with full-model transcriptions equal to transformers on two clips

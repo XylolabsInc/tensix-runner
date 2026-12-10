@@ -13,7 +13,8 @@ tensix-runner pcc EXPORT [--layers 0,17] [--prefill 32 --decode 2] [--greedy 8]
 tensix-runner forecast EXPORT --input FILE.csv --horizon H
     independent univariate forecasts on the native Chronos-3 quantile grid
 tensix-runner embed EXPORT TEXT... [--max-seq 4096] [--dimensions N] [--truncate]
-    normalized text embeddings as a JSON array
+    [--image FILE]... [--query] [--multi-vector]
+    normalized embeddings as a JSON array (images and token vectors: granite_vision)
 tensix-runner run EXPORT PROMPT [--max-new 256] [--raw] [--think]   one prompt, greedy
 tensix-runner chat EXPORT [--system TEXT]                           a conversation on the terminal
 tensix-runner transcribe EXPORT FILE.wav [--language CODE]   text from consecutive audio windows
@@ -29,7 +30,7 @@ import time
 from pathlib import Path
 
 from . import HF_NAMESPACE
-from .export import checkpoint_model_type, is_chronos3
+from .export import GRANITE_VISION, checkpoint_model_type, is_chronos3
 from .models import check_modes
 
 
@@ -464,6 +465,10 @@ def cmd_check(a):
             from .speech_export import check
 
             return check(ex, a, layers)
+        if getattr(ex, "model_type", None) == GRANITE_VISION:
+            from .models.granite_vision import check_export
+
+            return check_export(ex, a, layers)
         if getattr(ex, "model_type", None) == "chronos3":
             if getattr(a, "kernels", None):
                 raise NotImplementedError("Chronos-3 does not support --kernels")
@@ -664,6 +669,12 @@ def cmd_pcc(a):
             return parakeet_pcc.check(ex, a)
         finally:
             ex.close()
+    if checkpoint_model_type(a.export) == GRANITE_VISION:
+        from .granite_vision_pcc import command
+
+        return command(a)
+    if getattr(a, "text", None) or getattr(a, "query", False):
+        raise NotImplementedError("--text and --query are for granite_vision PCC")
     if any(getattr(a, k, None) for k in ("audio", "stack", "language")):
         if getattr(a, "image", None) or getattr(a, "max_seq", None) is not None:
             raise NotImplementedError("Whisper pcc supports --layers and --greedy")
@@ -1424,6 +1435,10 @@ def main(argv=None):
         "--x-vector-only", action="store_true", help="Base speaker-only PCC conditioning"
     )
     p.add_argument("--bar", type=float, default=0.99, help="the PCC every output must reach")
+    p.add_argument("--text", action="append", help="granite_vision: an input text (repeatable)")
+    p.add_argument(
+        "--query", action="store_true", help="granite_vision: expand short texts as queries"
+    )
     p.add_argument("--device-id", type=int, default=0, help="device index")
     _kernel_args(p)
     _lofi_args(p)
@@ -1439,10 +1454,23 @@ def main(argv=None):
         p.add_argument(f"--{option}", nargs="?", const=True, help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_forecast)
     p = sub.add_parser(
-        "embed", help="embed texts with a Qwen3 embedding export", allow_abbrev=False
+        "embed",
+        help="embed texts (and granite_vision images) with an embedding export",
+        allow_abbrev=False,
     )
     p.add_argument("export", help="the export's directory")
-    p.add_argument("text", nargs="+", help="1 to 64 input texts")
+    p.add_argument("text", nargs="*", help="1 to 64 input texts")
+    p.add_argument(
+        "--image", action="append", metavar="FILE", help="granite_vision: an image document"
+    )
+    p.add_argument(
+        "--query", action="store_true", help="granite_vision: embed the texts as queries"
+    )
+    p.add_argument(
+        "--multi-vector",
+        action="store_true",
+        help="granite_vision: each input's normalized token vectors (late interaction)",
+    )
     p.add_argument("--device-id", type=int, default=0, help="device index")
     p.add_argument("--max-seq", type=int, default=4096, help="maximum input tokens per text")
     p.add_argument("--dimensions", type=int, help="output dimensions (default: native width)")

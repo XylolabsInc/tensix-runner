@@ -141,10 +141,39 @@ def pack(vector):
     return base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")
 
 
+def _unit(vector):
+    return all(math.isfinite(value) for value in vector) and abs(math.hypot(*vector) - 1.0) <= 0.001
+
+
+def _granite_inputs(ex, tok, args, max_tokens):
+    """Token prompts and optional (patches, grid) images for a granite_vision export."""
+    from PIL import Image
+
+    from .granite_vision_input import image_patches, image_prompt, query_text
+    from .models.granite_vision import Config
+
+    images = list(getattr(args, "image", None) or [])
+    texts = [query_text(t) if args.query else t for t in args.text]
+    if not 1 <= len(texts) + len(images) <= MAX_INPUTS:
+        raise EmbeddingError("inputs", f"expected 1 to {MAX_INPUTS} inputs")
+    inputs = [
+        (ids, None) for ids in (prepare(tok, texts, max_tokens, args.truncate)[0] if texts else [])
+    ]
+    cfg = Config.read(ex.config)
+    for path in images:
+        with Image.open(path) as img:
+            patches, grid = image_patches(img, cfg)
+        ids = image_prompt(tok, cfg, grid)
+        if len(ids) > max_tokens:
+            raise EmbeddingError("inputs", f"image {path} needs {len(ids)} tokens")
+        inputs.append((ids, (patches, grid)))
+    return inputs
+
+
 def _command_vectors(args):
     from . import models
     from .device import open_device
-    from .export import Export
+    from .export import GRANITE_VISION, Export
     from .models.qwen3 import TILE
 
     if args.max_seq <= 0:
@@ -155,17 +184,36 @@ def _command_vectors(args):
     try:
         if ex.embedding is None:
             raise EmbeddingError("model", "this export does not support embed")
+        granite = ex.model_type == GRANITE_VISION
+        multi = getattr(args, "multi_vector", False)
+        if not granite and (getattr(args, "image", None) or multi or getattr(args, "query", False)):
+            raise EmbeddingError("model", "--image, --query and --multi-vector need granite_vision")
+        if multi and args.dimensions is not None:
+            raise EmbeddingError("dimensions", "--dimensions applies to single vectors")
         dimensions = dimensions_for(ex.embedding, args.dimensions)
         max_tokens = min(args.max_seq, ex.text_config["max_position_embeddings"])
         allocation = -(-max_tokens // TILE) * TILE
-        prompts, _ = prepare(tokenizer(ex), args.text, max_tokens, args.truncate)
+        tok = tokenizer(ex)
+        if granite:
+            inputs = _granite_inputs(ex, tok, args, max_tokens)
+        else:
+            inputs = [(ids, None) for ids in prepare(tok, args.text, max_tokens, args.truncate)[0]]
 
         import ttnn
 
         dev = open_device(args.device_id)
         try:
             model = models.load(ex, dev, max_seq=allocation, embedding_only=True)
-            return run(model, prompts, dimensions)
+            if not granite:
+                return run(model, [ids for ids, _ in inputs], dimensions)
+            out = []
+            for ids, image in inputs:
+                got = model.embed(ids, dimensions, image, multi_vector=multi)
+                rows = got.tolist() if multi else [got]
+                if not all(len(r) == (len(r) if multi else dimensions) and _unit(r) for r in rows):
+                    raise ValueError("model returned an invalid embedding vector")
+                out.append(rows if multi else got)
+            return out
         finally:
             model = None
             ttnn.close_device(dev)

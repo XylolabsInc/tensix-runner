@@ -9,7 +9,8 @@
 - **adapted**: taken from a public repository under its declared license (the source, license and changes are in the
   "Source" and "Notes" columns and in the last section); it keeps that source's copyright line beside ours.
 
-The adapted files come from Xylolabs' tensix-bfp-gptq and Tenstorrent's tt-metal, both under Apache-2.0.
+The adapted files come from Xylolabs' tensix-bfp-gptq, Tenstorrent's tt-metal and IBM's
+granite-embedding-748m-vision-r2, all under Apache-2.0.
 The other files are class **ours**. The code calls the public APIs of ttnn, torch, safetensors, tokenizers,
 huggingface_hub and jinja2.
 
@@ -24,11 +25,11 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 99 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 103 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 149 | 0 | documentation |
+| `README.md` | ours |  | 150 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
-| `docs/worker-protocol.md` | ours |  | 182 | 1 | the worker's wire contract, protocol 1 |
+| `docs/worker-protocol.md` | ours |  | 184 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 23 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
 | `scripts/install.sh` | ours |  | 48 | 1 |  |
@@ -42,15 +43,17 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/__init__.py` | ours |  | 3 | 1 | tensix-runner: Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices through ttnn |
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
-| `tensix_runner/cli.py` | ours |  | 650 | 12 | tensix-runner's command line |
+| `tensix_runner/cli.py` | ours |  | 663 | 12 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 45 | 5 |  |
-| `tensix_runner/embedding.py` | ours |  | 73 | 1 | Text embedding batches and CLI |
-| `tensix_runner/export.py` | ours |  | 438 | 4 |  |
+| `tensix_runner/embedding.py` | ours |  | 100 | 1 | Text embedding batches and CLI |
+| `tensix_runner/export.py` | ours |  | 455 | 4 |  |
 | `tensix_runner/forecast.py` | ours |  | 50 | 1 | CSV input and forecast output |
 | `tensix_runner/generate.py` | ours |  | 164 | 4 | Prompts, stop tokens and the generation loop |
+| `tensix_runner/granite_vision_input.py` | adapted | IBM's granite-embedding-748m-vision-r2, `processing_modernvbert_granite_naflex_qformer.py` at `7998c8b`, Apache-2.0 | 64 | 2 | NaFlex grid, patches, image prompt and short-query templates; the grid search, the short-query rule and its templates follow the upstream processor |
+| `tensix_runner/granite_vision_pcc.py` | ours |  | 74 | 5 | Granite-Embedding-748M-Vision-R2 layer and embedding checks against transformers |
 | `tensix_runner/kernels.py` | ours |  | 97 | 3 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 83 | 8 | A layer's paged KV cache for one sequence |
-| `tensix_runner/models/__init__.py` | ours |  | 75 | 1 | The model families, by the checkpoint's model_type |
+| `tensix_runner/models/__init__.py` | ours |  | 80 | 1 | The model families, by the checkpoint's model_type |
 | `tensix_runner/models/chronos3.py` | ours |  | 173 | 8 | Chronos-3 encoder and forecast head |
 | `tensix_runner/models/chronos3_export.py` | ours |  | 165 | 2 | Chronos-3 export validation and weight packing |
 | `tensix_runner/models/chronos3_inputs.py` | ours |  | 96 | 5 | Time series patches and forecast inputs |
@@ -68,6 +71,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/gr00t_eagle.py` | ours |  | 166 | 6 | GR00T-N1.6, N1.5, and N1-2B Eagle-backbone VLA pure-TILE DiT runner |
 | `tensix_runner/models/gr00t_n17.py` | ours |  | 683 | 13 | GR00T-N1.7-3B VLA policy runner with zero-RM pure-TILE AlternateVLDiT |
 | `tensix_runner/models/granite.py` | ours |  | 67 | 3 | Granite dense decoder and scaling |
+| `tensix_runner/models/granite_vision.py` | ours |  | 415 | 16 | Granite-Embedding-748M-Vision-R2: ModernBERT, SigLIP2 NaFlex, window Q-Former and both embedding heads |
 | `tensix_runner/models/hunyuan.py` | ours |  | 108 | 2 | Hunyuan dense decoder with NTK RoPE and post-rotation Q/K norms |
 | `tensix_runner/models/inkling2_loop.py` | ours |  | 268 | 5 | Inkling-2 / Varloop recurrent MoE runner and export.json loader |
 | `tensix_runner/models/kandinsky_sr2.py` | ours |  | 176 | 10 | Kandinsky-ImageSR-2.0 1-step flow-matching super-resolution visual DiT runner |
@@ -133,6 +137,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_gpt_oss.py` | ours |  | 410 | 11 | gpt-oss export, routing and layer checks |
 | `tests/test_gr00t_n17.py` | ours |  | 199 | 8 | GR00T-N1.7-3B algebraic, trace cleanup, and CLI host tests |
 | `tests/test_granite.py` | ours |  | 254 | 4 | Granite config, loading, scaling and weight checks |
+| `tests/test_granite_vision.py` | ours |  | 145 | 8 | Synthetic Granite-Embedding-748M-Vision-R2 export, geometry, input and device tests |
 | `tests/test_hunyuan.py` | ours |  | 282 | 6 | Hunyuan loading, format inference and weight checks |
 | `tests/test_inkling2_loop.py` | ours |  | 168 | 11 | Inkling-2 / Varloop export.json, loop schedule, and mixer host tests |
 | `tests/test_kernels.py` | ours |  | 43 | 4 |  |
@@ -220,6 +225,11 @@ and the eleven other files it touches) was counted again on 2026-12-10 against t
 rows are current.
 The Parakeet TDT change (`tensix_runner/models/parakeet_tdt.py`, `tensix_runner/parakeet_pcc.py`, `tests/test_parakeet_tdt.py`
 and the files it touches) was counted again on 2026-12-11 against tt-metal v0.81.1; both columns of those rows are current.
+The Granite-Embedding-748M-Vision-R2 change (`tensix_runner/models/granite_vision.py`,
+`tensix_runner/granite_vision_input.py`, `tensix_runner/granite_vision_pcc.py`, `tests/test_granite_vision.py`, and
+`CHANGELOG.md`, `README.md`, `docs/worker-protocol.md`, `tensix_runner/cli.py`, `tensix_runner/embedding.py`,
+`tensix_runner/export.py`, `tensix_runner/models/__init__.py`) was counted on 2026-12-11 against tt-metal v0.81.1;
+both columns of those rows are current.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,
@@ -241,6 +251,9 @@ and the files it touches) was counted again on 2026-12-11 against tt-metal v0.81
 | File | Upstream | Revision | License |
 |---|---|---|---|
 | `tensix_runner/bfp.py` | [XylolabsInc/tensix-bfp-gptq](https://github.com/XylolabsInc/tensix-bfp-gptq), `tensix_bfp/bfp.py` | `d67a977` | Apache-2.0 |
+| `tensix_runner/granite_vision_input.py` | [ibm-granite/granite-embedding-748m-vision-r2](https://huggingface.co/ibm-granite/granite-embedding-748m-vision-r2), `processing_modernvbert_granite_naflex_qformer.py` | `7998c8b` | Apache-2.0 |
 | `tests/data/tensor.png` | [tenstorrent/tt-metal](https://github.com/tenstorrent/tt-metal), `docs/source/ttnn/ttnn/images/tensor.png` | `v0.81.1` | Apache-2.0 |
 
-No model code or model configuration of another project is included.
+Apart from the image-grid search and the short-query rule and templates that `tensix_runner/granite_vision_input.py`
+adapts from the Granite processor (rewritten, with the same results), no model code or model configuration of
+another project is included.

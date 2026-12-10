@@ -47,6 +47,7 @@ FAMILIES = {
     "flung": "flung",
     "inkling2_loop": "inkling2_loop",
     "inkling2_loop_text": "inkling2_loop",
+    "modernvbertr2_granite_naflex_qformer": "granite_vision",
 }
 
 
@@ -83,6 +84,7 @@ def check_modes(export, *, trace=False, speculative=False):
         "lemondecider",
         "lemon_decider",
         "parakeet_tdt",
+        "modernvbertr2_granite_naflex_qformer",
     ):
         mode = "trace" if trace else "speculative decode and MTP"
         raise NotImplementedError(f"{export.model_type}: {mode}")
@@ -190,6 +192,10 @@ def load(export, device, **kw):
         from .flung import Flung
 
         return Flung(export, device, **kw)
+    if family == "granite_vision":
+        from .granite_vision import GraniteVision
+
+        return GraniteVision(export, device, **kw)
     if family == "inkling2_loop":
         from .inkling2_loop import Inkling2Loop
 
