@@ -211,9 +211,75 @@ def _glm4v_text_reference(export, overrides, layers):
     return Glm4vTextReference().eval()
 
 
+def _maxwell_reference(export, layers=None):
+    """Upstream's modeling code, which the export ships beside config.json (trust_remote_code),
+    float32 on the CPU, without the MTP layer; for a layer check, the decoder through the last
+    checked layer."""
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    cfg = AutoConfig.from_pretrained(str(export.root), trust_remote_code=True)
+    cfg.mtp_num_layers = 0
+    if layers:
+        depth = max(layers) + 1
+        cfg.num_hidden_layers = depth
+        cfg.block_sparse_gqa_layer_freq = [1] * depth
+    return AutoModelForCausalLM.from_pretrained(
+        str(export.root),
+        config=cfg,
+        trust_remote_code=True,
+        dtype=torch.float32,
+        attn_implementation="eager",
+    )
+
+
+def router_reference(export, tokens, layers):
+    """{layer: (MoE input [n, dim], expert ids [n, k], smallest gap)} from Maxwell's reference:
+    the routed experts are the top k of sigmoid(logits) + expert_bias; the gap is the smallest
+    margin between the k-th and the next biased score over the tokens."""
+    m = _maxwell_reference(export, layers).eval()
+    k = m.config.num_experts_per_tok
+    rec = {}
+
+    def hook(i):
+        def f(mod, args, out):
+            x = args[0].reshape(-1, args[0].shape[-1]).detach().clone()
+            biased = torch.sigmoid(out[1].float()) + mod.expert_bias.float()
+            top = biased.topk(k + 1, dim=-1)
+            gap = float((top.values[:, k - 1] - top.values[:, k]).min())
+            rec[i] = (x, top.indices[:, :k].clone(), gap)
+
+        return f
+
+    hs = [m.model.layers[i].block_sparse_moe.register_forward_hook(hook(i)) for i in layers]
+    with torch.no_grad():
+        m(input_ids=torch.tensor([tokens]), use_cache=False)
+    for h in hs:
+        h.remove()
+    return rec
+
+
+def check_router(model, tokens, layers, log=print):
+    """The device router on the reference's MoE inputs: {(layer, "router ids"): (1.0 when every
+    token's expert set equals the reference's else 0.0, the number of tokens that differ)}."""
+    out = {}
+    for i, (x, want, gap) in router_reference(model.export, tokens, layers).items():
+        got = model.router_ids(i, x)
+        bad = [t for t, (a, b) in enumerate(zip(got, want)) if set(a.tolist()) != set(b.tolist())]
+        out[(i, "router ids")] = (float(not bad), len(bad))
+        log(
+            f"layer {i} router ids: {len(want) - len(bad)} of {len(want)} tokens exact "
+            f"(smallest k-th margin {gap:.3g}){f', differ at {bad}' if bad else ''}"
+        )
+    return out
+
+
 def _hf_model(export, overrides=None, layers=None):
     """The export in transformers, float32 on the CPU; overrides: text config values to change."""
     model_type = getattr(export, "model_type", None)
+    if model_type == "maxwell_moe":
+        if overrides:
+            raise NotImplementedError("maxwell_moe: reference overrides")
+        return _maxwell_reference(export, layers)
     if model_type == "nemotron_h":
         return _nemotron_reference(export, None if layers is None else max(layers))
     if model_type == "lfm3":
@@ -631,6 +697,10 @@ def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None, *,
             record((i, p), got, y[p : p + 1], t0, f"decode at {p}")
             if track:
                 out[i, f"decode attention at {p}"] = (attention.compare(i, p, log), 0.0)
+    if getattr(model.export, "model_type", None) == "maxwell_moe":
+        moe = [i for i in sorted(set(layers)) if model.cfg.is_moe(i)]
+        if moe:
+            out.update(check_router(model, tokens, moe, log))
     return out
 
 

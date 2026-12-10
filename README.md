@@ -55,6 +55,7 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | gpt-oss | gpt-oss-20b (BFP4) | Blackhole | layers (0, 1) |
 | Nemotron-H | NVIDIA-Nemotron-3-Nano-30B-A3B (BFP4) | Blackhole | layers |
 | Nemotron-H | NVIDIA-Nemotron-3-Nano-4B (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
+| Maxwell MoE | Maxwell-V1-Flash (BFP4 experts) | Blackhole | full model: greedy 8 equal on a Blackhole chip; context up to 2048 |
 | Hunyuan dense | Hy-MT3-7B (BFP4) | Blackhole | layers |
 | Chronos-3 | chronos-3-tiny (BFP4) | Blackhole | layers |
 | Chronos-3 | chronos-3-tiny (BFP8) | Blackhole | layers |

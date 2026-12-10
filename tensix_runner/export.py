@@ -143,6 +143,7 @@ class Export:
                         GRANITE_VISION,
                         "minicpm5_moe",
                         "gigachat4",
+                        "maxwell_moe",
                     )
                     or self.speech
                     or self.is_qwen35_moe
@@ -536,6 +537,8 @@ class Export:
     def _prefix(self):
         """The text model's tensor prefix: "model." (Qwen3) or "model.language_model." (the
         multimodal checkpoints of Qwen3.5, Qwen4 and Gemma 4)."""
+        if self.model_type == "maxwell_moe":
+            return "model."
         if self.speech:
             prefix = self.manifest.get("layer_prefix")
             if not isinstance(prefix, str) or not prefix.endswith("layers."):
@@ -762,8 +765,16 @@ class Export:
                     yield 0, name.removesuffix(".weight"), fmt, name
             return
         nemotron = self.model_type == "nemotron_h"
+        maxwell = self.model_type == "maxwell_moe"
         for (layer, proj), fmt in sorted(self.formats.items()):
             if proj in ROUTER_VECTORS or (layers is not None and layer not in layers):
+                continue
+            if maxwell and proj.startswith("block_sparse_moe.experts."):
+                from .models.maxwell_moe import expert_name
+
+                for e in range(self.text_config["num_experts"]):
+                    name = expert_name(self.prefix, layer, proj, e)
+                    yield layer, f"{proj} expert {e}", fmt, name
                 continue
             if nemotron and proj.startswith("mixer.experts."):
                 from .models.nemotron_h_export import expert_proj

@@ -2,6 +2,9 @@
 
 ## Unreleased
 ### Added
+- Maxwell-V1-Flash (`maxwell_moe`): MoE decoder with the 4-stream Sinkhorn mHC, the HC head and sigmoid routing with
+  expert bias, for contexts up to 2048 tokens (greedy; `--kernels` and trace are refused). The full BFP4 export's
+  greedy 8 equals transformers (8 of 8 steps) on a Blackhole p300c chip.
 - `pcc --greedy N --reference FILE`: transformers' greedy reference is read from FILE when it was made for the same
   export, prompt, step count and overrides (anything else is refused), and written there otherwise;
   `--reference-only` writes it without opening a device, so a model whose float32 reference does not fit the device
