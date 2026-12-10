@@ -74,7 +74,12 @@ def _nemotron_reference(export, last=None):
     raw = dict(export.text_config)
     raw.pop("hybrid_override_pattern", None)
     raw.pop("layer_types", None)
-    native = {"attention": "full_attention", "mamba": "linear_attention", "moe": "moe"}
+    native = {
+        "attention": "full_attention",
+        "mamba": "linear_attention",
+        "moe": "moe",
+        "mlp": "mlp",
+    }
     schedule = export.layout.cfg.types
     raw["layers_block_type"] = [native[k] for k in schedule[: None if last is None else last + 1]]
     raw["num_hidden_layers"] = len(raw["layers_block_type"])

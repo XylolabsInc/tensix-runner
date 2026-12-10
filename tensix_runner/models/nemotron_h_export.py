@@ -3,7 +3,8 @@
 """The Nemotron-H export contract and single-chip DRAM plan.
 
 Read the schedule, projection formats and shard headers before uploading any weights. Expert
-numbers are a batch dimension of each projection stack. The memory plan counts the selected
+numbers are a batch dimension of each projection stack. Dense ReLU-squared MLP blocks ('-') take
+one up and one down projection. The memory plan counts the selected
 layers, optional vocabulary tables, live prompt rows and the largest upload in device pages.
 """
 
@@ -14,7 +15,7 @@ from ..export import ExportError
 
 TILE = 32
 TILE_BYTES = {"bfp4": 576, "bfp8": 1088, "bf16": 2048, "fp32": 4096}
-MAMBA, MOE, ATTENTION = "mamba", "moe", "attention"
+MAMBA, MOE, ATTENTION, MLP = "mamba", "moe", "attention", "mlp"
 KINDS = {
     "M": MAMBA,
     "linear_attention": MAMBA,
@@ -24,6 +25,8 @@ KINDS = {
     "*": ATTENTION,
     "full_attention": ATTENTION,
     ATTENTION: ATTENTION,
+    "-": MLP,
+    MLP: MLP,
 }
 PROJECTIONS = {
     MAMBA: ("in_proj", "out_proj"),
@@ -34,6 +37,17 @@ PROJECTIONS = {
         "shared_experts.up_proj",
         "shared_experts.down_proj",
     ),
+    MLP: ("up_proj", "down_proj"),
+}
+MOE_FIELDS = {
+    "n_routed_experts": 128,
+    "num_experts_per_tok": 6,
+    "n_shared_experts": 1,
+    "n_group": 1,
+    "topk_group": 1,
+    "norm_topk_prob": True,
+    "routed_scaling_factor": 2.5,
+    "moe_latent_size": None,
 }
 
 
@@ -62,12 +76,9 @@ class Config:
             raise ExportError("missing hybrid_override_pattern or layers_block_type")
 
         required = {
-            "mamba_num_heads": 64,
-            "mamba_head_dim": 64,
             "n_groups": 8,
             "ssm_state_size": 128,
             "conv_kernel": 4,
-            "chunk_size": 128,
             "expand": 2,
             "mamba_hidden_act": "silu",
             "mamba_ssm_cache_dtype": "float32",
@@ -76,15 +87,8 @@ class Config:
             "attention_bias": False,
             "mlp_bias": False,
             "mamba_proj_bias": False,
-            "n_routed_experts": 128,
-            "num_experts_per_tok": 6,
-            "n_shared_experts": 1,
-            "n_group": 1,
-            "topk_group": 1,
-            "norm_topk_prob": True,
-            "routed_scaling_factor": 2.5,
+            **MOE_FIELDS,
             "mlp_hidden_act": "relu2",
-            "moe_latent_size": None,
             "sliding_window": None,
             "residual_in_fp32": False,
             "num_nextn_predict_layers": 0,
@@ -116,23 +120,50 @@ class Config:
         self.group_state = self.groups * self.state
         self.conv = self.inner + 2 * self.group_state
         self.taps = tc["conv_kernel"]
-        self.experts = tc["n_routed_experts"]
-        self.picks = tc["num_experts_per_tok"]
-        self.scale = tc["routed_scaling_factor"]
-        self.routed = tc["moe_intermediate_size"]
-        self.shared = tc["moe_shared_expert_intermediate_size"]
+        moe = MOE in self.types
+        self.experts = tc.get("n_routed_experts", MOE_FIELDS["n_routed_experts"]) if moe else 0
+        self.picks = tc.get("num_experts_per_tok", MOE_FIELDS["num_experts_per_tok"])
+        self.scale = tc.get("routed_scaling_factor", MOE_FIELDS["routed_scaling_factor"])
+        self.routed = tc["moe_intermediate_size"] if moe else TILE
+        self.shared = tc["moe_shared_expert_intermediate_size"] if moe else TILE
+        self.mlp = TILE
+        if MLP in self.types:
+            width = tc["intermediate_size"]
+            if isinstance(width, list):
+                if len(set(width)) != 1:
+                    raise NotImplementedError(f"intermediate_size={width!r}: one width per layer")
+                width = width[0]
+            self.mlp = width
         self.eps = tc["layer_norm_epsilon"]
         if tc.get("norm_eps", self.eps) != self.eps:
             raise ExportError("norm_eps conflicts with layer_norm_epsilon")
         self.max_seq = tc["max_position_embeddings"]
         self.chunk = tc["chunk_size"]
+        if MAMBA in self.types:
+            # Heads x channels are free as long as every column block below is whole tiles.
+            if self.ssm_heads <= 0 or self.channels <= 0 or self.ssm_heads % self.groups:
+                raise NotImplementedError(
+                    f"mamba_num_heads={self.ssm_heads}, mamba_head_dim={self.channels}"
+                )
+            for field, width in (
+                ("mamba_num_heads x mamba_head_dim", self.inner),
+                ("mamba_num_heads x mamba_head_dim / n_groups", self.inner // self.groups),
+            ):
+                if width % TILE:
+                    raise NotImplementedError(f"{field}={width}: expected whole tiles")
+        if self.chunk <= 0 or self.chunk % TILE:
+            raise NotImplementedError(f"chunk_size={self.chunk}: expected whole tiles")
         if not 0 < self.kv_heads <= self.heads <= 64 or self.heads % self.kv_heads:
             raise NotImplementedError(
                 f"num_attention_heads={self.heads}, num_key_value_heads={self.kv_heads}"
             )
-        for field in ("dim", "vocab", "head_dim", "routed", "shared"):
+        for field in ("dim", "vocab", "head_dim", "routed", "shared", "mlp"):
             if getattr(self, field) <= 0 or getattr(self, field) % TILE:
                 raise NotImplementedError(f"{field}={getattr(self, field)}: expected whole tiles")
+
+    def kernel_scan(self, kernels):
+        """Whether tensix-kernels' conv and SSM scan take this geometry (tile-wide heads)."""
+        return bool(kernels) and self.channels % TILE == 0
 
     def matrices(self, layer):
         """Manifest projection names, physical output/input widths and number of expert batches."""
@@ -146,6 +177,7 @@ class Config:
                 (self.shared, self.dim),
                 (self.dim, self.shared),
             ],
+            MLP: [(self.mlp, self.dim), (self.dim, self.mlp)],
         }
         kind = self.types[layer]
         for proj, shape in zip(PROJECTIONS[kind], shapes[kind], strict=True):
@@ -256,8 +288,9 @@ class Layout:
         """Unpadded packed payload, counting the two independent vocabulary tables once each."""
         return sum(self.payload[i] for i in layers) + (self.head_bytes if head else 0)
 
-    def plan(self, layers, head, max_seq, banks, kernels=False):
-        """Peak per-bank DRAM, including page rounding, recurrent history and prompt workspaces."""
+    def plan(self, layers, head, max_seq, banks, kernels=False, wide_taps=False):
+        """Peak per-bank DRAM, including page rounding, recurrent history and prompt workspaces.
+        wide_taps: the stock convolution keeps fp32 taps (Wormhole)."""
         c = self.cfg
         allocations = []
 
@@ -289,6 +322,7 @@ class Layout:
         work = [(rows * c.dim * 8, rows * c.dim * 2)]
         if head:
             work.append((TILE * c.vocab * 4, TILE * c.vocab * 2))
+        scan = c.kernel_scan(kernels)
         for i in layers:
             kind = c.types[i]
             norm(c.dim)
@@ -304,13 +338,13 @@ class Layout:
                 else:
                     tiled((batch, inp, out), fmt)
             if kind == MAMBA:
-                for _ in range(c.taps + 2):  # four taps, bias, three logical rows of history
-                    tiled((1, c.conv))
-                if kernels:  # gdn_conv also packs the taps and bias for its reader
+                for j in range(c.taps + 2):  # four taps, bias, three logical rows of history
+                    tiled((1, c.conv), "fp32" if wide_taps and not scan and j < c.taps else "bf16")
+                if scan:  # gdn_conv also packs the taps and bias for its reader
                     tiled((c.taps + 1, TILE, c.conv))
                 tiled((c.ssm_heads, c.state, c.channels), "fp32")
                 tiled((1, c.inner))
-                if not kernels:
+                if not scan:
                     for _ in range(2):
                         tiled((1, c.ssm_heads), "fp32")
                     tiled((c.ssm_heads, 1, 1), "fp32")
@@ -326,6 +360,9 @@ class Layout:
                         rows * (c.heads + 2 * c.kv_heads) * c.head_dim * 2,
                     )
                 )
+            elif kind == MLP:
+                # The bf16 up rows, their squared copy and the fp32 down accumulation.
+                work.append((rows * (6 * c.mlp + 8 * c.dim), rows * 2 * c.mlp))
             else:
                 tiled((c.dim, c.experts))
                 tiled((1, c.experts), "fp32")

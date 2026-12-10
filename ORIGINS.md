@@ -25,9 +25,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 107 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 111 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 151 | 0 | documentation |
+| `README.md` | ours |  | 152 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
 | `docs/worker-protocol.md` | ours |  | 187 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 23 | 0 | package metadata |
@@ -82,8 +82,8 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/lfm3.py` | ours |  | 240 | 6 | LFM3 text decoder, short-convolution state and mixed attention |
 | `tensix_runner/models/llama_memory.py` | ours |  | 80 | 2 | Phi-4 DRAM fit checks for the Llama decoder |
 | `tensix_runner/models/ministral3.py` | ours |  | 116 | 6 | Ministral 3 text decoder with YaRN and position-dependent query scaling |
-| `tensix_runner/models/nemotron_h.py` | ours |  | 276 | 10 | Nemotron-H decoder with Mamba-2, attention and routed experts |
-| `tensix_runner/models/nemotron_h_export.py` | ours |  | 159 | 3 | Nemotron-H export validation and memory planning |
+| `tensix_runner/models/nemotron_h.py` | ours |  | 290 | 10 | Nemotron-H decoder with Mamba-2, attention, routed experts and dense ReLU-squared MLPs |
+| `tensix_runner/models/nemotron_h_export.py` | ours |  | 179 | 3 | Nemotron-H export validation and memory planning |
 | `tensix_runner/models/parakeet_tdt.py` | ours |  | 405 | 6 | Parakeet TDT: FastConformer encoder, LSTM predictor, joint and greedy TDT search on the device |
 | `tensix_runner/models/qwen2.py` | ours |  | 108 | 5 | Qwen2.5 dense on one chip: the Qwen3 decoder with a biased qkv projection |
 | `tensix_runner/models/qwen3.py` | ours |  | 336 | 13 | Qwen3 dense (Qwen3-0.6B to Qwen3-32B) and the Llama family (Llama 3.x, Mistral) on one chip |
@@ -147,7 +147,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_kernels.py` | ours |  | 43 | 4 |  |
 | `tests/test_kv.py` | ours |  | 57 | 10 |  |
 | `tests/test_lfm3.py` | ours |  | 207 | 7 | Synthetic LFM3 text and Omni export, generation and packing tests |
-| `tests/test_nemotron_h.py` | ours |  | 393 | 6 | Nemotron-H layout, reference and mixer tests |
+| `tests/test_nemotron_h.py` | ours |  | 550 | 11 | Nemotron-H layout, reference and mixer tests, including the dense 4B schedule |
 | `tests/test_ops.py` | ours |  | 348 | 5 | compute_config's matmul accumulation: bf16 on ttsim's Wormhole only, fp32 everywhere else (needs the ttnn package, no device) |
 | `tests/test_origins.py` | ours |  | 20 | 4 | every tracked file is listed in ORIGINS.md exactly once |
 | `tests/test_packed_load.py` | ours |  | 198 | 5 | Packed synthetic exports decode bit for bit; record and shard refusals |
@@ -165,6 +165,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_rldx.py` | ours |  | 177 | 4 | GR-1 policy layout, stage and command tests |
 | `tests/test_speech_worker.py` | ours |  | 262 | 7 | Whisper and Qwen3-TTS worker requests on the host |
 | `tests/test_whisper.py` | ours |  | 263 | 4 | Whisper audio features, export checks and layer comparisons |
+
 ## Method
 
 All counts are from a run on 2026-11-25 over the files of this tree (on `40f9086` with this change), against the version
@@ -236,6 +237,9 @@ The Granite-Embedding-748M-Vision-R2 change (`tensix_runner/models/granite_visio
 both columns of those rows are current.
 The Granite Speech 4.1 2B change (`tensix_runner/granite_speech_pcc.py`, `tensix_runner/granite_speech_reference.py`,
 `tensix_runner/models/granite_speech.py`, `tests/test_granite_speech.py` and the files it touches) was counted on
+2026-12-11 against tt-metal v0.81.1; both columns of those rows are current.
+The NVIDIA-Nemotron-3-Nano-4B change (`CHANGELOG.md`, `README.md`, `tensix_runner/models/nemotron_h.py`,
+`tensix_runner/models/nemotron_h_export.py`, `tensix_runner/pcc.py`, `tests/test_nemotron_h.py`) was counted on
 2026-12-11 against tt-metal v0.81.1; both columns of those rows are current.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates

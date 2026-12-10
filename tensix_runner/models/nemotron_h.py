@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
-"""Nemotron-H Nano and Lightning on one chip.
+"""Nemotron-H Nano and Lightning on one chip, and the dense Nemotron-3-Nano-4B.
 
-The export orders 23 Mamba-2 and 23 MoE blocks around six causal attention blocks. Each block
+The 30B-A3B exports order 23 Mamba-2 and 23 MoE blocks around six causal attention blocks; the 4B
+export orders 21 Mamba-2 and 17 dense ReLU-squared MLP blocks around four. Each block
 normalizes once and adds one mixer output to its bf16 residual. A Mamba mixer carries three raw
 convolution rows and fp32 [batch, head, state coordinate, channel] history. Attention has its own
 paged KV pair and uses the projected heads directly. Six sigmoid-selected ReLU-squared experts
@@ -18,7 +19,7 @@ import torch
 from .. import kernels, ops, weights
 from ..device import info
 from ..kv import PagedKV
-from .nemotron_h_export import ATTENTION, MAMBA, MOE, TILE, expert_proj
+from .nemotron_h_export import ATTENTION, MAMBA, MLP, MOE, TILE, expert_proj
 from .qwen3 import Qwen3
 
 
@@ -95,6 +96,9 @@ class LayerWeights:
 class Mamba:
     """Biased causal convolution and grouped Mamba-2 recurrence with fp32 state."""
 
+    kernel_scan = False
+    wide_taps = False
+
     def __init__(self, model, w):
         import ttnn
 
@@ -103,13 +107,19 @@ class Mamba:
         self.z = w.matrix("in_proj", win[: c.inner])
         self.xd = w.matrix("in_proj", win[c.inner :])
         self.out = w.matrix("out_proj")
+        self.kernel_scan = c.kernel_scan(kernels.enabled())
+        # ttsim's Wormhole refuses a bf16 row broadcast into an fp32 product (tensix_movb2d).
+        # There the stock convolution multiplies fp32 rows by fp32 taps: the same products.
+        self.wide_taps = not self.kernel_scan and dev.arch() == ttnn.device.Arch.WORMHOLE_B0
+        tap_dtype = ttnn.float32 if self.wide_taps else ttnn.bfloat16
         conv = w.get("conv1d.weight")[:, 0]
-        self.taps = [_tile(dev, tap.reshape(1, 1, -1), ttnn.bfloat16) for tap in conv.unbind(1)]
+        self.taps = [_tile(dev, tap.reshape(1, 1, -1), tap_dtype) for tap in conv.unbind(1)]
         self.bias = _tile(dev, w.get("conv1d.bias").reshape(1, 1, -1), ttnn.bfloat16)
         self.norm = _tile(dev, w.get("norm.weight").reshape(1, 1, -1), ttnn.bfloat16)
         dt, d = (w.get(k).float() for k in ("dt_bias", "D"))
         a = ttnn.neg(ttnn.exp(_tile(dev, w.get("A_log").float().reshape(1, 1, -1), ttnn.float32)))
-        if kernels.enabled():
+        # tensix-kernels' scan takes tile-wide heads; other head widths use the stock recurrence.
+        if self.kernel_scan:
             self.gates = (ttnn.to_torch(a).flatten().tolist(), dt.tolist())
             self.d = d.tolist()
         else:
@@ -139,6 +149,8 @@ class Mamba:
         n = xd.shape[-2]
         window = ttnn.concat([self.history, xd[..., : c.conv]], dim=-2)
         self.history = _rows(window, n, c.taps - 1)
+        if self.wide_taps:
+            window = ttnn.typecast(window, ttnn.float32)
         acc = ttnn.typecast(self.bias, ttnn.float32)
         for j, tap in enumerate(self.taps):
             acc = ttnn.add(ttnn.multiply(_rows(window, j, n), tap, dtype=ttnn.float32), acc)
@@ -168,7 +180,7 @@ class Mamba:
 
     def _scan(self, xd):
         """Use the package's conv and SSM components, or the stock on-device recurrence."""
-        if kernels.enabled():
+        if self.kernel_scan:
             from gdn_conv import gated_conv_step
             from gdn_verify import gated_delta_verify
 
@@ -448,6 +460,21 @@ class MoE:
         )
 
 
+class DenseMLP:
+    """The dense block: down(relu(up(x))^2), with no gate projection."""
+
+    def __init__(self, model, w):
+        self.up, self.down = (w.matrix(d + "_proj") for d in ("up", "down"))
+
+    def __call__(self, h, pos=None):
+        import ttnn
+
+        return _linear(ttnn.square(ttnn.relu(_linear(h, self.up))), self.down)
+
+
+MIXERS = {MAMBA: Mamba, ATTENTION: Attention, MOE: MoE, MLP: DenseMLP}
+
+
 class Layer:
     """A pre-normalized block with one mixer and one bf16 residual add."""
 
@@ -455,9 +482,7 @@ class Layer:
         c, ex = model.cfg, model.export
         self.kind, self.eps = c.types[i], c.eps
         self.norm = ops.norm_weight(model.device, ex.get(f"{ex.prefix}layers.{i}.norm.weight"))
-        self.mixer = {MAMBA: Mamba, ATTENTION: Attention, MOE: MoE}[self.kind](
-            model, LayerWeights(model, i)
-        )
+        self.mixer = MIXERS[self.kind](model, LayerWeights(model, i))
 
     def prefill(self, x, start=0):
         import ttnn
@@ -491,7 +516,14 @@ class NemotronH(Qwen3):
         if any(i < 0 or i >= self.cfg.layers for i in ids):
             raise ValueError(f"layers {ids} outside the configured schedule")
         self.info = info(device)
-        plan = export.layout.plan(ids, head, max_seq, self.info.dram_banks, kernels.enabled())
+        plan = export.layout.plan(
+            ids,
+            head,
+            max_seq,
+            self.info.dram_banks,
+            kernels.enabled(),
+            wide_taps=self.info.arch == "wormhole_b0",
+        )
         plan.admit(ttnn.get_memory_view(device, ttnn.BufferType.DRAM))
         self._mcs = {}
         self.mcs = self.decode_configs(1)
@@ -561,6 +593,8 @@ class NemotronH(Qwen3):
                 "mixer.v_proj": (q + kv, q + 2 * kv),
             }[proj]
             return equal(mix.qkv[..., lo:hi])
+        if layer.kind == MLP:
+            return equal(getattr(mix, proj.removeprefix("mixer.").removesuffix("_proj")))
         _, group, *suffix = proj.split(".")
         direction = suffix[-1].removesuffix("_proj")
         if group == "experts":

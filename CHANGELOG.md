@@ -2,6 +2,10 @@
 
 ## Unreleased
 ### Added
+- NVIDIA-Nemotron-3-Nano-4B (`nemotron_h` dense blocks): the ReLU-squared MLP mixer (`-` in the schedule) and Mamba-2
+  geometry read from the config (96 heads of 80 channels, chunk 256); heads that are not tile-wide use the stock
+  on-device scan under `--kernels`, and the stock convolution keeps fp32 taps on Wormhole. Checked per layer on
+  Blackhole and Wormhole ttsim and with full-model greedy 8 equal to transformers on Blackhole ttsim (BFP8 export).
 - Granite Speech 4.1 2B (`granite_speech`): Conformer encoder with its CTC branch, Q-Former projector and Granite
   decoder on the device, transcribing 30-second windows greedily or sampled through `transcribe` and the worker's
   `transcribe` frames; checked per layer on Blackhole and Wormhole ttsim and with a full-model transcription of one clip

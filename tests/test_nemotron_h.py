@@ -18,7 +18,87 @@ from tensix_runner.models import nemotron_h as family
 from tensix_runner.models.nemotron_h_export import Config
 
 PATTERN = "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME"
-KINDS = {"M": "mamba", "E": "moe", "*": "attention"}
+KINDS = {"M": "mamba", "E": "moe", "*": "attention", "-": "mlp"}
+# NVIDIA-Nemotron-3-Nano-4B-BF16's schedule: dense ReLU-squared MLPs ('-') and no experts.
+DENSE_PATTERN = "M-M-M-MM-M-M*-M-M*-M-M-M*-M-M-MM*-MMM-M-M-"
+
+
+def dense_config(pattern=DENSE_PATTERN, **overrides):
+    """The 4B's text config as the upstream config.json writes it."""
+    return {
+        "model_type": "nemotron_h",
+        "num_hidden_layers": len(pattern),
+        "hybrid_override_pattern": pattern,
+        "hidden_size": 3136,
+        "intermediate_size": 12544,
+        "vocab_size": 131072,
+        "max_position_embeddings": 262144,
+        "layer_norm_epsilon": 1e-5,
+        "rms_norm_eps": 1e-5,
+        "num_attention_heads": 40,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "n_groups": 8,
+        "mamba_num_heads": 96,
+        "mamba_head_dim": 80,
+        "ssm_state_size": 128,
+        "conv_kernel": 4,
+        "chunk_size": 256,
+        "expand": 2,
+        "mamba_hidden_act": "silu",
+        "mlp_hidden_act": "relu2",
+        "use_conv_bias": True,
+        "use_bias": False,
+        "mlp_bias": False,
+        "mamba_proj_bias": False,
+        "attention_bias": False,
+        "residual_in_fp32": False,
+        "tie_word_embeddings": False,
+        "sliding_window": None,
+        **overrides,
+    }
+
+
+def dense_metadata(cfg, pattern, mlp="bfp8", in_proj="bfp8"):
+    """The 4B's index and headers, written out independently of the runner's shape tables."""
+    tensors, manifest = {}, {}
+    d, v = cfg["hidden_size"], cfg["vocab_size"]
+    q = cfg["num_attention_heads"] * cfg["head_dim"]
+    kv = cfg["num_key_value_heads"] * cfg["head_dim"]
+    inner = cfg["mamba_num_heads"] * cfg["mamba_head_dim"]
+    conv = inner + 2 * cfg["n_groups"] * cfg["ssm_state_size"]
+    heads = cfg["mamba_num_heads"]
+    tensors["backbone.embeddings.weight"] = ((v, d), "BF16")
+    tensors["backbone.norm_f.weight"] = ((d,), "BF16")
+    tensors["lm_head.weight"] = ((v, d), "BF16")
+    for i, kind in enumerate(pattern):
+        base = f"backbone.layers.{i}."
+        tensors[base + "norm.weight"] = ((d,), "BF16")
+        formats = manifest[str(i)] = {}
+
+        def matrix(proj, shape, fmt, formats=formats, base=base):
+            formats["mixer." + proj] = {"format": fmt, "online": False}
+            tensors[base + "mixer." + proj + ".weight"] = (shape, "BF16")
+
+        if kind == "M":
+            matrix("in_proj", (inner + conv + heads, d), in_proj)
+            matrix("out_proj", (d, inner), "bfp8")
+            for key, shape in (
+                ("A_log", (heads,)),
+                ("D", (heads,)),
+                ("dt_bias", (heads,)),
+                ("norm.weight", (inner,)),
+                ("conv1d.weight", (conv, 1, 4)),
+                ("conv1d.bias", (conv,)),
+            ):
+                tensors[base + "mixer." + key] = (shape, "BF16")
+        elif kind == "-":
+            matrix("up_proj", (cfg["intermediate_size"], d), mlp)
+            matrix("down_proj", (d, cfg["intermediate_size"]), mlp)
+        else:
+            for p, shape in (("q", (q, d)), ("k", (kv, d)), ("v", (kv, d)), ("o", (d, q))):
+                matrix(p + "_proj", shape, "bfp8")
+    return tensors, manifest
 
 
 def config(lightning=False, pattern=PATTERN):
@@ -212,8 +292,10 @@ def test_native_aliases_and_conflicting_schedules():
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("hybrid_override_pattern", "-"),
+        ("hybrid_override_pattern", "="),
         ("hybrid_override_pattern", "Z"),
+        ("mamba_head_dim", 81),
+        ("chunk_size", 100),
         ("n_groups", 1),
         ("ssm_state_size", 64),
         ("mamba_ssm_cache_dtype", "bfloat16"),
@@ -755,3 +837,222 @@ def test_routed_rows_on_device(device, small_export, device_backend, monkeypatch
     expected = h.float().relu().square() * (1 + want @ factors.float()).view(-1, 1)
     y = ttnn.to_torch(moe(rows)).reshape_as(h).float()
     torch.testing.assert_close(y, expected, rtol=0.01, atol=0.01)
+
+
+def test_dense_schedule_and_geometry():
+    """The 4B's '-' blocks parse as dense MLPs; 96 x 80 Mamba heads keep whole-tile columns."""
+    c = Config(dense_config())
+    assert c.types == tuple(KINDS[k] for k in DENSE_PATTERN)
+    assert [c.types.count(k) for k in ("mamba", "mlp", "attention", "moe")] == [21, 17, 4, 0]
+    assert [i for i, k in enumerate(c.types) if k == "attention"] == [12, 17, 24, 32]
+    assert (c.inner, c.conv, c.group_state, c.chunk, c.mlp) == (7680, 9728, 1024, 256, 12544)
+    assert list(c.matrices(0)) == [
+        ("mixer.in_proj", (7680 + 9728 + 96, 3136), 1),
+        ("mixer.out_proj", (3136, 7680), 1),
+    ]
+    assert list(c.matrices(1)) == [
+        ("mixer.up_proj", (12544, 3136), 1),
+        ("mixer.down_proj", (3136, 12544), 1),
+    ]
+    assert [name for name, _, _ in c.auxiliary(1)] == ["norm.weight"]
+    # The kernel package's scan takes tile-wide heads only; 80 channels use the stock scan.
+    assert not c.kernel_scan(True) and not c.kernel_scan(False)
+    assert Config(config()).kernel_scan(True)
+    native = dense_config()
+    native.pop("hybrid_override_pattern")
+    native["layers_block_type"] = [
+        {"M": "linear_attention", "-": "mlp", "*": "full_attention"}[k] for k in DENSE_PATTERN
+    ]
+    assert Config(native).types == c.types
+    with pytest.raises(NotImplementedError, match="intermediate_size"):
+        Config(dense_config(intermediate_size=[12544, 6272]))
+    assert Config(dense_config(intermediate_size=[12544])).mlp == 12544
+
+
+@pytest.mark.parametrize(
+    ("variant", "mlp", "in_proj"), [("bfp8", "bfp8", "bfp8"), ("bfp4", "bfp4", "bfp4")]
+)
+def test_dense_layout_and_32gb_admission(tmp_path, monkeypatch, variant, mlp, in_proj):
+    """Index the full 4B export from headers and admit it, with caches, on a 32 GB card."""
+    cfg = dense_config()
+    tensors, formats = dense_metadata(cfg, DENSE_PATTERN, mlp, in_proj)
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    (tmp_path / "quant4.json").write_text(json.dumps({"layers": formats, "lm_head": "bf16"}))
+    mapping = dict.fromkeys(tensors, "model.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": mapping}))
+    monkeypatch.setattr(
+        Export,
+        "part",
+        lambda ex, name: SimpleNamespace(
+            get_shape=lambda: tensors[name][0], get_dtype=lambda: tensors[name][1]
+        ),
+    )
+    ex = Export(tmp_path)
+    assert len(ex.weight_map) == 263
+    assert ex.formats[1, "mixer.up_proj"] == mlp and ex.formats[12, "mixer.q_proj"] == "bfp8"
+    assert len(list(ex.matrices())) == 21 * 2 + 17 * 2 + 4 * 4
+    tile = {"bfp4": 576, "bfp8": 1088}
+    want = 3136 * 2 + 2 * 131072 * 3136 * 2  # norm_f and the two bf16 vocabulary tables
+    for i, kind in enumerate(DENSE_PATTERN):
+        want += 3136 * 2
+        if kind == "M":
+            want += 17504 * 3136 // 1024 * tile[in_proj] + 3136 * 7680 // 1024 * tile["bfp8"]
+            want += (3 * 96 + 7680 + 9728 * 5) * 2
+        elif kind == "-":
+            want += 2 * 12544 * 3136 // 1024 * tile[mlp]
+        else:
+            want += 2 * (5120 + 1024) * 3136 // 1024 * tile["bfp8"]
+    assert ex.layout.weight_bytes(range(42), True) == want
+
+    def memory(n):
+        return SimpleNamespace(
+            total_bytes_free_per_bank=n, largest_contiguous_bytes_free_per_bank=n
+        )
+
+    card = 32 * 2**30
+    for banks in (8, 12):
+        plan = ex.layout.plan(range(42), True, 4096, banks, False)
+        plan.admit(memory(card // banks))
+        assert plan.required_per_bank * banks < card
+    with pytest.raises(MemoryError, match="required"):
+        ex.layout.plan(range(42), True, 4096, 8, False).admit(memory(2**28))
+    # Kernel mode keeps the stock scan tensors for the 80-channel heads.
+    assert (
+        ex.layout.plan([0], False, 1024, 8, True).required_per_bank
+        == ex.layout.plan([0], False, 1024, 8, False).required_per_bank
+    )
+
+
+def test_dense_mlp_rejects_expert_formats(tmp_path, monkeypatch):
+    cfg = dense_config(pattern="M-*")
+    tensors, formats = dense_metadata(cfg, "M-*")
+    formats["2"]["mixer.o_proj"]["format"] = "bfp4"
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    (tmp_path / "quant4.json").write_text(json.dumps({"layers": formats, "lm_head": "bf16"}))
+    mapping = dict.fromkeys(tensors, "s")
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": mapping}))
+    monkeypatch.setattr(
+        Export,
+        "part",
+        lambda ex, name: SimpleNamespace(
+            get_shape=lambda: tensors[name][0], get_dtype=lambda: tensors[name][1]
+        ),
+    )
+    with pytest.raises(ExportError, match="o_proj"):
+        Export(tmp_path)
+    formats["2"]["mixer.o_proj"]["format"] = "bfp8"
+    formats["1"]["mixer.gate_proj"] = {"format": "bfp8"}
+    (tmp_path / "quant4.json").write_text(json.dumps({"layers": formats, "lm_head": "bf16"}))
+    with pytest.raises(NotImplementedError, match="gate_proj"):
+        Export(tmp_path)
+
+
+@pytest.fixture
+def dense_export(tmp_path):
+    """A tiny real 4B-shaped export: Mamba with non-tile head channels, a dense MLP, attention."""
+    pattern = "M-*"
+    cfg = dense_config(
+        pattern=pattern,
+        hidden_size=64,
+        intermediate_size=96,
+        vocab_size=64,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        mamba_num_heads=32,
+        mamba_head_dim=16,
+        n_groups=8,
+        ssm_state_size=128,
+        chunk_size=64,
+    )
+    metadata, formats = dense_metadata(cfg, pattern)
+    rng = torch.Generator().manual_seed(4)
+    tensors = {}
+    for n, (shape, _) in metadata.items():
+        value = torch.randn(shape, generator=rng) / math.sqrt(shape[-1])
+        if n.endswith(("A_log", "dt_bias")):
+            value = torch.linspace(-1, 1, shape[0])
+        elif n.endswith(("norm.weight", "norm_f.weight")):
+            value = 1 + value / 4
+        tensors[n] = value.bfloat16()
+    from tensix_runner.bfp import bfp
+
+    for layer, projs in formats.items():
+        for proj, info in projs.items():
+            name = f"backbone.layers.{layer}.{proj}.weight"
+            bits = {"bfp4": 3, "bfp8": 7}[info["format"]]
+            w = tensors[name].float()
+            tensors[name] = bfp(w.T.contiguous(), bits).T.contiguous().bfloat16()
+    return Export(write_export(tmp_path / "dense", tensors, formats, cfg))
+
+
+def test_dense_real_headers(dense_export):
+    cfg = dense_export.layout.cfg
+    assert cfg.types == ("mamba", "mlp", "attention")
+    assert dense_export.part("backbone.layers.0.mixer.A_log").get_dtype() == "BF16"
+    assert [p for _, p, _, _ in dense_export.matrices({1})] == ["mixer.down_proj", "mixer.up_proj"]
+
+
+def test_dense_relu_squared_mlp(tensor_ops):
+    assert family.MIXERS["mlp"] is family.DenseMLP
+    assert family.MIXERS["moe"] is family.MoE
+    m = object.__new__(family.DenseMLP)
+    rng = torch.Generator().manual_seed(12)
+    m.up, m.down = torch.randn(8, 24, generator=rng), torch.randn(24, 8, generator=rng)
+    h = torch.randn(1, 3, 8, generator=rng)
+    torch.testing.assert_close(m(h), (h @ m.up).relu().square() @ m.down)
+
+
+def test_dense_reference_matches_float64(dense_export):
+    """transformers' native 4B blocks load the export and agree with a float64 recomputation."""
+    pytest.importorskip("transformers")
+    import torch.nn.functional as f
+
+    from tensix_runner.pcc import _nemotron_reference, reference
+
+    model = _nemotron_reference(dense_export, 2).model
+    assert [type(b.mixer).__name__ for b in model.layers] == [
+        "NemotronHMamba2Mixer",
+        "NemotronHMLP",
+        "NemotronHAttention",
+    ]
+    mlp = model.layers[1].mixer
+    for direction in ("up_proj", "down_proj"):
+        want = dense_export.get(f"backbone.layers.1.mixer.{direction}.weight").float()
+        assert torch.equal(getattr(mlp, direction).weight, want)
+    x = torch.randn(1, 5, 64, generator=torch.Generator().manual_seed(8))
+    with torch.no_grad():
+        got = model.layers[1](x)
+    norm = dense_export.get("backbone.layers.1.norm.weight").double()
+    xd = x.double()
+    h = xd * torch.rsqrt(xd.square().mean(-1, keepdim=True) + 1e-5) * norm
+    up = dense_export.get("backbone.layers.1.mixer.up_proj.weight").double()
+    down = dense_export.get("backbone.layers.1.mixer.down_proj.weight").double()
+    want = xd + f.linear(f.relu(f.linear(h, up)).square(), down)
+    torch.testing.assert_close(got.double(), want, rtol=1e-4, atol=1e-4)
+    rec = reference(dense_export, list(range(7)), [0, 1, 2])
+    assert sorted(rec) == [0, 1, 2]
+
+
+@pytest.mark.device
+def test_dense_packed_layouts(device, dense_export, device_backend):
+    import ttnn
+
+    model = family.NemotronH(dense_export, device, max_seq=64, layers=(0, 1, 2), head=True)
+    for layer, proj, _, name in dense_export.matrices():
+        assert model.packed_equal(layer, proj, name), (layer, proj)
+
+    def matrix(t):
+        t = ttnn.to_memory_config(t, ttnn.DRAM_MEMORY_CONFIG)
+        return ttnn.to_torch(t).float().reshape(t.shape[-2], t.shape[-1]).T
+
+    mlp = model.layers[1].mixer
+    assert torch.equal(
+        matrix(mlp.up), dense_export.get("backbone.layers.1.mixer.up_proj.weight").float()
+    )
+    want = dense_export.get(dense_export.head_name).float()
+    if device_backend:
+        got = torch.cat([matrix(block) for block, _ in model.khead.head.blocks])
+    else:
+        got = matrix(model.head)
+    assert torch.equal(got[: len(want)], want)
