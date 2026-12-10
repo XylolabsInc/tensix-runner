@@ -200,6 +200,8 @@ tensix-runner check exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --device   # and th
 `check` passes when every matrix, the LM head included, comes back bit for bit after packing at its format. Only
 `--host` covers bf16 matrices. `--layers 0,1` limits the layers, not the head.
 
+An export packed by `tensix_bfp.packed` (a `tensix_pack.json` beside the shards, BFP matrices stored as U8 tile records; a packed Qwen3-0.6B BFP4 export is 58 % of the size of its bf16-grid release) loads for every family except inkling2_loop, Cohere Transcribe and Kandinsky-ImageSR, which refuse it: each record is validated and decoded, band by band, to the bf16 grid of the unpacked export (`-0.0` loads as `+0.0`). `pcc` builds its transformers reference from the decoded tensors; Chronos-3's reference refuses a packed export.
+
 ## Command options
 
 All commands accept `-h` for help. `EXPORT` is an export directory; `NAME` identifies a download.

@@ -276,6 +276,8 @@ class CohereTranscribeV2:
         self.ttnn = ttnn
         self.device = device
         self.root = Path(root if isinstance(root, (str, Path)) else root.root)
+        if (self.root / "tensix_pack.json").exists():
+            raise NotImplementedError("Cohere Transcribe reads its components, not tensix_pack.json")
         cfg_dict = json.loads((self.root / "config.json").read_text(encoding="utf-8"))
         self.cfg = CohereV2Config.from_dict(cfg_dict)
         self.nl = self.cfg.nl if max_enc_layers is None else min(self.cfg.nl, max_enc_layers)

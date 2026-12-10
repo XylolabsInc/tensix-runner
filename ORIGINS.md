@@ -24,9 +24,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 92 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 96 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 147 | 0 | documentation |
+| `README.md` | ours |  | 148 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
 | `docs/worker-protocol.md` | ours |  | 181 | 1 | the worker's wire contract, protocol 1 |
 | `pyproject.toml` | ours |  | 23 | 0 | package metadata |
@@ -45,7 +45,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/cli.py` | ours |  | 625 | 12 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 45 | 5 |  |
 | `tensix_runner/embedding.py` | ours |  | 73 | 1 | Text embedding batches and CLI |
-| `tensix_runner/export.py` | ours |  | 410 | 4 |  |
+| `tensix_runner/export.py` | ours |  | 434 | 4 |  |
 | `tensix_runner/forecast.py` | ours |  | 50 | 1 | CSV input and forecast output |
 | `tensix_runner/generate.py` | ours |  | 164 | 4 | Prompts, stop tokens and the generation loop |
 | `tensix_runner/kernels.py` | ours |  | 97 | 3 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
@@ -54,8 +54,8 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/chronos3.py` | ours |  | 173 | 8 | Chronos-3 encoder and forecast head |
 | `tensix_runner/models/chronos3_export.py` | ours |  | 165 | 2 | Chronos-3 export validation and weight packing |
 | `tensix_runner/models/chronos3_inputs.py` | ours |  | 96 | 5 | Time series patches and forecast inputs |
-| `tensix_runner/models/chronos3_pcc.py` | ours |  | 117 | 3 | Forecast and layer comparison against the CPU reference |
-| `tensix_runner/models/cohere_transcribe_v2.py` | ours |  | 293 | 6 | Cohere Transcribe 2.0 and 2.0-Nano Conformer ASR runner with single-bucket trace lifecycle and 10 ms alignment |
+| `tensix_runner/models/chronos3_pcc.py` | ours |  | 121 | 3 | Forecast and layer comparison against the CPU reference |
+| `tensix_runner/models/cohere_transcribe_v2.py` | ours |  | 295 | 6 | Cohere Transcribe 2.0 and 2.0-Nano Conformer ASR runner with single-bucket trace lifecycle and 10 ms alignment |
 | `tensix_runner/models/flung.py` | ours |  | 422 | 26 | FLUNG-8B semi-AR flow-matching Text-DiT runner and sampling |
 | `tensix_runner/models/gemma4.py` | ours |  | 411 | 22 | Gemma 4's text models (gemma-4-E2B, gemma-4-E4B with per-layer inputs; gemma-4-12B) on one chip |
 | `tensix_runner/models/gemma4_memory.py` | ours |  | 112 | 3 | Gemma 4 DRAM planning and chunked LM head |
@@ -65,13 +65,13 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/glm47_moe.py` | ours |  | 126 | 6 | GLM shared and routed experts with optional kernels |
 | `tensix_runner/models/gpt_oss.py` | ours |  | 282 | 11 | gpt-oss decoder, manifest checks and sink attention |
 | `tensix_runner/models/gpt_oss_moe.py` | ours |  | 142 | 4 | gpt-oss routed experts and BFP4 weight packing |
-| `tensix_runner/models/gr00t_eagle.py` | ours |  | 161 | 6 | GR00T-N1.6, N1.5, and N1-2B Eagle-backbone VLA pure-TILE DiT runner |
+| `tensix_runner/models/gr00t_eagle.py` | ours |  | 166 | 6 | GR00T-N1.6, N1.5, and N1-2B Eagle-backbone VLA pure-TILE DiT runner |
 | `tensix_runner/models/gr00t_n17.py` | ours |  | 683 | 13 | GR00T-N1.7-3B VLA policy runner with zero-RM pure-TILE AlternateVLDiT |
 | `tensix_runner/models/granite.py` | ours |  | 67 | 3 | Granite dense decoder and scaling |
 | `tensix_runner/models/hunyuan.py` | ours |  | 108 | 2 | Hunyuan dense decoder with NTK RoPE and post-rotation Q/K norms |
 | `tensix_runner/models/inkling2_loop.py` | ours |  | 268 | 5 | Inkling-2 / Varloop recurrent MoE runner and export.json loader |
-| `tensix_runner/models/kandinsky_sr2.py` | ours |  | 174 | 10 | Kandinsky-ImageSR-2.0 1-step flow-matching super-resolution visual DiT runner |
-| `tensix_runner/models/lemondecider.py` | ours |  | 236 | 11 | LemonDecider-4B prefill-only hybrid Gated DeltaNet and bidirectional attention classifier |
+| `tensix_runner/models/kandinsky_sr2.py` | ours |  | 176 | 10 | Kandinsky-ImageSR-2.0 1-step flow-matching super-resolution visual DiT runner |
+| `tensix_runner/models/lemondecider.py` | ours |  | 241 | 11 | LemonDecider-4B prefill-only hybrid Gated DeltaNet and bidirectional attention classifier |
 | `tensix_runner/models/lfm3.py` | ours |  | 240 | 6 | LFM3 text decoder, short-convolution state and mixed attention |
 | `tensix_runner/models/llama_memory.py` | ours |  | 80 | 2 | Phi-4 DRAM fit checks for the Llama decoder |
 | `tensix_runner/models/ministral3.py` | ours |  | 116 | 6 | Ministral 3 text decoder with YaRN and position-dependent query scaling |
@@ -87,12 +87,13 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/qwen4_moe.py` | ours |  | 1114 | 48 | Qwen4 MoE decoder with 4-stream mHC, PLE, sigmoid GDN and optional kernels |
 | `tensix_runner/models/rldx.py` | ours |  | 210 | 1 | RLDX-1.1 GR-1 policy graph |
 | `tensix_runner/models/rldx_action.py` | ours |  | 82 | 1 | GR-1 action flow and joint projections |
-| `tensix_runner/models/rldx_io.py` | ours |  | 124 | 5 | GR-1 export, observations and token positions |
+| `tensix_runner/models/rldx_io.py` | ours |  | 125 | 5 | GR-1 export, observations and token positions |
 | `tensix_runner/models/speech_audio.py` | ours |  | 231 | 3 | The 12 Hz speech tokenizer's codec decoder and WAV input and output |
 | `tensix_runner/models/whisper.py` | ours |  | 158 | 7 | Whisper encoder and decoder with cross-attention and greedy transcription |
 | `tensix_runner/models/whisper_config.py` | ours |  | 112 | 5 | Whisper export declarations and audio front-end checks |
 | `tensix_runner/ops.py` | ours |  | 309 | 19 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
-| `tensix_runner/pcc.py` | ours |  | 323 | 9 | Layer and model checks against transformers on the same export (the `ref` extra) |
+| `tensix_runner/packed_export.py` | ours |  | 164 | 2 | tensix-bfp tile records: validation and band-wise decoding to the bf16 grid |
+| `tensix_runner/pcc.py` | ours |  | 333 | 10 | Layer and model checks against transformers on the same export (the `ref` extra) |
 | `tensix_runner/qwen3_vl_check.py` | ours |  | 84 | 2 | Qwen3-VL tensor layout and packing checks |
 | `tensix_runner/qwen3_vl_input.py` | ours |  | 86 | 3 | Still-image preprocessing and Qwen3-VL prompt tokens |
 | `tensix_runner/qwen3_vl_pcc.py` | ours |  | 94 | 2 | Qwen3-VL image prompt checks against transformers |
@@ -104,10 +105,11 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/speech_reference.py` | ours |  | 129 | 5 | Reference layer rows recorded with the qwen-tts package |
 | `tensix_runner/weights.py` | ours |  | 17 | 2 | Weights packed for TT-NN exactly as the export stores them |
 | `tensix_runner/whisper_audio.py` | ours |  | 167 | 2 | Audio windows and log-mel features on the device |
-| `tensix_runner/whisper_pcc.py` | ours |  | 78 | 2 | Whisper layer and transcription comparison against transformers |
+| `tensix_runner/whisper_pcc.py` | ours |  | 77 | 3 | Whisper layer and transcription comparison against transformers |
 | `tests/conftest.py` | ours |  | 40 | 5 | Shared fixtures |
 | `tests/data/NOTICE` | ours |  | 2 | 1 | Attribution for the image fixture |
 | `tests/data/tensor.png` | adapted | Tenstorrent's tt-metal, `docs/source/ttnn/ttnn/images/tensor.png` at `v0.81.1`, Apache-2.0 | 0 | 0 | Unmodified binary image. Copyright 2026 Tenstorrent USA, Inc., in `tests/data/NOTICE`. SHA-256 `6112230de3507d7ca43ac9bc7bd79f12c8cf098b43592ee6cfecf77a1fe2fd3f` |
+| `tests/packed_twin.py` | ours |  | 68 | 6 | Pack an export with tensix_bfp.packed and compare every tensor with the unpacked one |
 | `tests/test_bfp.py` | ours |  | 21 | 2 | The torch grid check: bfp() on hand-computed blocks and on_grid() on rounded and raw weights |
 | `tests/test_bounds.py` | ours |  | 237 | 2 | Count and length checks before the runner runs: speculation's k, the greedy check's lengths and allocation, the benchmark's lengths, zero and negative generation counts, and a pcc command line that checks nothing |
 | `tests/test_chronos3.py` | ours |  | 159 | 14 | Chronos-3 input, export and forecast tests |
@@ -137,6 +139,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_nemotron_h.py` | ours |  | 393 | 6 | Nemotron-H layout, reference and mixer tests |
 | `tests/test_ops.py` | ours |  | 348 | 5 | compute_config's matmul accumulation: bf16 on ttsim's Wormhole only, fp32 everywhere else (needs the ttnn package, no device) |
 | `tests/test_origins.py` | ours |  | 20 | 4 | every tracked file is listed in ORIGINS.md exactly once |
+| `tests/test_packed_load.py` | ours |  | 198 | 5 | Packed synthetic exports decode bit for bit; record and shard refusals |
 | `tests/test_pcc.py` | ours |  | 46 | 1 | The greedy check's bookkeeping on the host: bfloat16's spacing and the tie rule |
 | `tests/test_phi4.py` | ours |  | 242 | 6 | Phi-4 loading, LongRoPE and DRAM fit checks |
 | `tests/test_qwen2.py` | ours |  | 198 | 5 | Qwen2.5 on the host: config refusals, the DRAM budget, the biased qkv projection and the 14B guard |
@@ -209,6 +212,9 @@ The audio worker change updates the normalized line counts for its files. The tt
 column retains the earlier comparisons.
 The LFM3 change (`tensix_runner/models/lfm3.py`, `tests/test_lfm3.py` and the eleven other files it touches) was counted
 again on 2026-12-10 against tt-metal v0.81.1; both columns of those rows are current.
+The packed-export change (`tensix_runner/packed_export.py`, `tests/packed_twin.py`, `tests/test_packed_load.py`
+and the eleven other files it touches) was counted again on 2026-12-10 against tt-metal v0.81.1; both columns of those
+rows are current.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

@@ -1,0 +1,378 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+"""Packed `tensix_pack.json` exports load to exactly the bf16 grid of the unpacked export.
+
+Each test packs a family's synthetic export with tensix_bfp.packed and compares every decoded
+tensor, its stored shape and its dtype with the unpacked export; the negative tests corrupt the
+packed copy one field at a time and expect a refusal."""
+
+import json
+
+import pytest
+import torch
+from conftest import write_export
+from packed_twin import assert_twin, bits, pack_twin
+from safetensors.torch import load_file, save_file
+from test_chronos3 import export_path  # noqa: F401
+from test_embedding import export_dir as embedding_dir  # noqa: F401
+from test_gemma4_moe import make_export as make_gemma4_moe
+from test_gpt_oss import write_gpt_export
+from test_hunyuan import checkpoint as hunyuan_checkpoint
+from test_nemotron_h import small_export  # noqa: F401
+from test_qwen3_vl import vl_export  # noqa: F401
+from test_qwen4_moe import make_qwen4_export
+from test_qwen35_moe import make_export as make_qwen35_moe
+
+from tensix_runner.export import Export, ExportError
+
+AT_PACK = [(r"\.weight$", "bfp8")]
+
+
+@pytest.mark.parametrize("model_type", ["qwen3", "qwen2", "llama", "mistral", "granite"])
+def test_dense_families(tiny_export, tmp_path, model_type):
+    config = json.loads((tiny_export / "config.json").read_text())
+    (tiny_export / "config.json").write_text(json.dumps({**config, "model_type": model_type}))
+    _, records = assert_twin(tiny_export, tmp_path, at_least=4)
+    assert {r["format"] for r in records.values()} == {"bfp4", "bfp8"}
+
+
+def test_qwen3_vl(vl_export, tmp_path):  # noqa: F811
+    assert_twin(vl_export.root, tmp_path, at_pack=AT_PACK, at_least=4)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_qwen35_moe(tmp_path, nested):
+    root = make_qwen35_moe(tmp_path / "src", nested=nested)
+    _, records = assert_twin(root, tmp_path, at_least=3)
+    assert any(len(r["stored_shape"]) == 3 for r in records.values())
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_qwen4_moe(tmp_path, nested):
+    root = make_qwen4_export(tmp_path / "src", nested=nested)
+    assert_twin(root, tmp_path)
+
+
+def test_gemma4_moe(tmp_path):
+    assert_twin(make_gemma4_moe(tmp_path / "src").root, tmp_path)
+
+
+def test_gpt_oss(tmp_path):
+    """The bfp8 export puts its grid on the other axis, which pack() (transposed only) refuses."""
+    _, records = assert_twin(write_gpt_export(tmp_path / "src", "bfp4"), tmp_path)
+    assert any(len(r["stored_shape"]) == 3 for r in records.values())
+
+
+@pytest.mark.parametrize("variant", ["bfp4", "bfp8"])
+@pytest.mark.parametrize("index", [True, False])
+def test_hunyuan(tmp_path, monkeypatch, variant, index):
+    monkeypatch.setenv("TENSIX_RUNNER_CACHE_DIR", str(tmp_path / "cache"))
+    root = hunyuan_checkpoint(tmp_path / "src", variant, index=index, declared=True)[0]
+    out, _ = assert_twin(root, tmp_path)
+    # Without quant4.json the formats come from the grids of the decoded projections.
+    (root / "quant4.json").unlink()
+    (out / "quant4.json").unlink()
+    assert Export(out).formats == Export(root).formats
+
+
+def test_nemotron_h(small_export, tmp_path):  # noqa: F811
+    assert_twin(small_export.root, tmp_path)
+
+
+def test_chronos3(export_path, tmp_path):  # noqa: F811
+    assert_twin(export_path[0], tmp_path, at_pack=AT_PACK, bare=True, at_least=4)
+
+
+def test_embedding(embedding_dir, tmp_path):  # noqa: F811
+    save_file(
+        {"model.layers.0.self_attn.q_proj.weight": torch.ones(64, 64, dtype=torch.bfloat16)},
+        embedding_dir / "model.safetensors",
+    )
+    (embedding_dir / "quant4.json").write_text(
+        json.dumps({"layers": {"0": {"self_attn.q_proj": {"format": "bfp8"}}}})
+    )
+    assert_twin(embedding_dir, tmp_path)
+
+
+def flat_export(root, config, formats, extra):
+    """A flat `formats` manifest (flung, Gr00tN1d7) of power-of-two matrices, packed at pack time."""
+    root.mkdir(parents=True)
+    (root / "config.json").write_text(json.dumps(config))
+    (root / "quant4.json").write_text(json.dumps({"variant": "bfp4", "formats": formats}))
+    tensors = {k: torch.ones((32, 32), dtype=torch.bfloat16) * 0.5 for k in (*formats, *extra)}
+    save_file(tensors, str(root / "model.safetensors"))
+    return root
+
+
+def test_flung(tmp_path):
+    from test_flung import _cfg
+
+    formats = {"blocks.0.mod1.lin.weight": "bfloat4_b", "self_cond_proj.weight": "bfloat8_b"}
+    extra = ("embed_table.weight", "output_head.proj.weight")
+    root = flat_export(tmp_path / "src", _cfg(depth=1), formats, extra)
+    assert_twin(root, tmp_path, at_pack=AT_PACK, at_least=4)
+
+
+def test_gr00t_n17(tmp_path):
+    from test_gr00t_n17 import _base_config
+
+    names = (
+        "backbone.model.model.visual.blocks.0.attn.qkv.weight",
+        "backbone.model.model.language_model.layers.0.self_attn.q_proj.weight",
+        "action_head.model.transformer_blocks.0.attn1.to_q.weight",
+    )
+    root = flat_export(tmp_path / "src", _base_config(), {}, names)
+    assert_twin(root, tmp_path, at_pack=AT_PACK, at_least=3)
+
+
+# --- records, one field at a time --------------------------------------------------------------
+
+
+@pytest.fixture
+def twin(tiny_export, tmp_path):
+    from packed_twin import dict_formats
+
+    dict_formats(tiny_export)
+    out = tmp_path / "packed"
+    pack_twin(tiny_export, out)
+    return out
+
+
+def edit(root, change):
+    path = root / "tensix_pack.json"
+    data = json.loads(path.read_text())
+    change(data)
+    path.write_text(json.dumps(data))
+
+
+NAME = "model.layers.0.mlp.down_proj.weight"
+
+
+def first(data):
+    return data["tensors"][NAME]
+
+
+@pytest.mark.parametrize(
+    "change, text",
+    [
+        (lambda d: d.update(format="other"), "unsupported tile format"),
+        (lambda d: d.update(format_version=2), "unsupported tile format"),
+        (lambda d: d.update(tile=[16, 16]), "unsupported tile format"),
+        (lambda d: first(d).update(format="bfp2"), "neither bfp4 nor bfp8"),
+        (lambda d: first(d).update(orientation="rotated"), "orientation"),
+        (lambda d: first(d).update(stored_shape=[32]), "stored_shape"),
+        (lambda d: first(d).update(stored_shape=[32, 48]), "multiple of 32"),
+        (lambda d: first(d).update(stored_shape=[64, 32]), "disagree with stored_shape"),
+        (lambda d: first(d).update(tiles=[1, 1]), "disagree with stored_shape"),
+        (lambda d: first(d).update(bytes=1), "byte length"),
+        (lambda d: first(d).update(bf16_sha256="0" * 64), "bf16_sha256"),
+        (lambda d: first(d).update(bf16_sha256="xyz"), "bf16_sha256"),
+        (lambda d: d["tensors"].update(missing=first(d)), "invalid packed tensor directory"),
+    ],
+)
+def test_records_are_refused(twin, change, text):
+    edit(twin, change)
+    with pytest.raises(ExportError, match=text):
+        ex = Export(twin)
+        ex.get(NAME)
+
+
+def test_corrupt_tile_bytes_fail_the_hash(twin):
+    shard = next(twin.glob("*.safetensors"))
+    tensors = load_file(shard)
+    tensors[NAME][0, 0] ^= 1
+    save_file(tensors, shard, metadata={"format": "pt"})
+    ex = Export(twin)
+    with pytest.raises(ExportError, match="bf16_sha256"):
+        ex.get(NAME)
+
+
+def test_unlisted_u8_tensor_is_refused(twin):
+    shard = next(twin.glob("*.safetensors"))
+    tensors = load_file(shard)
+    tensors["model.stray"] = torch.zeros(3, dtype=torch.uint8)
+    save_file(tensors, shard, metadata={"format": "pt"})
+    index = twin / "model.safetensors.index.json"
+    if index.exists():
+        data = json.loads(index.read_text())
+        data["weight_map"]["model.stray"] = shard.name
+        index.write_text(json.dumps(data))
+    with pytest.raises(ExportError, match="U8 tensor"):
+        Export(twin)
+
+
+def test_listed_tensor_must_be_u8_of_the_tile_shape(twin):
+    shard = next(s for s in twin.glob("*.safetensors") if NAME in load_file(s))
+    tensors = load_file(shard)
+    tensors[NAME] = tensors[NAME][:-1]
+    save_file(tensors, shard, metadata={"format": "pt"})
+    with pytest.raises(ExportError, match="the record needs U8"):
+        Export(twin)
+
+
+def test_listed_tensor_stored_as_bf16_is_refused(twin):
+    shard = next(s for s in twin.glob("*.safetensors") if NAME in load_file(s))
+    tensors = load_file(shard)
+    tensors[NAME] = torch.zeros(32, 64, dtype=torch.bfloat16)
+    save_file(tensors, shard, metadata={"format": "pt"})
+    with pytest.raises(ExportError, match="the record needs U8"):
+        Export(twin)
+
+
+def test_duplicate_record_keys_are_refused(twin):
+    path = twin / "tensix_pack.json"
+    path.write_text(path.read_text().replace('"tensors": {', '"tensors": {"a": {}, "a": {}, ', 1))
+    with pytest.raises(ExportError, match="duplicate"):
+        Export(twin)
+
+
+def test_without_records_the_export_loads_as_before(tiny_export):
+    ex = Export(tiny_export)
+    assert ex.records is None
+    assert ex.get(NAME).dtype == torch.bfloat16
+    assert ex.dtype(NAME) == "BF16"
+
+
+def test_u8_without_a_directory_is_not_inspected(tiny_export):
+    """No tensix_pack.json: no header scan, so a bf16-grid export loads exactly as before."""
+    shard = next(tiny_export.glob("*.safetensors"))
+    tensors = load_file(shard)
+    tensors["extra.u8"] = torch.zeros(3, dtype=torch.uint8)
+    save_file(tensors, shard, metadata={"format": "pt"})
+    assert Export(tiny_export).records is None
+
+
+def test_negative_zero_is_stored_as_positive_zero(tmp_path):
+    root = write_export(
+        tmp_path / "src",
+        {
+            "model.layers.0.mlp.down_proj.weight": torch.full((32, 32), -0.0, dtype=torch.bfloat16),
+            "model.embed_tokens.weight": torch.ones(32, 32, dtype=torch.bfloat16),
+        },
+        {"0": {"mlp.down_proj": {"format": "bfp8"}}},
+        {"model_type": "qwen3", "num_hidden_layers": 1, "tie_word_embeddings": True},
+    )
+    out = tmp_path / "packed"
+    pack_twin(root, out)
+    got = Export(out).get("model.layers.0.mlp.down_proj.weight")
+    assert not torch.signbit(got).any() and not got.any()
+
+
+@pytest.mark.parametrize("fmt", ["bfp4", "bfp8"])
+@pytest.mark.parametrize("orientation", ["transposed", "as_stored"])
+@pytest.mark.parametrize("shape", [(64, 96), (3, 32, 64)])
+def test_orientations_and_expert_matrices(tmp_path, fmt, orientation, shape):
+    """Records the packer's CLI never writes (as_stored) decode like the ones it does."""
+    packed = pytest.importorskip("tensix_bfp.packed")
+
+    gen = torch.Generator().manual_seed(5)
+    w = torch.randn(shape, generator=gen).bfloat16()
+    flip = orientation == "transposed"
+    grid = []
+    for m in w.reshape(-1, *shape[-2:]):
+        m = m.T if flip else m
+        m = packed.decode(packed.encode(m, fmt, exact=False), fmt, m.shape)
+        grid.append(m.T if flip else m)
+    w = torch.stack(grid).reshape(shape)
+    tile, record = packed.pack_tensor(w, fmt, orientation)
+    root = tmp_path / "export"
+    root.mkdir()
+    (root / "config.json").write_text(
+        json.dumps({"model_type": "qwen3", "tie_word_embeddings": True})
+    )
+    (root / "quant4.json").write_text(json.dumps({"layers": {"0": {"mlp.down_proj": "bf16"}}}))
+    save_file(
+        {NAME: tile, "model.embed_tokens.weight": torch.ones(3, dtype=torch.bfloat16)},
+        root / "model.safetensors",
+    )
+    (root / "tensix_pack.json").write_text(
+        json.dumps(
+            {
+                "format": "tensix-bfp-tiles",
+                "format_version": 1,
+                "tile": [32, 32],
+                "face": [16, 16],
+                "tensors": {NAME: record},
+            }
+        )
+    )
+    ex = Export(root)
+    assert torch.equal(bits(ex.get(NAME)), bits(w))
+    assert ex.shape(NAME) == list(shape) and ex.dtype("model.embed_tokens.weight") == "BF16"
+    if len(shape) == 3:
+        assert torch.equal(bits(ex.part(NAME)[1]), bits(w[1]))
+
+
+@pytest.mark.parametrize("which", ["gr00t_eagle", "lemondecider"])
+def test_standalone_readers(tmp_path, which):
+    """The Eagle GR00T store and LemonDecider's reader decode packed tensors too."""
+    from tensix_runner.models import gr00t_eagle, lemondecider
+
+    root = tmp_path / "src"
+    root.mkdir()
+    (root / "config.json").write_text("{}")
+    (root / "quant4.json").write_text("{}")
+    save_file(
+        {"w.weight": torch.full((32, 64), 0.5, dtype=torch.bfloat16), "b": torch.ones(2)},
+        root / "model.safetensors",
+    )
+    out = tmp_path / "packed"
+    pack_twin(root, out, AT_PACK)
+    cls = gr00t_eagle._SafetensorsStore if which == "gr00t_eagle" else lemondecider._SafeReader
+    assert torch.equal(bits(cls(out).get("w.weight")), bits(cls(root).get("w.weight")))
+    assert cls(out).get("b").dtype == torch.float32
+
+
+def test_inkling_refuses_tile_records(tmp_path):
+    from test_inkling2_loop import _text_cfg
+
+    save_file(
+        {"embed.weight": torch.zeros(16, 32, dtype=torch.bfloat16)}, tmp_path / "top.safetensors"
+    )
+    (tmp_path / "config.json").write_text(json.dumps(_text_cfg()))
+    (tmp_path / "export.json").write_text(
+        json.dumps(
+            {
+                "format": "inkling-upload-grid-v1",
+                "files": [{"path": "top.safetensors", "tensors": {"embed.weight": {}}}],
+            }
+        )
+    )
+    assert Export(tmp_path).inkling is not None
+    (tmp_path / "tensix_pack.json").write_text("{}")
+    with pytest.raises(ExportError, match="does not read tensix_pack.json"):
+        Export(tmp_path)
+
+
+def test_standalone_reader_refuses_a_shard_outside_the_export(tmp_path):
+    from tensix_runner.packed_export import read_records
+
+    (tmp_path / "tensix_pack.json").write_text(
+        json.dumps(
+            {
+                "format": "tensix-bfp-tiles",
+                "format_version": 1,
+                "tile": [32, 32],
+                "face": [16, 16],
+                "tensors": {},
+            }
+        )
+    )
+    with pytest.raises(ExportError, match="not a file name"):
+        read_records(tmp_path, {"w": "../x.safetensors"})
+
+
+@pytest.mark.parametrize("module", ["kandinsky_sr2", "cohere_transcribe_v2"])
+def test_component_readers_refuse_tile_records(tmp_path, module, monkeypatch):
+    """These loaders read their safetensors directly, so a packed directory is refused."""
+    import importlib
+    import sys
+    from unittest.mock import MagicMock
+
+    monkeypatch.setitem(sys.modules, "ttnn", MagicMock())
+    loader = importlib.import_module(f"tensix_runner.models.{module}")
+    cls = loader.KandinskySR2DiT if module == "kandinsky_sr2" else loader.CohereTranscribeV2
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "tensix_pack.json").write_text("{}")
+    with pytest.raises(NotImplementedError, match="tensix_pack.json"):
+        cls(tmp_path, MagicMock())

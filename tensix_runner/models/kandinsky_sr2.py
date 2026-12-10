@@ -139,6 +139,8 @@ class KandinskySR2DiT:
             self.root / "config.json"
         ).is_file():
             self.root = self.root / "transformer"
+        if (self.root / "tensix_pack.json").exists():
+            raise NotImplementedError("Kandinsky-SR2 reads bf16-grid weights, not tensix_pack.json")
 
         self.cfg = KandinskySR2Config.from_dict(
             json.loads((self.root / "config.json").read_text(encoding="utf-8"))

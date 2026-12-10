@@ -4,11 +4,12 @@
 
 import math
 from contextlib import ExitStack
+from pathlib import Path
 
 import torch
 
 from ..device import info, open_device
-from ..export import Export
+from ..export import Export, ExportError
 from ..forecast import read_csv
 from ..models import load
 from ..pcc import pcc
@@ -29,6 +30,11 @@ REFERENCE_OPTIONS = {
 
 
 def _pipeline(path):
+    if (Path(path) / "tensix_pack.json").exists():
+        raise ExportError(
+            f"{path}: Chronos-3 PCC loads its reference with chronos-forecasting from the shards, "
+            "which hold tile bytes in a packed export; unpack it (tensix_bfp.packed unpack) first"
+        )
     try:
         from chronos import Chronos3Pipeline, __version__
     except ImportError as e:

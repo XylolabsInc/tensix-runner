@@ -136,6 +136,9 @@ class _SafeReader:
             with safe_open(str(sf), framework="pt", device="cpu") as f:
                 self.weight_map = dict.fromkeys(f.keys(), "model.safetensors")
         self._handles = {}
+        from ..packed_export import read_records
+
+        self.records = read_records(self.root, self.weight_map)
 
     def has(self, name):
         return name in self.weight_map
@@ -144,7 +147,12 @@ class _SafeReader:
         shard = self.weight_map[name]
         if shard not in self._handles:
             self._handles[shard] = safe_open(str(self.root / shard), framework="pt", device="cpu")
-        return self._handles[shard].get_tensor(name)
+        tensor = self._handles[shard].get_tensor(name)
+        if self.records is not None and name in self.records:
+            from ..packed_export import decode
+
+            return decode(name, tensor, self.records[name])
+        return tensor
 
 
 class LemonDecider:

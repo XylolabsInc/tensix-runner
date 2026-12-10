@@ -59,6 +59,7 @@ class Export:
     # Defaults for objects built without __init__ (tests) and for every non-speech export.
     speech = False
     records = None
+    decode_packed = True  # a subclass that reads tile records itself sets this False
     codec = None
     inkling = None
     embedding = None
@@ -86,6 +87,8 @@ class Export:
             ):
                 from .models.inkling2_loop import InklingExport
 
+                if (self.root / "tensix_pack.json").exists():
+                    raise ExportError(f"{self.root}: inkling2_loop does not read tensix_pack.json")
                 self.inkling = InklingExport(self.root)
                 self.manifest = self.inkling.manifest
                 self.weight_map = {k: shard for k, (shard, _) in self.inkling.weight_map.items()}
@@ -162,6 +165,11 @@ class Export:
                 raise ExportError(f"{index}: shard {shard!r} is not a file name beside it")
         self.sha1 = hashlib.sha1(raw if raw is not None else index_bytes).hexdigest()
         self._handles = {}
+        self._verified = set()
+        if self.decode_packed and not self.speech and (self.root / "tensix_pack.json").exists():
+            from .packed_export import read_records  # torch, imported only for a packed export
+
+            self.records = read_records(self.root, self.weight_map)
         if chronos:
             from .models.chronos3_export import Layout
 
@@ -721,6 +729,14 @@ class Export:
             return self.inkling.get(name)
         from safetensors import SafetensorError
 
+        if self.records is not None and name in self.records and not self.speech:
+            from .packed_export import decode
+
+            # Decoded band by band from the shard; the hash is checked until it has passed once.
+            src = self.packed_source(name)
+            tensor = decode(name, src, self.records[name], check=name not in self._verified)
+            self._verified.add(name)
+            return tensor
         try:
             tensor = self._handle(name).get_tensor(name)
         except SafetensorError as e:
@@ -731,10 +747,34 @@ class Export:
             return unpack(name, tensor, self.records[name])
         return tensor
 
+    def packed_source(self, name):
+        """The stored U8 tiles of a packed tensor as a safetensors slice: indexing it reads only
+        those bytes."""
+        from safetensors import SafetensorError
+
+        try:
+            return self._handle(name).get_slice(name)
+        except SafetensorError as e:
+            raise ExportError(f"{self.root}: cannot read indexed tensor {name}: {e}") from e
+
+    def verified(self, name):
+        """Check a packed tensor against its bf16_sha256 once, one matrix at a time."""
+        if name not in self._verified:
+            from .packed_export import verify
+
+            verify(name, self.packed_source(name), self.records[name])
+            self._verified.add(name)
+
+    def dtype(self, name):
+        """The stored dtype as safetensors names it; a packed tensor reports its decoded BF16."""
+        if self.records is not None and name in self.records:
+            return "BF16"
+        return self.part(name).get_dtype()
+
     def shape(self, name):
         """The logical stored shape without materializing a bf16 or packed tensor."""
         if self.records is not None and name in self.records:
-            return self.records[name]["stored_shape"]
+            return list(self.records[name]["stored_shape"])
         return self.part(name).get_shape()
 
     def part(self, name):
@@ -742,7 +782,11 @@ class Export:
         if self.inkling is not None:
             return self.inkling.get(name)
         if self.records is not None and name in self.records:
-            return self.get(name)
+            if self.speech:
+                return self.get(name)
+            from .packed_export import PackedPart
+
+            return PackedPart(self, name)
         from safetensors import SafetensorError
 
         try:

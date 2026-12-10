@@ -35,6 +35,8 @@ def logical_weight(name, matrix, shape):
 class PolicyExport(Export):
     """Read the public packed format and recover the checkpoint's logical, unpadded weights."""
 
+    decode_packed = False  # its records carry tile padding that `get` crops itself
+
     def __init__(self, root):
         try:
             from tensix_bfp import packed

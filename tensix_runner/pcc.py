@@ -196,7 +196,21 @@ def _hf_model(export, overrides=None, layers=None):
         from transformers import Qwen3VLForConditionalGeneration
 
         cls = Qwen3VLForConditionalGeneration
-    return cls.from_pretrained(str(export.root), dtype=torch.float32, **kw)
+    return from_export(cls, export, str(export.root), dtype=torch.float32, **kw)
+
+
+def from_export(cls, export, path, **kw):
+    """cls.from_pretrained(path, **kw), or for a packed export (tile bytes in the shards) the same
+    model built from the decoded bf16 tensors `export.get` returns."""
+    if getattr(export, "records", None) is None:
+        return cls.from_pretrained(path, **kw)
+    if "config" not in kw:
+        from transformers import AutoConfig
+
+        kw["config"] = AutoConfig.from_pretrained(path, local_files_only=True)
+    kw.setdefault("local_files_only", True)
+    state = {name: export.get(name) for name in export.weight_map}
+    return cls.from_pretrained(None, state_dict=state, **kw)
 
 
 def _glm_reference(export, tokens, layers):

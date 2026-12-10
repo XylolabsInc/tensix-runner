@@ -8,7 +8,7 @@ from contextlib import ExitStack
 import torch
 
 from .models.whisper_config import Generation, settings
-from .pcc import pcc, to_device
+from .pcc import from_export, pcc, to_device
 from .whisper_audio import RATE, windows
 
 
@@ -17,8 +17,13 @@ def reference(export, waveform, language, stack, layers, decode, greedy=0):
     """Capture block inputs and residuals before each final norm, and normalized encoder memory."""
     from transformers import WhisperFeatureExtractor, WhisperForConditionalGeneration
 
-    model = WhisperForConditionalGeneration.from_pretrained(
-        export.root, dtype=torch.float32, attn_implementation="sdpa", local_files_only=True
+    model = from_export(
+        WhisperForConditionalGeneration,
+        export,
+        export.root,
+        dtype=torch.float32,
+        attn_implementation="sdpa",
+        local_files_only=True,
     ).eval()
     extractor = WhisperFeatureExtractor.from_pretrained(export.root, local_files_only=True)
     features = extractor(waveform.mean(1), sampling_rate=RATE, return_tensors="pt").input_features

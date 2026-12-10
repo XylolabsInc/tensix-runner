@@ -325,12 +325,20 @@ class _SafetensorsStore:
             with safe_open(str(sf), framework="pt", device="cpu") as f:
                 self.weight_map = dict.fromkeys(f.keys(), "model.safetensors")
         self._handles = {}
+        from ..packed_export import read_records
+
+        self.records = read_records(self.root, self.weight_map)
 
     def get(self, key):
         shard = self.weight_map[key]
         if shard not in self._handles:
             self._handles[shard] = safe_open(str(self.root / shard), framework="pt", device="cpu")
-        return self._handles[shard].get_tensor(key)
+        tensor = self._handles[shard].get_tensor(key)
+        if self.records is not None and key in self.records:
+            from ..packed_export import decode
+
+            return decode(key, tensor, self.records[key])
+        return tensor
 
 
 class Gr00tEagleDiT:

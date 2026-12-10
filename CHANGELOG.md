@@ -2,6 +2,10 @@
 
 ## Unreleased
 ### Added
+- Packed exports (`tensix_pack.json` from `tensix_bfp.packed`) load for every family except inkling2_loop, Cohere
+  Transcribe and Kandinsky-ImageSR (which refuse them): `Export.get` and `part` decode the BFP4/BFP8 tile records band
+  by band to the unpacked export's bf16 grid, `shape` and `dtype` read the record, and `pcc` builds its reference from
+  the decoded tensors (Chronos-3's reference refuses a packed export); records and shards are strictly validated.
 - LFM3 (`lfm3`): LFM3-1.7B and the text decoder of LFM3-Omni-2B, with the gated short convolution and its decode
   state, full and sliding-window attention with device RoPE, and greedy and seeded sampling in `run`, `chat` and the
   worker; checked per layer on Blackhole and Wormhole ttsim and with full-model greedy 8 against transformers on
