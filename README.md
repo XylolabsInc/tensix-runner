@@ -74,6 +74,7 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | LFM3 | LFM3-1.7B (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
 | LFM3 | LFM3-Omni-2B text decoder (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
 | Granite Embedding Vision (`embed`: texts, images, `--multi-vector`) | granite-embedding-748m-vision-r2 (BFP8) | Blackhole | full model for texts; images with 4 of 27 vision layers (on Wormhole ttsim one token of a 208-token document drifts in text layers 10-21, PCC 0.964; unexplained) |
+| Z-Image-Turbo (`image`, worker `image_generate`) | Z-Image-Turbo (BFP8) | Blackhole | full pipeline at 256x256 with 2 steps: latent PCC 0.9997 and RGB PSNR 43.4 dB against the CPU reference; on a reduced bundle the worker and `image` give identical pixels |
 
 ## Install
 
@@ -156,6 +157,17 @@ The defaults are device 0, a 4,096-token input limit bounded by the model's cont
 dimensions, and rejection of overlong texts. `--truncate` trims content from the right while
 reserving special tokens. `--dimensions` selects a prefix where the export allows it, and the device
 normalizes that prefix. Ctrl-C cancels and exits 130.
+
+## Generate an image
+
+```
+tensix-runner image EXPORT_DIR "a red cube on a table" --out cube.png --size 1024x1024 --steps 9 --seed 42
+```
+
+Use a Z-Image-Turbo bundle ([export schema](docs/zimage-export.md)). `--size` must be one of the
+bundle's supported shapes (default 1024x1024), `--steps` is 2 to 100 (default 9) and `--guidance`
+must be 0. Without `--seed` the command draws a random unsigned 32-bit seed. The worker serves the
+same bundle through `image_generate` frames ([worker protocol](docs/worker-protocol.md)).
 
 ## Kernels (optional)
 

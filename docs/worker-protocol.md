@@ -13,9 +13,9 @@ Each frame starts with a four-byte unsigned little-endian payload length, follow
 many bytes of UTF-8 JSON. Each payload is an object with a string `type`. The payload limit is
 16 MiB (16,777,216 bytes), inclusive, in both directions. The worker writes each reply immediately.
 
-The worker dispatches requests in arrival order. A reader thread handles valid `cancel` requests
-while the main thread runs generation, forecasting, embedding, transcription, or speech synthesis.
-Other requests wait for it to finish. The main thread owns the export, model, device, and reply stream.
+The worker dispatches jobs in arrival order. A reader thread handles `cancel` during inference and
+acknowledges cancellation of a queued image job immediately. The main thread owns the export,
+model, and device. Both threads serialize their replies on the same stream.
 
 A complete frame with invalid UTF-8, JSON, or fields gets a recoverable `protocol` error. If a
 request exceeds the limit or stdin ends inside a frame, the worker cancels running work at the next
@@ -26,7 +26,8 @@ requests.
 
 ## Requests and replies
 
-All listed request fields are required unless marked optional. The worker ignores extra fields.
+All listed request fields are required unless marked optional. `image_generate` rejects extra
+fields. Other requests accept them.
 Integer fields reject JSON booleans. A `max_seq` must be a positive multiple of 32. `device_id`,
 `trace_mb`, `max_new`, and token IDs must be nonnegative integers. `dir` must be a nonempty
 string. `id` is an opaque string that the client supplies.
@@ -36,6 +37,7 @@ string. `id` is an opaque string that the client supplies.
 | `hello` | Integer `proto` equal to `1` | `hello` | Integer `proto` equal to `1`, versions `tensix_runner` and `ttnn`, string array `features`, and `device` as an object or `null` |
 | `load` | String `dir`, integers `max_seq`, `trace_mb`, and `device_id`, and booleans `trace` and `kernels` | `loaded` | String `family`, integer `max_seq` from the model, number `seconds`, object `device`, and `embedding` for an embedding export |
 | `generate` | String `id`, integer arrays `tokens` and `stop_ids` with IDs below the loaded model's vocabulary size, integer `max_new`, and optional string `image` | `token` for each new token, then `done` | Each `token` has string `id` and integer `t`. The `done` fields are listed below. |
+| `image_generate` | String `id`, string `prompt`, `negative_prompt` set to `null`, integers `width`, `height`, `steps`, `seed`, and `n`, and number `guidance` | `image_progress` then `image_result` | Image generation frames are listed below. |
 | `forecast` | String `id`, array `series` of 1 to 1,024 arrays of 1 to 8,192 finite FP32 numbers or `null` (oldest first, at least one non-null per series), and integer `horizon` (1 to 1,024) | `forecast_result` | String `id`, numeric arrays `levels`, `quantiles` (per series, per level, `horizon` long), `mean` (per series, `horizon` long), and number `seconds` |
 | `embed` | String `id`, string array `inputs`, strings `pooling` and `dtype`, booleans `normalize` and `truncate`, integer or `null` `dimensions`, and integer `max_tokens` | `embed_start` then `embed_result` | The embedding frames are listed below. |
 | `transcribe` | String `id`, absolute WAV path `audio`, optional string `language` (Whisper), and optional `prompt`, `max_new`, `temperature`, `top_k` and `seed` (Granite Speech) | `transcript` | String `id`, string array `segments`, and numbers `audio_seconds` and `seconds` |
@@ -51,10 +53,10 @@ and `l1_bytes` (integers), and `simulator` (boolean). `hello` returns `null` for
 model has loaded and after it is unloaded.
 `hello` reports installed versions when available. If package metadata cannot be read, it uses
 `tensix_runner.__version__` for `tensix_runner` and `null` for `ttnn`.
-`hello` also reports `"features": ["image", "forecast", "embed", "transcribe", "speech", "audio_start"]`.
-These flags describe worker
-capabilities. `image` is image input for generation. Inspect `loaded.embedding` for a model's
-text embedding capability.
+`hello.features` reports `image`, `image_generation`, `forecast`, `embed`, `transcribe`, `speech`,
+and `audio_start`. `image` enables vision input for text generation. `image_generation` enables
+the image generation request below. Inspect `loaded.embedding` for a model's text embedding
+capability.
 
 ### Model and tokenizer
 
@@ -82,6 +84,14 @@ reports the decoder position limit for `family` `"whisper"` or the talker positi
 `family` `"qwen3_tts"`. Both load their tokenizer with the model. Qwen3-TTS also reads the
 generation defaults and maps the talker and speech tokenizer weight shards during `load`.
 It sizes the generation cache for each utterance as `tensix-runner speak` does.
+
+For a Z-Image-Turbo bundle, send `trace:false`, `kernels:false`, and a positive multiple of 32
+as the `max_seq` compatibility placeholder. oTensix sends 512. The bundle root can be a
+directory symlink and individual files can link to regular store blobs. The worker verifies
+component files against the bundle manifest when it snapshots them. `loaded` reports the actual
+512-position caption limit, `family:"z_image_turbo"`, and the device shared by all components.
+`seconds` measures the pipeline load, including device setup. This bundle rejects text, embedding,
+forecast, and audio jobs as well as `encode` and `render`.
 
 `render` applies the loaded export's chat template to `messages`, using `think` for the template's
 thinking option. `encode` encodes `text` with the loaded export's tokenizer with special tokens
@@ -129,6 +139,42 @@ On normal completion, `prefill_s` and `decode_s` are the greedy loop's elapsed t
 cancellation after a token, `prefill_s` runs from the start of the loop to the first token callback,
 and `decode_s` from that callback to the cancellation boundary. `cpu_s` is the worker process's
 user plus system CPU time spent in the generation call up to return or cancellation.
+
+### Image generation and cancellation
+
+```json
+{"type":"image_generate","id":"r17","prompt":"a red cube on a table","negative_prompt":null,"width":256,"height":256,"steps":2,"guidance":0,"seed":42,"n":1}
+```
+
+Use an `id` of 1 to 128 UTF-8 bytes, unique among in-flight requests. The worker preserves
+`prompt` exactly. It must contain nonblank text with at most 32,000 Unicode scalars and fit within
+512 positions after applying the export's chat template and counting special tokens. Each side
+must be 256 to 1,536 and divisible by 32, with at most 1,572,864 pixels. The export defines its
+supported `(width, height)` pairs. Use 2 to 100 inference `steps`, `guidance:0`,
+`negative_prompt:null`, an unsigned 32-bit `seed`, and `n:1`.
+
+After validation, the worker fully writes one `image_progress` frame with `id`, `stage:"start"`,
+`completed:0`, and `total` equal to `steps - 1` before text encoding on the device or consuming the
+seed. Each denoise update carries `stage:"denoise"`, the same `id` and `total`, and a strictly
+increasing `completed` in 1 to `total` after the corresponding iteration completes.
+
+After VAE decode the worker encodes the device's RGB8 bytes as one PNG. The terminal `image_result`
+carries `id`, `format:"png"`, the requested `width`, `height`, `seed`, finite nonnegative `seconds`,
+and canonical RFC 4648 `png_b64` without JSON escapes. The decoded PNG limit is 8,388,608 bytes,
+the corresponding base64 limit is 11,184,812 bytes, and JSON metadata may take up to 2,048 bytes.
+The worker checks the encoded frame against the 16 MiB payload limit. An oversize PNG gets an
+`internal` error with `reason:"reply_too_large"` after `start` and keeps the model loaded.
+
+Each request ends with one `image_result` or `error` carrying its valid `id`. A queued cancel
+gets an immediate `cancel` error and skips inference. A running job observes cancellation at the
+text encoder, denoising, or VAE boundary. Cancellation keeps the model loaded. Once the worker
+commits a terminal reply under the writer lock, it writes the reply to completion and ignores late
+cancels. Cancels for unknown IDs are ignored. The client owns cancellation timeouts and reloads.
+
+`tensix-runner image EXPORT_DIR PROMPT --out FILE.png` uses the same validation, inference, and
+PNG encoder. It defaults to `--size 1024x1024 --steps 9 --guidance 0 --device-id 0`, chooses one
+uint32 seed when `--seed` is omitted, and prints the resolved seed to stderr. A complete PNG
+atomically replaces the destination. Ctrl-C exits 130 and cleans up temporary output.
 
 ### Forecasting and cancellation
 
@@ -225,22 +271,23 @@ the client's input, reference, or output files.
 ## Errors and recovery
 
 An `error` reply contains string `kind` and short string `msg`. For a job with a valid id, it
-includes the id if it fits and serves as the terminal frame. An `embed` error also includes the
-offending `param`.
+includes the id if it fits and serves as the terminal frame. An `embed` or `image` validation
+error includes the offending public `param`.
 
 | Kind | Condition |
 |---|---|
 | `protocol` | Invalid frame or field, unknown request type, or unsupported `hello.proto`. |
-| `state` | `generate`, `forecast`, `embed`, `transcribe`, `speak`, `encode`, or `render` before a successful load or after unload, unless a queued job was canceled. |
+| `state` | `generate`, `image_generate`, `forecast`, `embed`, `transcribe`, `speak`, `encode`, or `render` before a successful load or after unload, unless a queued job was canceled. |
 | `oom` | `MemoryError`, an `OSError` with `ENOMEM`, or a backend `RuntimeError` with an allocation diagnostic containing `out of memory`, case-insensitively. This takes precedence over the operation's error kind. |
 | `load` | Other export, kernel setup, device initialization or inspection, or model loading errors. |
 | `generate` | A prompt or stop ID is outside the vocabulary, an image or prompt fails validation, `generate` on a Chronos-3 model, or prefill or decode fails. |
+| `image` | A rejected image generation parameter, image generation on a different model family, or an attempt to use the text tokenizer of an image bundle. |
 | `forecast` | `forecast` on a non-Chronos-3 model, DRAM admission or other forecast validation failure, non-finite forecast output, or forecast execution failure. |
 | `embed` | A wrong model, unsupported field value, or input that fails the text or token limits. |
 | `audio` | The input `audio` or `ref_audio` WAV is unreadable or unsupported. |
 | `transcribe` | `transcribe` with a refused option or on a model other than Whisper, Parakeet TDT or Granite Speech, `generate` on any of them, or transcription fails. |
 | `speak` | `speak` with a refused option or on a model other than Qwen3-TTS, `generate` on Qwen3-TTS, or synthesis fails. |
-| `cancel` | A queued or running `forecast`, `embed`, `transcribe`, or `speak` was canceled before completion. |
+| `cancel` | A queued or running `image_generate`, `forecast`, `embed`, `transcribe`, or `speak` was canceled before completion. |
 | `internal` | An oversize reply, invalid embedding vector, output WAV write failure, tokenizer, template, or cleanup failure, or another unexpected worker exception. |
 
 A model without image support, an invalid path, an unreadable or missing file, a video or audio
@@ -248,8 +295,8 @@ suffix, an invalid placeholder span, or an expanded image prompt over `max_seq` 
 `generate` error.
 
 A failed load closes any device and export it opened. A generation failure during prefill or
-decode, or a backend failure during forecasting or embedding, unloads the model so the client can
-load again. Input validation failures, wrong-model errors, oversize replies, and successful
+decode, or a backend failure during image generation, forecasting, or embedding, unloads the model
+so the client can load again. Input validation failures, wrong-model errors, oversize replies, and successful
 cancellation keep the model loaded. The worker stays available after
 recoverable request errors. It logs cleanup failures during recovery to stderr and replies with
 the error that triggered recovery.

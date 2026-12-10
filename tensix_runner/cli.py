@@ -15,6 +15,8 @@ tensix-runner forecast EXPORT --input FILE.csv --horizon H
 tensix-runner embed EXPORT TEXT... [--max-seq 4096] [--dimensions N] [--truncate]
     [--image FILE]... [--query] [--multi-vector]
     normalized embeddings as a JSON array (images and token vectors: granite_vision)
+tensix-runner image EXPORT_DIR PROMPT --out FILE.png
+    generate one PNG with Z-Image-Turbo
 tensix-runner run EXPORT PROMPT [--max-new 256] [--raw] [--think]   one prompt, greedy
 tensix-runner chat EXPORT [--system TEXT]                           a conversation on the terminal
 tensix-runner transcribe EXPORT FILE.wav [--language CODE]   text from consecutive audio windows
@@ -25,11 +27,15 @@ import argparse
 import json
 import math
 import os
+import signal
+import stat
 import sys
 import time
+from contextlib import ExitStack
+from glob import escape
 from pathlib import Path
 
-from . import HF_NAMESPACE
+from . import HF_NAMESPACE, image_api
 from .export import GRANITE_VISION, checkpoint_model_type, is_chronos3
 from .models import check_modes
 
@@ -71,9 +77,34 @@ def _check_layers(ex, layers):
             raise SystemExit(f"layer {layer} has no matrices in the manifest")
 
 
+def _image_bundle_layout(files, prefix):
+    return f"{prefix}config.json" in files and (
+        f"{prefix}text_encoder/tensix_pack.json" in files
+        or f"{prefix}transformer/tensix_pack.json" in files
+        or (
+            f"{prefix}manifest.json" in files
+            and f"{prefix}scheduler/scheduler_config.json" in files
+        )
+    )
+
+
+def _repo_segments(name):
+    parts = name.split("/")
+    if any(part in ("", ".", "..") for part in parts) or any(
+        char in "\\:" or ord(char) < 32 for char in name
+    ):
+        raise SystemExit(f"Unsafe repository-relative path {name!r}.")
+    return parts
+
+
 def _download_layout(files, variant):
-    """Return the download patterns and folder, both None for a root export."""
+    """Return the exact download files and the selected export folder, if any."""
     files = set(files)
+    for name in files:
+        _repo_segments(name)
+    if variant is not None:
+        variant = variant.removesuffix("/")
+        _repo_segments(variant)
 
     def has_weights(prefix):
         return f"{prefix}config.json" in files and any(
@@ -81,15 +112,27 @@ def _download_layout(files, variant):
             for name in ("model.safetensors", "model.safetensors.index.json")
         )
 
-    root_declared = "quant4.json" in files
+    image_roots = {
+        p.removesuffix("config.json")
+        for p in files
+        if (p == "config.json" or p.endswith("/config.json"))
+        and _image_bundle_layout(files, p.removesuffix("config.json"))
+    }
+    root_declared = "quant4.json" in files or "" in image_roots
     candidates = {p.split("/", 1)[0] for p in files if "/" in p}
+    if "" in image_roots:
+        candidates.difference_update(
+            ("text_encoder", "transformer", "vae", "tokenizer", "scheduler")
+        )
     declared = {p for p in candidates if f"{p}/quant4.json" in files}
     if variant is None and (root_declared or (not declared and has_weights(""))):
-        return None, None
+        return sorted(files), None
 
-    folders = sorted(declared | {p for p in candidates if has_weights(f"{p}/")})
-    if variant is not None:
-        variant = variant.rstrip("/")
+    folders = sorted(
+        declared
+        | {p for p in candidates if has_weights(f"{p}/")}
+        | {prefix.rstrip("/") for prefix in image_roots if prefix}
+    )
     if not folders:
         if root_declared or has_weights(""):
             raise SystemExit(f"Unknown variant {variant!r}. This repo has one export at its root.")
@@ -105,26 +148,84 @@ def _download_layout(files, variant):
         raise SystemExit(
             f"Unknown variant {variant!r}. Available export folders are {', '.join(folders)}."
         )
-    return [f"{variant}/*"], variant
+    return sorted(name for name in files if name.startswith(f"{variant}/")), variant
+
+
+def _check_download_cache(root_fd, directory):
+    # The Hub also writes locks, metadata and partial files under this directory.
+    with ExitStack() as cache:
+        try:
+            fd = root_fd
+            for part in (".cache", "huggingface"):
+                fd = os.open(part, directory, dir_fd=fd)
+                cache.callback(os.close, fd)
+        except FileNotFoundError:
+            return
+        for _, dirs, files, parent_fd in os.fwalk(".", dir_fd=fd):
+            for name in dirs + files:
+                mode = os.stat(name, dir_fd=parent_fd, follow_symlinks=False).st_mode
+                if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                    raise OSError(f"unexpected entry in Hub download cache: {name!r}")
+
+
+def _check_download_paths(root, files, *, required):
+    """Walk each selected pathname relative to a directory descriptor without following links."""
+    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    path = root
+    try:
+        with ExitStack() as handles:
+            try:
+                root_fd = os.open(root, directory)
+            except FileNotFoundError:
+                if not required:
+                    return
+                raise
+            handles.callback(os.close, root_fd)
+            if not required:
+                path = root / ".cache" / "huggingface"
+                _check_download_cache(root_fd, directory)
+            for name in files:
+                path = root / name
+                *parents, leaf = name.split("/")
+                with ExitStack() as ancestry:
+                    fd = root_fd
+                    try:
+                        for part in parents:
+                            fd = os.open(part, directory, dir_fd=fd)
+                            ancestry.callback(os.close, fd)
+                        mode = os.stat(leaf, dir_fd=fd, follow_symlinks=False).st_mode
+                    except FileNotFoundError:
+                        if required:
+                            raise
+                        continue
+                    if not stat.S_ISREG(mode):
+                        raise OSError("expected a regular file")
+    except OSError as exc:
+        raise SystemExit(f"Unsafe download path {path}: {exc}") from exc
 
 
 def cmd_download(a):
     from huggingface_hub import HfApi, snapshot_download
 
     repo = a.repo or f"{HF_NAMESPACE}/{a.name}"
-    out = Path(a.dir or Path("exports") / repo.split("/")[-1])
-    files = HfApi().list_repo_files(repo)
-    patterns, folder = _download_layout(files, a.variant)
-    if folder is None:
-        path = snapshot_download(repo, local_dir=out)
-    else:
-        path = Path(snapshot_download(repo, local_dir=out, allow_patterns=patterns)) / folder
-    if (f"{folder}/quant4.json" if folder else "quant4.json") not in files:
+    out = Path(a.dir or Path("exports") / repo.split("/")[-1]).expanduser()
+    files = set(HfApi().list_repo_files(repo))
+    selected, folder = _download_layout(files, a.variant)
+    root = out.parent.resolve() / out.name
+    _check_download_paths(root, selected, required=False)
+    snapshot_download(repo, local_dir=root, allow_patterns=[escape(name) for name in selected])
+    path = root / folder if folder else root
+    prefix = f"{folder}/" if folder else ""
+    validate_export = _image_bundle_layout(files, prefix) or f"{prefix}quant4.json" not in files
+    # Export reports missing required assets for layouts it validates.
+    _check_download_paths(root, selected, required=not validate_export)
+    if validate_export:
         from .export import Export
 
         ex = Export(path)
         try:
-            ex.part(ex.head_name)  # validate the head and shard index before reporting success
+            if ex.z_image is None:
+                ex.part(ex.head_name)  # validate the head and shard index before reporting success
         finally:
             ex.close()
     print(f"{repo} -> {path}")
@@ -1341,6 +1442,47 @@ def cmd_embed(a):
     return command(a)
 
 
+def cmd_image(a):
+    interrupted = False
+
+    def cancel(_signum, _frame):
+        nonlocal interrupted
+        interrupted = True
+
+    def cancelled():
+        return interrupted
+
+    previous = signal.signal(signal.SIGINT, cancel)
+    try:
+        if not a.out:
+            raise ValueError("--out requires a nonempty path")
+        if a.device_id < 0:
+            raise ValueError("--device-id must be nonnegative")
+        width, height = a.size
+        seed = image_api.resolve_seed(a.seed)
+        print(f"Seed: {seed}", file=sys.stderr, flush=True)
+        request = image_api.ImageRequest(a.prompt, width, height, a.steps, a.guidance, seed)
+        request.validate()
+        if interrupted:
+            return 130
+        pipeline = image_api.load_pipeline(a.export, device_id=a.device_id)
+        try:
+            png = image_api.generate_png(pipeline, request, cancelled=cancelled)
+        finally:
+            pipeline.close()
+        image_api.write_png_atomic(a.out, png, cancelled=cancelled)
+    except (KeyboardInterrupt, image_api.ImageCanceled):
+        return 130
+    except (OSError, ValueError, RuntimeError, image_api.ImageReplyTooLarge) as exc:
+        if interrupted:
+            return 130
+        print(str(exc), file=sys.stderr)
+        return 1
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="tensix-runner", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True, parser_class=_DefaultsParser)
@@ -1547,6 +1689,28 @@ def main(argv=None):
         "--truncate", action="store_true", help="truncate overlong inputs from the right"
     )
     p.set_defaults(fn=cmd_embed)
+    p = sub.add_parser("image", help="generate one PNG with Z-Image-Turbo", allow_abbrev=False)
+    p.add_argument("export", metavar="EXPORT_DIR", help="the image bundle's directory")
+    p.add_argument("prompt", help="text to render as an image")
+    p.add_argument("--out", required=True, metavar="FILE.png", help="destination PNG path")
+    p.add_argument(
+        "--size",
+        type=image_api.parse_size,
+        default=image_api.DEFAULT_SIZE,
+        metavar="WxH",
+        help="image size",
+    )
+    p.add_argument(
+        "--steps",
+        type=int,
+        default=image_api.DEFAULT_STEPS,
+        metavar="K",
+        help="inference steps, 2 to 100",
+    )
+    p.add_argument("--guidance", default="0", metavar="0", help="Z-Image-Turbo guidance")
+    p.add_argument("--seed", type=int, metavar="U32", help="unsigned 32-bit seed")
+    p.add_argument("--device-id", type=int, default=0, metavar="N", help="device index")
+    p.set_defaults(fn=cmd_image)
     p = sub.add_parser("transcribe", help="transcribe consecutive 30-second WAV windows")
     p.add_argument("export")
     p.add_argument("wav")

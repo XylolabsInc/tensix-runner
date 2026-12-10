@@ -495,6 +495,7 @@ def test_embed_reserves_id_until_terminal_write_finishes(wire, export_dir, monke
 
 def test_embed_cancel_queue_and_active_then_reuse(wire, export_dir, monkeypatch):
     assert wire.send(load_request(export_dir))["type"] == "loaded"
+    entered = threading.Event()
     resume = threading.Event()
     read_frame = serve_worker._read_frame
 
@@ -508,11 +509,13 @@ def test_embed_cancel_queue_and_active_then_reuse(wire, export_dir, monkeypatch)
     infer = wire.device.infer
 
     def blocked_infer(*args):
+        entered.set()
         assert resume.wait(5), "reader did not handle cancel"
         return infer(*args)
 
     wire.device.infer = blocked_infer
     assert wire.send(request())["type"] == "embed_start"
+    assert entered.wait(5), "embedding backend did not start"
     wire.write(request(id="queued"))
     wire.write(request(id="queued"))
     wire.write(request(id="queued", truncate="false"))

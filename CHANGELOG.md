@@ -2,6 +2,10 @@
 
 ## Unreleased
 ### Added
+- Z-Image-Turbo (`z_image_turbo`): caption encoder, DiT denoiser with Philox noise and the flow-matching schedule, and
+  VAE decoder on the device, through `image` and the worker's `image_generate` frames with queued-job cancellation;
+  checked on Blackhole ttsim with a full 256x256, 2-step image against the CPU reference (latent PCC 0.9997, RGB PSNR
+  43.4 dB) and, on a reduced bundle, with identical pixels from the worker and `image`.
 - NVIDIA-Nemotron-3-Nano-4B (`nemotron_h` dense blocks): the ReLU-squared MLP mixer (`-` in the schedule) and Mamba-2
   geometry read from the config (96 heads of 80 channels, chunk 256); heads that are not tile-wide use the stock
   on-device scan under `--kernels`, and the stock convolution keeps fp32 taps on Wormhole. Checked per layer on

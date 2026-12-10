@@ -67,13 +67,13 @@ class Export:
     codec = None
     inkling = None
     embedding = None
+    z_image = None
 
     def __init__(self, root, *, _tokenizer=False):
         self.root = Path(root).expanduser()
         cfg, man = self.root / "config.json", self.root / "quant4.json"
         if not cfg.is_file():
             raise ExportError(f"{self.root}: no config.json (not a Xylolabs Tensix export)")
-        raw = man.read_bytes() if man.exists() else None
         try:
             self.config = json.loads(cfg.read_text())
             if not isinstance(self.config, dict):
@@ -85,6 +85,16 @@ class Export:
             self.codec = None
             self.inkling = None
             model_type = self.model_type
+            if model_type == "z_image_turbo":
+                from .models.z_image.bundle import ZImageBundle
+
+                self.z_image = ZImageBundle(self.root)
+                self.config = self.z_image.config
+                self.manifest = self.z_image.manifest
+                self.weight_map, self.formats, self._handles = {}, {}, {}
+                self.prefix = ""
+                return
+            raw = man.read_bytes() if man.exists() else None
             if (
                 model_type in ("inkling2_loop", "inkling2_loop_text")
                 and (self.root / "export.json").is_file()
@@ -385,6 +395,7 @@ class Export:
             "qwen3_tts",
             "qwen3_tts_tokenizer_12hz",
             "granite_speech",
+            "z_image_turbo",
         ):
             return self.config["model_type"]
         return self.text_config.get("model_type") or self.config.get("model_type")
@@ -487,6 +498,8 @@ class Export:
     @property
     def head_format(self):
         """The LM head's format ("bf16" unless quant4.json or family defaults say otherwise)."""
+        if self.z_image is not None:
+            raise NotImplementedError("Z-Image-Turbo uses a caption encoder")
         if self.model_type == "chronos3":
             raise NotImplementedError("Chronos-3 has a forecast head")
         if self.inkling is not None:
@@ -654,6 +667,8 @@ class Export:
     def head_name(self):
         """The LM head's tensor name: quant4.json's `lm_head_tensor` where the checkpoint holds it,
         else `lm_head.weight`, else the embedding where `tie_word_embeddings` is true."""
+        if self.z_image is not None:
+            raise NotImplementedError("Z-Image-Turbo uses a caption encoder")
         if self.model_type == "chronos3":
             raise NotImplementedError("Chronos-3 has a forecast head")
         if self.model_type == "flung":
@@ -862,6 +877,8 @@ class Export:
 
     def close(self):
         self._handles.clear()
+        if self.z_image is not None:
+            self.z_image.close()
         if self.codec is not None:
             self.codec.close()
         if self.inkling is not None:

@@ -104,7 +104,9 @@ def test_download_and_formats(tmp_path, monkeypatch, size, index, variant):
     assert cli.cmd_download(args) == 0
     api.list_repo_files.assert_called_once_with(f"Xylolabs/{model}")
     download.assert_called_once_with(
-        f"Xylolabs/{model}", local_dir=snapshot, allow_patterns=[f"{variant}/*"]
+        f"Xylolabs/{model}",
+        local_dir=snapshot,
+        allow_patterns=sorted(name for name in files if name.startswith(f"{variant}/")),
     )
     ex = Export(root)
     assert ex.head_name == "model.embed_tokens.weight"

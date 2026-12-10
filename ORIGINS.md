@@ -25,11 +25,12 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 113 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 117 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 152 | 0 | documentation |
+| `README.md` | ours |  | 158 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
-| `docs/worker-protocol.md` | ours |  | 187 | 1 | the worker's wire contract, protocol 1 |
+| `docs/worker-protocol.md` | ours |  | 226 | 1 | the worker's wire contract, protocol 1 |
+| `docs/zimage-export.md` | ours |  | 180 | 0 | Z-Image-Turbo bundle schema and reference readback |
 | `pyproject.toml` | ours |  | 23 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
 | `scripts/install.sh` | ours |  | 48 | 1 |  |
@@ -43,19 +44,20 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/__init__.py` | ours |  | 3 | 1 | tensix-runner: Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices through ttnn |
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
-| `tensix_runner/cli.py` | ours |  | 693 | 12 | tensix-runner's command line |
+| `tensix_runner/cli.py` | ours |  | 760 | 14 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 45 | 5 |  |
 | `tensix_runner/embedding.py` | ours |  | 100 | 1 | Text embedding batches and CLI |
-| `tensix_runner/export.py` | ours |  | 467 | 4 |  |
+| `tensix_runner/export.py` | ours |  | 475 | 4 |  |
 | `tensix_runner/forecast.py` | ours |  | 50 | 1 | CSV input and forecast output |
-| `tensix_runner/generate.py` | ours |  | 164 | 4 | Prompts, stop tokens and the generation loop |
+| `tensix_runner/generate.py` | ours |  | 166 | 4 | Prompts, stop tokens and the generation loop |
 | `tensix_runner/granite_speech_pcc.py` | ours |  | 87 | 1 | Granite Speech part and transcription comparison against transformers |
 | `tensix_runner/granite_speech_reference.py` | ours |  | 112 | 6 | Granite Speech reference rows recorded with transformers on the CPU |
 | `tensix_runner/granite_vision_input.py` | adapted | IBM's granite-embedding-748m-vision-r2, `processing_modernvbert_granite_naflex_qformer.py` at `7998c8b`, Apache-2.0 | 64 | 2 | NaFlex grid, patches, image prompt and short-query templates; the grid search, the short-query rule and its templates follow the upstream processor |
 | `tensix_runner/granite_vision_pcc.py` | ours |  | 74 | 5 | Granite-Embedding-748M-Vision-R2 layer and embedding checks against transformers |
+| `tensix_runner/image_api.py` | ours |  | 108 | 2 | Image pipeline interface, validation, and PNG output |
 | `tensix_runner/kernels.py` | ours |  | 97 | 3 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 83 | 8 | A layer's paged KV cache for one sequence |
-| `tensix_runner/models/__init__.py` | ours |  | 87 | 1 | The model families, by the checkpoint's model_type |
+| `tensix_runner/models/__init__.py` | ours |  | 92 | 1 | The model families, by the checkpoint's model_type |
 | `tensix_runner/models/chronos3.py` | ours |  | 173 | 8 | Chronos-3 encoder and forecast head |
 | `tensix_runner/models/chronos3_export.py` | ours |  | 165 | 2 | Chronos-3 export validation and weight packing |
 | `tensix_runner/models/chronos3_inputs.py` | ours |  | 96 | 5 | Time series patches and forecast inputs |
@@ -99,6 +101,23 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/speech_audio.py` | ours |  | 231 | 3 | The 12 Hz speech tokenizer's codec decoder and WAV input and output |
 | `tensix_runner/models/whisper.py` | ours |  | 158 | 7 | Whisper encoder and decoder with cross-attention and greedy transcription |
 | `tensix_runner/models/whisper_config.py` | ours |  | 112 | 5 | Whisper export declarations and audio front-end checks |
+| `tensix_runner/models/z_image/__init__.py` | ours |  | 0 | 0 | Z-Image model package |
+| `tensix_runner/models/z_image/_metal.py` | ours |  | 32 | 8 | Launch and schedule bundled Metalium data-movement programs |
+| `tensix_runner/models/z_image/bundle.py` | ours |  | 337 | 8 | Z-Image bundle validation and native tile loading |
+| `tensix_runner/models/z_image/caption.py` | ours |  | 61 | 5 | Z-Image tokenizer and cache-free Qwen3 prefill |
+| `tensix_runner/models/z_image/dit.py` | ours |  | 166 | 7 | Native DiT weights, projections, refiners and joint blocks |
+| `tensix_runner/models/z_image/indices.cpp` | ours |  | 18 | 4 | FP32 indices for the schedule and Fourier features |
+| `tensix_runner/models/z_image/patch.py` | ours |  | 34 | 2 | Device patch rows, learned padding and inverse patchify |
+| `tensix_runner/models/z_image/philox.cpp` | ours |  | 36 | 4 | Indexed Philox words and open-interval uniform mapping |
+| `tensix_runner/models/z_image/pipeline.py` | ours |  | 63 | 5 | Device caption conditioning and FP32 denoise loop |
+| `tensix_runner/models/z_image/pixels.cpp` | ours |  | 39 | 4 | BF16 denormalization and exact HWC byte packing on the device |
+| `tensix_runner/models/z_image/pixels.py` | ours |  | 19 | 2 | RGB packing dispatch, byte readback and PNG encoding |
+| `tensix_runner/models/z_image/positions.cpp` | ours |  | 20 | 5 | Device assembly of padded image and caption positions |
+| `tensix_runner/models/z_image/positions.py` | ours |  | 42 | 4 | Three-axis positions and gathers from exported rotary tables |
+| `tensix_runner/models/z_image/rng.py` | ours |  | 40 | 1 | Index-addressed Philox normal stream through generic_op and TT-NN |
+| `tensix_runner/models/z_image/rotary.cpp` | ours |  | 38 | 4 | FP32 rotary gathers and rotate-half row layout |
+| `tensix_runner/models/z_image/schedule.py` | ours |  | 27 | 2 | FP32 fixed-shift schedule and Euler update |
+| `tensix_runner/models/z_image/vae.py` | ours |  | 202 | 18 | BF16 decode-only VAE and device memory admission |
 | `tensix_runner/ops.py` | ours |  | 309 | 19 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
 | `tensix_runner/packed_export.py` | ours |  | 164 | 2 | tensix-bfp tile records: validation and band-wise decoding to the bf16 grid |
 | `tensix_runner/parakeet_pcc.py` | ours |  | 111 | 2 | Parakeet TDT layer kinds and greedy ids against transformers on the same export |
@@ -108,7 +127,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/qwen3_vl_pcc.py` | ours |  | 94 | 2 | Qwen3-VL image prompt checks against transformers |
 | `tensix_runner/rldx_check.py` | ours |  | 38 | 2 | GR-1 stage shapes and comparison metrics |
 | `tensix_runner/rope.py` | ours |  | 59 | 3 | Rotary position embedding in Hugging Face's layout (rotate_half: the first and second halves of each head pair up), for ttnn.experimental.rotary_embedding_hf |
-| `tensix_runner/serve_worker.py` | ours |  | 406 | 5 | stdin/stdout worker, protocol 1 |
+| `tensix_runner/serve_worker.py` | ours |  | 487 | 7 | stdin/stdout worker, protocol 1 |
 | `tensix_runner/speech_export.py` | ours |  | 113 | 2 | Speech export indices and BFP tile records |
 | `tensix_runner/speech_pcc.py` | ours |  | 138 | 1 | Speech layer comparison against the offline reference |
 | `tensix_runner/speech_reference.py` | ours |  | 129 | 5 | Reference layer rows recorded with the qwen-tts package |
@@ -125,8 +144,8 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_cohere_gr00t_kandinsky_lemon.py` | ours |  | 120 | 9 | Host tests for Cohere-Transcribe-2.0, GR00T-Eagle, Kandinsky-ImageSR-2.0, and LemonDecider-4B |
 | `tests/test_conftest_env.py` | ours |  | 10 | 1 | The conftest rule that turns off the instruction the simulator does not support |
 | `tests/test_device.py` | ours |  | 18 | 2 |  |
-| `tests/test_download.py` | ours |  | 59 | 3 | Download layout and CLI checks with Hugging Face calls stubbed |
-| `tests/test_embedding.py` | ours |  | 274 | 4 | Embedding metadata, tokenizer limits, worker frames and CLI output |
+| `tests/test_download.py` | ours |  | 125 | 5 | Download layout and CLI checks with Hugging Face calls stubbed |
+| `tests/test_embedding.py` | ours |  | 275 | 4 | Embedding metadata, tokenizer limits, worker frames and CLI output |
 | `tests/test_export.py` | ours |  | 155 | 4 | Export loading on synthetic exports: formats, prefixes, the head's name and tie rules, refusals, and the host check |
 | `tests/test_export_device.py` | ours |  | 15 | 1 |  |
 | `tests/test_flung.py` | ours |  | 131 | 11 | FLUNG-8B RoPE, SwiGLU, manifest, and sampling host tests |
@@ -143,6 +162,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_granite_speech.py` | ours |  | 137 | 5 | Granite Speech config, export layout, formats, prompt, windows and packing |
 | `tests/test_granite_vision.py` | ours |  | 145 | 8 | Synthetic Granite-Embedding-748M-Vision-R2 export, geometry, input and device tests |
 | `tests/test_hunyuan.py` | ours |  | 282 | 6 | Hunyuan loading, format inference and weight checks |
+| `tests/test_image_generation.py` | ours |  | 392 | 5 | Host image generation CLI and worker protocol tests |
 | `tests/test_inkling2_loop.py` | ours |  | 168 | 11 | Inkling-2 / Varloop export.json, loop schedule, and mixer host tests |
 | `tests/test_kernels.py` | ours |  | 43 | 4 |  |
 | `tests/test_kv.py` | ours |  | 57 | 10 |  |
@@ -165,6 +185,13 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_rldx.py` | ours |  | 177 | 4 | GR-1 policy layout, stage and command tests |
 | `tests/test_speech_worker.py` | ours |  | 262 | 7 | Whisper and Qwen3-TTS worker requests on the host |
 | `tests/test_whisper.py` | ours |  | 263 | 4 | Whisper audio features, export checks and layer comparisons |
+| `tests/test_zimage_bundle.py` | ours |  | 423 | 14 | Bundle, native tile and denoise scheduling tests |
+| `tests/test_zimage_device.py` | ours |  | 260 | 8 | DiT device parity against the step-1 oracles and 256x256 fixtures |
+| `tests/test_zimage_oracles.py` | ours |  | 110 | 7 | Z-Image-Turbo host oracle parity |
+| `tests/test_zimage_vae.py` | ours |  | 188 | 9 | BF16 VAE, RGB bytes, and DRAM allocation replay checks |
+| `tools/zimage/oracles.py` | ours |  | 72 | 2 | Z-Image-Turbo FP32 seed, schedule, patch and rotary oracles |
+| `tools/zimage/reduce_bundle.py` | ours |  | 76 | 9 | Smaller Z-Image bundles with a few DiT blocks for smoke tests |
+| `tools/zimage/reference.py` | ours |  | 170 | 14 | CPU Diffusers boundary tracing |
 
 ## Method
 
@@ -242,6 +269,9 @@ The NVIDIA-Nemotron-3-Nano-4B change (`CHANGELOG.md`, `README.md`, `tensix_runne
 `tensix_runner/models/nemotron_h_export.py`, `tensix_runner/pcc.py`, `tests/test_nemotron_h.py`) was counted on
 2026-12-11 against tt-metal v0.81.1; both columns of those rows are current.
 `CHANGELOG.md` and `tensix_runner/cli.py` were counted again on 2026-12-11 after the bench prompt fix, the same way.
+The Z-Image-Turbo change (`tensix_runner/image_api.py`, `tensix_runner/models/z_image/`, `tools/zimage/`,
+`docs/zimage-export.md`, `tests/test_image_generation.py`, `tests/test_zimage_*.py` and the files it touches) was counted
+on 2026-12-11 against tt-metal v0.81.1; both columns of those rows are current.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

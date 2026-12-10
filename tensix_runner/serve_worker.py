@@ -2,6 +2,7 @@
 # Copyright 2026 Xylolabs
 """Serve protocol 1 frames over stdin and stdout for a parent process."""
 
+import base64
 import errno
 import json
 import logging
@@ -13,6 +14,7 @@ import threading
 import time
 import wave
 from contextlib import nullcontext
+from dataclasses import asdict
 from functools import partial
 from importlib.metadata import version
 from itertools import chain
@@ -20,7 +22,7 @@ from queue import SimpleQueue
 from select import POLLOUT, poll
 from types import SimpleNamespace
 
-from . import __version__, embedding
+from . import __version__, embedding, image_api
 from .export import is_chronos3
 from .models import check_modes
 
@@ -36,7 +38,8 @@ _SPEECH_REQUESTS = {
     "qwen3_tts": "speak",
     "granite_speech": "transcribe",
 }
-_JOB_TYPES = ("generate", "forecast", "embed", *dict.fromkeys(_SPEECH_REQUESTS.values()))
+_UNIQUE_ID_JOBS = ("embed", "image_generate")
+_JOB_TYPES = ("generate", "forecast", *_UNIQUE_ID_JOBS, *dict.fromkeys(_SPEECH_REQUESTS.values()))
 
 
 class _FrameError(Exception):
@@ -140,7 +143,7 @@ def _string(value):
     return isinstance(value, str)
 
 
-def _embed_id(value):
+def _bounded_id(value):
     if not isinstance(value, str) or not 1 <= len(value) <= 128:
         return False
     try:
@@ -240,13 +243,14 @@ _FIELDS = {
         "max_new": _nonnegative,
         "stop_ids": _token_ids,
     },
+    "image_generate": {"id": _bounded_id, **image_api.REQUEST_FIELDS},
     "forecast": {
         "id": _string,
         "series": _series,
         "horizon": _horizon,
     },
     "embed": {
-        "id": _embed_id,
+        "id": _bounded_id,
         "inputs": lambda value: isinstance(value, list) and all(map(_string, value)),
         "pooling": _string,
         "normalize": lambda value: isinstance(value, bool),
@@ -297,8 +301,8 @@ _OPTIONAL_FIELDS = {
 
 def _request_id(request):
     kind, request_id = request.get("type"), request.get("id")
-    if kind == "embed":
-        return request_id if _embed_id(request_id) else None
+    if kind in _UNIQUE_ID_JOBS:
+        return request_id if _bounded_id(request_id) else None
     if kind in _JOB_TYPES and _string(request_id):
         return request_id
     return None
@@ -310,7 +314,8 @@ def _reject_constant(value):
 
 def _parse_request(payload):
     try:
-        request = json.loads(payload.decode("utf-8"), parse_constant=_reject_constant)
+        text = payload.decode("utf-8")
+        request = json.loads(text, parse_constant=_reject_constant)
     except (ValueError, RecursionError):
         return "error", _error("protocol", "invalid UTF-8 or JSON")
     except MemoryError as exc:
@@ -326,6 +331,16 @@ def _parse_request(payload):
     for name, valid in _OPTIONAL_FIELDS.get(request["type"], {}).items():
         if name in request and not valid(request[name]):
             return "error", _error("protocol", f"invalid {name}", _request_id(request))
+    if (
+        request["type"] == "image_generate"
+        and type(request["guidance"]) is float
+        and request["guidance"] == 0
+    ):
+        # A nonzero decimal can underflow to zero as a float.
+        try:
+            request["guidance"] = json.loads(text, parse_float=str)["guidance"]
+        except MemoryError as exc:
+            return "error", _exception_reply("internal", exc, request["id"])
     return "request", request
 
 
@@ -341,6 +356,10 @@ def _cancel_before_generation(request_id, n_prompt):
         "decode_s": 0.0,
         "cpu_s": 0.0,
     }
+
+
+def _image_canceled(request_id):
+    return _error("cancel", "image generation canceled", request_id)
 
 
 def _close(export, device_handle):
@@ -397,15 +416,20 @@ class _Worker:
     def __init__(self, reply_fd):
         self.reply_fd = reply_fd
         self.requests = SimpleQueue()
+        self.queued_terminals = SimpleQueue()
+        self.reply_closed = False
         self.cancel_lock = threading.Lock()
+        self.reply_lock = threading.Lock()
         self.queued_ids = {}
-        self.embed_ids = set()
+        self.queued_images = {}
+        self.unique_ids = set()
         self.error_ids = set()
         self.pending_cancels = set()
         self.processing_id = None
         self.running_id = None
         self.canceled = False
         self.export = self.device_handle = self.model = self.device_info = self.tokenizer = None
+        self.image_pipeline = None
         self.vocab_size = None
 
     @property
@@ -418,7 +442,32 @@ class _Worker:
 
     @property
     def _loaded(self):
-        return self.model is not None or self._loaded_chronos3
+        return self.model is not None or self._loaded_chronos3 or self.image_pipeline is not None
+
+    def _cancel_request(self, request_id):
+        with self.cancel_lock:
+            if request_id == self.running_id:
+                self.canceled = True
+                return
+            if self.queued_images.pop(request_id, None) is not None:
+                # The writer releases the reserved ID on the final byte of the terminal frame.
+                self.queued_terminals.put(request_id)
+            elif request_id in self.queued_ids:
+                self.pending_cancels.add(request_id)
+
+    def _write_queued_terminals(self):
+        try:
+            while (request_id := self.queued_terminals.get()) is not None:
+                self._send(
+                    _image_canceled(request_id),
+                    on_written=partial(self.unique_ids.discard, request_id),
+                )
+        except (_ReplyClosed, _ReplyTooLarge):
+            with self.cancel_lock:
+                self.reply_closed = True
+                if self.running_id is not None:
+                    self.canceled = True
+            self.requests.put(("reply_closed", None))
 
     def _read_requests(self):
         try:
@@ -431,6 +480,7 @@ class _Worker:
                             if (
                                 request_id in self.error_ids
                                 or request_id in self.queued_ids
+                                or request_id in self.unique_ids
                                 or request_id == self.processing_id
                             ):
                                 request = _error("protocol", "duplicate in-flight id")
@@ -438,22 +488,18 @@ class _Worker:
                                 self.error_ids.add(request_id)
                 else:
                     if request["type"] == "cancel":
-                        with self.cancel_lock:
-                            if request["id"] == self.running_id:
-                                self.canceled = True
-                            elif request["id"] in self.queued_ids:
-                                self.pending_cancels.add(request["id"])
+                        self._cancel_request(request["id"])
                         continue
                     if request["type"] == "exit":
                         break
                     if request["type"] in _JOB_TYPES:
                         with self.cancel_lock:
                             request_id = request["id"]
-                            is_embed = request["type"] == "embed"
+                            unique = request["type"] in _UNIQUE_ID_JOBS
                             if (
                                 request_id in self.error_ids
-                                or request_id in self.embed_ids
-                                or is_embed
+                                or request_id in self.unique_ids
+                                or unique
                                 and (
                                     request_id in self.queued_ids
                                     or request_id == self.processing_id
@@ -463,13 +509,16 @@ class _Worker:
                                     ("error", _error("protocol", "duplicate in-flight id"))
                                 )
                                 continue
-                            if is_embed:
-                                self.embed_ids.add(request_id)
-                            self.queued_ids[request_id] = self.queued_ids.get(request_id, 0) + 1
+                            if unique:
+                                self.unique_ids.add(request_id)
+                            if request["type"] == "image_generate":
+                                self.queued_images[request_id] = request
+                            else:
+                                self.queued_ids[request_id] = self.queued_ids.get(request_id, 0) + 1
                             self.requests.put((action, request))
                         continue
                 self.requests.put((action, request))
-        except _FrameError as exc:
+        except (_FrameError, _ReplyClosed) as exc:
             with self.cancel_lock:
                 if self.running_id is not None:
                     self.canceled = True
@@ -499,13 +548,25 @@ class _Worker:
             return canceled
 
     def _check_canceled(self):
+        if self._is_canceled():
+            raise _Canceled
+
+    def _is_canceled(self):
         with self.cancel_lock:
-            if self.canceled:
-                raise _Canceled
+            return self.canceled
 
     def _send(self, reply, *, on_written=None):
         lock = self.cancel_lock if on_written is not None else None
-        _write_frame(self.reply_fd, reply, lock=lock, on_written=on_written)
+        with self.reply_lock:
+            _write_frame(self.reply_fd, reply, lock=lock, on_written=on_written)
+
+    def _send_image_terminal(self, reply, *, on_written):
+        with self.reply_lock:
+            canceled = self._finish_request()
+            unsafe = reply.get("kind") in ("internal", "oom") and "reason" not in reply
+            if canceled and not unsafe:
+                reply = _image_canceled(reply["id"])
+            _write_frame(self.reply_fd, reply, lock=self.cancel_lock, on_written=on_written)
 
     def _release_id(self, request_id, action, kind):
         # The final write and release share the admission lock.
@@ -513,14 +574,39 @@ class _Worker:
             self.error_ids.discard(request_id)
         else:
             self.processing_id = None
-            if kind == "embed":
-                self.embed_ids.discard(request_id)
+            if kind in _UNIQUE_ID_JOBS:
+                self.unique_ids.discard(request_id)
 
     def _unload(self):
         self.model = self.tokenizer = self.device_info = self.vocab_size = None
         export, device_handle = self.export, self.device_handle
         self.export = self.device_handle = None
-        _close(export, device_handle)
+        pipeline, self.image_pipeline = self.image_pipeline, None
+        try:
+            if pipeline is not None:
+                pipeline.close()
+        finally:
+            _close(export, device_handle)
+
+    def _load_image(self, request):
+        if request["trace"] or request["kernels"]:
+            raise ValueError("Z-Image-Turbo requires trace:false and kernels:false")
+        start = time.monotonic()
+        pipeline = image_api.load_pipeline(request["dir"], device_id=request["device_id"])
+        try:
+            info = asdict(pipeline.device_info)
+            info["grid"] = list(info["grid"])
+        except BaseException:
+            _recover(pipeline.close)
+            raise
+        self.image_pipeline, self.device_info = pipeline, info
+        return {
+            "type": "loaded",
+            "family": image_api.FAMILY,
+            "max_seq": image_api.TEXT_POSITIONS,
+            "seconds": time.monotonic() - start,
+            "device": info,
+        }
 
     def _load(self, request):
         from . import device, generate, kernels, models
@@ -532,6 +618,10 @@ class _Worker:
         try:
             if request["trace"] and request["kernels"]:
                 raise ValueError("trace and kernels cannot be used together")
+            if image_api.is_image_export(request["dir"]):
+                reply = self._load_image(request)
+                loaded = True
+                return reply
             if is_chronos3(request["dir"]):
                 if request["kernels"]:
                     raise NotImplementedError("Chronos-3 does not support kernels")
@@ -626,6 +716,68 @@ class _Worker:
                 _recover(_close, export, device_handle)
         return reply
 
+    def _image_generate(self, request):
+        request_id = request["id"]
+        if not self._loaded:
+            return _error("state", "no model is loaded", request_id)
+        if self.image_pipeline is None:
+            return _error(
+                "image", "this model does not support image generation", request_id, param="model"
+            )
+
+        def on_progress(completed, total):
+            self._send(
+                {
+                    "type": "image_progress",
+                    "id": request_id,
+                    "stage": "denoise" if completed else "start",
+                    "completed": completed,
+                    "total": total,
+                }
+            )
+
+        try:
+            for name in request:
+                if name not in _FIELDS["image_generate"] and name != "type":
+                    raise image_api.ImageRequestError(name, "unsupported image field")
+            params = image_api.ImageRequest(
+                **{name: request[name] for name in image_api.REQUEST_FIELDS}
+            )
+            params.validate()
+            start = time.monotonic()
+            png = image_api.generate_png(
+                self.image_pipeline, params, cancelled=self._is_canceled, on_progress=on_progress
+            )
+            seconds = time.monotonic() - start
+            if not math.isfinite(seconds) or seconds < 0:
+                raise RuntimeError("invalid image generation duration")
+            result = {
+                "type": "image_result",
+                "id": request_id,
+                "format": "png",
+                "width": params.width,
+                "height": params.height,
+                "seed": params.seed,
+                "png_b64": "",
+                "seconds": seconds,
+            }
+            if len(_payload(result)) > image_api.MAX_METADATA_BYTES:
+                raise image_api.ImageReplyTooLarge("image result metadata exceeds 2048 bytes")
+            result["png_b64"] = base64.b64encode(png).decode("ascii")
+            return result
+        except image_api.ImageRequestError as exc:
+            return _error("image", str(exc), request_id, param=exc.param)
+        except image_api.ImageCanceled:
+            return _image_canceled(request_id)
+        except image_api.ImageReplyTooLarge as exc:
+            return _error("internal", str(exc), request_id, reason="reply_too_large")
+        except (_ReplyClosed, _ReplyTooLarge):
+            raise
+        except Exception as exc:  # noqa: BLE001 - Execution failures require a fresh load.
+            failure = _exception_reply("internal", exc, request_id)
+            _recover(self._unload)
+            return failure
+
     def _image_prompt(self, tokens, path):
         """Prepare and check the image prompt before the model runs."""
         if not hasattr(self.model, "image_inputs"):
@@ -657,6 +809,10 @@ class _Worker:
         try:
             if not self._loaded:
                 return _error("state", "no model is loaded", request_id)
+            if self.image_pipeline is not None:
+                return _error(
+                    "generate", "this model supports image generation", request_id, param="model"
+                )
             if self._loaded_chronos3:
                 return _error(
                     "generate", "Chronos-3 models support forecast, not generate", request_id
@@ -1018,7 +1174,15 @@ class _Worker:
             return {
                 "type": "hello",
                 "proto": 1,
-                "features": ["image", "forecast", "embed", "transcribe", "speech", "audio_start"],
+                "features": [
+                    "image",
+                    "image_generation",
+                    "forecast",
+                    "embed",
+                    "transcribe",
+                    "speech",
+                    "audio_start",
+                ],
                 "tensix_runner": _version("tensix-runner", __version__),
                 "ttnn": _version("ttnn", None),
                 "device": self.device_info,
@@ -1030,6 +1194,8 @@ class _Worker:
             return {"type": "unloaded"}
         if kind == "generate":
             return self._generate(request)
+        if kind == "image_generate":
+            return self._image_generate(request)
         if kind == "forecast":
             return self._forecast(request)
         if kind == "embed":
@@ -1040,6 +1206,8 @@ class _Worker:
             return _error("state", "no model is loaded", _request_id(request))
         if self._loaded_chronos3:
             return _error("internal", "Chronos-3 models have no tokenizer")
+        if self.image_pipeline is not None:
+            return _error("image", "this model supports image generation", param="model")
         if kind == "encode":
             if self.tokenizer is None:
                 self.tokenizer = generate.tokenizer(self.export)
@@ -1050,18 +1218,29 @@ class _Worker:
 
     def run(self):
         os.set_blocking(self.reply_fd, False)
+        writer = threading.Thread(target=self._write_queued_terminals, daemon=True)
+        writer.start()
         threading.Thread(target=self._read_requests, daemon=True).start()
         try:
             while True:
                 action, request = self.requests.get()
                 if action == "exit":
-                    return 0
+                    break
+                if action == "reply_closed":
+                    return 1
                 request_id = request.get("id") if action == "error" else _request_id(request)
                 on_written = None
+                send = self._send
                 if request_id is not None:
                     on_written = partial(self._release_id, request_id, action, request["type"])
                 if action == "request" and request_id is not None:
                     with self.cancel_lock:
+                        if request["type"] == "image_generate":
+                            if self.queued_images.get(request_id) is not request:
+                                continue
+                            del self.queued_images[request_id]
+                            self.running_id = request_id
+                            send = self._send_image_terminal
                         self.processing_id = request_id
                 try:
                     try:
@@ -1070,15 +1249,15 @@ class _Worker:
                         raise
                     except Exception as exc:  # noqa: BLE001 - Keep the worker available.
                         reply = _exception_reply("internal", exc, request_id)
-                    self._send(reply, on_written=on_written)
+                    send(reply, on_written=on_written)
                 except _ReplyTooLarge as exc:
                     try:
-                        self._send(
+                        send(
                             _error("internal", str(exc), request_id, reason="reply_too_large"),
                             on_written=on_written,
                         )
                     except _ReplyTooLarge:
-                        self._send(
+                        send(
                             _error("internal", str(exc), reason="reply_too_large"),
                             on_written=on_written,
                         )
@@ -1087,7 +1266,10 @@ class _Worker:
         except _ReplyClosed:
             return 1
         finally:
+            self.queued_terminals.put(None)
             _recover(self._unload)
+        writer.join()
+        return int(self.reply_closed)
 
 
 def _terminate(_signum, _frame):

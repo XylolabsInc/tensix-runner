@@ -148,6 +148,7 @@ def test_worker_hello_advertises_forecast_before_load():
     assert hello["type"] == "hello"
     assert hello["features"] == [
         "image",
+        "image_generation",
         "forecast",
         "embed",
         "transcribe",

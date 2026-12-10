@@ -44,7 +44,7 @@ tensix-runner = "tensix_runner.cli:main"
 packages = ["tensix_runner"]
 
 [tool.hatch.build.targets.sdist]
-include = ["tensix_runner", "scripts", "tests", "README.md", "LICENSE", "NOTICE", "ORIGINS.md"]
+include = ["tensix_runner", "scripts", "tests", "tools/zimage", "README.md", "LICENSE", "NOTICE", "ORIGINS.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

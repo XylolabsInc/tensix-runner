@@ -3,6 +3,7 @@
 """The model families, by the checkpoint's model_type."""
 
 FAMILIES = {
+    "z_image_turbo": "z_image_turbo",
     "chronos3": "chronos3",
     "whisper": "whisper",
     "parakeet_tdt": "parakeet_tdt",
@@ -54,6 +55,8 @@ FAMILIES = {
 
 def check_modes(export, *, trace=False, speculative=False):
     """Check requested execution modes before opening a device or rendering a prompt."""
+    if (trace or speculative) and getattr(export, "model_type", None) == "z_image_turbo":
+        raise NotImplementedError("Z-Image-Turbo supports eager caption prefill")
     if (trace or speculative) and getattr(export, "model_type", None) == "gpt_oss":
         mode = "trace" if trace else "speculative decode and MTP"
         raise NotImplementedError(f"gpt_oss: {mode}")
@@ -106,6 +109,10 @@ def load(export, device, **kw):
         from .lfm3 import Lfm3
 
         return Lfm3(export, device, **kw)
+    if family == "z_image_turbo":
+        from .z_image.caption import CaptionEncoder
+
+        return CaptionEncoder(export.z_image, device, **kw)
     if family == "qwen3_vl":
         from .qwen3_vl import Qwen3VL
 

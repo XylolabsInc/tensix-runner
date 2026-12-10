@@ -57,6 +57,18 @@ def chat_template(export):
 
 def chat_prompt(export, messages, thinking=False):
     """The text the chat template makes of messages, ending with the assistant's turn."""
+    cfg = json.loads((Path(export.root) / "tokenizer_config.json").read_text())
+    return render_chat_template(
+        chat_template(export),
+        messages,
+        thinking=thinking,
+        bos_token=cfg.get("bos_token") or "",
+        eos_token=cfg.get("eos_token") or "",
+    )
+
+
+def render_chat_template(template, messages, *, thinking=False, bos_token="", eos_token=""):
+    """Render a selected template with the same options as transformers."""
     from jinja2.sandbox import ImmutableSandboxedEnvironment
 
     def raise_exception(msg):
@@ -74,13 +86,12 @@ def chat_prompt(export, messages, thinking=False):
     )
     env.globals["raise_exception"] = raise_exception
     env.globals["strftime_now"] = strftime_now
-    cfg = json.loads((Path(export.root) / "tokenizer_config.json").read_text())
-    return env.from_string(chat_template(export)).render(
+    return env.from_string(template).render(
         messages=messages,
         add_generation_prompt=True,
         enable_thinking=thinking,
-        bos_token=cfg.get("bos_token") or "",
-        eos_token=cfg.get("eos_token") or "",
+        bos_token=bos_token,
+        eos_token=eos_token,
     )
 
 
