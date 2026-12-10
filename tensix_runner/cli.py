@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 
 from . import HF_NAMESPACE
-from .export import is_chronos3
+from .export import checkpoint_model_type, is_chronos3
 from .models import check_modes
 
 
@@ -561,7 +561,7 @@ def cmd_check(a):
     return int(bool(bad) or any(not exact for _, exact in vectors))
 
 
-def _check_pcc_args(a):
+def _check_pcc_args(a, *, lfm3=False):
     """Refuse a pcc command line that checks nothing or counts wrongly, before a device opens."""
     if a.image and (a.mtp or a.verify or a.spec or a.drift or a.window):
         raise NotImplementedError("image PCC supports --layers and --greedy")
@@ -572,7 +572,7 @@ def _check_pcc_args(a):
         or (
             not a.image
             and not getattr(a, "component", None)
-            and (a.layers or a.drift)
+            and (a.drift or a.layers and not lfm3)
             and a.prefill % 32
         )
     ):
@@ -640,7 +640,7 @@ def cmd_pcc(a):
             return whisper_pcc.check(ex, a)
         finally:
             ex.close()
-    _check_pcc_args(a)
+    _check_pcc_args(a, lfm3=checkpoint_model_type(a.export) in ("lfm3", "lfm3_omni"))
     if a.image:
         from .qwen3_vl_pcc import image_pcc
 
@@ -712,6 +712,9 @@ def cmd_pcc(a):
         t0 = time.monotonic()
         # the whole model for greedy tokens, else only the layers compared (a verify check takes
         # --layers as the model's layers, with the head)
+        options = _lofi_options(a)
+        if a.window and ex.model_type == "lfm3":
+            options["window"] = a.window
         model = load(
             ex,
             dev,
@@ -720,7 +723,7 @@ def cmd_pcc(a):
             if a.greedy or a.drift or ((a.verify or a.spec) and not layers)
             else layers or [],
             head=a.greedy > 0 or a.verify > 0 or a.spec > 0 or a.drift or a.mtp,
-            **_lofi_options(a),
+            **options,
         )
         print(f"loaded in {time.monotonic() - t0:.0f} s", flush=True)
         overrides = None
@@ -950,6 +953,15 @@ def _text_prompt(ex, tok, a):
     return tok.encode(text, add_special_tokens=False).ids
 
 
+def _text_sampling(ex, a):
+    from .generate import sampling_options
+
+    sampling = sampling_options(
+        ex, getattr(a, "temperature", None), getattr(a, "top_k", None), getattr(a, "seed", None)
+    )
+    return {"sampling": sampling} if sampling is not None else {}
+
+
 def cmd_run(a):
     from . import generate as g
 
@@ -960,6 +972,7 @@ def cmd_run(a):
 
         ex = Export(a.export)
         try:
+            options = _text_sampling(ex, a)
             ids, image = image_prompt(ex, a.prompt, a.image, raw=a.raw, thinking=a.think)
             g.check_count(a.max_new)
             if a.max_new and len(ids) + a.max_new - 1 > a.max_seq:
@@ -970,6 +983,7 @@ def cmd_run(a):
     else:
         ex = _generation_export(a)
         try:  # a prompt that cannot run is refused before the device opens and the weights load
+            options = _text_sampling(ex, a)
             tok = g.tokenizer(ex)
             ids = _text_prompt(ex, tok, a)
             g.check_count(a.max_new)
@@ -988,7 +1002,8 @@ def cmd_run(a):
             tok = g.tokenizer(ex)
         stop = g.stop_ids(ex, tok)
         stream = Stream(tok, stop)
-        options = {"image": image} if image is not None else {}
+        if image is not None:
+            options["image"] = image
         out, t_pf, t_dec = g.generate(model, ids, a.max_new, stop, stream, **options)
         stream.finish()
         print("\n" + _summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
@@ -1005,6 +1020,7 @@ def cmd_chat(a):
 
     ex = _generation_export(a)
     try:
+        options = _text_sampling(ex, a)
         g.chat_template(ex)  # refuse a base model before the device opens and the weights load
     except BaseException:
         ex.close()
@@ -1028,7 +1044,7 @@ def cmd_chat(a):
                 g.chat_prompt(ex, msgs, thinking=a.think), add_special_tokens=False
             ).ids
             s = Stream(tok, stop)
-            out, t_pf, t_dec = g.generate(model, ids, a.max_new, stop, s)
+            out, t_pf, t_dec = g.generate(model, ids, a.max_new, stop, s, **options)
             s.finish()
             print("\n" + _summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
             content = model.chat_answer(tok, out) if hasattr(model, "chat_answer") else s.shown
@@ -1393,7 +1409,7 @@ def main(argv=None):
     _kernel_args(p)
     p.set_defaults(fn=cmd_transcribe)
     for name, fn, what in (
-        ("run", cmd_run, "one prompt, greedy, printed as it is decoded"),
+        ("run", cmd_run, "one prompt, printed as it is decoded"),
         ("chat", cmd_chat, "a conversation on the terminal (each turn prefills the whole history)"),
     ):
         p = sub.add_parser(name, help=what)
@@ -1412,6 +1428,15 @@ def main(argv=None):
             "--think", action="store_true", help="the template's thinking mode, where it has one"
         )
         p.add_argument("--max-new", type=int, default=256, help="maximum new tokens")
+        p.add_argument(
+            "--temperature", type=float, help="LFM3 sampling temperature (default: greedy)"
+        )
+        p.add_argument(
+            "--top-k",
+            type=int,
+            help="LFM3 sampling candidate count from 1 to 64 (0: full vocabulary)",
+        )
+        p.add_argument("--seed", type=int, help="LFM3 sampling seed from 1 through 4294967295")
         p.add_argument(
             "--max-seq", type=int, default=2048, help="the KV cache's length, a multiple of 32"
         )

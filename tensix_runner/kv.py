@@ -43,14 +43,15 @@ class PagedKV:
             )
         return self._tables[users]
 
-    def fill(self, k, v):
+    def fill(self, k, v, *, page_table=None):
         """A prefill's K and V [1, kv_heads, T, head_dim] from position 0."""
         import ttnn
 
-        ttnn.experimental.paged_fill_cache(self.k, k, self.table(), batch_idx=0)
-        ttnn.experimental.paged_fill_cache(self.v, v, self.table(), batch_idx=0)
+        table = self.table() if page_table is None else page_table
+        ttnn.experimental.paged_fill_cache(self.k, k, table, batch_idx=0)
+        ttnn.experimental.paged_fill_cache(self.v, v, table, batch_idx=0)
 
-    def update(self, k, v, pos, users=1):
+    def update(self, k, v, pos, users=1, *, page_table=None):
         """Decode rows [1, users, kv_heads (32), head_dim], height sharded one user a core, written
         at the positions in pos (int32 [users]).
 
@@ -58,13 +59,13 @@ class PagedKV:
         block its row falls in, all users at once: users whose rows share a block keep only one of
         their rows (on ttsim, the last user's). A verify's rows are one sequence's consecutive
         positions, so they are written one user at a time."""
-        self.write_rows(((k, self.k), (v, self.v)), pos, users)
+        self.write_rows(((k, self.k), (v, self.v)), pos, users, page_table=page_table)
 
-    def write_rows(self, rows_and_caches, pos, users):
+    def write_rows(self, rows_and_caches, pos, users, *, page_table=None):
         """Write each set of decode rows into its cache using the sequence's shared pages."""
         import ttnn
 
-        t = self.table(1)
+        t = self.table(1) if page_table is None else page_table
         if users == 1:
             for rows, cache in rows_and_caches:
                 ttnn.experimental.paged_update_cache(
@@ -96,7 +97,7 @@ class PagedKV:
         for i in idx:
             ttnn.deallocate(i)
 
-    def attend(self, q, pos, scale, ckc, users=1, window=None, *, values=None):
+    def attend(self, q, pos, scale, ckc, users=1, window=None, *, values=None, page_table=None):
         """Decode attention of q [1, users, heads (32), head_dim] over each user's positions up to
         and including its own in pos (with window, only the last window of them)."""
         import ttnn
@@ -105,7 +106,7 @@ class PagedKV:
             q,
             self.k,
             self.v if values is None else values,
-            page_table_tensor=self.table(users),
+            page_table_tensor=self.table(users) if page_table is None else page_table,
             cur_pos_tensor=pos,
             scale=scale,
             compute_kernel_config=ckc,
@@ -113,3 +114,43 @@ class PagedKV:
             sliding_window_size=window,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+
+
+class SlidingKV(PagedKV):
+    """A circular page cache with room for any window that straddles two partial pages."""
+
+    def __init__(self, device, kv_heads, head_dim, max_seq, window):
+        span = window + BLOCK - 1
+        capacity = min(max_seq, (span + BLOCK - 1) // BLOCK * BLOCK)
+        super().__init__(device, kv_heads, head_dim, capacity)
+        self._phase, self._rotated = 0, None
+
+    def _rotated_table(self, first):
+        import ttnn
+
+        phase = first % self.blocks
+        if phase == 0:
+            return self.table()
+        if phase != self._phase:
+            ids = [(phase + i) % self.blocks for i in range(self.blocks)]
+            self._rotated = ttnn.from_torch(
+                torch.tensor([ids], dtype=torch.int32),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.device,
+            )
+            self._phase = phase
+        return self._rotated
+
+    def fill(self, k, v, real_rows):
+        pages = -(-real_rows // BLOCK)
+        first = max(0, pages - self.blocks)
+        start, end = first * BLOCK, pages * BLOCK
+        if start or end != k.shape[-2]:
+            k, v = k[..., start:end, :], v[..., start:end, :]
+        super().fill(k, v, page_table=self._rotated_table(first))
+
+    def decode_position(self, position):
+        """Expose the current page and its predecessors in chronological order to SDPA."""
+        first = max(0, position // BLOCK + 1 - self.blocks)
+        return position - first * BLOCK, self._rotated_table(first)

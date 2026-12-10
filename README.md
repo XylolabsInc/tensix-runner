@@ -68,6 +68,8 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | LemonDecider | LemonDecider-4B-preview (BFP8, BFP4) | Blackhole | tiny end-to-end |
 | Qwen3-TTS | Qwen3-TTS-12Hz-0.6B-CustomVoice (BFP4) | Blackhole | full model (speech) |
 | Qwen3-TTS | Qwen3-TTS-12Hz-0.6B-CustomVoice (BFP8) | Blackhole | layers |
+| LFM3 | LFM3-1.7B (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
+| LFM3 | LFM3-Omni-2B text decoder (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
 
 ## Install
 
@@ -111,6 +113,10 @@ field the head is `lm_head.weight`, or the embedding when `config.json` sets `ti
 in `text_config`).
 
 ## Run
+
+The experimental LFM3-1.7B and LFM3-Omni-2B text paths use eager decode in `run` and `chat`.
+Sampling uses the checkpoint's repetition penalty with `--temperature`, `--top-k` and `--seed`.
+LFM3 `pcc` requires Transformers 5.25.0 or later and checks both the mixer and the full layer.
 
 ```
 tensix-runner run exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 "What is the capital of France?"

@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
-"""Prompts, stop tokens and the greedy loop.
+"""Prompts, stop tokens and the generation loop.
 
 The chat template is the checkpoint's own (chat_template.jinja, or tokenizer_config.json's
-chat_template), rendered with Jinja2 as transformers renders it. Decoding is greedy: the argmax runs
-on the device and only the chosen token id comes back."""
+chat_template), rendered with Jinja2 as transformers renders it. Token selection runs on the
+device and only the chosen token id comes back."""
 
 import datetime
 import json
+import math
+import secrets
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
 
@@ -16,6 +19,9 @@ from jinja2 import nodes
 from jinja2.ext import Extension
 
 from .kernels import HEAD_ROWS
+
+MAX_TOP_K = 64
+MAX_SEED = 2**32 - 1
 
 
 class _GenerationBlock(Extension):
@@ -141,8 +147,101 @@ def check_k(k, kernels_head=False):
         )
 
 
-def generate(model, tokens, max_new, stop=(), on_token=None, *, image=None):
-    """Greedy tokens after the prompt tokens, until a stop token or max_new. max_new 0 returns no
+@dataclass(frozen=True)
+class Sampling:
+    temperature: float
+    top_k: int
+    seed: int
+    repetition_penalty: float = 1.0
+
+
+def sampling_options(export, temperature=None, top_k=None, seed=None):
+    """Validate an optional LFM3 sampling request before starting generation."""
+    if temperature is None and top_k is None and seed is None:
+        return None
+    if export.model_type != "lfm3":
+        raise NotImplementedError("text sampling options require LFM3")
+    if type(temperature) not in (int, float) or not 0 <= temperature <= 3.4e38:
+        raise ValueError("temperature must be a finite nonnegative number")
+    if temperature == 0 and (top_k is not None or seed is not None):
+        raise ValueError("top_k and seed require a positive temperature")
+    if top_k is not None:
+        limit = min(MAX_TOP_K, export.text_config["vocab_size"])
+        if type(top_k) is not int or not 0 <= top_k <= limit:
+            raise ValueError(f"top_k must be between 0 and {limit}")
+    if seed is not None and (type(seed) is not int or not 1 <= seed <= MAX_SEED):
+        raise ValueError(f"seed must be an integer from 1 to {MAX_SEED}")
+    if temperature == 0:
+        return None
+    config = Path(export.root) / "generation_config.json"
+    penalty = (
+        json.loads(config.read_text()).get("repetition_penalty", 1.0) if config.is_file() else 1.0
+    )
+    if type(penalty) not in (int, float) or not 0 < penalty <= 3.4e38:
+        raise ValueError("repetition_penalty must be positive and finite")
+    seed = secrets.randbelow(MAX_SEED) + 1 if seed is None else seed
+    return Sampling(float(temperature), top_k or 0, seed, float(penalty))
+
+
+def mark_seen(mask, tokens):
+    """Scatter prompt and continuation IDs into the device's vocabulary mask."""
+    import torch
+    import ttnn
+
+    # Bound the row-major index stick even for very long prompts.
+    for start in range(0, len(tokens), 4096):
+        ids = tokens[start : start + 4096]
+        index = ttnn.from_torch(
+            torch.tensor(ids, dtype=torch.int32).reshape(1, 1, 1, -1),
+            device=mask.device(),
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        ones = ttnn.ones_like(index, dtype=ttnn.bfloat16)
+        mask = ttnn.scatter(mask, -1, index, ones)
+    return mask
+
+
+def sample_logits(logits, sampling, position, *, seen=None):
+    """Gumbel-max scores for a categorical draw, with optional top-k filtering."""
+    import ttnn
+
+    if seen is not None:
+        seen = ttnn.to_layout(seen, ttnn.TILE_LAYOUT)
+        penalty = sampling.repetition_penalty
+        scores = ttnn.typecast(logits, ttnn.float32)
+        adjusted = ttnn.where(ttnn.lt(scores, 0.0), scores * penalty, scores * (1.0 / penalty))
+        logits = ttnn.where(seen, ttnn.typecast(adjusted, logits.dtype), logits)
+    if sampling.top_k == 1:
+        return logits
+    vocab = logits.shape[-1]
+    if 0 < sampling.top_k < vocab:
+        k = sampling.top_k
+        candidates = logits
+        width = 32768
+        if vocab > width:
+            # Rank within 16-bit index ranges, then rank the union on the device. Keep a
+            # whole number of output tiles from each range for the concatenation.
+            keep = -(-k // 32) * 32
+            top_parts = []
+            for start in range(0, vocab, width):
+                part = logits[..., start : min(start + width, vocab)]
+                top, _ = ttnn.topk(part, k=min(keep, part.shape[-1]), sorted=True, stable=True)
+                top_parts.append(top)
+            candidates = ttnn.concat(top_parts, dim=-1)
+        top, _ = ttnn.topk(candidates, k=k, sorted=True, stable=True)
+        logits = ttnn.where(ttnn.ge(logits, top[..., k - 1 : k]), logits, -math.inf)
+    scores = ttnn.typecast(logits, ttnn.float32)
+    seed = (sampling.seed - 1 + position) % MAX_SEED + 1
+    uniform = ttnn.rand(
+        list(logits.shape), logits.device(), dtype=ttnn.float32, low=2**-24, high=1.0, seed=seed
+    )
+    noise = ttnn.neg(ttnn.log(ttnn.neg(ttnn.log(uniform))))
+    scale = max(1.0, sampling.temperature)
+    return scores / scale + (sampling.temperature / scale) * noise
+
+
+def generate(model, tokens, max_new, stop=(), on_token=None, *, image=None, sampling=None):
+    """Choose tokens after the prompt tokens, until a stop token or max_new. max_new 0 returns no
     tokens and runs nothing. Returns (tokens, prefill seconds, decode seconds)."""
     check_count(max_new)
     if image is not None and not hasattr(model, "image_inputs"):
@@ -160,13 +259,15 @@ def generate(model, tokens, max_new, stop=(), on_token=None, *, image=None):
             f"{len(tokens)} prompt + {max_new} new tokens exceed max_seq {model.max_seq}"
         )
     t0 = time.perf_counter()
-    out = [model.prefill(tokens) if image is None else model.prefill(tokens, image=image)]
+    options = {"sampling": sampling} if sampling is not None else {}
+    prefill_options = {**options, "image": image} if image is not None else options
+    out = [model.prefill(tokens, **prefill_options)]
     t1 = time.perf_counter()
     if on_token:
         on_token(out[-1])
     pos = len(tokens)
     while len(out) < max_new and out[-1] not in stop:
-        out.append(model.decode(out[-1], pos))
+        out.append(model.decode(out[-1], pos, **options))
         pos += 1
         if on_token:
             on_token(out[-1])

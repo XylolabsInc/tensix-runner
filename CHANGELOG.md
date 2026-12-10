@@ -2,6 +2,10 @@
 
 ## Unreleased
 ### Added
+- LFM3 (`lfm3`): LFM3-1.7B and the text decoder of LFM3-Omni-2B, with the gated short convolution and its decode
+  state, full and sliding-window attention with device RoPE, and greedy and seeded sampling in `run`, `chat` and the
+  worker; checked per layer on Blackhole and Wormhole ttsim and with full-model greedy 8 against transformers on
+  Blackhole ttsim (BFP8 exports).
 - Worker `transcribe` (Whisper) and `speak` (Qwen3-TTS) requests that share the CLI's inference paths, with an
   optional `audio_start` frame that marks when the work began.
 - Qwen4 MoE (`qwen4_moe`, `qwen4_moe_text`) decoder with 4-stream manifold Hyper-Connections (mHC), sigmoid-gated

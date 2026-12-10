@@ -260,7 +260,12 @@ _FIELDS = {
 }
 
 _OPTIONAL_FIELDS = {
-    "generate": {"image": _string},
+    "generate": {
+        "image": _string,
+        "temperature": _finite_number,
+        "top_k": _nonnegative,
+        "seed": _nonnegative,
+    },
     "load": {"passes": lambda value: type(value) is int and value > 0},
     "transcribe": {"language": _string, "notify_start": lambda value: isinstance(value, bool)},
     "speak": {
@@ -653,9 +658,18 @@ class _Worker:
                         "msg": f"token id {token} is not below vocabulary size {self.vocab_size}",
                     }
 
-            from .generate import generate
+            from .generate import generate, sampling_options
 
-            image_options = {}
+            try:
+                sampling = sampling_options(
+                    self.export,
+                    request.get("temperature"),
+                    request.get("top_k"),
+                    request.get("seed"),
+                )
+            except (ValueError, NotImplementedError) as exc:
+                return _exception_reply("generate", exc, request_id)
+            options = {"sampling": sampling} if sampling is not None else {}
             if image_path is not None:
                 try:
                     tokens, image = self._image_prompt(tokens, image_path)
@@ -666,7 +680,7 @@ class _Worker:
                     if self.canceled:
                         return _cancel_before_generation(request_id, n_prompt)
 
-                image_options["image"] = image
+                options["image"] = image
 
             max_new, stop = request["max_new"], set(request["stop_ids"])
             fits = 0 < n_prompt <= self.model.max_seq
@@ -690,7 +704,7 @@ class _Worker:
             t0 = time.perf_counter()
             try:
                 out, prefill_s, decode_s = generate(
-                    self.model, tokens, max_new, stop, on_token, **image_options
+                    self.model, tokens, max_new, stop, on_token, **options
                 )
             except _Canceled:
                 pass

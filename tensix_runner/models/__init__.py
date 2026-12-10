@@ -12,6 +12,7 @@ FAMILIES = {
     "qwen3_vl_text": "qwen3_vl",
     "qwen3_tts": "qwen3_tts",
     "llama": "llama",
+    "lfm3": "lfm3",
     "mistral": "llama",
     "granite": "granite",
     "ministral3": "llama",
@@ -73,6 +74,7 @@ def check_modes(export, *, trace=False, speculative=False):
         raise NotImplementedError(f"{export.model_type} does not support speculative text decoding")
     if (trace or speculative) and getattr(export, "model_type", None) in (
         "flung",
+        "lfm3",
         "inkling2_loop",
         "inkling2_loop_text",
         "kandinsky_sr2",
@@ -92,6 +94,10 @@ def load(export, device, **kw):
     if mt not in FAMILIES:
         raise NotImplementedError(f"model_type {mt!r}: not supported yet ({sorted(FAMILIES)})")
     family = FAMILIES[mt]
+    if family == "lfm3":
+        from .lfm3 import Lfm3
+
+        return Lfm3(export, device, **kw)
     if family == "qwen3_vl":
         from .qwen3_vl import Qwen3VL
 

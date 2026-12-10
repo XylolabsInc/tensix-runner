@@ -97,6 +97,10 @@ The client renders the prompt with exactly one adjacent
 The worker uses the same processor checks and pixel preparation as `tensix-runner run --image`
 and expands the pad to the number of image rows.
 
+On LFM3, a positive optional `temperature` enables sampling. Optional integers `top_k`
+(1 to 64 or zero for the full vocabulary) and `seed` (1 through 4294967295) apply to that request.
+Sampling uses the export's repetition penalty over the prompt and generated token history.
+
 For a positive `max_new` and a nonempty prompt that fits, the worker caps the budget at
 `max_seq - n_prompt + 1`, using the expanded length for images. Prefill produces the first
 token, so a prompt that fills the cache can still produce one token. With a positive budget,

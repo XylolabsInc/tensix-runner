@@ -32,6 +32,7 @@ dependencies = [
 [project.optional-dependencies]
 ttnn = ["ttnn==0.83.0; python_version == '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'"]
 # the references the layer checks compare against (transformers on the same export, on the CPU)
+# LFM3 PCC checks its own 5.25 minimum for the native cache API.
 ref = ["transformers>=5.0", "torchvision"]
 forecast-ref = ["chronos-forecasting==3.0.0"]
 test = ["pytest"]

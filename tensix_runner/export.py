@@ -31,13 +31,18 @@ class ExportError(ValueError):
     """The directory is not an export this runner can load."""
 
 
-def is_chronos3(root):
-    """Identify forecast commands before loading decoder-specific dependencies or options."""
+def checkpoint_model_type(root):
+    """Read the outer checkpoint type before opening weights or importing a decoder."""
     try:
         config = json.loads((Path(root).expanduser() / "config.json").read_text())
     except (OSError, ValueError):
-        return False
-    return isinstance(config, dict) and config.get("model_type") == "chronos3"
+        return None
+    return config.get("model_type") if isinstance(config, dict) else None
+
+
+def is_chronos3(root):
+    """Identify forecast commands before loading decoder-specific dependencies or options."""
+    return checkpoint_model_type(root) == "chronos3"
 
 
 def _unique_records(pairs):

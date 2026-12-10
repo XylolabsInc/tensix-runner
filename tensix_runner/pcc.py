@@ -10,6 +10,7 @@ the largest absolute difference. The whole-model check compares greedy tokens st
 device decoding transformers' tokens."""
 
 import time
+from functools import partial
 
 import torch
 
@@ -32,7 +33,11 @@ def prompt_tokens(export, n):
         "working set in about one and a half megabytes of local SRAM. Large models stream their "
         "weights from DRAM for every token, so decode speed is set by memory bandwidth."
     )
-    ids = generate.template_bos(export, tok) + tok.encode(text, add_special_tokens=False).ids
+    bos = generate.template_bos(export, tok)
+    passage = tok.encode(text, add_special_tokens=False).ids
+    if getattr(export, "model_type", None) == "lfm3" and passage:
+        passage *= max(1, -(-(n - len(bos)) // len(passage)))
+    ids = bos + passage
     assert len(ids) >= n, f"the text has {len(ids)} tokens, fewer than {n}"
     return ids[:n]
 
@@ -97,13 +102,58 @@ def _nemotron_reference(export, last=None):
     return model.eval()
 
 
+def _lfm3_reference(export, overrides=None, layers=None):
+    try:
+        import transformers
+    except ImportError as e:
+        raise ImportError("LFM3 PCC requires transformers>=5.25.0") from e
+    from packaging.version import Version
+
+    if Version(transformers.__version__) < Version("5.25.0"):
+        raise ImportError("LFM3 PCC requires transformers>=5.25.0")
+    from transformers import Lfm3Config, Lfm3ForCausalLM
+    from transformers.models.lfm3.modeling_lfm3 import Lfm3RotaryEmbedding
+
+    from .models.lfm3 import suppressed_ids
+
+    raw = {**export.text_config, **(overrides or {})}
+    # Liquid's default partial RoPE uses the same zero-tail layout as proportional RoPE.
+    raw["rope_parameters"] = {kind: dict(rope) for kind, rope in raw["rope_parameters"].items()}
+    for rope in raw["rope_parameters"].values():
+        if rope["rope_type"] == "default" and rope.get("partial_rotary_factor", 1.0) != 1:
+            rope["rope_type"] = "proportional"
+    if layers:
+        depth = max(layers) + 1
+        raw.update(num_hidden_layers=depth, layer_types=raw["layer_types"][:depth])
+    cfg = Lfm3Config.from_dict(raw)
+    cfg._attn_implementation = "sdpa"
+    with torch.device("meta"):
+        model = Lfm3ForCausalLM(cfg)
+    model.model.rotary_emb = Lfm3RotaryEmbedding(cfg)
+    target = model.model if layers else model
+    state = {}
+    for key in target.state_dict():
+        if key == "lm_head.weight":
+            name = export.head_name
+        else:
+            name = export.prefix + key.removeprefix("model.")
+            if ".self_attn.g_proj." in name and name not in export.weight_map:
+                name = name.replace(".self_attn.g_proj.", ".self_attn.gate_proj.")
+        state[key] = export.get(name).float()
+    target.load_state_dict(state, strict=True, assign=True)
+    model._tensix_suppressed_ids = suppressed_ids(export.config)
+    return model.eval()
+
+
 def _hf_model(export, overrides=None, layers=None):
     """The export in transformers, float32 on the CPU; overrides: text config values to change."""
-    from transformers import AutoConfig, AutoModelForCausalLM
-
     model_type = getattr(export, "model_type", None)
     if model_type == "nemotron_h":
         return _nemotron_reference(export, None if layers is None else max(layers))
+    if model_type == "lfm3":
+        return _lfm3_reference(export, overrides, layers)
+    from transformers import AutoConfig, AutoModelForCausalLM
+
     kw = {}
     gpt_oss = model_type == "gpt_oss"
     qwen4_moe = getattr(export, "is_qwen4_moe", False)
@@ -211,7 +261,7 @@ def _glm_reference(export, tokens, layers):
     return result
 
 
-def reference(export, tokens, layers, overrides=None):
+def reference(export, tokens, layers, overrides=None, *, mixers=None):
     """{layer: (input [n, dim], output [n, dim], per-layer input [n, d] or None)} from
     transformers in float32 on the CPU. overrides: text config values to change (pcc's --window)."""
     model_type = getattr(export, "model_type", None)
@@ -240,8 +290,21 @@ def reference(export, tokens, layers, overrides=None):
         return f
 
     hs = [blocks[i].register_forward_hook(hook(i), with_kwargs=True) for i in layers]
+    if mixers is not None:
+
+        def capture(i):
+            def hook_mixer(module, args, out):
+                y = out[0] if isinstance(out, tuple) else out
+                mixers[i] = y[0].detach().clone()
+
+            return hook_mixer
+
+        for i in layers:
+            block = blocks[i]
+            mixer = block.self_attn if block.is_attention_layer else block.conv
+            hs.append(mixer.register_forward_hook(capture(i)))
     with torch.no_grad():
-        if model_type == "nemotron_h":
+        if model_type in ("nemotron_h", "lfm3"):
             m.model(input_ids=torch.tensor([tokens]), use_cache=False)
         else:
             m(input_ids=torch.tensor([tokens]))
@@ -257,17 +320,20 @@ def greedy_reference(export, tokens, n, overrides=None):
     does not end the generation early and is never masked: exactly n tokens and n logits rows come
     back."""
     m = _hf_model(export, overrides)
-    nemotron = getattr(export, "model_type", None) == "nemotron_h"
+    cache_name = getattr(export, "model_type", None) in ("nemotron_h", "lfm3")
+    suppressed = getattr(m, "_tensix_suppressed_ids", ())
     ids, past, want, rows = torch.tensor([tokens]), None, [], []
     with torch.no_grad():
         for _ in range(n):
-            if nemotron:
+            if cache_name:
                 r = m(input_ids=ids, cache=past, use_cache=True, logits_to_keep=1)
                 past = r.cache
             else:
                 r = m(input_ids=ids, past_key_values=past, use_cache=True)
                 past = r.past_key_values
             rows.append(r.logits[0, -1])
+            if suppressed:
+                rows[-1][list(suppressed)] = float("-inf")
             want.append(int(rows[-1].argmax()))
             ids = torch.tensor([[want[-1]]])
     cap = export.text_config.get("final_logit_softcapping")
@@ -322,12 +388,59 @@ def to_device(device, rows, logical=None):
     return x
 
 
-def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None):
-    """Each layer on the reference's inputs: prefill of the first prefill_n positions (a multiple
-    of 32), then decode of every later position. A layer that attends over an earlier layer's KV
-    cache runs after that layer, which is checked too. Returns {(layer, "prefill" or position or
-    "per-layer input"): (pcc, largest difference)}."""
+def lfm3_layer_reference(export, tokens, layers, overrides=None):
+    """FP32 inputs, decoder outputs and pre-residual mixer outputs for each LFM3 layer."""
+    mixers = {}
+    blocks = reference(export, tokens, layers, overrides, mixers=mixers)
+    return {i: (x, y, mixers[i]) for i, (x, y, _) in blocks.items()}
+
+
+def check_lfm3_layers(model, tokens, prefill_n, ref, log=print):
+    """Compare LFM3 blocks and their mixers through a possibly unaligned prefill split."""
     import ttnn
+
+    out = {}
+
+    def record(i, step, want, got):
+        rows = ttnn.to_torch(got).reshape(-1, want.shape[-1])[: len(want)].float()
+        result = pcc(rows, want), float((rows - want).abs().max())
+        out[i, step] = result
+        log(
+            f"layer {i} {model.layers[i].kind} {step}: pcc {result[0]:.8f}, max diff {result[1]:.7g}"
+        )
+
+    for i, (x, y, mixer) in sorted(ref.items()):
+        got = model.check_prefill(
+            i,
+            to_device(model.device, x[:prefill_n]),
+            tokens[:prefill_n],
+            record_mixer=partial(record, i, "mixer prefill", mixer[:prefill_n]),
+        )
+        record(i, "prefill", y[:prefill_n], got)
+        for p in range(prefill_n, len(tokens)):
+            got = model.check_decode(
+                i,
+                to_device(model.device, x[p : p + 1], logical=1),
+                tokens[p],
+                p,
+                record_mixer=partial(record, i, f"mixer decode {p}", mixer[p : p + 1]),
+            )
+            record(i, p, y[p : p + 1], got)
+    return out
+
+
+def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None):
+    """Check each layer on the reference's inputs, then decode every position past prefill_n.
+
+    A layer that attends over an earlier layer's KV cache runs after that layer. LFM3 accepts
+    unaligned prefills and also checks the mixer's output before the post norm and residual.
+    Returns a dict from (layer, step) to (PCC, largest difference).
+    """
+    import ttnn
+
+    if getattr(model.export, "model_type", None) == "lfm3":
+        ref = lfm3_layer_reference(model.export, tokens, layers, overrides)
+        return check_lfm3_layers(model, tokens, prefill_n, ref, log)
 
     run = sorted(set(layers) | {model.kv_source(i) for i in layers})
     ref = reference(model.export, tokens, run, reference_overrides(model, overrides))
