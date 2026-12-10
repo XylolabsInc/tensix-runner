@@ -2,6 +2,10 @@
 
 ## Unreleased
 ### Added
+- Parakeet TDT 0.6B v3 (`parakeet_tdt`): FastConformer encoder and greedy token-and-duration decoding on the device for
+  exports whose matrices are FP32 rounded to 9 mantissa bits, through `transcribe` and the worker's `transcribe` frames;
+  checked per layer on Blackhole and Wormhole ttsim and with full-model transcriptions equal to transformers on two clips
+  on Blackhole ttsim.
 - Packed exports (`tensix_pack.json` from `tensix_bfp.packed`) load for every family except inkling2_loop, Cohere
   Transcribe and Kandinsky-ImageSR (which refuse them): `Export.get` and `part` decode the BFP4/BFP8 tile records band
   by band to the unpacked export's bf16 grid, `shape` and `dtype` read the record, and `pcc` builds its reference from

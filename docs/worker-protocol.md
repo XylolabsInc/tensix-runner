@@ -189,6 +189,7 @@ It ignores a cancel for an unknown id.
 It rejects WAVs that exceed the resampling filter or host sample limits.
 Whisper transcribes independent 30-second windows greedily without timestamps. `language`
 is a Whisper language code. When omitted, the model detects the language in each window.
+Parakeet TDT transcribes the whole clip with greedy token-and-duration decoding and refuses `language`.
 The worker replies once with `transcript`. `segments` holds one string per window that
 produced text, in the same order and with the same text as the CLI lines. `audio_seconds`
 is the duration of the input WAV before resampling or padding and `seconds` is the elapsed
@@ -232,7 +233,7 @@ offending `param`.
 | `forecast` | `forecast` on a non-Chronos-3 model, DRAM admission or other forecast validation failure, non-finite forecast output, or forecast execution failure. |
 | `embed` | A wrong model, unsupported field value, or input that fails the text or token limits. |
 | `audio` | The input `audio` or `ref_audio` WAV is unreadable or unsupported. |
-| `transcribe` | `transcribe` with a refused option or on a model other than Whisper, `generate` on Whisper, or transcription fails. |
+| `transcribe` | `transcribe` with a refused option or on a model other than Whisper or Parakeet TDT, `generate` on either, or transcription fails. |
 | `speak` | `speak` with a refused option or on a model other than Qwen3-TTS, `generate` on Qwen3-TTS, or synthesis fails. |
 | `cancel` | A queued or running `forecast`, `embed`, `transcribe`, or `speak` was canceled before completion. |
 | `internal` | An oversize reply, invalid embedding vector, output WAV write failure, tokenizer, template, or cleanup failure, or another unexpected worker exception. |

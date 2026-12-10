@@ -5,6 +5,7 @@
 FAMILIES = {
     "chronos3": "chronos3",
     "whisper": "whisper",
+    "parakeet_tdt": "parakeet_tdt",
     "qwen2": "qwen2",
     "nemotron_h": "nemotron_h",
     "qwen3": "qwen3",
@@ -81,6 +82,7 @@ def check_modes(export, *, trace=False, speculative=False):
         "kandinsky_imagesr_2",
         "lemondecider",
         "lemon_decider",
+        "parakeet_tdt",
     ):
         mode = "trace" if trace else "speculative decode and MTP"
         raise NotImplementedError(f"{export.model_type}: {mode}")
@@ -112,6 +114,12 @@ def load(export, device, **kw):
         if "max_seq" in kw or "trace" in kw:
             raise NotImplementedError("Whisper requires transcribe or pcc --audio")
         return Whisper(export, device, **kw)
+    if family == "parakeet_tdt":
+        from .parakeet_tdt import Parakeet
+
+        if "max_seq" in kw or "trace" in kw:
+            raise NotImplementedError("Parakeet TDT requires transcribe or pcc --audio")
+        return Parakeet(export, device, **kw)
     if family == "qwen3_tts":
         raise NotImplementedError("Qwen3-TTS requires the speak entry point")
     if family == "qwen2":

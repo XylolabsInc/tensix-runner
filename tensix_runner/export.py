@@ -177,6 +177,14 @@ class Export:
             self.formats = self.chronos3.formats
             self.prefix = ""
             return
+        if model_type == "parakeet_tdt":
+            from .models.parakeet_tdt import Config
+
+            # Every tensor is used at its stored dtype; there is no per-layer format to read.
+            self.parakeet_config = Config.of(self)
+            self.prefix = ""
+            self.formats = {}
+            return
         if model_type == "Gr00tN1d7":
             from .models.gr00t_n17 import LANGUAGE, quantized_matrices
 

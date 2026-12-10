@@ -45,6 +45,12 @@ def _check_layers(ex, layers):
     if getattr(ex, "model_type", None) == "whisper":
         ex.speech_config.select("encoder", layers)
         return
+    if getattr(ex, "model_type", None) == "parakeet_tdt":
+        count = ex.parakeet_config.layers
+        for layer in sorted(layers):
+            if not 0 <= layer < count:
+                raise SystemExit(f"layer {layer} is outside 0..{count - 1}")
+        return
     if getattr(ex, "model_type", None) == "chronos3":
         count = ex.chronos3.cfg.layers
     elif getattr(ex, "model_type", None) == "Gr00tN1d7":
@@ -391,6 +397,26 @@ def cmd_check(a):
 
             ex.close()
             return check_policy(a.export, layers, a.host, a.device, a.device_id)
+        if getattr(ex, "model_type", None) == "parakeet_tdt":
+            from .models.parakeet_tdt import check_matrices
+
+            if a.device:
+                from .device import info, open_device
+
+                dev = open_device(a.device_id)
+                print(f"device: {info(dev)}", flush=True)
+            t0 = time.monotonic()
+            n, moved = check_matrices(ex, layers, a.host, dev)
+            how = (
+                "torch's dtype check"
+                if a.host
+                else ("ttnn through DRAM" if a.device else "ttnn's packer")
+            )
+            print(
+                f"{ex.root.name}: {n - len(moved)} of {n} matrices exact ({how}) "
+                f"in {time.monotonic() - t0:.0f} s"
+            )
+            return int(bool(moved))
         if getattr(ex, "model_type", None) == "Gr00tN1d7":
             from .models.gr00t_n17 import LANGUAGE, quantized_matrices
 
@@ -629,9 +655,20 @@ def cmd_pcc(a):
         return command(a)
     if any(getattr(a, k, None) is not None for k in ("input", "horizon", "base")):
         raise NotImplementedError("forecast PCC options require Chronos-3")
+    if checkpoint_model_type(a.export) == "parakeet_tdt":
+        from . import parakeet_pcc
+        from .export import Export
+
+        ex = Export(a.export)
+        try:
+            return parakeet_pcc.check(ex, a)
+        finally:
+            ex.close()
     if any(getattr(a, k, None) for k in ("audio", "stack", "language")):
         if getattr(a, "image", None) or getattr(a, "max_seq", None) is not None:
             raise NotImplementedError("Whisper pcc supports --layers and --greedy")
+        if a.stack == "frontend":
+            raise NotImplementedError("--stack frontend requires a Parakeet TDT export")
         from . import whisper_pcc
         from .export import Export
 
@@ -841,6 +878,8 @@ class Stream:
 def _text_only(ex):
     if getattr(ex, "model_type", None) == "whisper":
         raise NotImplementedError("Whisper requires transcribe or pcc --audio")
+    if getattr(ex, "model_type", None) == "parakeet_tdt":
+        raise NotImplementedError("Parakeet TDT requires transcribe or pcc --audio")
     if getattr(ex, "model_type", None) == "qwen3_tts":
         raise NotImplementedError("use speak for Qwen3-TTS")
     if getattr(ex, "model_type", None) == "Gr00tN1d7":
@@ -872,6 +911,7 @@ def cmd_transcribe(a):
     from .models.whisper_config import Generation, settings
     from .whisper_audio import transcribe
 
+    parakeet = checkpoint_model_type(a.export) == "parakeet_tdt"
     if (
         a.do_sample
         or a.num_beams != 1
@@ -882,21 +922,33 @@ def cmd_transcribe(a):
         or a.spec
     ):
         raise NotImplementedError(
-            "Whisper supports greedy transcription with independent windows and no timestamps"
+            "Parakeet TDT supports greedy transcription with independent windows"
+            if parakeet
+            else "Whisper supports greedy transcription with independent windows and no timestamps"
         )
+    if parakeet and a.language is not None:
+        raise NotImplementedError("Parakeet TDT detects the language; --language is unsupported")
     ex = Export(a.export)
     dev = None
     try:
-        if ex.model_type != "whisper":
-            raise NotImplementedError("transcribe requires a Whisper export")
-        generation = Generation(settings(ex.root, "generation_config.json"))
 
         def load_model():
             nonlocal dev
             dev = open_device(a.device_id)
             return load(ex, dev), tokenizer(ex)
 
-        transcribe(generation, a.wav, a.language, load_model, lambda text: print(text, flush=True))
+        def show(text):
+            print(text, flush=True)
+
+        if ex.model_type == "parakeet_tdt":
+            from .models.parakeet_tdt import transcribe as parakeet_transcribe
+
+            parakeet_transcribe(a.wav, load_model, show)
+            return 0
+        if ex.model_type != "whisper":
+            raise NotImplementedError("transcribe requires a Whisper or Parakeet TDT export")
+        generation = Generation(settings(ex.root, "generation_config.json"))
+        transcribe(generation, a.wav, a.language, load_model, show)
     finally:
         try:
             if dev is not None:
@@ -1305,7 +1357,11 @@ def main(argv=None):
     p.add_argument("export", help="the export's directory")
     p.add_argument("--audio", help="Whisper reference WAV, one window")
     p.add_argument("--language", help="Whisper language code")
-    p.add_argument("--stack", choices=("encoder", "decoder"), help="Whisper tower for layer checks")
+    p.add_argument(
+        "--stack",
+        choices=("frontend", "encoder", "decoder"),
+        help="Whisper tower for layer checks; Parakeet TDT: frontend or decoder layer kinds",
+    )
     p.add_argument("--layers", help="comma-separated layers to compare one by one")
     p.add_argument("--input", help="Chronos-3 history CSV")
     p.add_argument("--horizon", type=int, help="Chronos-3 future steps")

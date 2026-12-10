@@ -30,7 +30,7 @@ _MAX_EMBED_METADATA = 2048
 _FORECAST_MAX_SERIES = 1024
 _FORECAST_MAX_LENGTH = 8192
 _FP32_MAX = float.fromhex("0x1.fffffep127")
-_SPEECH_REQUESTS = {"whisper": "transcribe", "qwen3_tts": "speak"}
+_SPEECH_REQUESTS = {"whisper": "transcribe", "parakeet_tdt": "transcribe", "qwen3_tts": "speak"}
 _JOB_TYPES = ("generate", "forecast", "embed", *_SPEECH_REQUESTS.values())
 
 
@@ -552,7 +552,7 @@ class _Worker:
                 model = SynthesisModel(export)
                 tok = model.tokenizer
                 export_seconds = time.monotonic() - export_start
-            elif model_type == "whisper":
+            elif model_type in ("whisper", "parakeet_tdt"):
                 tok = generate.tokenizer(export)
             if not (chronos or speech):
                 vocab_size = export.text_config["vocab_size"]
@@ -576,6 +576,11 @@ class _Worker:
                 if model_type == "whisper":
                     model = models.load(export, device_handle)
                     max_seq = export.speech_config.target
+                elif model_type == "parakeet_tdt":
+                    from .models.parakeet_tdt import WINDOW, lengths
+
+                    model = models.load(export, device_handle)
+                    max_seq = model.cfg.max_symbols * lengths(WINDOW, model.cfg)[2]
                 else:
                     options = {"max_seq": request["max_seq"], "trace": trace}
                     if "passes" in request:
@@ -875,6 +880,24 @@ class _Worker:
         from .whisper_audio import ResampleError, read_wav, transcribe
 
         segments = []
+        if self._model_type == "parakeet_tdt":
+            from .models.parakeet_tdt import transcribe as parakeet_transcribe
+
+            if request.get("language") is not None:
+                raise NotImplementedError(
+                    "Parakeet TDT detects the language; language is unsupported"
+                )
+            try:
+                audio_seconds = parakeet_transcribe(
+                    request["audio"],
+                    lambda: (self.model, self.tokenizer),
+                    segments.append,
+                    read_audio=partial(_read_audio, read_wav),
+                    check_canceled=self._check_canceled,
+                )
+            except ResampleError as exc:
+                raise _AudioError from exc
+            return {"type": "transcript", "segments": segments, "audio_seconds": audio_seconds}
         try:
             audio_seconds = transcribe(
                 self.model.generation,
