@@ -297,18 +297,19 @@ class Layout:
         return formats, scales, head
 
     def _headers(self):
-        expected = {name: _shard(name) for name in self.shapes}
-        if self.export.weight_map != expected:
-            wrong = sorted(
-                name for name in expected if self.export.weight_map.get(name) != expected[name]
-            )
-            extra = sorted(self.export.weight_map.keys() - expected.keys())
+        """The index lists exactly the tensors the config needs, each shard holds exactly the tensors
+        the index puts in it, and each is BF16 of its shape (a packed tensor reports its decoded
+        BF16). Shards are the index's, so the release layout and a repacked one both load."""
+        weight_map = self.export.weight_map
+        missing = sorted(self.shapes.keys() - weight_map.keys())
+        extra = sorted(weight_map.keys() - self.shapes.keys())
+        if missing or extra:
             raise ExportError(
-                f"Chronos-3 invalid weight map (missing or misplaced {wrong[:4]}, extra {extra[:4]})"
+                f"Chronos-3 invalid weight map (missing {missing[:4]}, extra {extra[:4]})"
             )
         names_by_shard = {}
-        for name, shard in expected.items():
-            names_by_shard.setdefault(shard, []).append(name)
+        for name in self.shapes:
+            names_by_shard.setdefault(weight_map[name], []).append(name)
         for shard, names in names_by_shard.items():
             if set(self.export._handle(names[0]).keys()) != set(names):
                 raise ExportError(f"Chronos-3 {shard}: physical keys differ from the index")

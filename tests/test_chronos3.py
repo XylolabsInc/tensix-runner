@@ -152,9 +152,38 @@ def test_manifest_and_index_refusals(export_path):
     (path / "quant4.json").write_text(json.dumps(manifest))
     index = path / "model.safetensors.index.json"
     data = json.loads(index.read_text())
-    data["weight_map"]["text.tags.weight"] = "head.safetensors"
+    data["weight_map"]["text.tags.weight"] = "head.safetensors"  # not where the tensor is
+    index.write_text(json.dumps(data))
+    with pytest.raises(ExportError, match="physical keys differ|no tensor"):
+        Export(path)
+    del data["weight_map"]["text.tags.weight"]
     index.write_text(json.dumps(data))
     with pytest.raises(ExportError, match="invalid weight map"):
+        Export(path)
+
+
+def test_any_shard_layout_the_index_describes(export_path):
+    """A repacked release keeps its tensors but not the shard names: the index decides where each
+    tensor is, and a shard that does not hold what the index says is refused."""
+    path, shards, _ = export_path
+    names = sorted(n for tensors in shards.values() for n in tensors)
+    tensors = {n: t for part in shards.values() for n, t in part.items()}
+    for shard in shards:
+        (path / shard).unlink()
+    split = {
+        "model-00001-of-00002.safetensors": names[::2],
+        "model-00002-of-00002.safetensors": names[1::2],
+    }
+    for shard, part in split.items():
+        save_file({n: tensors[n] for n in part}, path / shard)
+    index = path / "model.safetensors.index.json"
+    data = json.loads(index.read_text())
+    data["weight_map"] = {n: shard for shard, part in split.items() for n in part}
+    index.write_text(json.dumps(data))
+    Export(path).close()
+    data["weight_map"][names[0]] = "model-00002-of-00002.safetensors"
+    index.write_text(json.dumps(data))
+    with pytest.raises(ExportError, match="physical keys differ|no tensor"):
         Export(path)
 
 

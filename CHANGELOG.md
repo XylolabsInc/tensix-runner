@@ -136,6 +136,9 @@
   moves these two logits to the tie.
 
 ### Fixed
+- Chronos-3 exports load whatever shard layout their index describes. A repacked release (every Chronos-3 `*-packed`
+  folder) keeps its tensors but moves them to new shard names, and the loader refused it for not using the original
+  names; a shard must still hold exactly the tensors the index puts in it.
 - `pcc` builds the transformers reference of a packed export whose family loads through an Auto class (most
   causal LMs). That load has no checkpoint path, and transformers 5 stops
   `AutoModelForCausalLM.from_pretrained(None, ...)` at `os.path.isdir(None)`; the config's own model class now loads
