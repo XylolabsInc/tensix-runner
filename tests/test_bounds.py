@@ -469,3 +469,17 @@ def test_speculate_one_new_token_needs_only_the_prompt_to_fit(ttnn_stub):
         g.speculate(m, StubMtp(), [1, 2, 3, 4, 5], 1, k=2)
     with pytest.raises(ValueError, match="max_seq"):
         g.speculate(m, StubMtp(), [1, 2, 3, 4], 2, k=2)
+
+
+def test_reference_only_needs_no_ttnn_and_no_device(cli_env, monkeypatch, tmp_path):
+    """pcc --reference-only is for a host without a Tensix device, where TT-NN may not be installed."""
+    monkeypatch.setitem(sys.modules, "ttnn", None)  # import ttnn raises ImportError
+    made = []
+    monkeypatch.setattr(
+        pcc,
+        "greedy_reference",
+        lambda ex, p, n, o=None, cache=None: made.append((p, n, cache)) or ([5] * n, []),
+    )
+    ref = str(tmp_path / "ref.pt")
+    assert run_cli("pcc", "exp", "--greedy", "4", "--reference", ref, "--reference-only") == 0
+    assert made == [(list(range(32)), 4, ref)] and cli_env.opened == []

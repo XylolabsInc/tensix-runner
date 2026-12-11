@@ -886,7 +886,8 @@ def cmd_pcc(a):
         _text_only(ex)
         if explicit is not None and not giga and (layers or a.drift) and a.prefill % 32:
             raise SystemExit("--prefill must be a multiple of 32 for layer checks")
-        import ttnn
+        if not getattr(a, "reference_only", False):  # --reference-only runs on hosts without TT-NN
+            import ttnn
 
         if a.window and ex.model_type == "qwen2":
             raise NotImplementedError("Qwen2 does not support pcc --window")

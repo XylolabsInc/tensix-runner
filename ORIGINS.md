@@ -25,7 +25,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 208 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 209 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 198 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
@@ -44,7 +44,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/__init__.py` | ours |  | 3 | 1 | tensix-runner: Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices through ttnn |
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
-| `tensix_runner/cli.py` | ours |  | 828 | 14 | tensix-runner's command line |
+| `tensix_runner/cli.py` | ours |  | 829 | 14 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 62 | 8 |  |
 | `tensix_runner/embedding.py` | ours |  | 100 | 1 | Text embedding batches and CLI |
 | `tensix_runner/export.py` | ours |  | 498 | 4 |  |
@@ -149,7 +149,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/data/tensor.png` | adapted | Tenstorrent's tt-metal, `docs/source/ttnn/ttnn/images/tensor.png` at `v0.81.1`, Apache-2.0 | 0 | 0 | Unmodified binary image. Copyright 2026 Tenstorrent USA, Inc., in `tests/data/NOTICE`. SHA-256 `6112230de3507d7ca43ac9bc7bd79f12c8cf098b43592ee6cfecf77a1fe2fd3f` |
 | `tests/packed_twin.py` | ours |  | 68 | 6 | Pack an export with tensix_bfp.packed and compare every tensor with the unpacked one |
 | `tests/test_bfp.py` | ours |  | 21 | 2 | The torch grid check: bfp() on hand-computed blocks and on_grid() on rounded and raw weights |
-| `tests/test_bounds.py` | ours |  | 237 | 2 | Count and length checks before the runner runs: speculation's k, the greedy check's lengths and allocation, the benchmark's lengths, zero and negative generation counts, and a pcc command line that checks nothing |
+| `tests/test_bounds.py` | ours |  | 244 | 2 | Count and length checks before the runner runs: speculation's k, the greedy check's lengths and allocation, the benchmark's lengths, zero and negative generation counts, and a pcc command line that checks nothing |
 | `tests/test_chronos3.py` | ours |  | 178 | 15 | Chronos-3 input, export and forecast tests |
 | `tests/test_cohere_gr00t_kandinsky_lemon.py` | ours |  | 120 | 9 | Host tests for Cohere-Transcribe-2.0, GR00T-Eagle, Kandinsky-ImageSR-2.0, and LemonDecider-4B |
 | `tests/test_conftest_env.py` | ours |  | 10 | 1 | The conftest rule that turns off the instruction the simulator does not support |
@@ -339,6 +339,8 @@ against tt-metal v0.81.1; both columns of those rows are current.
 same way.
 `CHANGELOG.md`, `README.md`, `tensix_runner/ops.py` and `tests/test_decode_program.py` were counted again on 2026-12-12
 after the bit-exact decode mode, the same way.
+`CHANGELOG.md`, `tensix_runner/cli.py` and `tests/test_bounds.py` were counted again on 2026-12-12 after the
+reference-only import fix, the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,
