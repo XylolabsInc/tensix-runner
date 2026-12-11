@@ -102,6 +102,12 @@
   the packed weights and policy stages.
 
 ### Changed
+- FLUNG-8B keeps TT-NN's matmuls under `--kernels` and takes only the fused KV write and modulation kernels
+  from tensix-kernels. The dense reader is built for one-row decode; on FLUNG's 128-row denoising blocks it made
+  the 34-layer forward 124 ms against 74 ms (Blackhole p300c, bfp4). With TT-NN's matmuls and the fused kernels a
+  forward is 65 ms, and a 64-step block after a 512-token prompt takes 5.5 s (23.1 s before this release's argmax
+  and top-p changes); without `--kernels` the block is 6.0 s at that depth but grows with the context, since the
+  cache is concatenated at every step.
 - Pin TT-NN to 0.83.0 and SFPI to 7.96.0.
 - On TT-NN 0.83.0, the Qwen3-0.6B BFP4 greedy check matches 7 of 8 tokens against 8 of 8 on 0.81.1. At the second
   generated token the BF16 head logits of the top two tokens are exactly equal (14.6875); 0.83.0 picks 6172, while

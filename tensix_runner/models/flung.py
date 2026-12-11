@@ -347,7 +347,10 @@ class FlungBlockDevice:
         def mat(suffix):
             name = p + suffix + ".weight"
             fmt = fmts.get(name, "bf16")
-            return ops.matrix(dev, ex.get(name), fmt), fmt
+            # stock matmuls even under --kernels: the dense reader is built for one-row decode and
+            # is slower on FLUNG's 128-row blocks; the kernels still give the fused KV write and
+            # modulation ops (kernels.flung_ops)
+            return ops.matrix(dev, ex.get(name), fmt, kernel=False), fmt
 
         self.mod1, self.mod1_fmt = mat("mod1.lin")
         self.mod2, self.mod2_fmt = mat("mod2.lin")
@@ -558,7 +561,9 @@ class Flung:
         # Conditioning modules
         def linear_pair(prefix):
             wname = prefix + ".weight"
-            w = ops.matrix(device, export.get(wname), self.tensor_formats.get(wname, "bf16"))
+            w = ops.matrix(
+                device, export.get(wname), self.tensor_formats.get(wname, "bf16"), kernel=False
+            )
             b = (
                 ttnn.as_tensor(
                     export.get(prefix + ".bias").to(torch.bfloat16).reshape(1, 1, 1, -1),
