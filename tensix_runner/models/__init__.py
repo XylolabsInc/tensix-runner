@@ -232,7 +232,10 @@ def load(export, device, **kw):
 
         return GraniteVision(export, device, **kw)
     if family == "inkling2_loop":
-        from .inkling2_loop import Inkling2Loop
-
-        return Inkling2Loop(export, device, **kw)
+        # The export loader, the matrix checks and the host building blocks exist; the device
+        # forward (prefill and decode) does not yet.
+        raise NotImplementedError(
+            f"{mt}: no device forward yet; `tensix-runner check` validates the export, and run, "
+            "chat, bench, pcc and the worker refuse it"
+        )
     raise AssertionError(mt)

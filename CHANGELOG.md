@@ -83,8 +83,8 @@
   `addcmul` residual gates, exact SDPA and Q/K RMSNorm, hybrid `p2_pareto` precision detection, 15/32/64-NFE
   denoising schedules, paired 1-axis RoPE, deterministic SDE backtrack + Euler jump sampling, and optional
   `tensix-kernels` (`flung_kv_write`, `flung_swiglu_split`, `flung_mod_split6`) integration.
-- Inkling-2 / Varloop (`inkling2_loop`, `inkling2_loop_text`) recurrent MoE runner with `export.json` loading,
-  block attention residuals, cross-pass controllers, and `--passes` CLI / worker support.
+- Inkling-2 / Varloop (`inkling2_loop`, `inkling2_loop_text`): `export.json` loading, matrix checks and the host
+  building blocks (block attention residuals, cross-pass controllers, `--passes`); no device forward yet.
 - A stdin/stdout worker (protocol 1) with model loading, token streaming and cancellation.
 - The Llama family (Llama 3.x, Mistral): the Qwen3 decoder without q/k norms, with Llama 3 RoPE scaling where the
   config declares it.
@@ -136,6 +136,8 @@
   moves these two logits to the tie.
 
 ### Fixed
+- Inkling-2 / Varloop exports are refused with a plain message by `run`, `chat`, `bench`, `pcc` and the worker, since
+  the runner has no device forward for them yet; before, `bench` stopped with an AttributeError on `prefill`.
 - Chronos-3 exports load whatever shard layout their index describes. A repacked release (every Chronos-3 `*-packed`
   folder) keeps its tensors but moves them to new shard names, and the loader refused it for not using the original
   names; a shard must still hold exactly the tensors the index puts in it.

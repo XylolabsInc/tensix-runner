@@ -25,7 +25,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 196 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 198 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 193 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
@@ -58,7 +58,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/image_api.py` | ours |  | 108 | 2 | Image pipeline interface, validation, and PNG output |
 | `tensix_runner/kernels.py` | ours |  | 97 | 3 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 83 | 8 | A layer's paged KV cache for one sequence |
-| `tensix_runner/models/__init__.py` | ours |  | 98 | 1 | The model families, by the checkpoint's model_type |
+| `tensix_runner/models/__init__.py` | ours |  | 100 | 1 | The model families, by the checkpoint's model_type |
 | `tensix_runner/models/chronos3.py` | ours |  | 173 | 8 | Chronos-3 encoder and forecast head |
 | `tensix_runner/models/chronos3_export.py` | ours |  | 166 | 2 | Chronos-3 export validation and weight packing |
 | `tensix_runner/models/chronos3_inputs.py` | ours |  | 96 | 5 | Time series patches and forecast inputs |
@@ -176,7 +176,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_granite_vision.py` | ours |  | 145 | 8 | Synthetic Granite-Embedding-748M-Vision-R2 export, geometry, input and device tests |
 | `tests/test_hunyuan.py` | ours |  | 282 | 6 | Hunyuan loading, format inference and weight checks |
 | `tests/test_image_generation.py` | ours |  | 392 | 5 | Host image generation CLI and worker protocol tests |
-| `tests/test_inkling2_loop.py` | ours |  | 168 | 11 | Inkling-2 / Varloop export.json, loop schedule, and mixer host tests |
+| `tests/test_inkling2_loop.py` | ours |  | 173 | 11 | Inkling-2 / Varloop export.json, loop schedule, and mixer host tests |
 | `tests/test_kernels.py` | ours |  | 43 | 4 |  |
 | `tests/test_kv.py` | ours |  | 57 | 10 |  |
 | `tests/test_lfm3.py` | ours |  | 207 | 7 | Synthetic LFM3 text and Omni export, generation and packing tests |
@@ -328,6 +328,8 @@ packed-reference fix, the same way.
 `tests/test_families.py` was counted on 2026-12-12 when it was added, the same way.
 `CHANGELOG.md`, `tensix_runner/models/chronos3_export.py` and `tests/test_chronos3.py` were counted again on 2026-12-12
 after the Chronos-3 shard-layout fix, the same way.
+`CHANGELOG.md`, `tensix_runner/models/__init__.py` and `tests/test_inkling2_loop.py` were counted again on 2026-12-12
+after the Inkling-2 load refusal, the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

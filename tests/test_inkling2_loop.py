@@ -330,3 +330,11 @@ def test_family_dispatch_cli_and_worker_passes():
     assert kind_bad == "error"
     kind_bool, _ = serve_worker._parse_request(json.dumps({**base_load, "passes": True}).encode())
     assert kind_bool == "error"
+
+
+def test_load_refuses_until_a_device_forward_exists():
+    from tensix_runner.models import load
+
+    for mt in ("inkling2_loop", "inkling2_loop_text"):
+        with pytest.raises(NotImplementedError, match="no device forward"):
+            load(SimpleNamespace(model_type=mt, config={"model_type": mt}), None)
