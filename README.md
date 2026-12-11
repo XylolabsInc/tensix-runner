@@ -213,6 +213,12 @@ tensix-runner pcc exports/Qwen3.5-4B-Tenstorrent-Tensix/bfp4 --spec 8
 | `--spec N` | N tokens generated with MTP drafting against plain greedy generation |
 | `--verify N` | teacher-forced verification against decode steps |
 
+FLUNG-8B denoises 128-token blocks, so `--greedy N` checks N denoising steps of its first reply block instead:
+transformers runs the export's own model and sampler in float32 for those steps, the device runs the same steps on
+the recorded inputs, and each step's argmax at the 128 positions (ties within one bfloat16 step) and logits PCC are
+compared. With `--greedy 64` (every step) the block the device's own sampler commits is compared too, and the check
+passes when that block is equal and every step's logits PCC reaches `--bar`.
+
 `pcc` takes one of these six. `--window 32` sets Gemma 4's sliding window on both sides. `--k` for `--spec` is at
 least 1, and at most 7 with `--kernels`.
 

@@ -236,3 +236,24 @@ def test_flung_kernels_helper_disabled():
 
     kernels.disable()
     assert kernels.flung_ops() is None
+
+
+def test_flung_pcc_counts_ties_and_differences():
+    from tensix_runner import flung_pcc
+
+    want = torch.zeros(4, 8, dtype=torch.float64)
+    want[:, 3] = 1.0  # reference argmax 3 at every position
+    want[1, 5] = 1.0 - 2.0**-9  # within one bf16 step of the maximum: a tie
+    want[2, 6] = 0.5  # half a logit below: a real difference
+    dev_ids = torch.tensor([3, 5, 6, 3])
+    assert flung_pcc.compare_step(dev_ids, want) == (2, 1, 1)
+    assert flung_pcc.pcc(want, want) == pytest.approx(1.0)
+
+
+def test_flung_pcc_refuses_layers():
+    from tensix_runner import flung_pcc
+
+    with pytest.raises(NotImplementedError, match="denoising steps"):
+        flung_pcc.check(
+            SimpleNamespace(config={}), SimpleNamespace(layers="0,1", greedy=0, prefill=32)
+        )

@@ -786,6 +786,15 @@ def cmd_pcc(a):
         from .granite_vision_pcc import command
 
         return command(a)
+    if checkpoint_model_type(a.export) == "flung":
+        from . import flung_pcc
+        from .export import Export
+
+        ex = Export(a.export)
+        try:
+            return flung_pcc.check(ex, a)
+        finally:
+            ex.close()
     if getattr(a, "text", None) or getattr(a, "query", False):
         raise NotImplementedError("--text and --query are for granite_vision PCC")
     if any(getattr(a, k, None) for k in ("audio", "stack", "language")):

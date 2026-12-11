@@ -25,9 +25,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 135 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 139 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 168 | 0 | documentation |
+| `README.md` | ours |  | 173 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
 | `docs/worker-protocol.md` | ours |  | 231 | 1 | the worker's wire contract, protocol 1 |
 | `docs/zimage-export.md` | ours |  | 180 | 0 | Z-Image-Turbo bundle schema and reference readback |
@@ -44,10 +44,11 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/__init__.py` | ours |  | 3 | 1 | tensix-runner: Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices through ttnn |
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
-| `tensix_runner/cli.py` | ours |  | 803 | 14 | tensix-runner's command line |
+| `tensix_runner/cli.py` | ours |  | 804 | 14 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 45 | 5 |  |
 | `tensix_runner/embedding.py` | ours |  | 100 | 1 | Text embedding batches and CLI |
 | `tensix_runner/export.py` | ours |  | 491 | 4 |  |
+| `tensix_runner/flung_pcc.py` | ours |  | 87 | 7 | FLUNG-8B denoising-step comparison against the export's own model and sampler |
 | `tensix_runner/forecast.py` | ours |  | 50 | 1 | CSV input and forecast output |
 | `tensix_runner/generate.py` | ours |  | 219 | 4 | Prompts, stop tokens and the generation loop |
 | `tensix_runner/granite_speech_pcc.py` | ours |  | 87 | 1 | Granite Speech part and transcription comparison against transformers |
@@ -156,7 +157,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_embedding.py` | ours |  | 275 | 4 | Embedding metadata, tokenizer limits, worker frames and CLI output |
 | `tests/test_export.py` | ours |  | 155 | 4 | Export loading on synthetic exports: formats, prefixes, the head's name and tie rules, refusals, and the host check |
 | `tests/test_export_device.py` | ours |  | 15 | 1 |  |
-| `tests/test_flung.py` | ours |  | 131 | 11 | FLUNG-8B RoPE, SwiGLU, manifest, and sampling host tests |
+| `tests/test_flung.py` | ours |  | 144 | 11 | FLUNG-8B RoPE, SwiGLU, manifest, and sampling host tests |
 | `tests/test_forecast_worker.py` | ours |  | 218 | 6 | Chronos-3 forecast requests in the worker, on the host |
 | `tests/test_gemma4.py` | ours |  | 182 | 15 | Gemma 4 on the host: which layer's KV cache each layer reads, the RoPE frequencies of both layer types (against transformers where it is installed), and gemma-4-12B's KV heads, keys as values and loading without per-layer inputs |
 | `tests/test_gemma4_moe.py` | ours |  | 468 | 14 | Gemma 4 expert packing, routing and memory layout tests |
@@ -296,6 +297,8 @@ touches) was counted on 2026-12-11 against tt-metal v0.81.1; both columns of tho
 `tensix_runner/models/granite_speech.py`, `tensix_runner/models/hunyuan.py` and `tests/test_granite.py` were counted
 again on 2026-12-11 after the row-major argmax fix, the same way.
 `CHANGELOG.md` and `tests/test_review_fixes.py` were counted again on 2026-12-11 after the device marks, the same way.
+`CHANGELOG.md`, `README.md`, `tensix_runner/cli.py`, `tensix_runner/flung_pcc.py` and `tests/test_flung.py` were
+counted on 2026-12-11 after the FLUNG-8B check was added, the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

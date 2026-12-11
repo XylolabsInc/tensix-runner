@@ -19,6 +19,10 @@
   VAE decoder on the device, through `image` and the worker's `image_generate` frames with queued-job cancellation;
   checked on Blackhole ttsim with a full 256x256, 2-step image against the CPU reference (latent PCC 0.9997, RGB PSNR
   43.4 dB) and, on a reduced bundle, with identical pixels from the worker and `image`.
+- `pcc FLUNG-EXPORT --greedy N` compares N denoising steps of the first reply block with the export's own
+  FlungModel and sampler in float32 (teacher-forced: the device runs transformers' recorded inputs), counting argmax
+  agreement at the 128 positions and the logits PCC of each step; with all 64 steps it also compares the committed
+  block. The generic path loaded FlungModel as a causal LM without its code and exited 1.
 - NVIDIA-Nemotron-3-Nano-4B (`nemotron_h` dense blocks): the ReLU-squared MLP mixer (`-` in the schedule) and Mamba-2
   geometry read from the config (96 heads of 80 channels, chunk 256); heads that are not tile-wide use the stock
   on-device scan under `--kernels`, and the stock convolution keeps fp32 taps on Wormhole. Checked per layer on
