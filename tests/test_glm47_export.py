@@ -281,3 +281,12 @@ def test_prompt_and_stop_ids(indexed):
     ]
     assert generate.template_bos(ex, SimpleNamespace(token_to_id=ids.get)) == [154822, 154824]
     assert generate.stop_ids(ex) == {154820, 154827, 154829}
+
+
+def test_prompt_glu_decodes_at_hifi4():
+    """PromptGLU takes SwiGLU's decode path, whose fidelity choice reads bfp4_lofi (unset before:
+    AttributeError on the first BFP4 decode step)."""
+    from tensix_runner.models.glm47_moe import PromptGLU
+
+    glu = PromptGLU(object(), object(), object(), ["bfp4", "bfp4", "bfp4"])
+    assert glu._fidelity("bfp4") == "hifi4"

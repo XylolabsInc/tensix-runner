@@ -25,7 +25,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 181 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 183 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 193 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
@@ -75,7 +75,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/gigachat4_stream.py` | ours |  | 37 | 1 | Full-checkpoint validation streaming layers when the weights do not fit DRAM |
 | `tensix_runner/models/glm47.py` | ours |  | 149 | 12 | GLM-4.7-Flash decoder, latent attention and paged cache |
 | `tensix_runner/models/glm47_export.py` | ours |  | 186 | 3 | GLM tensor layout, weight packing and DRAM fit checks |
-| `tensix_runner/models/glm47_moe.py` | ours |  | 126 | 6 | GLM shared and routed experts with optional kernels |
+| `tensix_runner/models/glm47_moe.py` | ours |  | 127 | 6 | GLM shared and routed experts with optional kernels |
 | `tensix_runner/models/glm4v_text.py` | ours | GLM-4.6V-Flash config at `411bb4d` and Transformers GLM4V at `v5.13.0` | 252 | 9 | Native text decoder, partial M-RoPE, published BFP4 layout and device sampling |
 | `tensix_runner/models/gpt_oss.py` | ours |  | 282 | 11 | gpt-oss decoder, manifest checks and sink attention |
 | `tensix_runner/models/gpt_oss_moe.py` | ours |  | 142 | 4 | gpt-oss routed experts and BFP4 weight packing |
@@ -165,7 +165,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_generate.py` | ours |  | 101 | 3 | The chat template, the stop tokens and the greedy loop's bookkeeping, on the host |
 | `tests/test_gigachat4.py` | ours |  | 209 | 7 | Synthetic checkpoint, exact packing, and generation coverage |
 | `tests/test_glm47_attention.py` | ours |  | 107 | 4 | Latent attention, cache and expert conversion tests |
-| `tests/test_glm47_export.py` | ours |  | 135 | 7 | GLM export layout, packing and prompt tests |
+| `tests/test_glm47_export.py` | ours |  | 141 | 7 | GLM export layout, packing and prompt tests |
 | `tests/test_glm47_moe.py` | ours |  | 121 | 3 | Expert routing and kernel packing tests |
 | `tests/test_glm4v_text.py` | ours |  | 235 | 9 | Synthetic GLM4V checkpoint, exact loading, rotary and generation |
 | `tests/test_gpt_oss.py` | ours |  | 410 | 11 | gpt-oss export, routing and layer checks |
@@ -318,6 +318,8 @@ added, the same way.
 counted on 2026-12-12 after the greedy reference file was added, the same way.
 `CHANGELOG.md`, `README.md`, `tensix_runner/ops.py` and `tests/test_decode_program.py` were counted on 2026-12-12 after
 the opt-in decode matmul program was added, the same way.
+`CHANGELOG.md`, `tensix_runner/models/glm47_moe.py` and `tests/test_glm47_export.py` were counted again on 2026-12-12
+after the GLM-4.7-Flash decode fix, the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

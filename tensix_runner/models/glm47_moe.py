@@ -18,6 +18,7 @@ class PromptGLU(ops.SwiGLU):
 
     def __init__(self, gate, up, down, fmts):
         self.gate, self.up, self.down, self.fmts = gate, up, down, fmts
+        self.bfp4_lofi = False  # SwiGLU's fidelity choice reads it: GLM keeps HiFi4
 
     def __call__(self, x, valid=None, decode=False):
         if decode or not isinstance(self.gate, kernels.Weight):
