@@ -113,6 +113,16 @@
   the packed weights and policy stages.
 
 ### Changed
+- `TENSIX_DECODE_PROGRAM=1` (opt-in): decode rows (one tile row of activations) against an interleaved DRAM matrix
+  that narrows or keeps the row's width (attention output, MLP down), or widens it to at most 192 tiles (fused q/k/v
+  of the smaller models), run as a 1D multicast over 32 to 48 cores instead of TT-NN's default, which puts such a
+  matrix on one core per output tile, each reading all of K. Same fidelity and accumulation (HiFi4, fp32): on a
+  Blackhole p300c chip, Qwen3-4B's MLP down projection takes 53 us instead of 189 us (BFP4), and traced tg128 at
+  depth 0 rises from 39.8 to 58.6 tok/s (BFP4), 39.0 to 51.7 (BFP8) and 40.4 to 55.7 (bfp4-mlp); Mistral-7B-v0.3
+  BFP4 34.4 to 46.0, Qwen3-8B BFP4 30.7 to 36.8, gemma-4-12B-it BFP4 18.0 to 21.4. It is off by default because the
+  different rounding order measurably moves the output: over 128 teacher-forced decode steps of Qwen3-4B BFP4, the
+  device's KL from float32 transformers rises from 0.00082 to 0.00092 and its top-1 agreement falls from 1.000 to
+  0.984. Wider matrices (MLP gate and up, larger fused q/k/v, LM heads) keep TT-NN's default either way.
 - FLUNG-8B keeps TT-NN's matmuls under `--kernels` and takes only the fused KV write and modulation kernels
   from tensix-kernels. The dense reader is built for one-row decode; on FLUNG's 128-row denoising blocks it made
   the 34-layer forward 124 ms against 74 ms (Blackhole p300c, bfp4). With TT-NN's matmuls and the fused kernels a

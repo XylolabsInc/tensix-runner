@@ -587,20 +587,91 @@ def linear(x, w, fidelity="hifi4", mc=None):
 
     if isinstance(w, kernels.Weight):
         return w(x, fidelity, mc or ttnn.DRAM_MEMORY_CONFIG)
-    if id(w) in _COLUMN_SPLIT:  # each chip computes its columns; the gather makes the full row
-        y = ttnn.linear(
-            x,
-            w,
-            compute_kernel_config=compute_config(fidelity, matmul=True, device=x.device()),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        return ttnn.all_gather(y, dim=3, memory_config=mc or ttnn.DRAM_MEMORY_CONFIG)
-    return ttnn.linear(
+    split = id(w) in _COLUMN_SPLIT  # each chip computes its columns; the gather makes the full row
+    out = ttnn.DRAM_MEMORY_CONFIG if split else mc or ttnn.DRAM_MEMORY_CONFIG
+    program = decode_program(x, w, out)
+    y = ttnn.linear(
         x,
         w,
         compute_kernel_config=compute_config(fidelity, matmul=True, device=x.device()),
-        memory_config=mc or ttnn.DRAM_MEMORY_CONFIG,
+        memory_config=out,
+        **({"program_config": program} if program is not None else {}),
     )
+    if split:
+        return ttnn.all_gather(y, dim=3, memory_config=mc or ttnn.DRAM_MEMORY_CONFIG)
+    return y
+
+
+# opt-in (TENSIX_DECODE_PROGRAM=1): faster decode, but a different rounding order than TT-NN's default program
+DECODE_PROGRAM = os.environ.get("TENSIX_DECODE_PROGRAM") == "1"
+DECODE_CORES = (32, 48)  # the cores one decode row's matrix is spread over (see decode_program)
+DECODE_K_BLOCK = 8  # K tiles a core takes per step, at most
+DECODE_WIDE = 192  # output tiles above which a widening matrix keeps TT-NN's own program
+_DECODE_PROGRAMS = {}
+
+
+def decode_width(nt, cores=DECODE_CORES):
+    """Output tiles per core for a decode row's matrix with nt output tiles: the widest split over
+    32 to 48 cores that divides nt evenly, else the split over 32 cores (the last core partial)."""
+    low, high = cores
+    widths = range(-(-nt // high), -(-nt // low) + 1)
+    return max((w for w in widths if nt % w == 0), default=-(-nt // low))
+
+
+def decode_program(x, w, out_mc):
+    """The program for one tile row of activations (a decode step) against an interleaved DRAM
+    matrix that narrows the row or keeps its width (N <= K: attention output, MLP down) or widens
+    it to at most DECODE_WIDE tiles (fused q/k/v of the smaller models): a 1D multicast of the
+    row to 32-48 cores, each holding decode_width output tiles and reading K in blocks of up to
+    DECODE_K_BLOCK tiles. TT-NN's default runs such a matrix on one core per output tile, each
+    reading the whole K: on a Blackhole p300c chip at HiFi4 with fp32 accumulation, the same
+    result takes 53 us instead of 189 us for Qwen3-4B's MLP down projection (9728 x 2560, BFP4)
+    and 107 us instead of 251 us for Llama-3.1-8B's. Wider matrices (MLP gate and up, large
+    fused q/k/v, LM heads) are as fast or faster with TT-NN's default. None (the default) also
+    for more rows, sharded operands or output and unaligned widths, and unless TENSIX_DECODE_PROGRAM=1:
+    teacher-forced over 128 decode steps of Qwen3-4B BFP4, the device's KL from float32 transformers rose
+    from 0.00082 to 0.00092 and its top-1 agreement fell from 1.000 to 0.984 with it."""
+    import ttnn
+
+    if not DECODE_PROGRAM:
+        return None
+    rows = getattr(x, "padded_shape", None) or getattr(x, "shape", None)
+    dims = tuple(getattr(w, "shape", ()))
+    if rows is None or len(dims) < 2:
+        return None
+    rows = tuple(rows)  # ttnn.Shape takes no slices
+    if math.prod(rows[:-1]) > TILE:
+        return None
+    k, n = dims[-2], dims[-1]
+    if k % TILE or n % TILE or rows[-1] != k or (n > k and n > DECODE_WIDE * TILE):
+        return None
+    for mc in (x.memory_config(), w.memory_config(), out_mc):
+        if mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+            return None
+    if w.memory_config().buffer_type != ttnn.BufferType.DRAM:
+        return None
+    grid = x.device().compute_with_storage_grid_size()
+    key = (k, n, grid.x, grid.y)
+    if key not in _DECODE_PROGRAMS:
+        kt, nt = k // TILE, n // TILE
+        width = decode_width(nt)
+        cores = -(-nt // width)
+        _DECODE_PROGRAMS[key] = (
+            None
+            if cores > grid.x * grid.y
+            else ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+                compute_with_storage_grid_size=ttnn.CoreCoord(grid.x, -(-cores // grid.x)),
+                in0_block_w=max(b for b in range(1, DECODE_K_BLOCK + 1) if kt % b == 0),
+                out_subblock_h=1,
+                out_subblock_w=1,
+                per_core_M=1,
+                per_core_N=width,
+                fuse_batch=True,
+                fused_activation=None,
+                mcast_in0=True,
+            )
+        )
+    return _DECODE_PROGRAMS[key]
 
 
 def fidelity_for(fmt, *, bfp4_lofi=False):

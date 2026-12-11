@@ -195,6 +195,13 @@ reader and the LM head through its device head (with `--topk-swar` enabling the 
 Qwen4 MoE also picks up the optional `mhc`, `ple`, `moe.router_fused` and sigmoid `gated_delta` kernels when present.
 `--trace` does not take the kernels' head.
 
+## Faster decode (opt-in)
+
+`TENSIX_DECODE_PROGRAM=1` gives decode-row matrices that narrow the row (attention output, MLP down) or widen it
+moderately a 1D multicast program over 32 to 48 cores in place of TT-NN's default. Qwen3-4B decodes about 45 % faster
+on a Blackhole p300c chip, but the different rounding order moves the output measurably (see the changelog), so it is
+off by default.
+
 ## Two chips
 
 ```

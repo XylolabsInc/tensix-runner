@@ -25,9 +25,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 171 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 181 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 190 | 0 | documentation |
+| `README.md` | ours |  | 193 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
 | `docs/worker-protocol.md` | ours |  | 231 | 1 | the worker's wire contract, protocol 1 |
 | `docs/zimage-export.md` | ours |  | 180 | 0 | Z-Image-Turbo bundle schema and reference readback |
@@ -127,7 +127,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/z_image/rotary.cpp` | ours |  | 38 | 4 | FP32 rotary gathers and rotate-half row layout |
 | `tensix_runner/models/z_image/schedule.py` | ours |  | 27 | 2 | FP32 fixed-shift schedule and Euler update |
 | `tensix_runner/models/z_image/vae.py` | ours |  | 202 | 18 | BF16 decode-only VAE and device memory admission |
-| `tensix_runner/ops.py` | ours |  | 321 | 21 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
+| `tensix_runner/ops.py` | ours |  | 358 | 21 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
 | `tensix_runner/packed_export.py` | ours |  | 164 | 2 | tensix-bfp tile records: validation and band-wise decoding to the bf16 grid |
 | `tensix_runner/parakeet_pcc.py` | ours |  | 111 | 2 | Parakeet TDT layer kinds and greedy ids against transformers on the same export |
 | `tensix_runner/pcc.py` | ours |  | 427 | 13 | Layer and model checks against transformers on the same export (the `ref` extra) |
@@ -152,6 +152,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_chronos3.py` | ours |  | 159 | 14 | Chronos-3 input, export and forecast tests |
 | `tests/test_cohere_gr00t_kandinsky_lemon.py` | ours |  | 120 | 9 | Host tests for Cohere-Transcribe-2.0, GR00T-Eagle, Kandinsky-ImageSR-2.0, and LemonDecider-4B |
 | `tests/test_conftest_env.py` | ours |  | 10 | 1 | The conftest rule that turns off the instruction the simulator does not support |
+| `tests/test_decode_program.py` | ours |  | 61 | 4 | The decode matmul program: per-core width and K block per shape, the cases that keep TT-NN's default, and equality with it on a device |
 | `tests/test_device.py` | ours |  | 18 | 2 |  |
 | `tests/test_download.py` | ours |  | 125 | 5 | Download layout and CLI checks with Hugging Face calls stubbed |
 | `tests/test_embedding.py` | ours |  | 275 | 4 | Embedding metadata, tokenizer limits, worker frames and CLI output |
@@ -315,6 +316,8 @@ Qwen3.5 final-norm fix, the same way.
 added, the same way.
 `CHANGELOG.md`, `README.md`, `tensix_runner/cli.py`, `tensix_runner/pcc.py` and `tests/test_reference_file.py` were
 counted on 2026-12-12 after the greedy reference file was added, the same way.
+`CHANGELOG.md`, `README.md`, `tensix_runner/ops.py` and `tests/test_decode_program.py` were counted on 2026-12-12 after
+the opt-in decode matmul program was added, the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,
