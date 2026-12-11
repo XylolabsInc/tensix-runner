@@ -25,9 +25,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 162 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 167 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 174 | 0 | documentation |
+| `README.md` | ours |  | 184 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
 | `docs/worker-protocol.md` | ours |  | 231 | 1 | the worker's wire contract, protocol 1 |
 | `docs/zimage-export.md` | ours |  | 180 | 0 | Z-Image-Turbo bundle schema and reference readback |
@@ -44,8 +44,8 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/__init__.py` | ours |  | 3 | 1 | tensix-runner: Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices through ttnn |
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
-| `tensix_runner/cli.py` | ours |  | 804 | 14 | tensix-runner's command line |
-| `tensix_runner/device.py` | ours |  | 45 | 5 |  |
+| `tensix_runner/cli.py` | ours |  | 811 | 14 | tensix-runner's command line |
+| `tensix_runner/device.py` | ours |  | 62 | 8 |  |
 | `tensix_runner/embedding.py` | ours |  | 100 | 1 | Text embedding batches and CLI |
 | `tensix_runner/export.py` | ours |  | 491 | 4 |  |
 | `tensix_runner/flung_pcc.py` | ours |  | 87 | 7 | FLUNG-8B denoising-step comparison against the export's own model and sampler |
@@ -66,7 +66,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/cohere_transcribe_v2.py` | ours |  | 295 | 6 | Cohere Transcribe 2.0 and 2.0-Nano Conformer ASR runner with single-bucket trace lifecycle and 10 ms alignment |
 | `tensix_runner/models/flung.py` | ours |  | 471 | 27 | FLUNG-8B semi-AR flow-matching Text-DiT runner and sampling |
 | `tensix_runner/models/gemma4.py` | ours |  | 411 | 22 | Gemma 4's text models (gemma-4-E2B, gemma-4-E4B with per-layer inputs; gemma-4-12B) on one chip |
-| `tensix_runner/models/gemma4_memory.py` | ours |  | 112 | 3 | Gemma 4 DRAM planning and chunked LM head |
+| `tensix_runner/models/gemma4_memory.py` | ours |  | 117 | 3 | Gemma 4 DRAM planning and chunked LM head |
 | `tensix_runner/models/gemma4_moe.py` | ours |  | 256 | 10 | Gemma 4 expert packing, routing and grouped matmuls |
 | `tensix_runner/models/gigachat4.py` | ours | [ai-sage GigaChat4 architecture](https://huggingface.co/ai-sage/GigaChat4-37B-A4B-bf16/tree/1d0e8225215d3f23b889c3140a1cd0b1ddb52003) | 339 | 9 | GigaChat4 decoder, short convolution GDN, gated MLA and DSA, and device generation |
 | `tensix_runner/models/gigachat4_export.py` | ours |  | 173 | 3 | GigaChat4 checkpoint declarations and DRAM planning |
@@ -127,7 +127,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/z_image/rotary.cpp` | ours |  | 38 | 4 | FP32 rotary gathers and rotate-half row layout |
 | `tensix_runner/models/z_image/schedule.py` | ours |  | 27 | 2 | FP32 fixed-shift schedule and Euler update |
 | `tensix_runner/models/z_image/vae.py` | ours |  | 202 | 18 | BF16 decode-only VAE and device memory admission |
-| `tensix_runner/ops.py` | ours |  | 309 | 19 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
+| `tensix_runner/ops.py` | ours |  | 321 | 21 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
 | `tensix_runner/packed_export.py` | ours |  | 164 | 2 | tensix-bfp tile records: validation and band-wise decoding to the bf16 grid |
 | `tensix_runner/parakeet_pcc.py` | ours |  | 111 | 2 | Parakeet TDT layer kinds and greedy ids against transformers on the same export |
 | `tensix_runner/pcc.py` | ours |  | 404 | 13 | Layer and model checks against transformers on the same export (the `ref` extra) |
@@ -196,6 +196,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_qwen4_moe.py` | ours |  | 402 | 7 | Qwen4 MoE host tests, parity references, and Blackhole ttsim 3-layer check |
 | `tests/test_rldx.py` | ours |  | 177 | 4 | GR-1 policy layout, stage and command tests |
 | `tests/test_speech_worker.py` | ours |  | 262 | 7 | Whisper and Qwen3-TTS worker requests on the host |
+| `tests/test_tensor_parallel.py` | ours |  | 42 | 5 | Two-chip tensor parallel: column split, gather, per-chip DRAM plan and a one-row product on a 1 x 2 mesh |
 | `tests/test_whisper.py` | ours |  | 263 | 4 | Whisper audio features, export checks and layer comparisons |
 | `tests/test_zimage_bundle.py` | ours |  | 423 | 14 | Bundle, native tile and denoise scheduling tests |
 | `tests/test_zimage_device.py` | ours |  | 260 | 8 | DiT device parity against the step-1 oracles and 256x256 fixtures |
@@ -308,6 +309,9 @@ and `tests/test_review_fixes.py` were counted again on 2026-12-11 after the trac
 `CHANGELOG.md` and `README.md` were counted again on 2026-12-11 after the FLUNG documentation fixes, the same way.
 `CHANGELOG.md`, `tensix_runner/models/qwen35.py` and `tests/test_qwen35.py` were counted again on 2026-12-12 after the
 Qwen3.5 final-norm fix, the same way.
+`CHANGELOG.md`, `README.md`, `tensix_runner/cli.py`, `tensix_runner/device.py`, `tensix_runner/models/gemma4_memory.py`,
+`tensix_runner/ops.py` and `tests/test_tensor_parallel.py` were counted on 2026-12-12 after two-chip tensor parallel was
+added, the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

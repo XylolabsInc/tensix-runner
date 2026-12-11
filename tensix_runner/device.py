@@ -23,14 +23,59 @@ class DeviceInfo:
         )
 
 
-def open_device(device_id=0, l1_small_size=24576, trace_region_size=0):
+def open_device(device_id=0, l1_small_size=24576, trace_region_size=0, chips=1):
     """ttnn.open_device with the small L1 region convolutions and some kernels use, and a trace
-    region when traces are wanted (ttsim runs without traces: slow dispatch only)."""
+    region when traces are wanted (ttsim runs without traces: slow dispatch only). With chips > 1,
+    the visible chips as one 1 x chips mesh over a 1D fabric (tensor parallel: ops.matrix splits
+    each matrix by its output columns and ops.linear gathers them); TT_VISIBLE_DEVICES picks the
+    chips."""
     import ttnn
 
+    if chips > 1:
+        if device_id:
+            raise ValueError(
+                "--chips opens the visible chips from the first: leave --device-id at 0"
+            )
+        _read_first_copy()
+        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+        return ttnn.open_mesh_device(
+            ttnn.MeshShape(1, chips),
+            l1_small_size=l1_small_size,
+            trace_region_size=trace_region_size,
+        )
     return ttnn.open_device(
         device_id=device_id, l1_small_size=l1_small_size, trace_region_size=trace_region_size
     )
+
+
+def _read_first_copy():
+    """On a mesh every activation is replicated (ops.matrix splits only the matrices, and ops.linear
+    gathers their products), so a host read of a tensor held by several chips takes the first chip's
+    copy instead of asking for a mesh composer. Installed once, when a mesh opens."""
+    import ttnn
+
+    if getattr(ttnn.to_torch, "_first_copy", False):
+        return
+    to_torch = ttnn.to_torch
+
+    def read(tensor, *args, mesh_composer=None, **kw):
+        if mesh_composer is None:
+            try:
+                copies = ttnn.get_device_tensors(tensor)
+            except (RuntimeError, TypeError, AttributeError):
+                copies = None
+            if copies is not None and len(copies) > 1:
+                tensor = copies[0]
+        return to_torch(tensor, *args, mesh_composer=mesh_composer, **kw)
+
+    read._first_copy = True
+    ttnn.to_torch = read
+
+
+def chips(device):
+    """How many chips a device spans: 1 for one chip, N for a 1 x N mesh."""
+    n = getattr(device, "get_num_devices", None)
+    return int(n()) if callable(n) else 1
 
 
 def info(device):

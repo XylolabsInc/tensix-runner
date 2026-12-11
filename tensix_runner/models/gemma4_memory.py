@@ -22,6 +22,7 @@ class Budget:
 
     banks: int
     alignment: int
+    chips: int = 1  # a 1 x N mesh: ops.matrix splits whole-tile output columns over the chips
     resident: int = 0
     largest: int = 0
     scratch: int = 0
@@ -40,8 +41,11 @@ class Budget:
         self.resident += size * copies
         self.largest = max(self.largest, size // self.banks)
 
-    def matrix(self, ins, outs, fmt, *, sharded=False, experts=1, copies=1):
+    def matrix(self, ins, outs, fmt, *, sharded=False, experts=1, copies=1, split=False):
+        """split: a weight made by ops.matrix, which keeps 1/chips of its columns on each chip."""
         rows, cols = ceil_div(ins, 32), ceil_div(outs, 32)
+        if split and self.chips > 1 and outs % (32 * self.chips) == 0:
+            cols //= self.chips
         if sharded:
             cols = ceil_div(cols, self.banks) * self.banks
         self.pages(experts * rows * cols, TILE_BYTES[fmt], copies)
@@ -73,9 +77,10 @@ def _same_rows(ex, vocab):
     return all(torch.equal(a[i : i + 1024, :], b[i : i + 1024, :]) for i in range(0, vocab, 1024))
 
 
-def memory_budget(ex, c, ids, context, head, banks, alignment, compact=False, cores=None):
-    """Count only the requested layers, their KV reservations, the embedding and requested head."""
-    b = Budget(banks, alignment)
+def memory_budget(ex, c, ids, context, head, banks, alignment, compact=False, cores=None, chips=1):
+    """Count only the requested layers, their KV reservations, the embedding and requested head,
+    on each chip of a 1 x chips mesh."""
+    b = Budget(banks, alignment, chips)
     h, vocab, mlp = c.dim, c.vocab, c.intermediate
     native = kernels.enabled()
     b.pages(vocab, 2 * h)
@@ -89,11 +94,11 @@ def memory_budget(ex, c, ids, context, head, banks, alignment, compact=False, co
         q, kv = hd * c.heads, hd * c.kv_heads_of(kind)
         single_k = compact and c.k_eq_v and kind == "full_attention"
         qkv = q + kv * (1 if single_k else 2)
-        b.matrix(h, qkv, ex.formats[layer, "self_attn.q_proj"], sharded=native)
-        b.matrix(q, h, ex.formats[layer, "self_attn.o_proj"], sharded=native)
+        b.matrix(h, qkv, ex.formats[layer, "self_attn.q_proj"], sharded=native, split=True)
+        b.matrix(q, h, ex.formats[layer, "self_attn.o_proj"], sharded=native, split=True)
         for name in ("gate", "up", "down"):
             ins, outs = (mlp, h) if name == "down" else (h, mlp)
-            b.matrix(ins, outs, ex.formats[layer, f"mlp.{name}_proj"], sharded=native)
+            b.matrix(ins, outs, ex.formats[layer, f"mlp.{name}_proj"], sharded=native, split=True)
         if native:
             # native_weight uploads one tile row of unit scales while constructing each weight.
             b.workspace(ceil_div(max(qkv, mlp, h), 32) * TILE_BYTES["bf16"])
@@ -172,7 +177,7 @@ def memory_budget(ex, c, ids, context, head, banks, alignment, compact=False, co
                 b.pages(32, 32 * 4)  # the rescore and pick output for this row count
             b.workspace(32 * block * 2)
         else:
-            b.matrix(h, vocab, ex.head_format)
+            b.matrix(h, vocab, ex.head_format, split=True)
             b.workspace(32 * vocab * 2, 32 * vocab * 2)
     return b
 
@@ -181,6 +186,8 @@ def choose_layout(ex, c, ids, context, head, device, workspace=None):
     """Prefer the ordinary layout. Try the single-table, single-K layout for dense tied BFP8."""
     import ttnn
 
+    from ..device import chips
+
     view = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
     alignment = ttnn.device.get_dram_alignment()
     args = (ex, c, ids, context, head, view.num_banks, alignment)
@@ -188,7 +195,8 @@ def choose_layout(ex, c, ids, context, head, device, workspace=None):
     if kernels.enabled() and head:
         grid = device.compute_with_storage_grid_size()
         cores = grid.x * grid.y
-    budget = memory_budget(*args, cores=cores)
+    n = chips(device)
+    budget = memory_budget(*args, cores=cores, chips=n)
     if budget.fits(view):
         if workspace is not None:
             workspace.limit = view.num_banks * view.total_bytes_free_per_bank - budget.required
@@ -199,7 +207,7 @@ def choose_layout(ex, c, ids, context, head, device, workspace=None):
         and (not head or (ex.head_name == ex.embed_name and ex.head_format == "bf16"))
         and all(ex.formats[i, "mlp.down_proj"] == "bfp8" for i in ids)
     ):
-        budget = memory_budget(*args, compact=True)
+        budget = memory_budget(*args, compact=True, chips=n)
         if budget.fits(view):
             return True
     raise MemoryError(

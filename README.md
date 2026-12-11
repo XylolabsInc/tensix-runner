@@ -195,6 +195,22 @@ reader and the LM head through its device head (with `--topk-swar` enabling the 
 Qwen4 MoE also picks up the optional `mhc`, `ple`, `moe.router_fused` and sigmoid `gated_delta` kernels when present.
 `--trace` does not take the kernels' head.
 
+## Two chips
+
+```
+D=$(python -c 'import pathlib, ttnn; print(pathlib.Path(ttnn.__file__).parent)')/tt_metal/fabric/mesh_graph_descriptors
+TT_VISIBLE_DEVICES=2,3 TT_MESH_GRAPH_DESC_PATH=$D/p300_mesh_graph_descriptor.textproto \
+  tensix-runner bench exports/gemma-4-31B-Tenstorrent-Tensix/bfp8 --chips 2 --trace
+```
+
+`--chips 2` (on `pcc`, `run`, `chat` and `bench`) opens the two visible chips as one 1 x 2 mesh over a 1D fabric
+and runs the model tensor parallel: each matrix keeps half of its output columns on each chip (whole tiles, so
+every BFP block is packed exactly as on one chip), every product is gathered back to the full row over the chips'
+Ethernet links, and everything else (embedding, norms, attention, KV cache, sampling) is replicated. A matrix whose
+output width does not split into whole tiles is kept whole on both chips. Use the two chips of one p300c board with
+the p300 mesh graph descriptor. Gemma 4's DRAM plan counts each chip's share.
+`--kernels` runs on one chip only, and MoE expert weights are not split yet.
+
 ## Compare with transformers
 
 ```
@@ -249,10 +265,10 @@ All commands accept `-h` for help. `EXPORT` is an export directory; `NAME` ident
 | `download NAME` | `--repo ORG/NAME` (default `Xylolabs/NAME`), `--dir DIR` (default `exports/<repo name>`), `--variant FOLDER` (select a folder export) |
 | `info` | `--device-id 0` |
 | `check EXPORT` | `--host` or `--device` (default: packer only), `--layers` (comma-separated, default all), `--device-id 0` |
-| `pcc EXPORT` | `--layers` (default none), `--prefill 32` (positive; multiple of 32 for layers or drift), `--decode 2` (nonnegative), `--greedy 0`, `--mtp` (off), `--drift` (off), `--spec 0`, `--k 2`, `--verify 0`, `--window 0` (no override), `--bar 0.99`, `--device-id 0`, `--kernels PATH` (default `TENSIX_KERNELS`, else off), `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
-| `run EXPORT PROMPT` | `--image FILE` (one still image for Qwen3-VL), `--raw`, `--think`, `--trace` (all off), `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
-| `chat EXPORT` | `--system TEXT` (none), `--think`, `--trace` (off), `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
-| `bench EXPORT` | `--pp 512`, `--tg 128`, `--depth 0`, `--repeat 3`, `--max-seq 4096`, `--trace` (off), `--trace-mb 64`, `--device-id 0`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
+| `pcc EXPORT` | `--layers` (default none), `--prefill 32` (positive; multiple of 32 for layers or drift), `--decode 2` (nonnegative), `--greedy 0`, `--mtp` (off), `--drift` (off), `--spec 0`, `--k 2`, `--verify 0`, `--window 0` (no override), `--bar 0.99`, `--device-id 0`, `--chips 1`, `--kernels PATH` (default `TENSIX_KERNELS`, else off), `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
+| `run EXPORT PROMPT` | `--image FILE` (one still image for Qwen3-VL), `--raw`, `--think`, `--trace` (all off), `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
+| `chat EXPORT` | `--system TEXT` (none), `--think`, `--trace` (off), `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
+| `bench EXPORT` | `--pp 512`, `--tg 128`, `--depth 0`, `--repeat 3`, `--max-seq 4096`, `--trace` (off), `--trace-mb 64`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
 | `act EXPORT OBSERVATION OUTPUT` | `--eid 0`, `--profile safe\|lofi\|turbo` (default `safe`), `--trace` (off), `--trace-mb 64`, `--device-id 0`. Runs a GR00T-N1.7-3B observation and writes the action chunk to `OUTPUT`. |
 | `forecast EXPORT --input FILE.csv --horizon H` | `--device-id 0`. The CSV has a `value` column and an optional `series_id` column. |
 | `embed EXPORT TEXT...` | `--device-id 0`, `--max-seq 4096`, `--dimensions N` (native by default), `--truncate`. |

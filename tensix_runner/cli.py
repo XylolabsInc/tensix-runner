@@ -250,7 +250,7 @@ def cmd_info(a):
 
     from .device import info, open_device
 
-    dev = open_device(a.device_id)
+    dev = open_device(a.device_id, **_mesh(a))
     try:
         print(f"ttnn {version('ttnn')}: {info(dev)}")
     finally:
@@ -401,7 +401,11 @@ def cmd_act(a):
         )
         import ttnn
 
-        dev = open_device(a.device_id, trace_region_size=a.trace_mb << 20 if a.trace else 0)
+        dev = open_device(
+            a.device_id,
+            trace_region_size=a.trace_mb << 20 if a.trace else 0,
+            **_mesh(a),
+        )
         print(f"device: {info(dev)}", flush=True)
         model = Gr00tN1d7(
             ex,
@@ -467,7 +471,7 @@ def cmd_policy(a):
         _validate_policy_assets(ex, processor, obs[2])
         import ttnn
 
-        dev = open_device(a.device_id)
+        dev = open_device(a.device_id, **_mesh(a))
         try:
             model = Policy(ex, dev, processor)
             action = ttnn.to_torch(model.run(obs)).float()
@@ -505,7 +509,7 @@ def cmd_check(a):
             if a.device:
                 from .device import info, open_device
 
-                dev = open_device(a.device_id)
+                dev = open_device(a.device_id, **_mesh(a))
                 print(f"device: {info(dev)}", flush=True)
             t0 = time.monotonic()
             n, moved = check_matrices(ex, layers, a.host, dev)
@@ -533,7 +537,7 @@ def cmd_check(a):
                 if a.device:
                     from .device import info, open_device
 
-                    dev = open_device(a.device_id)
+                    dev = open_device(a.device_id, **_mesh(a))
                     print(f"device: {info(dev)}", flush=True)
 
                 def check_g(w, fmt):
@@ -576,7 +580,7 @@ def cmd_check(a):
             if a.device:
                 from .device import info, open_device
 
-                dev = open_device(a.device_id)
+                dev = open_device(a.device_id, **_mesh(a))
                 print(f"device: {info(dev)}", flush=True)
             n = ex.chronos3.check(a.host, dev, layers)
             how = (
@@ -620,7 +624,7 @@ def cmd_check(a):
             if a.device:
                 from .device import info, open_device
 
-                dev = open_device(a.device_id)
+                dev = open_device(a.device_id, **_mesh(a))
                 print(f"device: {info(dev)}", flush=True)
 
             def check_matrix(w, fmt):
@@ -907,7 +911,7 @@ def cmd_pcc(a):
             attention = AttentionCheck(ex.gigachat4.cfg, layers, a.prefill, len(tokens))
             if not attention.layers:
                 raise SystemExit("--attention-keys needs at least one MLA layer")
-        dev = open_device(a.device_id)
+        dev = open_device(a.device_id, **_mesh(a))
         print(f"device: {info(dev)}", flush=True)
         t0 = time.monotonic()
         # the whole model for greedy tokens, else only the layers compared (a verify check takes
@@ -1124,7 +1128,7 @@ def _granite_transcribe(a):
             top_k = 50 if a.top_k is None and temperature else a.top_k
             sampling = sampling_options(ex, temperature, top_k, a.seed)
         tok = tokenizer(ex)
-        dev = open_device(a.device_id)
+        dev = open_device(a.device_id, **_mesh(a))
         model = load(ex, dev, max_seq=a.max_seq)
         transcribe(
             model,
@@ -1182,7 +1186,7 @@ def cmd_transcribe(a):
 
         def load_model():
             nonlocal dev
-            dev = open_device(a.device_id)
+            dev = open_device(a.device_id, **_mesh(a))
             return load(ex, dev), tokenizer(ex)
 
         def show(text):
@@ -1219,7 +1223,9 @@ def _open_model(a, ex=None):
         if trace and getattr(ex, "model_type", None) == "glm4_moe_lite":
             raise NotImplementedError("glm4_moe_lite: traced decode is unsupported")
         _text_only(ex)
-        dev = open_device(a.device_id, trace_region_size=a.trace_mb << 20 if trace else 0)
+        dev = open_device(
+            a.device_id, trace_region_size=a.trace_mb << 20 if trace else 0, **_mesh(a)
+        )
         print(f"device: {info(dev)}", flush=True)
         t0 = time.monotonic()
         model = load(ex, dev, max_seq=a.max_seq, trace=trace, **_lofi_options(a))
@@ -1439,7 +1445,24 @@ def cmd_bench(a):
     return 0
 
 
+def _mesh(a):
+    """open_device's keyword for --chips N (N visible chips as one tensor-parallel mesh); none for
+    one chip."""
+    n = getattr(a, "chips", 1) or 1
+    if n > 1 and getattr(a, "kernels", None):
+        raise SystemExit("--kernels runs on one chip: drop it with --chips")
+    return {"chips": n} if n > 1 else {}
+
+
 def _kernel_args(p, help_text="a tensix-kernels checkout to run matrices with its dense reader"):
+    p.add_argument(
+        "--chips",
+        type=int,
+        default=1,
+        choices=(1, 2),
+        help="run on this many visible chips as one tensor-parallel mesh (matrices split by "
+        "output columns; set TT_VISIBLE_DEVICES to the two chips of one p300c board)",
+    )
     p.add_argument(
         "--kernels",
         metavar="PATH",

@@ -110,12 +110,35 @@ def join_heads(attention, decode_heads=None):
     return ttnn.experimental.nlp_concat_heads(attention, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
+_COLUMN_SPLIT = set()  # ids of matrices split by output columns over a mesh; linear() gathers them
+
+
 def matrix(device, w, fmt, kernel=True, *, interleaved=False):
     """A PyTorch [out, in] weight on the device as [in, out] at fmt, in DRAM (packed exactly): a
     dense-reader weight when the tensix-kernels path is on (kernels.py) and kernel is True, else a
-    ttnn tensor."""
+    ttnn tensor. On a 1 x N mesh (device.open_device with chips=N) each chip holds 1/N of the
+    output columns (whole tiles, so every bfp block packs as on one chip); a width that does not
+    split into whole tiles is kept whole on every chip."""
     import ttnn
 
+    from .device import chips
+
+    n = chips(device)
+    if n > 1:
+        split = w.shape[0] % (TILE * n) == 0
+        t = ttnn.as_tensor(
+            w.T.contiguous(),
+            dtype=weights.dtype(fmt),
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensorToMesh(device, dim=-1)
+            if split
+            else ttnn.ReplicateTensorToMesh(device),
+        )
+        if split:
+            _COLUMN_SPLIT.add(id(t))
+        return t
     if kernel and kernels.enabled():
         return kernels.Weight(device, w, fmt, interleaved=interleaved)
     return ttnn.to_device(weights.pack(w, fmt), device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -564,6 +587,14 @@ def linear(x, w, fidelity="hifi4", mc=None):
 
     if isinstance(w, kernels.Weight):
         return w(x, fidelity, mc or ttnn.DRAM_MEMORY_CONFIG)
+    if id(w) in _COLUMN_SPLIT:  # each chip computes its columns; the gather makes the full row
+        y = ttnn.linear(
+            x,
+            w,
+            compute_kernel_config=compute_config(fidelity, matmul=True, device=x.device()),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        return ttnn.all_gather(y, dim=3, memory_config=mc or ttnn.DRAM_MEMORY_CONFIG)
     return ttnn.linear(
         x,
         w,

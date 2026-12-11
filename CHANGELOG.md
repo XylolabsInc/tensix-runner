@@ -2,6 +2,11 @@
 
 ## Unreleased
 ### Added
+- `--chips 2` on `pcc`, `run`, `chat` and `bench`: tensor parallel over two visible chips as one 1 x 2 mesh (1D
+  fabric). Each matrix keeps half of its output columns, whole tiles, on each chip; the products are gathered
+  over the chips' Ethernet links; the rest is replicated. Gemma 4's DRAM plan counts each chip's share. On the two chips
+  of a Blackhole p300c, gemma-4-31B BFP8 (too large for one chip) matches transformers per layer (PCC 0.99998 or
+  more on layers 0, 30 and 59) and in full-model greedy 32 (32 of 32 steps).
 - GLM-4.6V-Flash text decoder (`glm4v_text`): BFP8 and BFP4 exports with device sampling (`top_k` 1 to 32); the BFP8
   export's full-model greedy 8 equals transformers on Blackhole ttsim.
 - GigaChat4 (`gigachat4`): GigaChat4-37B-A4B and its base with MLA and sparse attention, BFP8 and mixed BFP4 exports,
