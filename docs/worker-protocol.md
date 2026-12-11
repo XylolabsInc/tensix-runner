@@ -38,7 +38,7 @@ string. `id` is an opaque string that the client supplies.
 | `generate` | String `id`, integer arrays `tokens` and `stop_ids` with IDs below the loaded model's vocabulary size, integer `max_new`, and optional string `image` | `token` for each new token, then `done` | Each `token` has string `id` and integer `t`. The `done` fields are listed below. |
 | `forecast` | String `id`, array `series` of 1 to 1,024 arrays of 1 to 8,192 finite FP32 numbers or `null` (oldest first, at least one non-null per series), and integer `horizon` (1 to 1,024) | `forecast_result` | String `id`, numeric arrays `levels`, `quantiles` (per series, per level, `horizon` long), `mean` (per series, `horizon` long), and number `seconds` |
 | `embed` | String `id`, string array `inputs`, strings `pooling` and `dtype`, booleans `normalize` and `truncate`, integer or `null` `dimensions`, and integer `max_tokens` | `embed_start` then `embed_result` | The embedding frames are listed below. |
-| `transcribe` | String `id`, absolute WAV path `audio`, and optional string `language` | `transcript` | String `id`, string array `segments`, and numbers `audio_seconds` and `seconds` |
+| `transcribe` | String `id`, absolute WAV path `audio`, optional string `language` (Whisper), and optional `prompt`, `max_new`, `temperature`, `top_k` and `seed` (Granite Speech) | `transcript` | String `id`, string array `segments`, and numbers `audio_seconds` and `seconds` |
 | `speak` | Strings `id` and `text`, absolute WAV path `out`, and the optional fields below | `speech_result` | String `id`, integers `samples` and `sample_rate`, and number `seconds` |
 | `cancel` | String `id` | None | |
 | `encode` | String `text` | `encoded` | Integer array `ids` |
@@ -192,6 +192,9 @@ It rejects WAVs that exceed the resampling filter or host sample limits.
 Whisper transcribes independent 30-second windows greedily without timestamps. `language`
 is a Whisper language code. When omitted, the model detects the language in each window.
 Parakeet TDT transcribes the whole clip with greedy token-and-duration decoding and refuses `language`.
+Granite Speech transcribes 30-second windows without padding, greedily or, with a positive
+`temperature` (`top_k` 50 unless given, an optional `seed`), sampled. `prompt` is the task text
+after the audio (default: a punctuated transcript) and `max_new` caps each window (default 200).
 The worker replies once with `transcript`. `segments` holds one string per window that
 produced text, in the same order and with the same text as the CLI lines. `audio_seconds`
 is the duration of the input WAV before resampling or padding and `seconds` is the elapsed
@@ -235,7 +238,7 @@ offending `param`.
 | `forecast` | `forecast` on a non-Chronos-3 model, DRAM admission or other forecast validation failure, non-finite forecast output, or forecast execution failure. |
 | `embed` | A wrong model, unsupported field value, or input that fails the text or token limits. |
 | `audio` | The input `audio` or `ref_audio` WAV is unreadable or unsupported. |
-| `transcribe` | `transcribe` with a refused option or on a model other than Whisper or Parakeet TDT, `generate` on either, or transcription fails. |
+| `transcribe` | `transcribe` with a refused option or on a model other than Whisper, Parakeet TDT or Granite Speech, `generate` on any of them, or transcription fails. |
 | `speak` | `speak` with a refused option or on a model other than Qwen3-TTS, `generate` on Qwen3-TTS, or synthesis fails. |
 | `cancel` | A queued or running `forecast`, `embed`, `transcribe`, or `speak` was canceled before completion. |
 | `internal` | An oversize reply, invalid embedding vector, output WAV write failure, tokenizer, template, or cleanup failure, or another unexpected worker exception. |

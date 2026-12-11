@@ -30,8 +30,13 @@ _MAX_EMBED_METADATA = 2048
 _FORECAST_MAX_SERIES = 1024
 _FORECAST_MAX_LENGTH = 8192
 _FP32_MAX = float.fromhex("0x1.fffffep127")
-_SPEECH_REQUESTS = {"whisper": "transcribe", "parakeet_tdt": "transcribe", "qwen3_tts": "speak"}
-_JOB_TYPES = ("generate", "forecast", "embed", *_SPEECH_REQUESTS.values())
+_SPEECH_REQUESTS = {
+    "whisper": "transcribe",
+    "parakeet_tdt": "transcribe",
+    "qwen3_tts": "speak",
+    "granite_speech": "transcribe",
+}
+_JOB_TYPES = ("generate", "forecast", "embed", *dict.fromkeys(_SPEECH_REQUESTS.values()))
 
 
 class _FrameError(Exception):
@@ -267,7 +272,15 @@ _OPTIONAL_FIELDS = {
         "seed": _nonnegative,
     },
     "load": {"passes": lambda value: type(value) is int and value > 0},
-    "transcribe": {"language": _string, "notify_start": lambda value: isinstance(value, bool)},
+    "transcribe": {
+        "language": _string,
+        "notify_start": lambda value: isinstance(value, bool),
+        "prompt": _string,
+        "max_new": lambda value: type(value) is int and value > 0,
+        "temperature": _finite_number,
+        "top_k": _nonnegative,
+        "seed": _nonnegative,
+    },
     "speak": {
         "notify_start": lambda value: isinstance(value, bool),
         "speaker": _string,
@@ -552,7 +565,7 @@ class _Worker:
                 model = SynthesisModel(export)
                 tok = model.tokenizer
                 export_seconds = time.monotonic() - export_start
-            elif model_type in ("whisper", "parakeet_tdt"):
+            elif model_type in ("whisper", "parakeet_tdt", "granite_speech"):
                 tok = generate.tokenizer(export)
             if not (chronos or speech):
                 vocab_size = export.text_config["vocab_size"]
@@ -880,6 +893,10 @@ class _Worker:
         from .whisper_audio import ResampleError, read_wav, transcribe
 
         segments = []
+        if self._model_type == "granite_speech":
+            return self._granite_transcribe(request, segments)
+        if any(k in request for k in ("prompt", "max_new", "temperature", "top_k", "seed")):
+            raise ValueError("prompt, max_new and sampling fields require Granite Speech")
         if self._model_type == "parakeet_tdt":
             from .models.parakeet_tdt import transcribe as parakeet_transcribe
 
@@ -905,6 +922,36 @@ class _Worker:
                 request.get("language"),
                 lambda: (self.model, self.tokenizer),
                 segments.append,
+                read_audio=partial(_read_audio, read_wav),
+                check_canceled=self._check_canceled,
+            )
+        except ResampleError as exc:
+            raise _AudioError from exc
+        return {"type": "transcript", "segments": segments, "audio_seconds": audio_seconds}
+
+    def _granite_transcribe(self, request, segments):
+        from .generate import sampling_options
+        from .models.granite_speech import PROMPT, transcribe
+        from .whisper_audio import ResampleError, read_wav
+
+        if "language" in request:
+            raise ValueError("Granite Speech takes its task from prompt, not language")
+        sampling = None
+        if request.get("temperature"):
+            sampling = sampling_options(
+                self.export, request["temperature"], request.get("top_k", 50), request.get("seed")
+            )
+        elif "top_k" in request or "seed" in request:
+            raise ValueError("top_k and seed require a positive temperature")
+        try:
+            audio_seconds = transcribe(
+                self.model,
+                self.tokenizer,
+                request["audio"],
+                segments.append,
+                prompt=request.get("prompt", PROMPT),
+                max_new=request.get("max_new", 200),
+                sampling=sampling,
                 read_audio=partial(_read_audio, read_wav),
                 check_canceled=self._check_canceled,
             )

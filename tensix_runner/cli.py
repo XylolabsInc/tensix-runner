@@ -685,6 +685,12 @@ def cmd_pcc(a):
 
         ex = Export(a.export)
         try:
+            if ex.model_type == "granite_speech":
+                from . import granite_speech_pcc
+
+                return granite_speech_pcc.check(ex, a)
+            if a.stack == "projector":
+                raise NotImplementedError("--stack projector requires a Granite Speech export")
             return whisper_pcc.check(ex, a)
         finally:
             ex.close()
@@ -891,6 +897,8 @@ def _text_only(ex):
         raise NotImplementedError("Whisper requires transcribe or pcc --audio")
     if getattr(ex, "model_type", None) == "parakeet_tdt":
         raise NotImplementedError("Parakeet TDT requires transcribe or pcc --audio")
+    if getattr(ex, "model_type", None) == "granite_speech":
+        raise NotImplementedError("Granite Speech requires transcribe or pcc --audio")
     if getattr(ex, "model_type", None) == "qwen3_tts":
         raise NotImplementedError("use speak for Qwen3-TTS")
     if getattr(ex, "model_type", None) == "Gr00tN1d7":
@@ -914,7 +922,65 @@ def _generation_export(a):
     return ex
 
 
+def _granite_transcribe(a):
+    from .device import open_device
+    from .export import Export
+    from .generate import sampling_options, tokenizer
+    from .models import load
+    from .models.granite_speech import PROMPT, transcribe
+
+    if (
+        a.num_beams != 1
+        or a.task != "transcribe"
+        or a.timestamps
+        or a.previous
+        or a.prompt_ids is not None
+        or a.spec
+        or a.language is not None
+    ):
+        raise NotImplementedError(
+            "Granite Speech transcribes each window greedily or sampled, with --prompt for the task"
+        )
+    if not a.do_sample and (a.temperature, a.top_k, a.seed) != (None, None, None):
+        raise ValueError("--temperature, --top-k and --seed require --do-sample")
+    ex = Export(a.export)
+    dev = None
+    try:
+        check_modes(ex)
+        sampling = None
+        if a.do_sample:
+            temperature = 1.0 if a.temperature is None else a.temperature
+            top_k = 50 if a.top_k is None and temperature else a.top_k
+            sampling = sampling_options(ex, temperature, top_k, a.seed)
+        tok = tokenizer(ex)
+        dev = open_device(a.device_id)
+        model = load(ex, dev, max_seq=a.max_seq)
+        transcribe(
+            model,
+            tok,
+            a.wav,
+            lambda text: print(text, flush=True),
+            prompt=a.prompt or PROMPT,
+            max_new=a.max_new,
+            sampling=sampling,
+        )
+    finally:
+        try:
+            if dev is not None:
+                import ttnn
+
+                ttnn.close_device(dev)
+        finally:
+            ex.close()
+
+
 def cmd_transcribe(a):
+    from .export import checkpoint_model_type
+
+    if checkpoint_model_type(a.export) == "granite_speech":
+        return _granite_transcribe(a)
+    if a.prompt is not None or (a.temperature, a.top_k, a.seed) != (None, None, None):
+        raise NotImplementedError("--prompt and sampling options require Granite Speech")
     from .device import open_device
     from .export import Export
     from .generate import tokenizer
@@ -1370,8 +1436,9 @@ def main(argv=None):
     p.add_argument("--language", help="Whisper language code")
     p.add_argument(
         "--stack",
-        choices=("frontend", "encoder", "decoder"),
-        help="Whisper tower for layer checks; Parakeet TDT: frontend or decoder layer kinds",
+        choices=("frontend", "encoder", "decoder", "projector"),
+        help="Whisper tower for layer checks; Parakeet TDT: frontend or decoder layer kinds; "
+        "Granite Speech: encoder, decoder or projector",
     )
     p.add_argument("--layers", help="comma-separated layers to compare one by one")
     p.add_argument("--input", help="Chronos-3 history CSV")
@@ -1490,6 +1557,12 @@ def main(argv=None):
     p.add_argument("--condition-on-prev-tokens", dest="previous", action="store_true")
     p.add_argument("--prompt-ids", help="previous-window prompts are unsupported")
     p.add_argument("--spec", action="store_true")
+    p.add_argument("--prompt", help="Granite Speech task prompt (default: punctuated transcript)")
+    p.add_argument("--max-new", type=int, default=200, help="Granite Speech tokens per window")
+    p.add_argument("--max-seq", type=int, default=1024, help="Granite Speech KV cache length")
+    p.add_argument("--temperature", type=float, help="Granite Speech sampling temperature")
+    p.add_argument("--top-k", type=int, help="Granite Speech sampling candidates (default 50)")
+    p.add_argument("--seed", type=int, help="Granite Speech sampling seed")
     _kernel_args(p)
     p.set_defaults(fn=cmd_transcribe)
     for name, fn, what in (

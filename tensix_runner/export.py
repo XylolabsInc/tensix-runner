@@ -266,7 +266,12 @@ class Export:
             self.speech_config = Config.read(self.config)
             frontend(self.root)
             self.speech_formats = declarations(self, self.speech_config)
-        self.formats = self._formats()
+        if model_type == "granite_speech":
+            from .models.granite_speech import layer_formats
+
+            self.formats = layer_formats(self)
+        else:
+            self.formats = self._formats()
         if glm:
             from .models.glm47_export import Layout
 
@@ -277,6 +282,10 @@ class Export:
 
             self.prefix = "backbone."
             self.layout = Layout(self)
+        elif model_type == "granite_speech":
+            from .models.granite_speech import tensor_names
+
+            self.prefix = tensor_names(self.weight_map)[1]
         else:
             self.prefix = self._prefix()
         if self.speech:
@@ -372,7 +381,11 @@ class Export:
     def model_type(self):
         if self.config.get("model_type") in ("chronos3", GRANITE_VISION):
             return self.config["model_type"]
-        if self.config.get("model_type") in ("qwen3_tts", "qwen3_tts_tokenizer_12hz"):
+        if self.config.get("model_type") in (
+            "qwen3_tts",
+            "qwen3_tts_tokenizer_12hz",
+            "granite_speech",
+        ):
             return self.config["model_type"]
         return self.text_config.get("model_type") or self.config.get("model_type")
 
@@ -478,6 +491,10 @@ class Export:
             raise NotImplementedError("Chronos-3 has a forecast head")
         if self.inkling is not None:
             return self.inkling.precision_of("unembed.weight")
+        if self.model_type == "granite_speech" and "lm_head" not in self.manifest:
+            from .models.granite_speech import matrix_format
+
+            return matrix_format(self, self.head_name)
         default = getattr(self, "_default_head_format", "bf16")
         fmt = self.manifest.get("lm_head", default)
         if fmt not in FORMATS:
@@ -652,6 +669,10 @@ class Export:
             raise ExportError(f"{self.root}: lm_head_tensor {declared!r} is not a tensor name")
         if declared in self.weight_map:
             return declared
+        if self.model_type == "granite_speech":
+            from .models.granite_speech import tensor_names
+
+            return tensor_names(self.weight_map)[2]
         if declared is not None and declared.split(".")[-2:] == ["lm_head", "weight"]:
             raise ExportError(
                 f"{self.root}: quant4.json's lm_head_tensor names {declared}, which the "

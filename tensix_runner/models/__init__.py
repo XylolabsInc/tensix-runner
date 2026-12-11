@@ -16,6 +16,7 @@ FAMILIES = {
     "lfm3": "lfm3",
     "mistral": "llama",
     "granite": "granite",
+    "granite_speech": "granite_speech",
     "ministral3": "llama",
     "gpt_oss": "gpt_oss",
     "hunyuan_v1_dense": "hunyuan",
@@ -74,6 +75,9 @@ def check_modes(export, *, trace=False, speculative=False):
         "cohere_transcribe_v2",
     ):
         raise NotImplementedError(f"{export.model_type} does not support speculative text decoding")
+    if (trace or speculative) and getattr(export, "model_type", None) == "granite_speech":
+        mode = "trace" if trace else "speculative decode and MTP"
+        raise NotImplementedError(f"granite_speech: {mode}")
     if (trace or speculative) and getattr(export, "model_type", None) in (
         "flung",
         "lfm3",
@@ -144,6 +148,10 @@ def load(export, device, **kw):
         from .granite import Granite
 
         return Granite(export, device, **kw)
+    if family == "granite_speech":
+        from .granite_speech import GraniteSpeech
+
+        return GraniteSpeech(export, device, **kw)
     if family == "hunyuan":
         from .hunyuan import Hunyuan
 

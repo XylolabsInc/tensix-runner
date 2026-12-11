@@ -62,6 +62,7 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | Chronos-3 | chronos-3-large (BFP4) | Blackhole | layers |
 | Whisper | whisper-large-v3 (BFP4) | Blackhole | full model (transcription) |
 | Whisper | whisper-large-v3-turbo (BFP4) | Blackhole | layers |
+| Granite Speech | granite-speech-4.1-2b (BFP8) | Blackhole, Wormhole | full model (transcription) on Blackhole, layers on Wormhole |
 | Cohere Transcribe 2.0 | Cohere-Transcribe-2.0 / 2.0-Nano (BFP8) | Blackhole | tiny end-to-end |
 | Parakeet TDT | parakeet-tdt-0.6b-v3 (FP32, RNE9 matrices) | Blackhole, Wormhole | full model (transcription) on Blackhole, layers on Wormhole |
 | GR00T | GR00T-N1.7 / N1.6 / N1.5 / N1-2B (BFP8, BFP4) | Blackhole | tiny end-to-end |
@@ -220,7 +221,7 @@ All commands accept `-h` for help. `EXPORT` is an export directory; `NAME` ident
 | `act EXPORT OBSERVATION OUTPUT` | `--eid 0`, `--profile safe\|lofi\|turbo` (default `safe`), `--trace` (off), `--trace-mb 64`, `--device-id 0`. Runs a GR00T-N1.7-3B observation and writes the action chunk to `OUTPUT`. |
 | `forecast EXPORT --input FILE.csv --horizon H` | `--device-id 0`. The CSV has a `value` column and an optional `series_id` column. |
 | `embed EXPORT TEXT...` | `--device-id 0`, `--max-seq 4096`, `--dimensions N` (native by default), `--truncate`. |
-| `transcribe EXPORT FILE.wav` | `--language CODE` (Whisper only; default: detected for each 30-second window), `--device-id 0`. Prints each window's text in order (Parakeet TDT: one line for the clip). |
+| `transcribe EXPORT FILE.wav` | `--language CODE` (Whisper only; default: detected for each 30-second window), `--device-id 0`. Prints each window's text in order (Parakeet TDT: one line for the clip). Granite Speech also takes `--prompt TEXT`, `--max-new N` and `--do-sample` with `--temperature`, `--top-k` and `--seed`. |
 | `speak EXPORT TEXT --out FILE.wav` | `--speaker NAME` (CustomVoice, default Ryan), `--language NAME` (default automatic), `--instruct TEXT`, `--ref-audio FILE.wav` with `--ref-text TEXT` (Base), `--greedy` or `--seed N`, `--device-id 0` |
 
 For `pcc`, `--greedy`, `--spec` and `--window` are nonnegative. `--verify` is zero or 2 to 32 (2 to 8 with kernels);

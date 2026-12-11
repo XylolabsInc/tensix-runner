@@ -156,11 +156,11 @@ class Sampling:
 
 
 def sampling_options(export, temperature=None, top_k=None, seed=None):
-    """Validate an optional LFM3 sampling request before starting generation."""
+    """Validate an optional LFM3 or Granite Speech sampling request before generation."""
     if temperature is None and top_k is None and seed is None:
         return None
-    if export.model_type != "lfm3":
-        raise NotImplementedError("text sampling options require LFM3")
+    if export.model_type not in ("lfm3", "granite_speech"):
+        raise NotImplementedError("text sampling options require LFM3 or Granite Speech")
     if type(temperature) not in (int, float) or not 0 <= temperature <= 3.4e38:
         raise ValueError("temperature must be a finite nonnegative number")
     if temperature == 0 and (top_k is not None or seed is not None):

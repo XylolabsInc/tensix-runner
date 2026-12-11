@@ -2,6 +2,10 @@
 
 ## Unreleased
 ### Added
+- Granite Speech 4.1 2B (`granite_speech`): Conformer encoder with its CTC branch, Q-Former projector and Granite
+  decoder on the device, transcribing 30-second windows greedily or sampled through `transcribe` and the worker's
+  `transcribe` frames; checked per layer on Blackhole and Wormhole ttsim and with a full-model transcription of one clip
+  equal to transformers on Blackhole ttsim (BFP8 export).
 - granite-embedding-748m-vision-r2 (`granite_vision`): bidirectional ModernBERT text encoder, SigLIP2 NaFlex vision tower
   with its Q-Former, and single- or multi-vector embeddings through `embed` and the worker's `embed` frames; checked on
   Blackhole ttsim (full model for texts, 4 of 27 vision layers for images). On Wormhole ttsim one token of a 208-token
