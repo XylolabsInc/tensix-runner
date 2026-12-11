@@ -243,6 +243,17 @@ least 1, and at most 7 with `--kernels`.
 transformers runs the export in float32 on the CPU, which needs host memory of about twice the bf16 export size plus
 the activations.
 
+For a model whose transformers reference does not fit the device host's memory, write the reference on another host
+and read it back on the device host:
+
+```
+tensix-runner pcc EXPORT --greedy 32 --reference ref.pt --reference-only   # any host, no device
+tensix-runner pcc EXPORT --greedy 32 --reference ref.pt                    # reads ref.pt instead of running transformers
+```
+
+The file records a digest of the export (its config, and each shard's header, first and last MiB), the prompt, the
+step count and any overrides; a reference made for anything else is refused.
+
 ## Check an export
 
 ```
@@ -265,7 +276,7 @@ All commands accept `-h` for help. `EXPORT` is an export directory; `NAME` ident
 | `download NAME` | `--repo ORG/NAME` (default `Xylolabs/NAME`), `--dir DIR` (default `exports/<repo name>`), `--variant FOLDER` (select a folder export) |
 | `info` | `--device-id 0` |
 | `check EXPORT` | `--host` or `--device` (default: packer only), `--layers` (comma-separated, default all), `--device-id 0` |
-| `pcc EXPORT` | `--layers` (default none), `--prefill 32` (positive; multiple of 32 for layers or drift), `--decode 2` (nonnegative), `--greedy 0`, `--mtp` (off), `--drift` (off), `--spec 0`, `--k 2`, `--verify 0`, `--window 0` (no override), `--bar 0.99`, `--device-id 0`, `--chips 1`, `--kernels PATH` (default `TENSIX_KERNELS`, else off), `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
+| `pcc EXPORT` | `--layers` (default none), `--prefill 32` (positive; multiple of 32 for layers or drift), `--decode 2` (nonnegative), `--greedy 0`, `--mtp` (off), `--drift` (off), `--spec 0`, `--k 2`, `--verify 0`, `--window 0` (no override), `--bar 0.99`, `--reference FILE` (none), `--reference-only`, `--device-id 0`, `--chips 1`, `--kernels PATH` (default `TENSIX_KERNELS`, else off), `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
 | `run EXPORT PROMPT` | `--image FILE` (one still image for Qwen3-VL), `--raw`, `--think`, `--trace` (all off), `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
 | `chat EXPORT` | `--system TEXT` (none), `--think`, `--trace` (off), `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
 | `bench EXPORT` | `--pp 512`, `--tg 128`, `--depth 0`, `--repeat 3`, `--max-seq 4096`, `--trace` (off), `--trace-mb 64`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |

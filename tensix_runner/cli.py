@@ -765,6 +765,22 @@ def _check_pcc_args(a, *, lfm3=False):
             raise SystemExit(f"--k: {e}") from None
 
 
+def _reference_only(a, ex, tokens):
+    """pcc --greedy N --reference FILE --reference-only: transformers' greedy reference into FILE,
+    with no device (for a host with the memory the reference needs)."""
+    from . import pcc
+
+    if not (a.greedy and a.reference) or a.window or a.layers or a.drift or a.mtp:
+        raise SystemExit("--reference-only takes --greedy N and --reference FILE, nothing else")
+    rope = ex.text_config.get("rope_scaling") or ex.text_config.get("rope_parameters") or {}
+    if rope.get("rope_type", rope.get("type")) == "longrope":
+        raise SystemExit("--reference-only does not support LongRoPE exports")
+    t0 = time.monotonic()
+    want, _ = pcc.greedy_reference(ex, tokens[: a.prefill], a.greedy, cache=a.reference)
+    print(f"reference: {want} in {time.monotonic() - t0:.0f} s -> {a.reference}", flush=True)
+    return 0
+
+
 def cmd_pcc(a):
     explicit = getattr(a, "prompt_ids", None)
     if explicit is not None and (a.image or getattr(a, "audio", None) or is_chronos3(a.export)):
@@ -911,6 +927,8 @@ def cmd_pcc(a):
             attention = AttentionCheck(ex.gigachat4.cfg, layers, a.prefill, len(tokens))
             if not attention.layers:
                 raise SystemExit("--attention-keys needs at least one MLA layer")
+        if getattr(a, "reference_only", False):
+            return _reference_only(a, ex, tokens)
         dev = open_device(a.device_id, **_mesh(a))
         print(f"device: {info(dev)}", flush=True)
         t0 = time.monotonic()
@@ -997,8 +1015,13 @@ def cmd_pcc(a):
             # transformers first: the device decodes its tokens (teacher forcing), so a tie
             # within bf16 rounding at one step leaves the later steps comparable
             prompt = tokens[: a.prefill]
+            ref = getattr(a, "reference", None)
             want, logits = pcc.greedy_reference(
-                ex, prompt, a.greedy, pcc.reference_overrides(model, overrides)
+                ex,
+                prompt,
+                a.greedy,
+                pcc.reference_overrides(model, overrides),
+                **({"cache": ref} if ref else {}),
             )
             if len(want) != a.greedy or len(logits) != a.greedy:
                 raise ValueError(
@@ -1717,6 +1740,17 @@ def main(argv=None):
     )
     p.add_argument(
         "--free-running", action="store_true", help="greedy steps on each model's own IDs"
+    )
+    p.add_argument(
+        "--reference",
+        metavar="FILE",
+        help="--greedy: read transformers' reference from FILE when it matches the export, "
+        "prompt and steps, else write it there",
+    )
+    p.add_argument(
+        "--reference-only",
+        action="store_true",
+        help="with --greedy and --reference: write the reference without opening a device",
     )
     p.add_argument(
         "--mtp",

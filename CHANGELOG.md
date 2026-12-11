@@ -2,6 +2,10 @@
 
 ## Unreleased
 ### Added
+- `pcc --greedy N --reference FILE`: transformers' greedy reference is read from FILE when it was made for the same
+  export, prompt, step count and overrides (anything else is refused), and written there otherwise;
+  `--reference-only` writes it without opening a device, so a model whose float32 reference does not fit the device
+  host's memory can take its reference from a larger host.
 - `--chips 2` on `pcc`, `run`, `chat` and `bench`: tensor parallel over two visible chips as one 1 x 2 mesh (1D
   fabric). Each matrix keeps half of its output columns, whole tiles, on each chip; the products are gathered
   over the chips' Ethernet links; the rest is replicated. Gemma 4's DRAM plan counts each chip's share. On the two chips

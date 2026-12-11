@@ -410,12 +410,57 @@ def reference(export, tokens, layers, overrides=None, *, mixers=None, attention=
     return rec
 
 
-def greedy_reference(export, tokens, n, overrides=None):
+def export_id(export):
+    """A digest of the export's config.json and, per weight shard, its name, size, safetensors
+    header and first and last MiB: different weights give a different id at little cost."""
+    import hashlib
+
+    h = hashlib.sha256((export.root / "config.json").read_bytes())
+    for f in sorted(export.root.glob("*.safetensors")):
+        size = f.stat().st_size
+        h.update(f"{f.name} {size}".encode())
+        with open(f, "rb") as fh:
+            head = int.from_bytes(fh.read(8), "little")
+            h.update(fh.read(min(head, size)))
+            h.update(fh.read(1 << 20))
+            fh.seek(max(0, size - (1 << 20)))
+            h.update(fh.read())
+    return h.hexdigest()
+
+
+def _reference_key(export, tokens, n, overrides):
+    return {
+        "export": export_id(export),
+        "tokens": [int(t) for t in tokens],
+        "n": int(n),
+        "overrides": json.dumps(overrides, sort_keys=True, default=str),
+    }
+
+
+def greedy_reference(export, tokens, n, overrides=None, cache=None):
     """Transformers' greedy continuation (n tokens) on the CPU, and each step's logits
     [vocab] before any final softcap (Gemma's tanh(x / cap) * cap is undone). Each token is the
     argmax of its own logits row, stepping the model on its KV cache, so an end-of-sequence token
     does not end the generation early and is never masked: exactly n tokens and n logits rows come
-    back."""
+    back. cache: a file that holds this reference (read when its export, prompt, step count and
+    overrides match, ValueError when they do not), or receives it after it is computed, so a
+    model too large for one host's memory can take its reference from another."""
+    key = _reference_key(export, tokens, n, overrides) if cache is not None else None
+    if cache is not None and Path(cache).is_file():
+        saved = torch.load(cache, map_location="cpu", weights_only=True)
+        diff = [k for k, v in key.items() if saved.get(k) != v]
+        if diff:
+            raise ValueError(f"{cache} holds a reference for a different {', '.join(diff)}")
+        return [int(t) for t in saved["want"]], list(saved["logits"].double().unbind(0))
+    want, logits = _greedy_reference(export, tokens, n, overrides)
+    if cache is not None:
+        tmp = Path(f"{cache}.tmp")
+        torch.save({**key, "want": want, "logits": torch.stack(logits)}, tmp)
+        tmp.replace(cache)
+    return want, logits
+
+
+def _greedy_reference(export, tokens, n, overrides=None):
     m = _hf_model(export, overrides)
     cache_name = getattr(export, "model_type", None) in ("nemotron_h", "lfm3")
     suppressed = getattr(m, "_tensix_suppressed_ids", ())
