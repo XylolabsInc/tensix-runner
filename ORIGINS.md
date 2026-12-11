@@ -25,7 +25,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 183 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 188 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 193 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
@@ -107,7 +107,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/rldx.py` | ours |  | 210 | 1 | RLDX-1.1 GR-1 policy graph |
 | `tensix_runner/models/rldx_action.py` | ours |  | 82 | 1 | GR-1 action flow and joint projections |
 | `tensix_runner/models/rldx_io.py` | ours |  | 125 | 5 | GR-1 export, observations and token positions |
-| `tensix_runner/models/speech_audio.py` | ours |  | 231 | 3 | The 12 Hz speech tokenizer's codec decoder and WAV input and output |
+| `tensix_runner/models/speech_audio.py` | ours |  | 234 | 3 | The 12 Hz speech tokenizer's codec decoder and WAV input and output |
 | `tensix_runner/models/whisper.py` | ours |  | 158 | 7 | Whisper encoder and decoder with cross-attention and greedy transcription |
 | `tensix_runner/models/whisper_config.py` | ours |  | 112 | 5 | Whisper export declarations and audio front-end checks |
 | `tensix_runner/models/z_image/__init__.py` | ours |  | 0 | 0 | Z-Image model package |
@@ -191,7 +191,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_qwen3.py` | ours |  | 257 | 16 | the Llama family on the host: RoPE against transformers, config refusals, loading without q/k norms |
 | `tests/test_qwen35.py` | ours |  | 66 | 4 |  |
 | `tests/test_qwen35_moe.py` | ours |  | 307 | 5 | Qwen3.5 MoE export, packing and routing tests |
-| `tests/test_qwen3_tts.py` | ours |  | 346 | 9 | Speech manifests, frame scheduling, sampling and WAV handling |
+| `tests/test_qwen3_tts.py` | ours |  | 350 | 9 | Speech manifests, frame scheduling, sampling and WAV handling |
 | `tests/test_qwen3_vl.py` | ours |  | 552 | 17 | Qwen3-VL image input, tensor layouts and layer checks |
 | `tests/test_reference_file.py` | ours |  | 31 | 3 | The greedy reference file: written, read back, and refused for another export, prompt, step count or overrides |
 | `tests/test_review_fixes.py` | ours |  | 184 | 6 | Regression tests for the 2026-11-28 review fixes, mostly on the host with stand-ins for the device; the decode sharding and compute-config tests use ttnn (and ttsim) |
@@ -320,6 +320,8 @@ counted on 2026-12-12 after the greedy reference file was added, the same way.
 the opt-in decode matmul program was added, the same way.
 `CHANGELOG.md`, `tensix_runner/models/glm47_moe.py` and `tests/test_glm47_export.py` were counted again on 2026-12-12
 after the GLM-4.7-Flash decode fix, the same way.
+`CHANGELOG.md`, `tensix_runner/models/speech_audio.py` and `tests/test_qwen3_tts.py` were counted again on 2026-12-12
+after the Qwen3-TTS vocoder fix, the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

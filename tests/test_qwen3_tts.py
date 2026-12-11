@@ -672,7 +672,11 @@ def test_transpose_impulse_and_causal_taps(tt, monkeypatch):
     tt.DRAM_MEMORY_CONFIG = None
     tt.to_memory_config = lambda y, mc: y
 
+    tt.Conv2dConfig = lambda **kw: SimpleNamespace(**kw)
+
     def conv1d(**kw):
+        # the sliding-window configuration goes to DRAM: in L1_SMALL it filled up across utterance lengths
+        assert kw["conv_config"].config_tensors_in_dram
         x = kw["input_tensor"][0].transpose(1, 2)
         if kw["padding"]:
             x = F.pad(x, kw["padding"])
@@ -680,7 +684,7 @@ def test_transpose_impulse_and_causal_taps(tt, monkeypatch):
         return result.transpose(1, 2)[None]
 
     def transpose(**kw):
-        assert kw["mirror_kernel"]
+        assert kw["mirror_kernel"] and kw["conv_config"].config_tensors_in_dram
         x = kw["input_tensor"][0].transpose(1, 2)
         y = F.conv_transpose1d(x, kw["weight_tensor"].squeeze(2), stride=kw["stride"][1])
         return y.transpose(1, 2)[None]

@@ -163,6 +163,9 @@ class AudioWeights:
             "dtype": ttnn.bfloat16,
             "bias_tensor": ttnn.from_torch(bias.reshape(1, 1, 1, -1)) if bias is not None else None,
             "compute_config": ops.compute_config("hifi4", matmul=True, device=self.device),
+            # Each shape's sliding-window configuration stays cached with its program. In L1_SMALL (24 KiB by
+            # default) it ran out within one utterance over about 5 s, or after a few lengths on one device.
+            "conv_config": ttnn.Conv2dConfig(config_tensors_in_dram=True),
         }
         if transpose:
             y = ttnn.conv_transpose2d(

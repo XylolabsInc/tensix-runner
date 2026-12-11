@@ -139,6 +139,12 @@
 - Qwen3.5-family prefill (Qwen3.5, Qwen3.6, Qwen3.8 and their MoE exports) runs again: it borrows Qwen3's greedy
   pick, which now norms through `_norm_final`, and that method was not borrowed (AttributeError at the first
   prefill).
+- Qwen3-TTS speaks utterances longer than about 5 s, and keeps speaking on one device: the vocoder's convolutions keep
+  their sliding-window configuration in DRAM (`Conv2dConfig.config_tensors_in_dram`). In L1_SMALL, where TT-NN puts
+  it by default and keeps it with each cached program, `speak` ran out of memory for a 4.6 s utterance, and a device
+  reused across utterances (the worker) ran out after a few lengths. On a Blackhole p300c chip, 0.6B-CustomVoice
+  BFP4 now speaks a 27 s utterance, and 0.6B-Base BFP4 five voice-cloned utterances of 3.8 to 11 s in a row on one
+  device.
 - GLM-4.7-Flash decodes again: its MLP took SwiGLU's fidelity choice without the `bfp4_lofi` flag SwiGLU gained for
   Gemma 4, and stopped with an AttributeError at the first decode step.
 - A traced decode is released when a prompt is prefilled (Qwen3 and the families built on its decoder, Qwen3.5,
