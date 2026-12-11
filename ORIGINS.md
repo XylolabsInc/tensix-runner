@@ -158,6 +158,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_embedding.py` | ours |  | 275 | 4 | Embedding metadata, tokenizer limits, worker frames and CLI output |
 | `tests/test_export.py` | ours |  | 155 | 4 | Export loading on synthetic exports: formats, prefixes, the head's name and tie rules, refusals, and the host check |
 | `tests/test_export_device.py` | ours |  | 15 | 1 |  |
+| `tests/test_families.py` | ours |  | 29 | 1 | Every model class's prefill and decode reach only methods the class has (borrowed methods included) |
 | `tests/test_flung.py` | ours |  | 157 | 11 | FLUNG-8B RoPE, SwiGLU, manifest, and sampling host tests |
 | `tests/test_forecast_worker.py` | ours |  | 218 | 6 | Chronos-3 forecast requests in the worker, on the host |
 | `tests/test_gemma4.py` | ours |  | 182 | 15 | Gemma 4 on the host: which layer's KV cache each layer reads, the RoPE frequencies of both layer types (against transformers where it is installed), and gemma-4-12B's KV heads, keys as values and loading without per-layer inputs |
@@ -324,6 +325,7 @@ after the GLM-4.7-Flash decode fix, the same way.
 after the Qwen3-TTS vocoder fix, the same way.
 `CHANGELOG.md`, `tensix_runner/pcc.py` and `tests/test_packed_load.py` were counted again on 2026-12-12 after the
 packed-reference fix, the same way.
+`tests/test_families.py` was counted on 2026-12-12 when it was added, the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,
