@@ -105,6 +105,10 @@
   moves these two logits to the tie.
 
 ### Fixed
+- FLUNG-8B, Granite with a vocabulary that is not a multiple of 32, Hunyuan and Granite Speech take the argmax of
+  row-major logits. TT-NN 0.83.0 reduces the last dimension of a tiled tensor on one core: on a Blackhole p300c
+  chip that took 370 ms of every FLUNG-8B denoising step (128 rows of 151,936 logits) against 2.5 ms row-major, and
+  4 to 6 ms of every decode step of the others against 0.1 ms. The ids are the same.
 - `bench` repeats its prompt sentence past the longest requested `--pp` or `--depth`, so `--depth 4096` runs instead of
   stopping at about 4,000 available prompt tokens.
 - The Gemma 4 expert test allows TT-NN softmax rounding and native Q0.30 rounding in its routing weights.

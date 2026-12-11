@@ -781,7 +781,7 @@ class Flung:
                 self.embedding_norm_t,
                 compute_kernel_config=ops.compute_config("hifi4", matmul=True, device=self.device),
             )
-        ids = ttnn.argmax(logits, dim=-1)
+        ids = ttnn.argmax(ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT), dim=-1)
         ids_rm = ttnn.reshape(ttnn.to_layout(ids, ttnn.ROW_MAJOR_LAYOUT), (1, BLOCK_SIZE))
         return ttnn.reshape(
             ttnn.embedding(ids_rm, self.embedding, layout=ttnn.TILE_LAYOUT),
@@ -951,7 +951,10 @@ class Flung:
                 t_ref=t_ref_vec,
                 return_flow=True,
             )
-            ids = ttnn.to_torch(ttnn.argmax(logits, dim=-1)).reshape(-1).to(torch.int64).tolist()
+            ids = ttnn.to_torch(
+                ttnn.argmax(ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT), dim=-1)
+            )
+            ids = ids.reshape(-1).to(torch.int64).tolist()
             if prev_ids is not None:
                 unchanged = unchanged + 1 if ids == prev_ids else 0
             if i == steps - 1:

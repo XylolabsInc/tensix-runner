@@ -224,6 +224,8 @@ class Hunyuan(Qwen3):
         import ttnn
 
         logits = ops.linear(h, self.head, ops.fidelity_for(self.export.head_format))
-        top = ttnn.argmax(logits, dim=3)
+        rm = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(logits)
+        top = ttnn.argmax(rm, dim=3)
+        ttnn.deallocate(rm)
         return top

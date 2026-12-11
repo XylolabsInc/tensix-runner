@@ -119,6 +119,8 @@ class Granite(Qwen3):
         import ttnn
 
         logits = self._head_logits(h)
-        top = ttnn.argmax(logits, dim=3)
+        rm = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(logits)
+        top = ttnn.argmax(rm, dim=3)
+        ttnn.deallocate(rm)
         return top

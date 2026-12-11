@@ -418,12 +418,9 @@ def test_head_scaling_and_argmax_layout(fake_ttnn, monkeypatch, vocab):
     monkeypatch.setattr(ops, "linear", Mock(return_value=raw))
     assert model._head_top1(h) is fake_ttnn.argmax.return_value
     fake_ttnn.multiply.assert_not_called()
-    if vocab % 32:
-        fake_ttnn.to_layout.assert_not_called()
-        fake_ttnn.argmax.assert_called_once_with(raw, dim=3)
-    else:
-        fake_ttnn.to_layout.assert_called_once_with(raw, fake_ttnn.ROW_MAJOR_LAYOUT)
-        fake_ttnn.argmax.assert_called_once_with(fake_ttnn.to_layout.return_value, dim=3)
+    # row-major for every vocabulary: TT-NN reduces a tiled last dimension on one core
+    fake_ttnn.to_layout.assert_called_once_with(raw, fake_ttnn.ROW_MAJOR_LAYOUT)
+    fake_ttnn.argmax.assert_called_once_with(fake_ttnn.to_layout.return_value, dim=3)
     assert model._head_logits(h, scaled=True) is fake_ttnn.multiply.return_value
     fake_ttnn.multiply.assert_called_once_with(raw, 1.0 / 16.0)
 

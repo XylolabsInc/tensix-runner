@@ -25,7 +25,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 130 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 134 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 168 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
@@ -63,7 +63,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/chronos3_inputs.py` | ours |  | 96 | 5 | Time series patches and forecast inputs |
 | `tensix_runner/models/chronos3_pcc.py` | ours |  | 121 | 3 | Forecast and layer comparison against the CPU reference |
 | `tensix_runner/models/cohere_transcribe_v2.py` | ours |  | 295 | 6 | Cohere Transcribe 2.0 and 2.0-Nano Conformer ASR runner with single-bucket trace lifecycle and 10 ms alignment |
-| `tensix_runner/models/flung.py` | ours |  | 422 | 26 | FLUNG-8B semi-AR flow-matching Text-DiT runner and sampling |
+| `tensix_runner/models/flung.py` | ours |  | 423 | 26 | FLUNG-8B semi-AR flow-matching Text-DiT runner and sampling |
 | `tensix_runner/models/gemma4.py` | ours |  | 411 | 22 | Gemma 4's text models (gemma-4-E2B, gemma-4-E4B with per-layer inputs; gemma-4-12B) on one chip |
 | `tensix_runner/models/gemma4_memory.py` | ours |  | 112 | 3 | Gemma 4 DRAM planning and chunked LM head |
 | `tensix_runner/models/gemma4_moe.py` | ours |  | 256 | 10 | Gemma 4 expert packing, routing and grouped matmuls |
@@ -168,7 +168,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_glm4v_text.py` | ours |  | 235 | 9 | Synthetic GLM4V checkpoint, exact loading, rotary and generation |
 | `tests/test_gpt_oss.py` | ours |  | 410 | 11 | gpt-oss export, routing and layer checks |
 | `tests/test_gr00t_n17.py` | ours |  | 199 | 8 | GR00T-N1.7-3B algebraic, trace cleanup, and CLI host tests |
-| `tests/test_granite.py` | ours |  | 254 | 4 | Granite config, loading, scaling and weight checks |
+| `tests/test_granite.py` | ours |  | 253 | 4 | Granite config, loading, scaling and weight checks |
 | `tests/test_granite_speech.py` | ours |  | 137 | 5 | Granite Speech config, export layout, formats, prompt, windows and packing |
 | `tests/test_granite_vision.py` | ours |  | 145 | 8 | Synthetic Granite-Embedding-748M-Vision-R2 export, geometry, input and device tests |
 | `tests/test_hunyuan.py` | ours |  | 282 | 6 | Hunyuan loading, format inference and weight checks |
@@ -292,6 +292,9 @@ The GigaChat4 change (`tensix_runner/models/gigachat4.py`, `tensix_runner/models
 2026-12-11 against tt-metal v0.81.1; both columns of those rows are current.
 The GLM-4.6V-Flash text change (`tensix_runner/models/glm4v_text.py`, `tests/test_glm4v_text.py` and the files it
 touches) was counted on 2026-12-11 against tt-metal v0.81.1; both columns of those rows are current.
+`CHANGELOG.md`, `tensix_runner/models/flung.py`, `tensix_runner/models/granite.py`,
+`tensix_runner/models/granite_speech.py`, `tensix_runner/models/hunyuan.py` and `tests/test_granite.py` were counted
+again on 2026-12-11 after the row-major argmax fix, the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

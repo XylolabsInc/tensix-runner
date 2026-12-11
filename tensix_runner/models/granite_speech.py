@@ -875,7 +875,7 @@ class GraniteSpeech(Granite):
         logits = sample_logits(
             self._head_logits(h, scaled=True), sampling, position, seen=self.seen
         )
-        top = ttnn.argmax(logits, dim=3)
+        top = ttnn.argmax(ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT), dim=3)
         return int(ttnn.to_torch(top).reshape(-1)[0])
 
     def prefill(self, tokens, *, audio=None, sampling=None):
