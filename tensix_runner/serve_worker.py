@@ -592,7 +592,7 @@ class _Worker:
 
     def _load_image(self, request):
         if request["trace"] or request["kernels"]:
-            raise ValueError("Z-Image-Turbo requires trace:false and kernels:false")
+            raise ValueError("image generation requires trace:false and kernels:false")
         start = time.monotonic()
         pipeline = image_api.load_pipeline(request["dir"], device_id=request["device_id"])
         try:
@@ -604,7 +604,7 @@ class _Worker:
         self.image_pipeline, self.device_info = pipeline, info
         return {
             "type": "loaded",
-            "family": image_api.FAMILY,
+            "family": image_api.pipeline_family(pipeline),
             "max_seq": image_api.TEXT_POSITIONS,
             "seconds": time.monotonic() - start,
             "device": info,
@@ -745,7 +745,7 @@ class _Worker:
             params = image_api.ImageRequest(
                 **{name: request[name] for name in image_api.REQUEST_FIELDS}
             )
-            params.validate()
+            params.validate(image_api.pipeline_family(self.image_pipeline))
             start = time.monotonic()
             png = image_api.generate_png(
                 self.image_pipeline, params, cancelled=self._is_canceled, on_progress=on_progress

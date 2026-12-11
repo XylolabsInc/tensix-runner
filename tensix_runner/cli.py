@@ -16,7 +16,7 @@ tensix-runner embed EXPORT TEXT... [--max-seq 4096] [--dimensions N] [--truncate
     [--image FILE]... [--query] [--multi-vector]
     normalized embeddings as a JSON array (images and token vectors: granite_vision)
 tensix-runner image EXPORT_DIR PROMPT --out FILE.png
-    generate one PNG with Z-Image-Turbo
+    generate one PNG with Z-Image-Turbo or Ming-Image (RGBA)
 tensix-runner run EXPORT PROMPT [--max-new 256] [--raw] [--think]   one prompt, greedy
 tensix-runner chat EXPORT [--system TEXT]                           a conversation on the terminal
 tensix-runner transcribe EXPORT FILE.wav [--language CODE]   text from consecutive audio windows
@@ -122,7 +122,16 @@ def _download_layout(files, variant):
     candidates = {p.split("/", 1)[0] for p in files if "/" in p}
     if "" in image_roots:
         candidates.difference_update(
-            ("text_encoder", "transformer", "vae", "tokenizer", "scheduler")
+            (
+                "text_encoder",
+                "transformer",
+                "vae",
+                "tokenizer",
+                "scheduler",
+                "mllm",
+                "connector",
+                "condition",
+            )
         )
     declared = {p for p in candidates if f"{p}/quant4.json" in files}
     if variant is None and (root_declared or (not declared and has_weights(""))):
@@ -224,7 +233,7 @@ def cmd_download(a):
 
         ex = Export(path)
         try:
-            if ex.z_image is None:
+            if ex.z_image is None and ex.ming_image is None:
                 ex.part(ex.head_name)  # validate the head and shard index before reporting success
         finally:
             ex.close()
@@ -1586,8 +1595,17 @@ def cmd_image(a):
         width, height = a.size
         seed = image_api.resolve_seed(a.seed)
         print(f"Seed: {seed}", file=sys.stderr, flush=True)
-        request = image_api.ImageRequest(a.prompt, width, height, a.steps, a.guidance, seed)
-        request.validate()
+        family = image_api.export_family(a.export) or image_api.FAMILY
+        steps = image_api.FAMILY_STEPS[family] if a.steps is None else a.steps
+        guidance = (
+            a.guidance
+            if a.guidance is not None
+            else "1"
+            if family == image_api.MING_FAMILY
+            else "0"
+        )
+        request = image_api.ImageRequest(a.prompt, width, height, steps, guidance, seed)
+        request.validate(family)
         if interrupted:
             return 130
         pipeline = image_api.load_pipeline(a.export, device_id=a.device_id)
@@ -1840,7 +1858,9 @@ def main(argv=None):
         "--truncate", action="store_true", help="truncate overlong inputs from the right"
     )
     p.set_defaults(fn=cmd_embed)
-    p = sub.add_parser("image", help="generate one PNG with Z-Image-Turbo", allow_abbrev=False)
+    p = sub.add_parser(
+        "image", help="generate one PNG with Z-Image-Turbo or Ming-Image", allow_abbrev=False
+    )
     p.add_argument("export", metavar="EXPORT_DIR", help="the image bundle's directory")
     p.add_argument("prompt", help="text to render as an image")
     p.add_argument("--out", required=True, metavar="FILE.png", help="destination PNG path")
@@ -1854,11 +1874,16 @@ def main(argv=None):
     p.add_argument(
         "--steps",
         type=int,
-        default=image_api.DEFAULT_STEPS,
+        default=None,
         metavar="K",
-        help="inference steps, 2 to 100",
+        help="inference steps, 2 to 100 (default 9 for Z-Image-Turbo, 12 for Ming-Image)",
     )
-    p.add_argument("--guidance", default="0", metavar="0", help="Z-Image-Turbo guidance")
+    p.add_argument(
+        "--guidance",
+        default=None,
+        metavar="G",
+        help="guidance: 0 for Z-Image-Turbo (the default), 0 to 1 for Ming-Image (default 1)",
+    )
     p.add_argument("--seed", type=int, metavar="U32", help="unsigned 32-bit seed")
     p.add_argument("--device-id", type=int, default=0, metavar="N", help="device index")
     p.set_defaults(fn=cmd_image)

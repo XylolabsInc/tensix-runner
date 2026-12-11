@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
-"""Shared host entry points for Z-Image-Turbo requests and PNG output."""
+"""Shared host entry points for image requests (Z-Image-Turbo, Ming-Image) and PNG output."""
 
 import json
 import re
@@ -9,6 +9,7 @@ import signal
 from collections.abc import Callable, Collection
 from contextlib import suppress
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -17,9 +18,12 @@ from typing import Protocol, Self
 from .device import DeviceInfo
 
 FAMILY = "z_image_turbo"
+MING_FAMILY = "bailingmm_moe_v2_lite"
+FAMILIES = (FAMILY, MING_FAMILY)
 TEXT_POSITIONS = 512
 DEFAULT_SIZE = "1024x1024"
 DEFAULT_STEPS = 9
+FAMILY_STEPS = {FAMILY: DEFAULT_STEPS, MING_FAMILY: 12}
 MAX_PNG_BYTES = 8_388_608
 MAX_METADATA_BYTES = 2_048
 _MAX_SEED = 2**32 - 1
@@ -102,21 +106,47 @@ class ImagePipeline(Protocol):
         ...
 
 
-def is_image_export(export_root: str | Path) -> bool:
+def export_family(export_root: str | Path) -> str | None:
+    """The image family of an export's root config, or None."""
     try:
         config = json.loads((Path(export_root).expanduser() / "config.json").read_text("utf-8"))
     except (OSError, ValueError):
-        return False
-    return isinstance(config, dict) and config.get("model_type") == FAMILY
+        return None
+    family = config.get("model_type") if isinstance(config, dict) else None
+    return family if family in FAMILIES else None
+
+
+def is_image_export(export_root: str | Path) -> bool:
+    return export_family(export_root) is not None
+
+
+def pipeline_family(pipeline) -> str:
+    return getattr(pipeline, "family", FAMILY)
 
 
 def load_pipeline(export_root: str | Path, *, device_id: int) -> ImagePipeline:
     root = Path(export_root).expanduser()
-    if not is_image_export(root):
-        raise ImageRequestError("model", "image generation requires a Z-Image-Turbo export")
+    family = export_family(root)
+    if family is None:
+        raise ImageRequestError(
+            "model", "image generation requires a Z-Image-Turbo or Ming-Image export"
+        )
+    if family == MING_FAMILY:
+        from .models.ming_image.pipeline import MingImagePipeline
+
+        return MingImagePipeline.load(root, device_id=device_id)
     from .models.z_image.pipeline import ZImagePipeline
 
     return ZImagePipeline.load(root, device_id=device_id)
+
+
+def _no_guidance(value) -> bool:
+    """Ming-Image applies classifier-free guidance only above 1: accept 0 to 1."""
+    try:
+        number = Decimal(value) if isinstance(value, str) else Decimal(repr(float(value)))
+    except (InvalidOperation, ValueError, OverflowError):
+        return False
+    return number.is_finite() and 0 <= number <= 1
 
 
 def parse_size(value: str) -> tuple[int, int]:
@@ -147,7 +177,7 @@ class ImageRequest:
     n: int = 1
     negative_prompt: str | None = None
 
-    def validate(self) -> None:
+    def validate(self, family: str = FAMILY) -> None:
         if len(self.prompt) > 32_000 or not self.prompt.strip():
             raise ImageRequestError("prompt", "prompt must be nonblank and at most 32000 scalars")
         try:
@@ -163,11 +193,19 @@ class ImageRequest:
             )
         if not 2 <= self.steps <= 100:
             raise ImageRequestError("steps", "steps must be an integer from 2 to 100")
-        zero = (
-            _ZERO.fullmatch(self.guidance) if isinstance(self.guidance, str) else self.guidance == 0
-        )
-        if not zero:
-            raise ImageRequestError("guidance", "Z-Image-Turbo requires guidance 0")
+        if family == MING_FAMILY:
+            if not _no_guidance(self.guidance):
+                raise ImageRequestError(
+                    "guidance", "Ming-Image runs without guidance: guidance from 0 to 1"
+                )
+        else:
+            zero = (
+                _ZERO.fullmatch(self.guidance)
+                if isinstance(self.guidance, str)
+                else self.guidance == 0
+            )
+            if not zero:
+                raise ImageRequestError("guidance", "Z-Image-Turbo requires guidance 0")
         _validate_seed(self.seed)
         if self.n != 1:
             raise ImageRequestError("n", "n must equal 1")
@@ -194,12 +232,13 @@ def _check_canceled(cancelled: Callable[[], bool]) -> None:
         raise ImageCanceled("image generation canceled")
 
 
-def encode_png(rgb: bytes, width: int, height: int) -> bytes:
+def encode_png(rgb: bytes, width: int, height: int, channels: int = 3) -> bytes:
     from PIL import Image
 
-    if not isinstance(rgb, bytes) or len(rgb) != width * height * 3:
+    if not isinstance(rgb, bytes) or len(rgb) != width * height * channels:
         raise RuntimeError("the image pipeline returned an invalid RGB8 buffer")
-    with Image.frombytes("RGB", (width, height), rgb) as image, BytesIO() as output:
+    mode = {3: "RGB", 4: "RGBA"}[channels]
+    with Image.frombytes(mode, (width, height), rgb) as image, BytesIO() as output:
         image.save(output, format="PNG")
         return output.getvalue()
 
@@ -241,7 +280,8 @@ def generate_png(
         cancelled,
     )
     _check_canceled(cancelled)
-    png = encode_png(rgb, request.width, request.height)
+    channels = getattr(pipeline, "channels", 3)
+    png = encode_png(rgb, request.width, request.height, *(() if channels == 3 else (channels,)))
     _check_canceled(cancelled)
     if len(png) > MAX_PNG_BYTES:
         raise ImageReplyTooLarge(f"PNG is {len(png)} bytes, limit is {MAX_PNG_BYTES} bytes")

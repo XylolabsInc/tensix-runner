@@ -30,14 +30,14 @@ def _nodes(tensor, start, end):
     return ttnn.slice(tensor, [0, 0, 0, start], [1, 1, 1, end])
 
 
-def make_schedule(device, steps: int):
+def make_schedule(device, steps: int, shift: float = 3.0):
     import ttnn
 
     if type(steps) is not int or not 2 <= steps <= 100:
         raise ValueError("steps must be an integer from 2 to 100")
     order = fp32_indices(device, steps)
     u = ttnn.divide(ttnn.rsub(order, steps - 1), steps - 1)
-    sigma = ttnn.divide(ttnn.multiply(u, 3.0), ttnn.add(ttnn.multiply(u, 2.0), 1.0))
+    sigma = ttnn.divide(ttnn.multiply(u, shift), ttnn.add(ttnn.multiply(u, shift - 1.0), 1.0))
     tau = ttnn.multiply(ttnn.rsub(ttnn.multiply(sigma, 1000.0), 1000.0), 0.001)
     delta = ttnn.subtract(_nodes(sigma, 1, steps), _nodes(sigma, 0, steps - 1))
     return Schedule(sigma, tau, delta)

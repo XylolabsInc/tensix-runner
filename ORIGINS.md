@@ -25,9 +25,10 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 215 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 219 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 198 | 0 | documentation |
+| `README.md` | ours |  | 199 | 0 | documentation |
+| `docs/ming-image-export.md` | ours |  | 111 | 0 | Ming-Image-0.2-Design bundle schema, pipeline and checks |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
 | `docs/worker-protocol.md` | ours |  | 232 | 1 | the worker's wire contract, protocol 1 |
 | `docs/zimage-export.md` | ours |  | 180 | 0 | Z-Image-Turbo bundle schema and reference readback |
@@ -44,10 +45,10 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/__init__.py` | ours |  | 3 | 1 | tensix-runner: Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices through ttnn |
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
-| `tensix_runner/cli.py` | ours |  | 829 | 14 | tensix-runner's command line |
+| `tensix_runner/cli.py` | ours |  | 831 | 14 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 62 | 8 |  |
 | `tensix_runner/embedding.py` | ours |  | 100 | 1 | Text embedding batches and CLI |
-| `tensix_runner/export.py` | ours |  | 498 | 4 |  |
+| `tensix_runner/export.py` | ours |  | 509 | 4 |  |
 | `tensix_runner/flung_pcc.py` | ours |  | 87 | 7 | FLUNG-8B denoising-step comparison against the export's own model and sampler |
 | `tensix_runner/forecast.py` | ours |  | 50 | 1 | CSV input and forecast output |
 | `tensix_runner/generate.py` | ours |  | 219 | 4 | Prompts, stop tokens and the generation loop |
@@ -55,10 +56,10 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/granite_speech_reference.py` | ours |  | 112 | 6 | Granite Speech reference rows recorded with transformers on the CPU |
 | `tensix_runner/granite_vision_input.py` | adapted | IBM's granite-embedding-748m-vision-r2, `processing_modernvbert_granite_naflex_qformer.py` at `7998c8b`, Apache-2.0 | 64 | 2 | NaFlex grid, patches, image prompt and short-query templates; the grid search, the short-query rule and its templates follow the upstream processor |
 | `tensix_runner/granite_vision_pcc.py` | ours |  | 74 | 5 | Granite-Embedding-748M-Vision-R2 layer and embedding checks against transformers |
-| `tensix_runner/image_api.py` | ours |  | 108 | 2 | Image pipeline interface, validation, and PNG output |
+| `tensix_runner/image_api.py` | ours |  | 131 | 2 | Image pipeline interface, validation, and PNG output |
 | `tensix_runner/kernels.py` | ours |  | 97 | 3 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 83 | 8 | A layer's paged KV cache for one sequence |
-| `tensix_runner/models/__init__.py` | ours |  | 105 | 1 | The model families, by the checkpoint's model_type |
+| `tensix_runner/models/__init__.py` | ours |  | 107 | 1 | The model families, by the checkpoint's model_type |
 | `tensix_runner/models/chronos3.py` | ours |  | 173 | 8 | Chronos-3 encoder and forecast head |
 | `tensix_runner/models/chronos3_export.py` | ours |  | 166 | 2 | Chronos-3 export validation and weight packing |
 | `tensix_runner/models/chronos3_inputs.py` | ours |  | 96 | 5 | Time series patches and forecast inputs |
@@ -91,6 +92,13 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/lfm3.py` | ours |  | 240 | 6 | LFM3 text decoder, short-convolution state and mixed attention |
 | `tensix_runner/models/llama_memory.py` | ours |  | 80 | 2 | Phi-4 DRAM fit checks for the Llama decoder |
 | `tensix_runner/models/maxwell_moe.py` | ours |  | 432 | 10 | Maxwell MoE decoder with 4-stream Sinkhorn mHC, HC head and sigmoid routing with expert bias |
+| `tensix_runner/models/ming_image/__init__.py` | ours |  | 0 | 0 | Ming-Image model package |
+| `tensix_runner/models/ming_image/bundle.py` | ours |  | 323 | 6 | Ming-Image bundle validation, stacked tile decode and native tile loading |
+| `tensix_runner/models/ming_image/condition.py` | ours |  | 117 | 12 | Ming-Image prompt layout, video RoPE positions, Qwen2 connector and projections |
+| `tensix_runner/models/ming_image/dit.py` | ours |  | 64 | 1 | Ming-Image DiT: Z-Image blocks with two caption sources and windowed padding |
+| `tensix_runner/models/ming_image/mllm.py` | ours |  | 190 | 12 | Bailing MoE v2 prefill: video RoPE, group-limited sigmoid routers and batched experts |
+| `tensix_runner/models/ming_image/pipeline.py` | ours |  | 60 | 4 | Ming-Image conditioning, FP32 denoise loop and RGBA decode |
+| `tensix_runner/models/ming_image/vae.py` | ours |  | 98 | 4 | Qwen-Image VAE decoder for one frame in flattened NHWC |
 | `tensix_runner/models/minicpm5.py` | ours |  | 263 | 3 | MiniCPM5 MoE decoder (gated attention), validation, DRAM plan and device sampling |
 | `tensix_runner/models/minicpm5_moe.py` | ours |  | 143 | 7 | MiniCPM5 sigmoid router with correction bias, stock sparse and moe8 experts, shared expert |
 | `tensix_runner/models/ministral3.py` | ours |  | 116 | 6 | Ministral 3 text decoder with YaRN and position-dependent query scaling |
@@ -115,13 +123,13 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/z_image/_metal.py` | ours |  | 32 | 8 | Launch and schedule bundled Metalium data-movement programs |
 | `tensix_runner/models/z_image/bundle.py` | ours |  | 337 | 8 | Z-Image bundle validation and native tile loading |
 | `tensix_runner/models/z_image/caption.py` | ours |  | 61 | 5 | Z-Image tokenizer and cache-free Qwen3 prefill |
-| `tensix_runner/models/z_image/dit.py` | ours |  | 166 | 7 | Native DiT weights, projections, refiners and joint blocks |
+| `tensix_runner/models/z_image/dit.py` | ours |  | 170 | 7 | Native DiT weights, projections, refiners and joint blocks |
 | `tensix_runner/models/z_image/indices.cpp` | ours |  | 18 | 4 | FP32 indices for the schedule and Fourier features |
 | `tensix_runner/models/z_image/patch.py` | ours |  | 34 | 2 | Device patch rows, learned padding and inverse patchify |
 | `tensix_runner/models/z_image/philox.cpp` | ours |  | 36 | 4 | Indexed Philox words and open-interval uniform mapping |
 | `tensix_runner/models/z_image/pipeline.py` | ours |  | 63 | 5 | Device caption conditioning and FP32 denoise loop |
-| `tensix_runner/models/z_image/pixels.cpp` | ours |  | 39 | 4 | BF16 denormalization and exact HWC byte packing on the device |
-| `tensix_runner/models/z_image/pixels.py` | ours |  | 19 | 2 | RGB packing dispatch, byte readback and PNG encoding |
+| `tensix_runner/models/z_image/pixels.cpp` | ours |  | 40 | 4 | BF16 denormalization and exact HWC byte packing on the device |
+| `tensix_runner/models/z_image/pixels.py` | ours |  | 20 | 2 | RGB packing dispatch, byte readback and PNG encoding |
 | `tensix_runner/models/z_image/positions.cpp` | ours |  | 20 | 5 | Device assembly of padded image and caption positions |
 | `tensix_runner/models/z_image/positions.py` | ours |  | 42 | 4 | Three-axis positions and gathers from exported rotary tables |
 | `tensix_runner/models/z_image/rng.py` | ours |  | 40 | 1 | Index-addressed Philox normal stream through generic_op and TT-NN |
@@ -137,7 +145,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/qwen3_vl_pcc.py` | ours |  | 94 | 2 | Qwen3-VL image prompt checks against transformers |
 | `tensix_runner/rldx_check.py` | ours |  | 38 | 2 | GR-1 stage shapes and comparison metrics |
 | `tensix_runner/rope.py` | ours |  | 60 | 3 | Rotary position embedding in Hugging Face's layout (rotate_half: the first and second halves of each head pair up), for ttnn.experimental.rotary_embedding_hf |
-| `tensix_runner/serve_worker.py` | ours |  | 489 | 7 | stdin/stdout worker, protocol 1 |
+| `tensix_runner/serve_worker.py` | ours |  | 491 | 7 | stdin/stdout worker, protocol 1 |
 | `tensix_runner/speech_export.py` | ours |  | 113 | 2 | Speech export indices and BFP tile records |
 | `tensix_runner/speech_pcc.py` | ours |  | 138 | 1 | Speech layer comparison against the offline reference |
 | `tensix_runner/speech_reference.py` | ours |  | 129 | 5 | Reference layer rows recorded with the qwen-tts package |
@@ -182,6 +190,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_kv.py` | ours |  | 57 | 10 |  |
 | `tests/test_lfm3.py` | ours |  | 207 | 7 | Synthetic LFM3 text and Omni export, generation and packing tests |
 | `tests/test_maxwell_moe.py` | ours |  | 152 | 11 | Maxwell MoE host tests: config, compact expert formats, exact expert packing, Sinkhorn tables, DRAM budget |
+| `tests/test_ming_image.py` | ours |  | 193 | 7 | Ming-Image tiny bundle, prompt layout, request rules and the MoE on a device |
 | `tests/test_minicpm5.py` | ours |  | 180 | 7 | MiniCPM5 MoE config, synthetic export layout, exact packing, DRAM plan, sampling and router reference tests |
 | `tests/test_nemotron_h.py` | ours |  | 550 | 11 | Nemotron-H layout, reference and mixer tests, including the dense 4B schedule |
 | `tests/test_ops.py` | ours |  | 348 | 5 | compute_config's matmul accumulation: bf16 on ttsim's Wormhole only, fp32 everywhere else (needs the ttnn package, no device) |
@@ -207,6 +216,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_zimage_device.py` | ours |  | 260 | 8 | DiT device parity against the step-1 oracles and 256x256 fixtures |
 | `tests/test_zimage_oracles.py` | ours |  | 110 | 7 | Z-Image-Turbo host oracle parity |
 | `tests/test_zimage_vae.py` | ours |  | 188 | 9 | BF16 VAE, RGB bytes, and DRAM allocation replay checks |
+| `tools/ming_image/device_check.py` | ours |  | 261 | 14 | Ming-Image per-layer and end-to-end device checks against a reference capture |
+| `tools/ming_image/reduce_bundle.py` | ours |  | 61 | 4 | Ming-Image reduced-layer bundle copy for simulator end-to-end checks |
+| `tools/ming_image/reference.py` | ours |  | 127 | 10 | Ming-Image CPU reference capture with the upstream code |
 | `tools/zimage/oracles.py` | ours |  | 72 | 2 | Z-Image-Turbo FP32 seed, schedule, patch and rotary oracles |
 | `tools/zimage/reduce_bundle.py` | ours |  | 76 | 9 | Smaller Z-Image bundles with a few DiT blocks for smoke tests |
 | `tools/zimage/reference.py` | ours |  | 170 | 14 | CPU Diffusers boundary tracing |
@@ -343,6 +355,9 @@ after the bit-exact decode mode, the same way.
 reference-only import fix, the same way.
 `CHANGELOG.md`, `tensix_runner/models/gemma4.py` and `tests/test_gemma4_moe.py` were counted again on 2026-12-12 after
 the float32 residual stream, the same way.
+The Ming-Image-0.2-Design change (`tensix_runner/models/ming_image/`, `tools/ming_image/`, `docs/ming-image-export.md`,
+`tests/test_ming_image.py` and the files it touches, including the shared Z-Image modules) was counted on 2026-12-12
+against tt-metal v0.81.1; both columns of those rows are current.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

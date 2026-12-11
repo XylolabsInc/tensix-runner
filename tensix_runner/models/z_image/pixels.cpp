@@ -33,10 +33,11 @@ static uint8_t rgb_byte(uint16_t bf16) {
 }
 
 void kernel_main() {
-    constexpr auto rgb_args = TensorAccessorArgs<0>();
+    constexpr uint32_t channels = get_compile_time_arg_val(0);
+    constexpr auto rgb_args = TensorAccessorArgs<1>();
     constexpr auto out_args = TensorAccessorArgs<rgb_args.next_compile_time_args_offset()>();
     constexpr uint32_t tile_bytes = 2048;
-    constexpr uint32_t page_bytes = 96;
+    constexpr uint32_t page_bytes = 32 * channels;
     const uint32_t first = get_arg_val<uint32_t>(0);
     const uint32_t last = get_arg_val<uint32_t>(1);
     const auto rgb = TensorAccessor(rgb_args, get_arg_val<uint32_t>(2), tile_bytes);
@@ -51,10 +52,10 @@ void kernel_main() {
         noc_async_read_barrier();
         invalidate_l1_cache();
         for (uint32_t pixel = 0; pixel < 32; ++pixel) {
-            // RGB occupies the first three columns in the two left 16x16 faces.
+            // The channels occupy the first columns in the two left 16x16 faces.
             const uint32_t offset = (pixel / 16) * 512 + (pixel % 16) * 16;
-            for (uint32_t channel = 0; channel < 3; ++channel) {
-                dst[3 * pixel + channel] = rgb_byte(src[offset + channel]);
+            for (uint32_t channel = 0; channel < channels; ++channel) {
+                dst[channels * pixel + channel] = rgb_byte(src[offset + channel]);
             }
         }
         noc_async_write(page, out.get_noc_addr(i), page_bytes);

@@ -68,6 +68,7 @@ class Export:
     inkling = None
     embedding = None
     z_image = None
+    ming_image = None
 
     def __init__(self, root, *, _tokenizer=False):
         self.root = Path(root).expanduser()
@@ -93,6 +94,15 @@ class Export:
                 self.z_image = ZImageBundle(self.root)
                 self.config = self.z_image.config
                 self.manifest = self.z_image.manifest
+                self.weight_map, self.formats, self._handles = {}, {}, {}
+                self.prefix = ""
+                return
+            if model_type == "bailingmm_moe_v2_lite":
+                from .models.ming_image.bundle import MingBundle
+
+                self.ming_image = MingBundle(self.root)
+                self.config = self.ming_image.config
+                self.manifest = self.ming_image.manifest
                 self.weight_map, self.formats, self._handles = {}, {}, {}
                 self.prefix = ""
                 return
@@ -411,6 +421,7 @@ class Export:
             "qwen3_tts_tokenizer_12hz",
             "granite_speech",
             "z_image_turbo",
+            "bailingmm_moe_v2_lite",
         ):
             return self.config["model_type"]
         return self.text_config.get("model_type") or self.config.get("model_type")
@@ -520,6 +531,8 @@ class Export:
         """The LM head's format ("bf16" unless quant4.json or family defaults say otherwise)."""
         if self.z_image is not None:
             raise NotImplementedError("Z-Image-Turbo uses a caption encoder")
+        if self.ming_image is not None:
+            raise NotImplementedError("Ming-Image conditions a DiT and has no LM head")
         if self.model_type == "chronos3":
             raise NotImplementedError("Chronos-3 has a forecast head")
         if self.inkling is not None:
@@ -691,6 +704,8 @@ class Export:
         else `lm_head.weight`, else the embedding where `tie_word_embeddings` is true."""
         if self.z_image is not None:
             raise NotImplementedError("Z-Image-Turbo uses a caption encoder")
+        if self.ming_image is not None:
+            raise NotImplementedError("Ming-Image conditions a DiT and has no LM head")
         if self.model_type == "chronos3":
             raise NotImplementedError("Chronos-3 has a forecast head")
         if self.model_type == "flung":
@@ -922,6 +937,8 @@ class Export:
         self._handles.clear()
         if self.z_image is not None:
             self.z_image.close()
+        if self.ming_image is not None:
+            self.ming_image.close()
         if self.codec is not None:
             self.codec.close()
         if self.inkling is not None:

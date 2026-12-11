@@ -155,7 +155,10 @@ class DiTBlock:
     """One noise refiner, caption refiner or joint block with 32-row full SDPA chunks."""
 
     def __init__(self, device, weights, name):
-        if isinstance(weights, TransformerComponent):
+        # Another family's component class can declare the same reads with native_dit_component.
+        if isinstance(weights, TransformerComponent) or (
+            getattr(type(weights), "native_dit_component", False) is True
+        ):
             read = weights.get
             refiners = weights.config["n_refiner_layers"]
             layers = weights.config["n_layers"]
@@ -209,7 +212,7 @@ class DiTBlock:
         self.ffn_in, self.ffn_out = norm("ffn_norm1"), norm("ffn_norm2")
         self.modulate = None if kind == "context_refiner" else BlockModulation(device, read, name)
 
-    def _attention(self, rows, cos, sin):
+    def _attention(self, rows, cos, sin, windows=None):
         import ttnn
 
         q, k, v = ops.split_qkv(ops.linear(rows, self.qkv), HEADS, HEADS)
@@ -219,6 +222,8 @@ class DiTBlock:
         k = ttnn.experimental.rotary_embedding_hf(
             ops.rms_norm(k, self.k_norm, EPS), cos, sin, is_decode_mode=False
         )
+        # windows, when given, are cumulative row boundaries that confine attention to blocks.
+        extra = {} if windows is None else {"cu_window_seqlens": windows}
         joined = ops.join_heads(
             ttnn.transformer.scaled_dot_product_attention(
                 q,
@@ -229,11 +234,12 @@ class DiTBlock:
                 program_config=self.sdpa,
                 compute_kernel_config=ops.compute_config(),
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                **extra,
             )
         )
         return ops.linear(joined, self.out)
 
-    def __call__(self, rows, rotary, time=None):
+    def __call__(self, rows, rotary, time=None, windows=None):
         """Consume tiled [1,1,S,3840] rows and matching device cos/sin tensors."""
         import ttnn
 
@@ -244,7 +250,7 @@ class DiTBlock:
         if self.modulate is not None:
             mod = self.modulate(time)
             attn_in = ttnn.multiply(attn_in, mod.attn_scale)
-        attention = ops.rms_norm(self._attention(attn_in, cos, sin), self.attn_out, EPS)
+        attention = ops.rms_norm(self._attention(attn_in, cos, sin, windows), self.attn_out, EPS)
         if self.modulate is not None:
             attention = ttnn.multiply(attention, mod.attn_gate)
         rows = ttnn.add(rows, attention)

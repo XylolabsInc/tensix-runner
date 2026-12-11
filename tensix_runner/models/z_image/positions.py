@@ -18,7 +18,7 @@ def padded_rows(rows):
     return (rows + 31) // 32 * 32
 
 
-def position_ids(device, caption_length: int, patch_grid: tuple[int, int, int]):
+def position_ids(device, caption_length: int, patch_grid: tuple[int, int, int], *, limit=512):
     """Return image and caption IDs, with [frame, y, x] in the first three columns.
 
     The remaining columns align each device row. All caption positions advance, including
@@ -26,8 +26,8 @@ def position_ids(device, caption_length: int, patch_grid: tuple[int, int, int]):
     """
     import ttnn
 
-    if type(caption_length) is not int or not 1 <= caption_length <= 512:
-        raise ValueError("caption length must be between 1 and 512")
+    if type(caption_length) is not int or not 1 <= caption_length <= limit:
+        raise ValueError(f"caption length must be between 1 and {limit}")
     frames, height, width = patch_grid
     if any(type(n) is not int or n < 1 for n in patch_grid):
         raise ValueError("patch grid dimensions must be positive integers")

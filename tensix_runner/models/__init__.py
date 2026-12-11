@@ -4,6 +4,7 @@
 
 FAMILIES = {
     "z_image_turbo": "z_image_turbo",
+    "bailingmm_moe_v2_lite": "ming_image",
     "chronos3": "chronos3",
     "whisper": "whisper",
     "parakeet_tdt": "parakeet_tdt",
@@ -121,6 +122,8 @@ def load(export, device, **kw):
         from .lfm3 import Lfm3
 
         return Lfm3(export, device, **kw)
+    if family == "ming_image":
+        raise NotImplementedError("Ming-Image generates images: use `tensix-runner image`")
     if family == "z_image_turbo":
         from .z_image.caption import CaptionEncoder
 
