@@ -27,9 +27,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
 | `CHANGELOG.md` | ours |  | 201 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 194 | 0 | documentation |
+| `README.md` | ours |  | 195 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
-| `docs/worker-protocol.md` | ours |  | 231 | 1 | the worker's wire contract, protocol 1 |
+| `docs/worker-protocol.md` | ours |  | 232 | 1 | the worker's wire contract, protocol 1 |
 | `docs/zimage-export.md` | ours |  | 180 | 0 | Z-Image-Turbo bundle schema and reference readback |
 | `pyproject.toml` | ours |  | 23 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
@@ -335,6 +335,8 @@ after the Inkling-2 load refusal, the same way.
 The Maxwell-V1-Flash change (`CHANGELOG.md`, `README.md`, `tensix_runner/export.py`, `tensix_runner/models/__init__.py`,
 `tensix_runner/models/maxwell_moe.py`, `tensix_runner/pcc.py`, `tests/test_maxwell_moe.py`) was counted on 2026-12-12
 against tt-metal v0.81.1; both columns of those rows are current.
+`README.md` and `docs/worker-protocol.md` were counted again on 2026-12-12 after the Z-Image 1024x1024 silicon note, the
+same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

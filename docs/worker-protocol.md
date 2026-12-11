@@ -181,6 +181,7 @@ cancels. Cancels for unknown IDs are ignored. The client owns cancellation timeo
 PNG encoder. It defaults to `--size 1024x1024 --steps 9 --guidance 0 --device-id 0`, chooses one
 uint32 seed when `--seed` is omitted, and prints the resolved seed to stderr. A complete PNG
 atomically replaces the destination. Ctrl-C exits 130 and cleans up temporary output.
+On Blackhole silicon, 1024x1024 currently gives wrong images (fix pending); 256x256 is checked.
 
 ### Forecasting and cancellation
 
