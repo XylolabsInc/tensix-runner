@@ -257,3 +257,24 @@ def test_flung_pcc_refuses_layers():
         flung_pcc.check(
             SimpleNamespace(config={}), SimpleNamespace(layers="0,1", greedy=0, prefill=32)
         )
+
+
+@pytest.mark.device
+def test_top_p_on_device_matches_generation_flung(device):
+    """Flung._top_p_device keeps the same tokens as generation_flung.top_p_mask (here top_p_filter)."""
+    import ttnn
+
+    torch.manual_seed(5)
+    # distinct values exact in bfloat16 (no tie at a threshold, where the device keeps every tied token): steps of
+    # 1/16 up to 16 for sharp rows and of 1/64 up to 4 for flat ones, each row a random permutation
+    rows = [torch.randperm(256).float() * (0.0625 if r % 2 else 0.015625) for r in range(32)]
+    logits = torch.stack(rows).reshape(1, 1, 32, 256).to(torch.bfloat16)
+    for top_p in (0.9, 0.5):
+        t = ttnn.from_torch(logits, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+        want = flung.top_p_filter(logits.float(), top_p)
+        for candidates in (32, 256):  # a narrow candidate set takes the sort for the flat rows
+            masked, _ = flung.Flung._top_p_device(t, top_p, candidates)
+            got = ttnn.to_torch(masked).float()
+            assert torch.equal(torch.isinf(got), torch.isinf(want)), (top_p, candidates)
+            kept = ~torch.isinf(want)
+            assert torch.equal(got[kept], logits.float()[kept])

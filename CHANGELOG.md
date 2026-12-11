@@ -113,6 +113,15 @@
   row-major logits. TT-NN 0.83.0 reduces the last dimension of a tiled tensor on one core: on a Blackhole p300c
   chip that took 370 ms of every FLUNG-8B denoising step (128 rows of 151,936 logits) against 2.5 ms row-major, and
   4 to 6 ms of every decode step of the others against 0.1 ms. The ids are the same.
+- FLUNG-8B follows the export's sampler (generation_flung.py): the prompt's left-pad rows on the 128-token grid are
+  masked as keys (the export caches only the prompt), clean forwards (prompt blocks and each committed block) are
+  self-conditioned on the clean state instead of zeros, one noise generator runs through the whole reply instead of
+  a new seed per block, and the clean estimate keeps the top-p (0.9) nucleus on the device (ranked by `ttnn.topk`
+  over 256 candidates, normalized over the whole row; a row whose nucleus is wider sorts all 151,936 logits).
+  Against the export's FlungModel and sampler on a Blackhole p300c chip (bfp4 export, 32-token prompt, all 64 steps
+  of the first block): the committed block is the same 128 tokens, and the teacher-forced steps agree at 8,183 of
+  8,192 positions (6 more are bf16 ties) with logits PCC at least 0.992; before, 16 steps agreed at 1,751 of 2,048
+  with PCC down to 0.28.
 - The two device tests in `tests/test_review_fixes.py` carry the `device` mark, so `pytest -m "not device"` opens no
   device.
 - `bench` repeats its prompt sentence past the longest requested `--pp` or `--depth`, so `--depth 4096` runs instead of

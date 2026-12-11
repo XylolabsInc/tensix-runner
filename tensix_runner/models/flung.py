@@ -458,6 +458,7 @@ class FlungBlockDevice:
             v_all,
             is_causal=False,
             scale=hd**-0.5,
+            attn_mask=self.model._key_mask(sq, sk),
             compute_kernel_config=ops.compute_config("hifi4"),
             program_config=self._sdpa_cfg(sq, sk),
         )
@@ -617,6 +618,35 @@ class Flung:
         self._prefix_len = 0
         self._block_buf = []
         self._rng_step = 0
+        self._gen = None
+        self._key_masks = {}
+        self._top_p_sorts = 0  # denoising steps whose nucleus needed the full sort
+
+    def _key_mask(self, sq, sk):
+        """[1, 1, sq, sk] additive mask over the left-pad keys of the prompt, or None without padding.
+        generation_flung.py caches only the prompt (its positions start at the pad offset), so no query
+        may see the pad rows the device keeps on the 128-token grid. One mask per (sq, sk) is kept."""
+        import ttnn
+
+        if not self._offset:
+            return None
+        key = (sq, sk, self._offset)
+        if key not in self._key_masks:
+            for old in list(self._key_masks):
+                if (
+                    old[0] == sq
+                ):  # one key length at a time per query length: the context only grows
+                    ttnn.deallocate(self._key_masks.pop(old))
+            m = torch.zeros(1, 1, sq, sk, dtype=torch.bfloat16)
+            m[..., : self._offset] = float("-inf")
+            self._key_masks[key] = ttnn.as_tensor(
+                m,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        return self._key_masks[key]
 
     def _check_dram(self):
         import ttnn
@@ -756,25 +786,66 @@ class Flung:
         offset = prompt_pad_offset(len(ids), BLOCK_SIZE)
         padded = [self.cfg.pad_token_id] * offset + ids
         caches = None
+        self._offset = offset  # the pad keys are masked (_key_mask) in every block below
+        self._gen = None  # a new request: the next block seeds the noise stream again
         zero_t = torch.zeros(BLOCK_SIZE, dtype=torch.float32)
         for start in range(0, len(padded), BLOCK_SIZE):
             blk_ids = padded[start : start + BLOCK_SIZE]
             x0 = self.clean_state_from_ids(blk_ids)
             pos = torch.arange(start, start + BLOCK_SIZE, dtype=torch.float32)
-            _, cur_kvs = self.forward_block(x0, zero_t, pos, caches=caches)
+            # generation_flung.run_clean: clean tokens at t = 0, self-conditioned on themselves
+            _, cur_kvs = self.forward_block(x0, zero_t, pos, self_cond=x0, caches=caches)
             caches = self._append_kv(caches, cur_kvs)
         self._caches = caches
-        self._offset = offset
         self._prompt_len = len(ids)
         self._prefix_len = len(padded)
         return caches
 
-    def _clean_estimate_device(self, logits, temperature):
-        """Compute clean embedding estimate on device: softmax(logits / T) @ norm_embed_table."""
+    TOP_P_CANDIDATES = 256  # ttnn.topk width for the nucleus; a wider nucleus takes the full sort
+
+    @staticmethod
+    def _top_p_device(scaled, top_p, candidates=TOP_P_CANDIDATES):
+        """generation_flung.top_p_mask on the device: keep the smallest top-ranked set of tokens whose softmax
+        mass reaches top_p (the top token always), -inf elsewhere. A token is kept when the mass ranked above it
+        is at most top_p, so the threshold is the smallest kept value of each row (ties at it are kept too).
+        The ranking comes from ttnn.topk over the `candidates` largest values, normalized over the whole row;
+        when they hold less than top_p of some row's mass, the whole row is sorted instead (ttnn.sort, about
+        100 times slower at FLUNG's 151,936 logits). Returns (masked logits, whether the sort ran)."""
+        import ttnn
+
+        if top_p >= 1.0:
+            return scaled, False
+        hifi4 = ops.compute_config("hifi4")
+        rows = int(scaled.shape[-2])
+        s32 = ttnn.typecast(scaled, ttnn.float32)
+        vals, _ = ttnn.topk(scaled, candidates, dim=-1)
+        v32 = ttnn.typecast(vals, ttnn.float32)
+        top = ttnn.slice(v32, [0, 0, 0, 0], [1, 1, rows, 1])
+        z = ttnn.sum(ttnn.exp(ttnn.subtract(s32, top)), dim=-1, keepdim=True)
+        p = ttnn.divide(ttnn.exp(ttnn.subtract(v32, top)), z)
+        cum = ttnn.cumsum(p, dim=-1)
+        held = ttnn.slice(cum, [0, 0, 0, candidates - 1], [1, 1, rows, candidates])
+        sorted_all = float(ttnn.to_torch(ttnn.min(held, dim=-2, keepdim=True)).min()) < top_p
+        if sorted_all:
+            v32, _ = ttnn.sort(s32, dim=-1, descending=True)
+            p = ttnn.softmax(v32, dim=-1, compute_kernel_config=hifi4)
+            cum = ttnn.cumsum(p, dim=-1)
+        above = ttnn.subtract(cum, p)  # the mass ranked above each candidate
+        kept = ttnn.where(ttnn.le(above, float(top_p)), v32, float("inf"))
+        tau = ttnn.min(kept, dim=-1, keepdim=True)
+        keep = ttnn.typecast(ttnn.ge(s32, tau), scaled.dtype)
+        return ttnn.where(keep, scaled, float("-inf")), sorted_all
+
+    def _clean_estimate_device(self, logits, temperature, top_p=1.0):
+        """The clean embedding estimate on the device, as generation_flung.clean_estimate:
+        softmax(top_p(logits / T)) @ the normalized, scaled embedding table."""
         import ttnn
 
         if temperature > 0.0:
-            scaled = ttnn.multiply(logits, float(1.0 / temperature))
+            scaled, sorted_all = self._top_p_device(
+                ttnn.multiply(logits, float(1.0 / temperature)), top_p
+            )
+            self._top_p_sorts += int(sorted_all)
             probs = ttnn.softmax(scaled, dim=-1, compute_kernel_config=ops.compute_config("hifi4"))
             return ttnn.matmul(
                 ttnn.typecast(probs, ttnn.bfloat16),
@@ -883,6 +954,7 @@ class Flung:
         stable_stop=None,
         temperature=None,
         seed=None,
+        top_p=None,
     ):
         """Denoise one 128-token semi-AR block on device and commit its clean KV cache."""
         import ttnn
@@ -892,13 +964,16 @@ class Flung:
         stable_stop = d.stable_stop if stable_stop is None else stable_stop
         temperature = d.temperature if temperature is None else temperature
         seed = d.seed if seed is None else seed
+        top_p = d.top_p if top_p is None else top_p
         start = self._prefix_len if start_pos is None else start_pos
 
         if self._flung_ops is not None:
             self.prepare_mod_luts(steps)
         kv_works, kv_offset = self._alloc_kv_works(self._caches, BLOCK_SIZE)
 
-        gen = torch.Generator().manual_seed(int(seed) + self._rng_step)
+        if self._gen is None:  # generation_flung.generate seeds one generator for the whole reply
+            self._gen = torch.Generator().manual_seed(int(seed))
+        gen = self._gen
         self._rng_step += 1
 
         def gaussian():
@@ -951,9 +1026,7 @@ class Flung:
                 t_ref=t_ref_vec,
                 return_flow=True,
             )
-            ids = ttnn.to_torch(
-                ttnn.argmax(ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT), dim=-1)
-            )
+            ids = ttnn.to_torch(ttnn.argmax(ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT), dim=-1))
             ids = ids.reshape(-1).to(torch.int64).tolist()
             if prev_ids is not None:
                 unchanged = unchanged + 1 if ids == prev_ids else 0
@@ -961,7 +1034,7 @@ class Flung:
                 committed = ids
                 break
             prev_ids = ids
-            x0 = hint = self._clean_estimate_device(logits, temperature)
+            x0 = hint = self._clean_estimate_device(logits, temperature, top_p)
             if t_next > EPS_MIN:
                 x = ttnn.add(
                     ttnn.multiply(x0, float(1.0 - t_next)),
@@ -985,6 +1058,7 @@ class Flung:
             x_clean,
             torch.zeros(BLOCK_SIZE, dtype=torch.float32),
             pos,
+            self_cond=x_clean,
             caches=None if kv_works is not None else self._caches,
             kv_works=kv_works,
             kv_write_offset=kv_offset,
