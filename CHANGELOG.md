@@ -88,6 +88,8 @@
   moves these two logits to the tie.
 
 ### Fixed
+- `bench` repeats its prompt sentence past the longest requested `--pp` or `--depth`, so `--depth 4096` runs instead of
+  stopping at about 4,000 available prompt tokens.
 - The Gemma 4 expert test allows TT-NN softmax rounding and native Q0.30 rounding in its routing weights.
 - GPT-OSS and Gemma 4 assign down-projection kernel workers only to nonempty shards.
 - Nemotron-H restores the input rank after kernel projections using tuple dimensions.

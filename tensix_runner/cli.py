@@ -1209,7 +1209,9 @@ def cmd_bench(a):
     import ttnn
 
     tok = g.tokenizer(ex)
-    text = " ".join(["The quick brown fox jumps over the lazy dog."] * 400)
+    # The sentence is about 10 tokens; repeat it past the longest requested pp or depth.
+    longest = max(pps + depths)
+    text = " ".join(["The quick brown fox jumps over the lazy dog."] * max(400, longest // 8 + 2))
     ids = tok.encode(text, add_special_tokens=False).ids
     for n in pps:  # every length is checked before the device opens, so no partial table prints
         if n > len(ids):
