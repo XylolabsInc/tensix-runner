@@ -162,8 +162,17 @@ def _hf_model(export, overrides=None, layers=None):
     kw = {}
     gpt_oss = model_type == "gpt_oss"
     qwen4_moe = getattr(export, "is_qwen4_moe", False)
-    if gpt_oss or qwen4_moe:
+    minicpm5 = model_type == "minicpm5_moe"
+    if gpt_oss or qwen4_moe or minicpm5:
         kw.update(attn_implementation="eager", experts_implementation="eager")
+    if layers and minicpm5:
+        # Later decoder blocks cannot affect the selected layers' inputs or outputs.
+        depth = max(layers) + 1
+        types = export.text_config.get("mlp_layer_types")
+        if types is None:
+            dense = export.text_config.get("first_k_dense_replace", 1)
+            types = ["dense" if i < dense else "sparse" for i in range(depth)]
+        overrides = dict(overrides or {}, num_hidden_layers=depth, mlp_layer_types=types[:depth])
     if layers and (gpt_oss or getattr(export, "is_qwen35_moe", False) or qwen4_moe):
         # Later decoder blocks cannot affect the selected layers' inputs or outputs.
         depth = max(layers) + 1
@@ -489,6 +498,58 @@ def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None):
             got = ttnn.to_torch(model.check_decode(i, xd, tokens[p], p))
             got = got.reshape(-1, got.shape[-1])[:1].float()
             record((i, p), got, y[p : p + 1], t0, f"decode at {p}")
+    return out
+
+
+def route_reference(export, tokens, layers):
+    """{layer: (MLP inputs [n, dim], chosen experts [n sorted lists])} of transformers' MiniCPM5 MoE
+    on the CPU: each sparse layer's router (float32) run on its MLP input rounded to bf16, the
+    rows the device receives."""
+    m = _hf_model(export, layers=layers)
+    m.eval()
+    rec = {}
+
+    def hook(i):
+        def f(mod, args):
+            x = args[0][0].detach().to(torch.bfloat16).float()
+            _, _, ids = mod.gate(x)
+            rec[i] = (x, [sorted(int(e) for e in row) for row in ids])
+
+        return f
+
+    hs = [m.model.layers[i].mlp.register_forward_pre_hook(hook(i)) for i in layers]
+    with torch.no_grad():
+        m(input_ids=torch.tensor([tokens]))
+    for h in hs:
+        h.remove()
+    return rec
+
+
+def check_routes(model, tokens, prefill_n, layers, log=print):
+    """Each sparse layer's chosen experts on the device against transformers' router on the same
+    bf16 MLP inputs, for every token: the first prefill_n rows a tile of 32 at a time (as a prompt
+    routes them), each later row alone (as a decode step routes it). Returns {(layer, "routes"):
+    (equal tokens, tokens, the first differing (position, device, transformers) or None)}."""
+    ref = route_reference(model.export, tokens, layers)
+    out = {}
+    for i in layers:
+        x, want = ref[i]
+        t0 = time.monotonic()
+        got = []
+        for start in range(0, prefill_n, 32):
+            got += model.router_ids(i, to_device(model.device, x[start : start + 32]))
+        for p in range(prefill_n, len(tokens)):
+            got += model.router_ids(i, to_device(model.device, x[p : p + 1], logical=1))
+        same = sum(g == w for g, w in zip(got, want, strict=True))
+        first = next(
+            ((p, g, w) for p, (g, w) in enumerate(zip(got, want, strict=True)) if g != w), None
+        )
+        out[(i, "routes")] = (same, len(want), first)
+        log(
+            f"layer {i} routes: {same} of {len(want)} tokens choose transformers' experts"
+            + (f", first difference at {first[0]}: {first[1]} vs {first[2]}" if first else "")
+            + f" ({time.monotonic() - t0:.0f} s)"
+        )
     return out
 
 

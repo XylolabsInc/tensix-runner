@@ -137,6 +137,7 @@ class Export:
                         "whisper",
                         "flung",
                         GRANITE_VISION,
+                        "minicpm5_moe",
                     )
                     or self.speech
                     or self.is_qwen35_moe

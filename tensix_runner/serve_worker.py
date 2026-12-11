@@ -273,7 +273,9 @@ _OPTIONAL_FIELDS = {
         "image": _string,
         "temperature": _finite_number,
         "top_k": _nonnegative,
+        "top_p": _finite_number,
         "seed": _nonnegative,
+        "do_sample": lambda value: isinstance(value, bool),
     },
     "load": {"passes": lambda value: type(value) is int and value > 0},
     "transcribe": {
@@ -840,6 +842,8 @@ class _Worker:
                     request.get("temperature"),
                     request.get("top_k"),
                     request.get("seed"),
+                    request.get("top_p"),
+                    request.get("do_sample", False),
                 )
             except (ValueError, NotImplementedError) as exc:
                 return _exception_reply("generate", exc, request_id)

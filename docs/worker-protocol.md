@@ -36,7 +36,7 @@ string. `id` is an opaque string that the client supplies.
 |---|---|---|---|
 | `hello` | Integer `proto` equal to `1` | `hello` | Integer `proto` equal to `1`, versions `tensix_runner` and `ttnn`, string array `features`, and `device` as an object or `null` |
 | `load` | String `dir`, integers `max_seq`, `trace_mb`, and `device_id`, and booleans `trace` and `kernels` | `loaded` | String `family`, integer `max_seq` from the model, number `seconds`, object `device`, and `embedding` for an embedding export |
-| `generate` | String `id`, integer arrays `tokens` and `stop_ids` with IDs below the loaded model's vocabulary size, integer `max_new`, and optional string `image` | `token` for each new token, then `done` | Each `token` has string `id` and integer `t`. The `done` fields are listed below. |
+| `generate` | String `id`, integer arrays `tokens` and `stop_ids` with IDs below the loaded model's vocabulary size, integer `max_new`, optional string `image`, and the optional sampling fields below | `token` for each new token, then `done` | Each `token` has string `id` and integer `t`. The `done` fields are listed below. |
 | `image_generate` | String `id`, string `prompt`, `negative_prompt` set to `null`, integers `width`, `height`, `steps`, `seed`, and `n`, and number `guidance` | `image_progress` then `image_result` | Image generation frames are listed below. |
 | `forecast` | String `id`, array `series` of 1 to 1,024 arrays of 1 to 8,192 finite FP32 numbers or `null` (oldest first, at least one non-null per series), and integer `horizon` (1 to 1,024) | `forecast_result` | String `id`, numeric arrays `levels`, `quantiles` (per series, per level, `horizon` long), `mean` (per series, `horizon` long), and number `seconds` |
 | `embed` | String `id`, string array `inputs`, strings `pooling` and `dtype`, booleans `normalize` and `truncate`, integer or `null` `dimensions`, and integer `max_tokens` | `embed_start` then `embed_result` | The embedding frames are listed below. |
@@ -107,9 +107,15 @@ The client renders the prompt with exactly one adjacent
 The worker uses the same processor checks and pixel preparation as `tensix-runner run --image`
 and expands the pad to the number of image rows.
 
-On LFM3, a positive optional `temperature` enables sampling. Optional integers `top_k`
-(1 to 64 or zero for the full vocabulary) and `seed` (1 through 4294967295) apply to that request.
-Sampling uses the export's repetition penalty over the prompt and generated token history.
+Sampling runs on the device for LFM3, MiniCPM5 MoE, GigaChat4 and GLM-4.6V text. A positive
+optional `temperature` samples; 0, or leaving every sampling field out, decodes greedily. Optional
+integer `top_k` keeps that many candidates (0 keeps the vocabulary; LFM3 takes 1 to 64, GLM-4.6V 1
+to 32), optional number `top_p` keeps the smallest set holding that probability (not on LFM3), and
+optional integer `seed` (1 through 4294967295) repeats the draws; without it the seed is random.
+Optional boolean `do_sample` samples with the export's `generation_config.json` values, then
+transformers' defaults, for every field left out. LFM3 also applies the export's repetition penalty
+over the prompt and generated token history. On other models, or with an invalid value, a sampling
+field is a `generate` error.
 
 For a positive `max_new` and a nonempty prompt that fits, the worker caps the budget at
 `max_seq - n_prompt + 1`, using the expanded length for images. Prefill produces the first

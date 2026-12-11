@@ -160,38 +160,85 @@ def check_k(k, kernels_head=False):
 
 @dataclass(frozen=True)
 class Sampling:
+    """A request's device sampling settings: logits / temperature, then the top_k largest (0: the
+    whole vocabulary), then the smallest set of those holding top_p of the probability, and a draw
+    seeded from seed (1 through MAX_SEED). LFM3 also applies the export's repetition penalty."""
+
     temperature: float
     top_k: int
     seed: int
     repetition_penalty: float = 1.0
+    top_p: float = 1.0
+
+    def seed_at(self, step):
+        """The seed for the step-th draw of a request."""
+        return (self.seed + step) % MAX_SEED + 1
 
 
-def sampling_options(export, temperature=None, top_k=None, seed=None):
-    """Validate an optional LFM3 or Granite Speech sampling request before generation."""
-    if temperature is None and top_k is None and seed is None:
+# Families with device sampling: model type -> (smallest and largest top_k, top_k default, top_p).
+# top_k 0 keeps the whole vocabulary; None as the largest means the vocabulary size.
+SAMPLING_FAMILIES = {
+    "lfm3": (0, MAX_TOP_K, 0, False),
+    "granite_speech": (0, MAX_TOP_K, 0, False),
+    "minicpm5_moe": (0, None, 50, True),
+    "gigachat4": (0, None, 50, True),
+    "glm4v": (1, 32, 2, True),
+    "glm4v_text": (1, 32, 2, True),
+}
+
+
+def _generation_config(export):
+    path = Path(export.root) / "generation_config.json"
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def sampling_options(export, temperature=None, top_k=None, seed=None, top_p=None, do_sample=False):
+    """Validate an optional sampling request before generation; None means greedy decoding.
+
+    A positive temperature samples; 0 is greedy. do_sample samples with the export's
+    generation_config.json values (transformers' defaults where it has none) for every field the
+    request leaves out. top_p applies to the families that support it."""
+    if not do_sample and temperature is None and top_k is None and seed is None and top_p is None:
         return None
-    if export.model_type not in ("lfm3", "granite_speech"):
-        raise NotImplementedError("text sampling options require LFM3 or Granite Speech")
+    family = getattr(export, "model_type", None)
+    if family not in SAMPLING_FAMILIES:
+        names = ", ".join(sorted(SAMPLING_FAMILIES))
+        raise NotImplementedError(f"text sampling requires one of {names}")
+    low, high, default_k, has_top_p = SAMPLING_FAMILIES[family]
+    config = _generation_config(export) if do_sample or has_top_p else {}
+    if top_p is not None and not has_top_p:
+        raise ValueError(f"{family} sampling does not take top_p")
+    if do_sample and temperature is None:
+        temperature = config.get("temperature", 1.0)
+    elif temperature is None and has_top_p and (top_k, seed, top_p) != (None, None, None):
+        raise ValueError("top_k, top_p and seed require a positive temperature or do_sample")
     if type(temperature) not in (int, float) or not 0 <= temperature <= 3.4e38:
         raise ValueError("temperature must be a finite nonnegative number")
-    if temperature == 0 and (top_k is not None or seed is not None):
-        raise ValueError("top_k and seed require a positive temperature")
+    if temperature == 0 and (top_k is not None or seed is not None or top_p is not None):
+        raise ValueError("top_k, top_p and seed require a positive temperature")
+    if top_k is None and has_top_p:
+        top_k = config.get("top_k", default_k)
     if top_k is not None:
-        limit = min(MAX_TOP_K, export.text_config["vocab_size"])
-        if type(top_k) is not int or not 0 <= top_k <= limit:
-            raise ValueError(f"top_k must be between 0 and {limit}")
+        limit = export.text_config["vocab_size"] if high is None else high
+        limit = min(limit, export.text_config["vocab_size"])
+        if type(top_k) is not int or not low <= top_k <= limit:
+            raise ValueError(f"top_k must be between {low} and {limit}")
+    if top_p is None and has_top_p:
+        top_p = config.get("top_p", 1.0)
+    if top_p is not None and (type(top_p) not in (int, float) or not 0 < top_p <= 1):
+        raise ValueError("top_p must be greater than 0 and at most 1")
     if seed is not None and (type(seed) is not int or not 1 <= seed <= MAX_SEED):
         raise ValueError(f"seed must be an integer from 1 to {MAX_SEED}")
     if temperature == 0:
         return None
-    config = Path(export.root) / "generation_config.json"
-    penalty = (
-        json.loads(config.read_text()).get("repetition_penalty", 1.0) if config.is_file() else 1.0
-    )
-    if type(penalty) not in (int, float) or not 0 < penalty <= 3.4e38:
-        raise ValueError("repetition_penalty must be positive and finite")
+    penalty = 1.0
+    if not has_top_p:
+        config = config or _generation_config(export)
+        penalty = config.get("repetition_penalty", 1.0)
+        if type(penalty) not in (int, float) or not 0 < penalty <= 3.4e38:
+            raise ValueError("repetition_penalty must be positive and finite")
     seed = secrets.randbelow(MAX_SEED) + 1 if seed is None else seed
-    return Sampling(float(temperature), top_k or 0, seed, float(penalty))
+    return Sampling(float(temperature), top_k or 0, seed, float(penalty), float(top_p or 1.0))
 
 
 def mark_seen(mask, tokens):
@@ -269,16 +316,30 @@ def generate(model, tokens, max_new, stop=(), on_token=None, *, image=None, samp
         raise ValueError(
             f"{len(tokens)} prompt + {max_new} new tokens exceed max_seq {model.max_seq}"
         )
+    stepwise = sampling is not None and hasattr(model, "prefill_sampled")
+    if stepwise and image is not None:
+        raise NotImplementedError("this model samples text prompts only")
     t0 = time.perf_counter()
-    options = {"sampling": sampling} if sampling is not None else {}
+    if sampling is None:
+        options = {}
+    elif hasattr(model, "sampler"):  # a request-local device selector
+        options = {"sample": model.sampler(sampling)}
+    else:
+        options = {"sampling": sampling}
     prefill_options = {**options, "image": image} if image is not None else options
-    out = [model.prefill(tokens, **prefill_options)]
+    if stepwise:
+        out = [model.prefill_sampled(tokens, sampling)]
+    else:
+        out = [model.prefill(tokens, **prefill_options)]
     t1 = time.perf_counter()
     if on_token:
         on_token(out[-1])
     pos = len(tokens)
     while len(out) < max_new and out[-1] not in stop:
-        out.append(model.decode(out[-1], pos, **options))
+        if stepwise:
+            out.append(model.decode_sampled(out[-1], pos, sampling, len(out)))
+        else:
+            out.append(model.decode(out[-1], pos, **options))
         pos += 1
         if on_token:
             on_token(out[-1])

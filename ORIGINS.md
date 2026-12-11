@@ -25,11 +25,11 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 117 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 123 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 158 | 0 | documentation |
+| `README.md` | ours |  | 161 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
-| `docs/worker-protocol.md` | ours |  | 226 | 1 | the worker's wire contract, protocol 1 |
+| `docs/worker-protocol.md` | ours |  | 231 | 1 | the worker's wire contract, protocol 1 |
 | `docs/zimage-export.md` | ours |  | 180 | 0 | Z-Image-Turbo bundle schema and reference readback |
 | `pyproject.toml` | ours |  | 23 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
@@ -44,12 +44,12 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/__init__.py` | ours |  | 3 | 1 | tensix-runner: Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices through ttnn |
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
-| `tensix_runner/cli.py` | ours |  | 760 | 14 | tensix-runner's command line |
+| `tensix_runner/cli.py` | ours |  | 771 | 14 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 45 | 5 |  |
 | `tensix_runner/embedding.py` | ours |  | 100 | 1 | Text embedding batches and CLI |
 | `tensix_runner/export.py` | ours |  | 475 | 4 |  |
 | `tensix_runner/forecast.py` | ours |  | 50 | 1 | CSV input and forecast output |
-| `tensix_runner/generate.py` | ours |  | 166 | 4 | Prompts, stop tokens and the generation loop |
+| `tensix_runner/generate.py` | ours |  | 208 | 4 | Prompts, stop tokens and the generation loop |
 | `tensix_runner/granite_speech_pcc.py` | ours |  | 87 | 1 | Granite Speech part and transcription comparison against transformers |
 | `tensix_runner/granite_speech_reference.py` | ours |  | 112 | 6 | Granite Speech reference rows recorded with transformers on the CPU |
 | `tensix_runner/granite_vision_input.py` | adapted | IBM's granite-embedding-748m-vision-r2, `processing_modernvbert_granite_naflex_qformer.py` at `7998c8b`, Apache-2.0 | 64 | 2 | NaFlex grid, patches, image prompt and short-query templates; the grid search, the short-query rule and its templates follow the upstream processor |
@@ -57,7 +57,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/image_api.py` | ours |  | 108 | 2 | Image pipeline interface, validation, and PNG output |
 | `tensix_runner/kernels.py` | ours |  | 97 | 3 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 83 | 8 | A layer's paged KV cache for one sequence |
-| `tensix_runner/models/__init__.py` | ours |  | 92 | 1 | The model families, by the checkpoint's model_type |
+| `tensix_runner/models/__init__.py` | ours |  | 94 | 1 | The model families, by the checkpoint's model_type |
 | `tensix_runner/models/chronos3.py` | ours |  | 173 | 8 | Chronos-3 encoder and forecast head |
 | `tensix_runner/models/chronos3_export.py` | ours |  | 165 | 2 | Chronos-3 export validation and weight packing |
 | `tensix_runner/models/chronos3_inputs.py` | ours |  | 96 | 5 | Time series patches and forecast inputs |
@@ -83,6 +83,8 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/lemondecider.py` | ours |  | 241 | 11 | LemonDecider-4B prefill-only hybrid Gated DeltaNet and bidirectional attention classifier |
 | `tensix_runner/models/lfm3.py` | ours |  | 240 | 6 | LFM3 text decoder, short-convolution state and mixed attention |
 | `tensix_runner/models/llama_memory.py` | ours |  | 80 | 2 | Phi-4 DRAM fit checks for the Llama decoder |
+| `tensix_runner/models/minicpm5.py` | ours |  | 263 | 3 | MiniCPM5 MoE decoder (gated attention), validation, DRAM plan and device sampling |
+| `tensix_runner/models/minicpm5_moe.py` | ours |  | 143 | 7 | MiniCPM5 sigmoid router with correction bias, stock sparse and moe8 experts, shared expert |
 | `tensix_runner/models/ministral3.py` | ours |  | 116 | 6 | Ministral 3 text decoder with YaRN and position-dependent query scaling |
 | `tensix_runner/models/nemotron_h.py` | ours |  | 290 | 10 | Nemotron-H decoder with Mamba-2, attention, routed experts and dense ReLU-squared MLPs |
 | `tensix_runner/models/nemotron_h_export.py` | ours |  | 179 | 3 | Nemotron-H export validation and memory planning |
@@ -121,13 +123,13 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/ops.py` | ours |  | 309 | 19 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
 | `tensix_runner/packed_export.py` | ours |  | 164 | 2 | tensix-bfp tile records: validation and band-wise decoding to the bf16 grid |
 | `tensix_runner/parakeet_pcc.py` | ours |  | 111 | 2 | Parakeet TDT layer kinds and greedy ids against transformers on the same export |
-| `tensix_runner/pcc.py` | ours |  | 333 | 10 | Layer and model checks against transformers on the same export (the `ref` extra) |
+| `tensix_runner/pcc.py` | ours |  | 364 | 10 | Layer and model checks against transformers on the same export (the `ref` extra) |
 | `tensix_runner/qwen3_vl_check.py` | ours |  | 84 | 2 | Qwen3-VL tensor layout and packing checks |
 | `tensix_runner/qwen3_vl_input.py` | ours |  | 86 | 3 | Still-image preprocessing and Qwen3-VL prompt tokens |
 | `tensix_runner/qwen3_vl_pcc.py` | ours |  | 94 | 2 | Qwen3-VL image prompt checks against transformers |
 | `tensix_runner/rldx_check.py` | ours |  | 38 | 2 | GR-1 stage shapes and comparison metrics |
 | `tensix_runner/rope.py` | ours |  | 59 | 3 | Rotary position embedding in Hugging Face's layout (rotate_half: the first and second halves of each head pair up), for ttnn.experimental.rotary_embedding_hf |
-| `tensix_runner/serve_worker.py` | ours |  | 487 | 7 | stdin/stdout worker, protocol 1 |
+| `tensix_runner/serve_worker.py` | ours |  | 489 | 7 | stdin/stdout worker, protocol 1 |
 | `tensix_runner/speech_export.py` | ours |  | 113 | 2 | Speech export indices and BFP tile records |
 | `tensix_runner/speech_pcc.py` | ours |  | 138 | 1 | Speech layer comparison against the offline reference |
 | `tensix_runner/speech_reference.py` | ours |  | 129 | 5 | Reference layer rows recorded with the qwen-tts package |
@@ -167,6 +169,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_kernels.py` | ours |  | 43 | 4 |  |
 | `tests/test_kv.py` | ours |  | 57 | 10 |  |
 | `tests/test_lfm3.py` | ours |  | 207 | 7 | Synthetic LFM3 text and Omni export, generation and packing tests |
+| `tests/test_minicpm5.py` | ours |  | 180 | 7 | MiniCPM5 MoE config, synthetic export layout, exact packing, DRAM plan, sampling and router reference tests |
 | `tests/test_nemotron_h.py` | ours |  | 550 | 11 | Nemotron-H layout, reference and mixer tests, including the dense 4B schedule |
 | `tests/test_ops.py` | ours |  | 348 | 5 | compute_config's matmul accumulation: bf16 on ttsim's Wormhole only, fp32 everywhere else (needs the ttnn package, no device) |
 | `tests/test_origins.py` | ours |  | 20 | 4 | every tracked file is listed in ORIGINS.md exactly once |
@@ -272,6 +275,9 @@ The NVIDIA-Nemotron-3-Nano-4B change (`CHANGELOG.md`, `README.md`, `tensix_runne
 The Z-Image-Turbo change (`tensix_runner/image_api.py`, `tensix_runner/models/z_image/`, `tools/zimage/`,
 `docs/zimage-export.md`, `tests/test_image_generation.py`, `tests/test_zimage_*.py` and the files it touches) was counted
 on 2026-12-11 against tt-metal v0.81.1; both columns of those rows are current.
+The MiniCPM5 MoE change and the shared text-sampling interface (`tensix_runner/models/minicpm5.py`,
+`tensix_runner/models/minicpm5_moe.py`, `tests/test_minicpm5.py` and the files they touch) were counted on
+2026-12-11 against tt-metal v0.81.1; both columns of those rows are current.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

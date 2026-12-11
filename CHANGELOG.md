@@ -2,6 +2,12 @@
 
 ## Unreleased
 ### Added
+- MiniCPM5 MoE (`minicpm5_moe`): MiniCPM5-15B-A2.5B with sigmoid routing and expert bias, BFP8 and BFP4 experts, and
+  device sampling; checked on layers 0, 1 and 27 on Blackhole and 0 and 1 on Wormhole ttsim, and with full-model greedy 8
+  equal to transformers on Blackhole ttsim (BFP8 export).
+- One text-sampling interface for `run`, `chat` and the worker's `generate`: the flat `temperature`, `top_k` and `seed`
+  fields gain `top_p` and `do_sample` (the export's `generation_config.json` values for fields left out), and each
+  family draws on the device with its own sampler. LFM3 requests behave as before.
 - Z-Image-Turbo (`z_image_turbo`): caption encoder, DiT denoiser with Philox noise and the flow-matching schedule, and
   VAE decoder on the device, through `image` and the worker's `image_generate` frames with queued-job cancellation;
   checked on Blackhole ttsim with a full 256x256, 2-step image against the CPU reference (latent PCC 0.9997, RGB PSNR

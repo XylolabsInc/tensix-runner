@@ -846,6 +846,8 @@ def cmd_pcc(a):
         if a.window and ex.model_type in ("qwen3_vl", "qwen3_vl_text"):
             raise NotImplementedError("Qwen3-VL does not support sliding text attention")
         _check_layers(ex, layers)
+        if getattr(a, "routes", False) and (ex.model_type != "minicpm5_moe" or not layers):
+            raise SystemExit("--routes requires a MiniCPM5 MoE export and --layers")
         if a.window and ex.model_type == "hunyuan_v1_dense":
             raise NotImplementedError("Hunyuan does not support a sliding window")
         if a.window and getattr(ex, "is_qwen4_moe", False):
@@ -923,6 +925,12 @@ def cmd_pcc(a):
             )
             bad += [k for k, (r, _) in res.items() if not math.isfinite(r) or r < a.bar]
         elif layers:
+            if getattr(a, "routes", False):
+                sparse = [i for i in layers if model.cfg.types[i] == "sparse"]
+                routes = pcc.check_routes(
+                    model, tokens, a.prefill, sparse, lambda s: print(s, flush=True)
+                )
+                bad += [k for k, (same, n, _) in routes.items() if same != n]
             res = pcc.check_layers(
                 model, tokens, a.prefill, layers, lambda s: print(s, flush=True), overrides
             )
@@ -1187,7 +1195,12 @@ def _text_sampling(ex, a):
     from .generate import sampling_options
 
     sampling = sampling_options(
-        ex, getattr(a, "temperature", None), getattr(a, "top_k", None), getattr(a, "seed", None)
+        ex,
+        getattr(a, "temperature", None),
+        getattr(a, "top_k", None),
+        getattr(a, "seed", None),
+        getattr(a, "top_p", None),
+        getattr(a, "do_sample", False),
     )
     return {"sampling": sampling} if sampling is not None else {}
 
@@ -1650,6 +1663,12 @@ def main(argv=None):
     p.add_argument(
         "--query", action="store_true", help="granite_vision: expand short texts as queries"
     )
+    p.add_argument(
+        "--routes",
+        action="store_true",
+        help="MiniCPM5 MoE --layers: each sparse layer's chosen experts for every token against "
+        "transformers' router on the same inputs",
+    )
     p.add_argument("--device-id", type=int, default=0, help="device index")
     _kernel_args(p)
     _lofi_args(p)
@@ -1752,14 +1771,22 @@ def main(argv=None):
         )
         p.add_argument("--max-new", type=int, default=256, help="maximum new tokens")
         p.add_argument(
-            "--temperature", type=float, help="LFM3 sampling temperature (default: greedy)"
+            "--temperature", type=float, help="sampling temperature (default: greedy; 0 is greedy)"
         )
         p.add_argument(
             "--top-k",
             type=int,
-            help="LFM3 sampling candidate count from 1 to 64 (0: full vocabulary)",
+            help="sampling candidates (0: full vocabulary; LFM3 1 to 64, GLM-4.6V 1 to 32)",
         )
-        p.add_argument("--seed", type=int, help="LFM3 sampling seed from 1 through 4294967295")
+        p.add_argument(
+            "--top-p", type=float, help="nucleus probability (MiniCPM5, GigaChat4, GLM-4.6V)"
+        )
+        p.add_argument("--seed", type=int, help="sampling seed from 1 through 4294967295")
+        p.add_argument(
+            "--do-sample",
+            action="store_true",
+            help="sample with the export's generation_config.json values for omitted options",
+        )
         p.add_argument(
             "--max-seq", type=int, default=2048, help="the KV cache's length, a multiple of 32"
         )

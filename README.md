@@ -49,6 +49,7 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | Phi-4 | Phi-4-mini-instruct (BFP4) | Blackhole | layers (0, 31) with `--max-seq 4128` |
 | Qwen2.5 | Qwen2.5-7B-Instruct | Blackhole | layers |
 | GLM-4.7-Flash | GLM-4.7-Flash (BFP4) | Blackhole | layers |
+| MiniCPM5 MoE | MiniCPM5-15B-A2.5B (BFP8; BFP4 experts checked on layers 0 and 1) | Blackhole, Wormhole | full model on Blackhole, layers (0, 1) on Wormhole |
 | Granite | granite-3.3-8b-instruct (BFP8) | Blackhole | layers |
 | Ministral 3 | Ministral-3-14B-Instruct-2512 (text BFP4) | Blackhole | layers (0, 39) |
 | gpt-oss | gpt-oss-20b (BFP4) | Blackhole | layers (0, 1) |
@@ -120,7 +121,10 @@ in `text_config`).
 ## Run
 
 The experimental LFM3-1.7B and LFM3-Omni-2B text paths use eager decode in `run` and `chat`.
-Sampling uses the checkpoint's repetition penalty with `--temperature`, `--top-k` and `--seed`.
+LFM3 and MiniCPM5 MoE sample on the device in `run` and `chat`: a positive `--temperature` samples
+with `--top-k` and `--seed`, `--top-p` adds a nucleus cut (MiniCPM5), and `--do-sample` takes the
+export's `generation_config.json` values for the options left out. LFM3 also applies the checkpoint's
+repetition penalty.
 LFM3 `pcc` requires Transformers 5.25.0 or later and checks both the mixer and the full layer.
 
 ```
