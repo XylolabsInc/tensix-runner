@@ -20,7 +20,7 @@ def tt(monkeypatch):
     t.CoreCoord = lambda x, y: (x, y)
     monkeypatch.setitem(sys.modules, "ttnn", t)
     monkeypatch.setattr(ops, "_DECODE_PROGRAMS", {})
-    monkeypatch.setattr(ops, "DECODE_PROGRAM", True)
+    monkeypatch.setattr(ops, "DECODE_MODE", "fast")
     return t
 
 
@@ -70,8 +70,47 @@ def test_k_block_divides_k(tt):
     assert ops.decode_program(x, w, _mc()).in0_block_w == 4
 
 
-def test_off_unless_asked_for(tt, monkeypatch):
-    monkeypatch.setattr(ops, "DECODE_PROGRAM", False)
+@pytest.mark.parametrize(
+    "value, mode",
+    [
+        (None, "auto"),
+        ("", "auto"),
+        ("exact", "exact"),
+        ("1", "fast"),
+        ("FAST", "fast"),
+        ("0", "off"),
+        ("off", "off"),
+    ],
+)
+def test_mode_from_the_environment(value, mode):
+    assert ops.decode_mode(value) == mode
+
+
+def test_unknown_mode_is_refused():
+    with pytest.raises(ValueError, match="exact, fast or off"):
+        ops.decode_mode("fastest")
+
+
+@pytest.mark.parametrize("arch, block", [("Arch.BLACKHOLE", 2), ("Arch.WORMHOLE_B0", None)])
+def test_unset_is_exact_on_blackhole_only(tt, monkeypatch, arch, block):
+    monkeypatch.setattr(ops, "DECODE_MODE", "auto")
+    x, w = _operands(32, 9728, 2560)
+    x.device().arch = lambda: arch
+    p = ops.decode_program(x, w, _mc())
+    assert (p.in0_block_w if p else None) == block
+
+
+def test_exact_mode_takes_k_in_blocks_of_two(tt, monkeypatch):
+    monkeypatch.setattr(ops, "DECODE_MODE", "exact")
+    x, w = _operands(32, 9728, 2560)
+    p = ops.decode_program(x, w, _mc())
+    assert (p.in0_block_w, p.per_core_N) == (2, 2)
+    x, w = _operands(32, 32 * 75, 2560)  # an odd number of K tiles: TT-NN's own program
+    assert ops.decode_program(x, w, _mc()) is None
+
+
+def test_off(tt, monkeypatch):
+    monkeypatch.setattr(ops, "DECODE_MODE", "off")
     x, w = _operands(32, 9728, 2560)
     assert ops.decode_program(x, w, _mc()) is None
 
@@ -101,9 +140,12 @@ def test_other_cases_keep_ttnn_default(tt, case):
 
 
 @pytest.mark.device
-def test_decode_program_matches_ttnn_default_on_device(monkeypatch):
+@pytest.mark.parametrize("mode, bound", [("exact", 0.0), ("fast", 1e-4)])
+def test_decode_program_against_ttnn_default_on_device(monkeypatch, mode, bound):
+    """ "exact" mode reproduces TT-NN's default program bit for bit; "fast" stays within 1e-4."""
     ttnn = pytest.importorskip("ttnn")
-    monkeypatch.setattr(ops, "DECODE_PROGRAM", True)
+    monkeypatch.setattr(ops, "DECODE_MODE", mode)
+    monkeypatch.setattr(ops, "_DECODE_PROGRAMS", {})
     import torch
 
     from tensix_runner.device import open_device
@@ -131,6 +173,36 @@ def test_decode_program_matches_ttnn_default_on_device(monkeypatch):
                 ttnn.linear(x, w, program_config=program, compute_kernel_config=cfg)
             )
             stock = ttnn.to_torch(ttnn.linear(x, w, compute_kernel_config=cfg))
-            assert float((mine.float() - stock.float()).norm() / stock.float().norm()) < 1e-4
+            diff = float((mine.float() - stock.float()).norm() / stock.float().norm())
+            assert diff <= bound if bound == 0.0 else diff < bound
+    finally:
+        ttnn.close_device(dev)
+
+
+@pytest.mark.device
+def test_unset_mode_finds_blackhole_on_device(monkeypatch):
+    ttnn = pytest.importorskip("ttnn")
+    import torch
+
+    from tensix_runner.device import open_device
+
+    monkeypatch.setattr(ops, "DECODE_MODE", "auto")
+    monkeypatch.setattr(ops, "_DECODE_PROGRAMS", {})
+    dev = open_device()
+    try:
+        x = ttnn.from_torch(
+            torch.zeros(1, 1, 32, 2560, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=dev
+        )
+        w = ttnn.from_torch(
+            torch.zeros(2560, 2560, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat8_b,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+        )
+        program = ops.decode_program(x, w, ttnn.DRAM_MEMORY_CONFIG)
+        if "blackhole" in str(dev.arch()).lower():
+            assert program is not None and program.in0_block_w == 2
+        else:
+            assert program is None
     finally:
         ttnn.close_device(dev)

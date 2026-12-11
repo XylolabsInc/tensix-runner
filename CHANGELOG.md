@@ -116,6 +116,13 @@
   the packed weights and policy stages.
 
 ### Changed
+- Decode matmul programs are on by default on Blackhole in a bit-exact mode: `TENSIX_DECODE_PROGRAM` unset or `exact`
+  takes K in blocks of 2 tiles, the blocking of TT-NN's own program for these matrices, so the outputs equal TT-NN's bit
+  for bit (largest difference 0 over 12 matrix shapes in both formats, 24 cases, on Blackhole; Qwen3-4B's greedy tokens,
+  KL and top-1 unchanged) while the spread over 32 to 48 cores still saves time: Qwen3-4B tg128 38.8 to 44.8 tok/s
+  (`bfp4-packed`) and 38.4 to 42.2 (`bfp8-packed`), Llama-3.1-8B BFP4 32.4 to 35.3. Elsewhere (Wormhole) the default
+  stays TT-NN's program. `fast` (or `1`) is the earlier opt-in with blocks of up to 8 tiles; `off` keeps TT-NN's
+  program; any other value is refused.
 - `TENSIX_DECODE_PROGRAM=1` (opt-in): decode rows (one tile row of activations) against an interleaved DRAM matrix
   that narrows or keeps the row's width (attention output, MLP down), or widens it to at most 192 tiles (fused q/k/v
   of the smaller models), run as a 1D multicast over 32 to 48 cores instead of TT-NN's default, which puts such a

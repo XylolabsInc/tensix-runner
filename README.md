@@ -198,12 +198,16 @@ reader and the LM head through its device head (with `--topk-swar` enabling the 
 Qwen4 MoE also picks up the optional `mhc`, `ple`, `moe.router_fused` and sigmoid `gated_delta` kernels when present.
 `--trace` does not take the kernels' head.
 
-## Faster decode (opt-in)
+## Decode matmul programs
 
-`TENSIX_DECODE_PROGRAM=1` gives decode-row matrices that narrow the row (attention output, MLP down) or widen it
-moderately a 1D multicast program over 32 to 48 cores in place of TT-NN's default. Qwen3-4B decodes about 45 % faster
-on a Blackhole p300c chip, but the different rounding order moves the output measurably (see the changelog), so it is
-off by default.
+Decode rows against matrices that narrow the row (attention output, MLP down) or widen it moderately run as a 1D
+multicast over 32 to 48 cores instead of TT-NN's one core per output tile. `TENSIX_DECODE_PROGRAM` picks how:
+
+| Value | K blocks | Output | Qwen3-4B tg128 on a Blackhole p300c chip (`bfp4-packed` / `bfp8-packed`) |
+|---|---|---|---|
+| `exact` (default on Blackhole) | 2 tiles, as TT-NN's own program | bit for bit TT-NN's | 44.8 / 42.2 tok/s |
+| `fast` | up to 8 tiles | a different rounding order (see the changelog) | 56.2 / 49.2 tok/s |
+| `off` (default elsewhere) | TT-NN's program | TT-NN's | 38.8 / 38.4 tok/s |
 
 ## Two chips
 

@@ -602,10 +602,24 @@ def linear(x, w, fidelity="hifi4", mc=None):
     return y
 
 
-# opt-in (TENSIX_DECODE_PROGRAM=1): faster decode, but a different rounding order than TT-NN's default program
-DECODE_PROGRAM = os.environ.get("TENSIX_DECODE_PROGRAM") == "1"
+DECODE_K_BLOCK = {"exact": 2, "fast": 8}  # K tiles a core takes per step, at most, in each mode
+
+
+def decode_mode(value):
+    """TENSIX_DECODE_PROGRAM: "exact" takes K in blocks of 2 tiles, as TT-NN's own program does for
+    these matrices, so every output bit is the same; "fast" takes up to 8 (faster, in a different
+    rounding order); "off" keeps TT-NN's program. Unset ("auto") is "exact" on Blackhole, where
+    that equality was checked, and "off" elsewhere. "1" (the opt-in's first spelling) means
+    "fast"; any other value is a ValueError."""
+    value = (value or "auto").strip().lower()
+    value = {"1": "fast", "0": "off"}.get(value, value)
+    if value not in ("auto", "exact", "fast", "off"):
+        raise ValueError(f"TENSIX_DECODE_PROGRAM={value!r}: use exact, fast or off")
+    return value
+
+
+DECODE_MODE = decode_mode(os.environ.get("TENSIX_DECODE_PROGRAM"))
 DECODE_CORES = (32, 48)  # the cores one decode row's matrix is spread over (see decode_program)
-DECODE_K_BLOCK = 8  # K tiles a core takes per step, at most
 DECODE_WIDE = 192  # output tiles above which a widening matrix keeps TT-NN's own program
 _DECODE_PROGRAMS = {}
 
@@ -622,18 +636,24 @@ def decode_program(x, w, out_mc):
     """The program for one tile row of activations (a decode step) against an interleaved DRAM
     matrix that narrows the row or keeps its width (N <= K: attention output, MLP down) or widens
     it to at most DECODE_WIDE tiles (fused q/k/v of the smaller models): a 1D multicast of the
-    row to 32-48 cores, each holding decode_width output tiles and reading K in blocks of up to
-    DECODE_K_BLOCK tiles. TT-NN's default runs such a matrix on one core per output tile, each
-    reading the whole K: on a Blackhole p300c chip at HiFi4 with fp32 accumulation, the same
-    result takes 53 us instead of 189 us for Qwen3-4B's MLP down projection (9728 x 2560, BFP4)
-    and 107 us instead of 251 us for Llama-3.1-8B's. Wider matrices (MLP gate and up, large
-    fused q/k/v, LM heads) are as fast or faster with TT-NN's default. None (the default) also
-    for more rows, sharded operands or output and unaligned widths, and unless TENSIX_DECODE_PROGRAM=1:
-    teacher-forced over 128 decode steps of Qwen3-4B BFP4, the device's KL from float32 transformers rose
-    from 0.00082 to 0.00092 and its top-1 agreement fell from 1.000 to 0.984 with it."""
+    row to 32-48 cores, each holding decode_width output tiles and reading K in blocks of
+    DECODE_K_BLOCK[DECODE_MODE] tiles at most. TT-NN's default runs such a matrix on one core per
+    output tile, each reading the whole K in blocks of 2 tiles. On a Blackhole p300c chip at HiFi4
+    with fp32 accumulation, Qwen3-4B's MLP down projection (9728 x 2560, BFP4) takes 144 us in
+    "exact" mode, bit for bit TT-NN's 189 us result, and 54 us in "fast" mode, whose different
+    rounding order moved Qwen3-4B BFP4's KL from float32 transformers over 128 teacher-forced
+    decode steps from 0.00082 to 0.00092 (and BFP8's from 0.00100 to 0.00098). Wider matrices
+    (MLP gate and up, large fused q/k/v, LM heads) are as fast or faster with TT-NN's default.
+    None (TT-NN's program) also for more rows, sharded operands or output, unaligned widths, an
+    odd number of K tiles in "exact" mode, TENSIX_DECODE_PROGRAM=off, and by default off Blackhole."""
     import ttnn
 
-    if not DECODE_PROGRAM:
+    mode = DECODE_MODE
+    if mode == "auto":
+        arch = getattr(x.device(), "arch", None)
+        mode = "exact" if arch is not None and "blackhole" in str(arch()).lower() else "off"
+    cap = DECODE_K_BLOCK.get(mode)
+    if cap is None:
         return None
     rows = getattr(x, "padded_shape", None) or getattr(x, "shape", None)
     dims = tuple(getattr(w, "shape", ()))
@@ -650,10 +670,13 @@ def decode_program(x, w, out_mc):
             return None
     if w.memory_config().buffer_type != ttnn.BufferType.DRAM:
         return None
+    kt = k // TILE
+    if mode == "exact" and kt % cap:
+        return None  # bit-exactness was checked for K blocks of 2 only
     grid = x.device().compute_with_storage_grid_size()
-    key = (k, n, grid.x, grid.y)
+    key = (k, n, grid.x, grid.y, cap)
     if key not in _DECODE_PROGRAMS:
-        kt, nt = k // TILE, n // TILE
+        nt = n // TILE
         width = decode_width(nt)
         cores = -(-nt // width)
         _DECODE_PROGRAMS[key] = (
@@ -661,7 +684,7 @@ def decode_program(x, w, out_mc):
             if cores > grid.x * grid.y
             else ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
                 compute_with_storage_grid_size=ttnn.CoreCoord(grid.x, -(-cores // grid.x)),
-                in0_block_w=max(b for b in range(1, DECODE_K_BLOCK + 1) if kt % b == 0),
+                in0_block_w=max(b for b in range(1, cap + 1) if kt % b == 0),
                 out_subblock_h=1,
                 out_subblock_w=1,
                 per_core_M=1,
