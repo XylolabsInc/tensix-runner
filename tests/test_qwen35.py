@@ -98,3 +98,17 @@ def test_eager_constructor_reaches_device_check(monkeypatch):
     device = types.SimpleNamespace(arch=lambda: "wormhole")
     with pytest.raises(NotImplementedError, match="Blackhole"):
         Qwen35(None, device, trace=False)
+
+
+def test_greedy_norms_with_the_borrowed_final_norm(monkeypatch):
+    """Qwen35 borrows Qwen3.greedy, which norms through _norm_final: borrowed too (missing, every Qwen3.5
+    prefill stopped with an AttributeError)."""
+    from tensix_runner import ops
+
+    ttnn = types.SimpleNamespace(deallocate=lambda t: None)
+    monkeypatch.setitem(sys.modules, "ttnn", ttnn)
+    monkeypatch.setattr(ops, "rms_norm", lambda x, w, eps: ("normed", x, w, eps))
+    m = Qwen35.__new__(Qwen35)
+    m.final_norm, m.cfg = "w", types.SimpleNamespace(eps=1e-6)
+    m.greedy_normed = lambda h, rows: [h, rows]
+    assert m.greedy("x", 1) == [("normed", "x", "w", 1e-6), 1]

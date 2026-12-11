@@ -25,7 +25,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 160 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 162 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 174 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
@@ -188,7 +188,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_phi4.py` | ours |  | 242 | 6 | Phi-4 loading, LongRoPE and DRAM fit checks |
 | `tests/test_qwen2.py` | ours |  | 198 | 5 | Qwen2.5 on the host: config refusals, the DRAM budget, the biased qkv projection and the 14B guard |
 | `tests/test_qwen3.py` | ours |  | 257 | 16 | the Llama family on the host: RoPE against transformers, config refusals, loading without q/k norms |
-| `tests/test_qwen35.py` | ours |  | 57 | 4 |  |
+| `tests/test_qwen35.py` | ours |  | 66 | 4 |  |
 | `tests/test_qwen35_moe.py` | ours |  | 307 | 5 | Qwen3.5 MoE export, packing and routing tests |
 | `tests/test_qwen3_tts.py` | ours |  | 346 | 9 | Speech manifests, frame scheduling, sampling and WAV handling |
 | `tests/test_qwen3_vl.py` | ours |  | 552 | 17 | Qwen3-VL image input, tensor layouts and layer checks |
@@ -306,6 +306,8 @@ FLUNG-8B sampler fix, the same way.
 `CHANGELOG.md`, `tensix_runner/models/qwen3.py`, `tensix_runner/models/qwen35.py`, `tensix_runner/models/qwen3_vl.py`
 and `tests/test_review_fixes.py` were counted again on 2026-12-11 after the trace release, the same way.
 `CHANGELOG.md` and `README.md` were counted again on 2026-12-11 after the FLUNG documentation fixes, the same way.
+`CHANGELOG.md`, `tensix_runner/models/qwen35.py` and `tests/test_qwen35.py` were counted again on 2026-12-12 after the
+Qwen3.5 final-norm fix, the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

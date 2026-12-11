@@ -788,6 +788,7 @@ def _borrow():
         "_decode_position",
         "_top1",
         "_head_top1",
+        "_norm_final",
         "greedy",
         "greedy_normed",
         "_decode_step",

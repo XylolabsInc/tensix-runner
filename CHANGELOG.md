@@ -117,6 +117,9 @@
   moves these two logits to the tie.
 
 ### Fixed
+- Qwen3.5-family prefill (Qwen3.5, Qwen3.6, Qwen3.8 and their MoE exports) runs again: it borrows Qwen3's greedy
+  pick, which now norms through `_norm_final`, and that method was not borrowed (AttributeError at the first
+  prefill).
 - A traced decode is released when a prompt is prefilled (Qwen3 and the families built on its decoder, Qwen3.5,
   Qwen3-VL) and captured again at the next decode. A trace keeps the device addresses of the buffers its capture
   freed, so buffers a later prefill allocated could be overwritten by replays: on a Blackhole p300c chip,
