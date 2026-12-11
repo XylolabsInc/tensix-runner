@@ -158,12 +158,15 @@ class Qwen3Layer:
             q, pos, self.model.cfg.attention_scale, ops.compute_config("hifi4"), users
         )
 
+    def _input_norm(self, x):
+        return ops.rms_norm(x, self.attn_norm, self.model.cfg.eps)
+
     def prefill(self, x, cos, sin, q_scale=None):
         """x [1, 1, T, dim] from position 0; fills the KV cache's first T rows."""
         import ttnn
 
         c = self.model.cfg
-        h = ops.rms_norm(x, self.attn_norm, c.eps)
+        h = self._input_norm(x)
         qkv = self._project_qkv(h)
         ttnn.deallocate(h)
         q, k, v = ops.split_qkv(qkv, c.heads, c.kv_heads)
@@ -183,7 +186,7 @@ class Qwen3Layer:
         import ttnn
 
         c = self.model.cfg
-        h = ops.rows(ops.rms_norm(x, self.attn_norm, c.eps), mcs["users"])
+        h = ops.rows(self._input_norm(x), mcs["users"])
         qkv = self._project_qkv(h, decode=True)
         ttnn.deallocate(h)
         users = mcs["users"]  # one decode row, or a verify's T rows as T users
@@ -404,7 +407,7 @@ class Qwen3:
                 device=device,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
-            self.final_norm = ops.norm_weight(device, ex.get(f"{ex.prefix}norm.weight"))
+            self.final_norm = self._load_final_norm(ex.get(f"{ex.prefix}norm.weight"))
             if not self._embedding_only:
                 self.head, self.khead = self._load_head()
 
@@ -417,6 +420,12 @@ class Qwen3:
 
     def _load_head(self):
         return head_for(self, self.export, self.device)
+
+    def _load_final_norm(self, weight):
+        return ops.norm_weight(self.device, weight)
+
+    def _norm_final(self, x):
+        return ops.rms_norm(x, self.final_norm, self.cfg.eps)
 
     def decode_configs(self, users=1):
         """The decode heads' height-sharded layouts for `users` rows (one decode row, or a
@@ -551,7 +560,7 @@ class Qwen3:
         """The argmax ids of x's rows on the device: the final norm, the head and argmax there."""
         import ttnn
 
-        h = ops.rms_norm(x, self.final_norm, self.cfg.eps)
+        h = self._norm_final(x)
         top = self._head_top1(h)
         ttnn.deallocate(h)
         return top
@@ -572,7 +581,7 @@ class Qwen3:
         """The greedy ids of x's first rows: the final norm, then greedy_normed."""
         import ttnn
 
-        h = ops.rms_norm(x, self.final_norm, self.cfg.eps)
+        h = self._norm_final(x)
         out = self.greedy_normed(h, rows)
         ttnn.deallocate(h)
         return out

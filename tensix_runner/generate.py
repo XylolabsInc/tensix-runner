@@ -190,8 +190,8 @@ class Sampling:
     top_p: float = 1.0
 
     def seed_at(self, step):
-        """The seed for the step-th draw of a request."""
-        return (self.seed + step) % MAX_SEED + 1
+        """The seed for the step-th draw of a request (None: the device's own random state)."""
+        return None if self.seed is None else (self.seed + step) % MAX_SEED + 1
 
 
 # Families with device sampling: model type -> (smallest and largest top_k, top_k default, top_p).

@@ -133,6 +133,8 @@ class Export:
                     model_type
                     in (
                         "glm4_moe_lite",
+                        "glm4v",
+                        "glm4v_text",
                         "gpt_oss",
                         "nemotron_h",
                         "chronos3",
@@ -435,12 +437,15 @@ class Export:
 
     def _formats(self):
         """{(layer, projection): format} from quant4.json, e.g. (0, "self_attn.q_proj"): "bfp4"."""
-        if self.model_type in ("qwen3_vl", "qwen3_vl_text") and (
+        glm4v = self.model_type in ("glm4v", "glm4v_text")
+        if (glm4v or self.model_type in ("qwen3_vl", "qwen3_vl_text")) and (
             self.manifest.get("online")
             or self.manifest.get("online_block", 0)
             or self.manifest.get("online_signs") is not None
         ):
             raise ExportError(f"{self.root}: unsupported global online rotation")
+        if glm4v:
+            self.glm4v_projections = {}
         out = {}
         nemotron = self.model_type == "nemotron_h"
         seen_layers = set()
@@ -481,6 +486,8 @@ class Export:
                     if key in out:
                         raise ExportError(f"layer {layer}: duplicate format for {proj}")
                     out[key] = fmt
+                    if glm4v:
+                        self.glm4v_projections[key] = info
         if not out:
             raise ExportError(f"{self.root}: quant4.json lists no layers")
         if self.is_qwen35_moe or self.is_qwen4_moe:
@@ -770,6 +777,16 @@ class Export:
     def projection_parts(self, layer, proj, name):
         """Labeled [out, in] matrices for a check, reading one expert at a time."""
         label = f"layer {layer}"
+        if self.model_type in ("glm4v", "glm4v_text"):
+            from .models.glm4v_text import Glm4vConfig, legacy_qk, legacy_qk_order, permute_heads
+
+            if legacy_qk(self, layer, proj):
+                c = Glm4vConfig(self.text_config)
+                yield (
+                    f"{label} {proj}",
+                    permute_heads(self.get(name), c.head_dim, legacy_qk_order(c)),
+                )
+                return
         if self.inkling is not None:
             w = self.get(name)
             if w.ndim == 3:

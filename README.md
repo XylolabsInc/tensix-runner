@@ -76,10 +76,16 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | LFM3 | LFM3-Omni-2B text decoder (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
 | Granite Embedding Vision (`embed`: texts, images, `--multi-vector`) | granite-embedding-748m-vision-r2 (BFP8) | Blackhole | full model for texts; images with 4 of 27 vision layers (on Wormhole ttsim one token of a 208-token document drifts in text layers 10-21, PCC 0.964; unexplained) |
 | Z-Image-Turbo (`image`, worker `image_generate`) | Z-Image-Turbo (BFP8) | Blackhole | full pipeline at 256x256 with 2 steps: latent PCC 0.9997 and RGB PSNR 43.4 dB against the CPU reference; on a reduced bundle the worker and `image` give identical pixels |
+| GigaChat4 | GigaChat4-37B-A4B (BFP4 routed experts) | Blackhole | full model: greedy 8 equal on 5 of 8 prompts, the other 3 split at ties |
+| GLM-4.6V | GLM-4.6V-Flash text decoder (BFP8, BFP4) | Blackhole | full model (BFP8) |
 
 **Experimental.** GigaChat4-37B-A4B and its base share the `gigachat4` loader for BFP8 and mixed BFP4 exports, with greedy decoding and device sampling (`--temperature` or `--do-sample`; the worker's `temperature` or `do_sample`). The all-BFP8 export is a control for selected layers or devices with more DRAM. On Blackhole ttsim the mixed BFP4 export's full-model greedy 8 equals transformers on 5 of 8 prompts; prompts 1 and 3 split at near-ties one bf16 step apart, and prompt 7 at an exact tie in the reference. The checkpoint is under the Noncommercial License 1.0, so its exports are for noncommercial use only.
 
 For GigaChat4, `pcc --prompt-ids @ids.json` takes a JSON array of token IDs. With `--layers`, add `--attention-keys` to compare the last prefill query and each decode query on the selected MLA layers. For example, an array of 2,049 IDs with `--layers 3 --prefill 2048 --decode 1 --attention-keys` crosses the first sparse-attention boundary. Add `--free-running` to a `--greedy` check to let each model use its own generated prefix.
+
+GLM-4.6V-Flash text support is experimental. It accepts BFP4 and BFP8 exports and decodes greedily by
+default; `--temperature` or `--do-sample` samples on the device with `--top-k` from 1 to 32. On
+Blackhole ttsim the BFP8 export's full-model greedy 8 equals transformers; Wormhole is not checked yet.
 
 ## Install
 
@@ -125,7 +131,7 @@ in `text_config`).
 ## Run
 
 The experimental LFM3-1.7B and LFM3-Omni-2B text paths use eager decode in `run` and `chat`.
-LFM3, MiniCPM5 MoE and GigaChat4 sample on the device in `run` and `chat`: a positive `--temperature`
+LFM3, MiniCPM5 MoE, GigaChat4 and GLM-4.6V sample on the device in `run` and `chat`: a positive `--temperature`
 samples with `--top-k` and `--seed`, `--top-p` adds a nucleus cut (not LFM3), and `--do-sample` takes the
 export's `generation_config.json` values for the options left out. LFM3 also applies the checkpoint's
 repetition penalty.

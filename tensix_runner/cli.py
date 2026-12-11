@@ -831,6 +831,8 @@ def cmd_pcc(a):
                 "are unsupported"
             )
         if a.window and getattr(ex, "model_type", None) in (
+            "glm4v",
+            "glm4v_text",
             "ministral3",
             "gigachat4",
             "flung",

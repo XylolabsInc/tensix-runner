@@ -34,6 +34,8 @@ FAMILIES = {
     "glm4_moe_lite": "glm47",
     "minicpm5_moe": "minicpm5",
     "gigachat4": "gigachat4",
+    "glm4v": "glm4v_text",
+    "glm4v_text": "glm4v_text",
     "Gr00tN1d7": "gr00t_n17",
     "Gr00tN1d6": "gr00t_eagle",
     "gr00t_n1_6": "gr00t_eagle",
@@ -88,6 +90,8 @@ def check_modes(export, *, trace=False, speculative=False):
         "gigachat4",
         "flung",
         "lfm3",
+        "glm4v",
+        "glm4v_text",
         "inkling2_loop",
         "inkling2_loop_text",
         "kandinsky_sr2",
@@ -191,6 +195,10 @@ def load(export, device, **kw):
         from .gigachat4 import GigaChat4
 
         return GigaChat4(export, device, **kw)
+    if family == "glm4v_text":
+        from .glm4v_text import Glm4vText
+
+        return Glm4vText(export, device, **kw)
     if family == "gpt_oss":
         from .gpt_oss import GptOss
 

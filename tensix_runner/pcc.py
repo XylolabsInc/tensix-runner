@@ -2,7 +2,7 @@
 # Copyright 2026 Xylolabs
 """Layer and model checks against transformers on the same export (the `ref` extra).
 
-The reference runs the export in float32 on the CPU and records every decoder layer's input and
+The reference runs the export on the CPU and records every decoder layer's input and
 output at every position. For each checked layer, the device layer gets the reference's input rows:
 a prefill over the first T positions, then one decode step per later position on the KV rows the
 prefill wrote. Each output is compared with the reference's by the Pearson correlation (PCC) and
@@ -14,6 +14,7 @@ import time
 from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
@@ -169,6 +170,47 @@ def _lfm3_reference(export, overrides=None, layers=None):
     return model.eval()
 
 
+def _glm4v_text_reference(export, overrides, layers):
+    """Load the native text decoder and head in BF16 to exercise GLM4V's RMSNorm cast."""
+    from transformers.models.glm4v.configuration_glm4v import Glm4vTextConfig
+    from transformers.models.glm4v.modeling_glm4v import Glm4vTextModel, Glm4vTextRotaryEmbedding
+
+    config = {**export.text_config, **(overrides or {})}
+    if layers:
+        config["num_hidden_layers"] = max(layers) + 1
+    cfg = Glm4vTextConfig.from_dict(config)
+    cfg._attn_implementation = "sdpa"
+
+    class Glm4vTextReference(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            with torch.device("meta"):
+                self.model = Glm4vTextModel(cfg)
+            with torch.device("cpu"):
+                self.model.rotary_emb = Glm4vTextRotaryEmbedding(cfg)
+            self.model.load_state_dict(
+                {
+                    key: export.get(export.prefix + key).bfloat16()
+                    for key in self.model.state_dict()
+                },
+                assign=True,
+            )
+            self.head = None if layers else export.get(export.head_name).bfloat16()
+
+        def forward(self, input_ids, past_key_values=None, use_cache=False):
+            out = self.model(
+                input_ids=input_ids, past_key_values=past_key_values, use_cache=use_cache
+            )
+            logits = (
+                None
+                if self.head is None
+                else torch.nn.functional.linear(out.last_hidden_state[:, -1:], self.head)
+            )
+            return SimpleNamespace(logits=logits, past_key_values=out.past_key_values)
+
+    return Glm4vTextReference().eval()
+
+
 def _hf_model(export, overrides=None, layers=None):
     """The export in transformers, float32 on the CPU; overrides: text config values to change."""
     model_type = getattr(export, "model_type", None)
@@ -180,6 +222,8 @@ def _hf_model(export, overrides=None, layers=None):
         from .models.gigachat4_pcc import load_reference
 
         return load_reference(export, layers)
+    if model_type in ("glm4v", "glm4v_text"):
+        return _glm4v_text_reference(export, overrides, layers)
     from transformers import AutoConfig, AutoModelForCausalLM
 
     kw = {}
@@ -314,7 +358,7 @@ def _glm_reference(export, tokens, layers):
 
 def reference(export, tokens, layers, overrides=None, *, mixers=None, attention=None):
     """{layer: (input [n, dim], output [n, dim], per-layer input [n, d] or None)} from
-    transformers in float32 on the CPU. overrides: text config values to change (pcc's --window)."""
+    Transformers on the CPU. Overrides are text config values to change (pcc's --window)."""
     model_type = getattr(export, "model_type", None)
     if model_type == "glm4_moe_lite":
         return _glm_reference(export, tokens, layers)
@@ -367,7 +411,7 @@ def reference(export, tokens, layers, overrides=None, *, mixers=None, attention=
 
 
 def greedy_reference(export, tokens, n, overrides=None):
-    """transformers' greedy continuation (n tokens) in float32 on the CPU, and each step's logits
+    """Transformers' greedy continuation (n tokens) on the CPU, and each step's logits
     [vocab] before any final softcap (Gemma's tanh(x / cap) * cap is undone). Each token is the
     argmax of its own logits row, stepping the model on its KV cache, so an end-of-sequence token
     does not end the generation early and is never masked: exactly n tokens and n logits rows come
