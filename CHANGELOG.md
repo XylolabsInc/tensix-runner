@@ -136,6 +136,11 @@
   moves these two logits to the tie.
 
 ### Fixed
+- `pcc` builds the transformers reference of a packed export whose family loads through an Auto class (most
+  causal LMs). That load has no checkpoint path, and transformers 5 stops
+  `AutoModelForCausalLM.from_pretrained(None, ...)` at `os.path.isdir(None)`; the config's own model class now loads
+  the decoded tensors, and a config without a transformers model class is refused by name. A packed copy of a
+  synthetic export gives exactly the unpacked export's logits.
 - Qwen3.5-family prefill (Qwen3.5, Qwen3.6, Qwen3.8 and their MoE exports) runs again: it borrows Qwen3's greedy
   pick, which now norms through `_norm_final`, and that method was not borrowed (AttributeError at the first
   prefill).

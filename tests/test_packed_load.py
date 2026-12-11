@@ -36,6 +36,49 @@ def test_dense_families(tiny_export, tmp_path, model_type):
     assert {r["format"] for r in records.values()} == {"bfp4", "bfp8"}
 
 
+def test_packed_export_runs_in_transformers(tmp_path):
+    """pcc's CPU reference builds a packed export's model from its decoded tensors, with the
+    unpacked export's logits (AutoModelForCausalLM.from_pretrained(None) fails in transformers 5)."""
+    transformers = pytest.importorskip("transformers")
+    from tensix_runner import pcc
+    from tensix_runner.bfp import bfp
+
+    cfg = transformers.Qwen3Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        tie_word_embeddings=True,
+    )
+    torch.manual_seed(0)
+    model = transformers.Qwen3ForCausalLM(cfg)
+    tensors = {
+        k: v.to(torch.bfloat16) for k, v in model.state_dict().items() if k != "lm_head.weight"
+    }
+    layers = {"0": {"self_attn.q_proj": "bfp8", "mlp.down_proj": "bfp4"}}
+    for name, mantissa in (("self_attn.q_proj", 7), ("mlp.down_proj", 3)):  # on their grids
+        w = tensors[f"model.layers.0.{name}.weight"].float()
+        tensors[f"model.layers.0.{name}.weight"] = (
+            bfp(w.T.contiguous(), mantissa).T.contiguous().to(torch.bfloat16)
+        )
+    root = write_export(tmp_path / "src", tensors, layers, json.loads(cfg.to_json_string()))
+    out, _ = assert_twin(root, tmp_path, at_least=2)
+    index = root / "model.safetensors.index.json"  # transformers reads the index's metadata
+    index.write_text(json.dumps({"metadata": {}, **json.loads(index.read_text())}))
+    logits = []
+    for path in (root, out):
+        ex = Export(path)
+        try:
+            with torch.no_grad():
+                logits.append(pcc._hf_model(ex)(input_ids=torch.tensor([[1, 2, 3, 4]])).logits)
+        finally:
+            ex.close()
+    assert torch.equal(logits[0], logits[1])
+
+
 def test_qwen3_vl(vl_export, tmp_path):  # noqa: F811
     assert_twin(vl_export.root, tmp_path, at_pack=AT_PACK, at_least=4)
 

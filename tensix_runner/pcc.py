@@ -282,7 +282,9 @@ def _hf_model(export, overrides=None, layers=None):
 
 def from_export(cls, export, path, **kw):
     """cls.from_pretrained(path, **kw), or for a packed export (tile bytes in the shards) the same
-    model built from the decoded bf16 tensors `export.get` returns."""
+    model built from the decoded bf16 tensors `export.get` returns. That load has no path, so an
+    Auto class gives way to the config's own model class: Auto*.from_pretrained looks at the path
+    for remote code and fails on None."""
     if getattr(export, "records", None) is None:
         return cls.from_pretrained(path, **kw)
     if "config" not in kw:
@@ -290,6 +292,13 @@ def from_export(cls, export, path, **kw):
 
         kw["config"] = AutoConfig.from_pretrained(path, local_files_only=True)
     kw.setdefault("local_files_only", True)
+    mapping = getattr(cls, "_model_mapping", None)
+    if mapping is not None:
+        if type(kw["config"]) not in mapping:
+            raise NotImplementedError(
+                f"{type(kw['config']).__name__}: a packed export needs a transformers model class"
+            )
+        cls = mapping[type(kw["config"])]
     state = {name: export.get(name) for name in export.weight_map}
     return cls.from_pretrained(None, state_dict=state, **kw)
 
