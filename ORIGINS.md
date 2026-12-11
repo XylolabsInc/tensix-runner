@@ -25,7 +25,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 209 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 215 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 198 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
@@ -65,7 +65,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/chronos3_pcc.py` | ours |  | 121 | 3 | Forecast and layer comparison against the CPU reference |
 | `tensix_runner/models/cohere_transcribe_v2.py` | ours |  | 295 | 6 | Cohere Transcribe 2.0 and 2.0-Nano Conformer ASR runner with single-bucket trace lifecycle and 10 ms alignment |
 | `tensix_runner/models/flung.py` | ours |  | 471 | 27 | FLUNG-8B semi-AR flow-matching Text-DiT runner and sampling |
-| `tensix_runner/models/gemma4.py` | ours |  | 411 | 22 | Gemma 4's text models (gemma-4-E2B, gemma-4-E4B with per-layer inputs; gemma-4-12B) on one chip |
+| `tensix_runner/models/gemma4.py` | ours |  | 420 | 22 | Gemma 4's text models (gemma-4-E2B, gemma-4-E4B with per-layer inputs; gemma-4-12B) on one chip |
 | `tensix_runner/models/gemma4_memory.py` | ours |  | 117 | 3 | Gemma 4 DRAM planning and chunked LM head |
 | `tensix_runner/models/gemma4_moe.py` | ours |  | 256 | 10 | Gemma 4 expert packing, routing and grouped matmuls |
 | `tensix_runner/models/gigachat4.py` | ours | [ai-sage GigaChat4 architecture](https://huggingface.co/ai-sage/GigaChat4-37B-A4B-bf16/tree/1d0e8225215d3f23b889c3140a1cd0b1ddb52003) | 339 | 9 | GigaChat4 decoder, short convolution GDN, gated MLA and DSA, and device generation |
@@ -163,7 +163,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_flung.py` | ours |  | 157 | 11 | FLUNG-8B RoPE, SwiGLU, manifest, and sampling host tests |
 | `tests/test_forecast_worker.py` | ours |  | 218 | 6 | Chronos-3 forecast requests in the worker, on the host |
 | `tests/test_gemma4.py` | ours |  | 182 | 15 | Gemma 4 on the host: which layer's KV cache each layer reads, the RoPE frequencies of both layer types (against transformers where it is installed), and gemma-4-12B's KV heads, keys as values and loading without per-layer inputs |
-| `tests/test_gemma4_moe.py` | ours |  | 468 | 14 | Gemma 4 expert packing, routing and memory layout tests |
+| `tests/test_gemma4_moe.py` | ours |  | 475 | 14 | Gemma 4 expert packing, routing and memory layout tests |
 | `tests/test_generate.py` | ours |  | 101 | 3 | The chat template, the stop tokens and the greedy loop's bookkeeping, on the host |
 | `tests/test_gigachat4.py` | ours |  | 209 | 7 | Synthetic checkpoint, exact packing, and generation coverage |
 | `tests/test_glm47_attention.py` | ours |  | 107 | 4 | Latent attention, cache and expert conversion tests |
@@ -341,6 +341,8 @@ same way.
 after the bit-exact decode mode, the same way.
 `CHANGELOG.md`, `tensix_runner/cli.py` and `tests/test_bounds.py` were counted again on 2026-12-12 after the
 reference-only import fix, the same way.
+`CHANGELOG.md`, `tensix_runner/models/gemma4.py` and `tests/test_gemma4_moe.py` were counted again on 2026-12-12 after
+the float32 residual stream, the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

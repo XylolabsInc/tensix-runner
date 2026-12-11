@@ -738,7 +738,8 @@ def test_model_load_selection_and_softcap(tmp_path, torch_ops, monkeypatch, tied
     assert isinstance(model, Gemma4) and list(model.layers) == [1]
     c = model.cfg
     assert model.layers[1].kv.k.shape == (1, c.global_kv_heads, 32, c.global_head_dim)
-    h = torch.linspace(-3, 4, c.dim).reshape(1, 1, 1, c.dim)
+    # on the bfloat16 grid: the float32 residual stream is rounded to bfloat16 before the final norm
+    h = torch.linspace(-3, 4, c.dim).reshape(1, 1, 1, c.dim).bfloat16().float()
     normalized = F.rms_norm(h, (c.dim,), ex.get(ex.prefix + "norm.weight").float(), c.eps)
     scores = normalized @ ex.get(ex.head_name).float().T
     torch.testing.assert_close(model.logits(h), 30 * (scores / 30).tanh())
@@ -901,3 +902,14 @@ def test_device_experts(tmp_path, device, request, fmt, native):
                     (F.gelu(g, approximate="tanh") * u) @ down[e].T
                 )
         assert torch.corrcoef(torch.stack([got.flatten(), want.flatten()]))[0, 1] >= 0.99
+
+
+def test_residual_stream_is_float32(torch_ops):
+    """Gemma 4 keeps the residual in float32 between layers and rounds it to bfloat16 only for a norm or a matmul
+    (in bfloat16 the rounding added up until gemma-4-12B-it's greedy decoding left transformers')."""
+    m = Gemma4.__new__(Gemma4)
+    m.fp32_residual = True
+    x = torch.tensor([1.0 + 2**-12, -3.0])
+    assert m._narrow(x).dtype == torch.bfloat16
+    y = torch.tensor([1.0, 2.0], dtype=torch.bfloat16)
+    assert m._narrow(y) is y

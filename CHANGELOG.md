@@ -158,6 +158,12 @@
   synthetic export gives exactly the unpacked export's logits.
 - `pcc --reference-only` runs on a host without TT-NN, as documented: the text check imported TT-NN before it reached
   the reference-only branch.
+- Gemma 4 keeps its residual stream in float32 between layers and rounds it to bfloat16 only as the input of a norm or a
+  matrix. In bfloat16 the rounding added up over the depth until gemma-4-12B-it's greedy decoding left transformers' on
+  Blackhole: greedy 32 now has 31 equal steps and 1 tie within bf16 (BFP4, was 30 + 1 tie + a 0.34-logit difference) and
+  32 of 32 (BFP8, was a 2.7-logit difference at step 10). Keeping float32 from layer 36 on alone changed nothing.
+  gemma-4-31B BFP8 on two chips stays within the tie rule (31 equal steps and 1 tie within bf16, 32 of 32 before) and
+  gemma-4-E2B gives 32 of 32. Decode is 1 to 2 % slower and prefill 3 %.
 - Qwen3.5-family prefill (Qwen3.5, Qwen3.6, Qwen3.8 and their MoE exports) runs again: it borrows Qwen3's greedy
   pick, which now norms through `_norm_final`, and that method was not borrowed (AttributeError at the first
   prefill).

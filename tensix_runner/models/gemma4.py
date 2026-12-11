@@ -510,9 +510,18 @@ class Gemma4Layer:
             ttnn.deallocate(b)
             return out
 
+        wide = getattr(self.model, "fp32_residual", False)
+
+        def widen(t):  # the residual stream in float32 (Gemma4.fp32_residual)
+            if not wide or t.dtype == ttnn.float32:
+                return t
+            out = ttnn.typecast(t, ttnn.float32)
+            ttnn.deallocate(t)
+            return out
+
         y = ops.rows(ops.linear(o, self.wo, self._fidelity(self.o_fmt)), n)
         ttnn.deallocate(o)
-        s = add(x, self._norm_free(y, "post_attention_layernorm"))
+        s = add(widen(x), widen(self._norm_free(y, "post_attention_layernorm")))
         h = self._norm(s, "pre_feedforward_layernorm")
         m = ops.rows(self.mlp(h), n)
         ttnn.deallocate(h)
@@ -522,9 +531,12 @@ class Gemma4Layer:
             routed = self.experts(s, z)
             ttnn.deallocate(z)
             m = add(dense, self._norm_free(routed, "post_feedforward_layernorm_2"))
-        s = add(s, self._norm_free(m, "post_feedforward_layernorm"))
+        s = add(s, widen(self._norm_free(m, "post_feedforward_layernorm")))
         if self.model.cfg.ple_dim:
-            gate = ops.rows(ops.linear(s, self.ple_gate, self._fidelity(self.ple_fmts[0])), n)
+            gate = ops.rows(
+                ops.linear(self.model._narrow(s), self.ple_gate, self._fidelity(self.ple_fmts[0])),
+                n,
+            )
             a = ops.gelu_tanh(gate)
             ttnn.deallocate(gate)
             a2 = ttnn.multiply(a, ple)
@@ -532,7 +544,7 @@ class Gemma4Layer:
             ttnn.deallocate(ple)
             y = ops.rows(ops.linear(a2, self.ple_proj, self._fidelity(self.ple_fmts[1])), n)
             ttnn.deallocate(a2)
-            s = add(s, self._norm_free(y, "post_per_layer_input_norm"))
+            s = add(s, widen(self._norm_free(y, "post_per_layer_input_norm")))
         if self.scalar == 1.0:
             return s
         orig_dtype = s.dtype
@@ -616,6 +628,9 @@ class Gemma4(Qwen3):
         want = range(c.layers) if layers is None else layers
         ids = sorted(set(want) | {c.source(i) for i in want})
         self.compact = False
+        # The residual stream stays in float32 between layers. In bfloat16 its rounding added up over the depth of
+        # these large-activation models until greedy decoding left transformers' (gemma-4-12B-it, both formats).
+        self.fp32_residual = True
         self.norm_shard = None
         self.expert_workspace = (
             GroupedWorkspace(
@@ -678,11 +693,20 @@ class Gemma4(Qwen3):
                 else:
                     self.head, self.khead = head_for(self, ex, device)
 
+    def _narrow(self, x):
+        """A bfloat16 copy of the float32 residual stream (fp32_residual) for a norm or a matmul."""
+        import ttnn
+
+        if not getattr(self, "fp32_residual", False) or x.dtype != ttnn.float32:
+            return x
+        return ttnn.typecast(x, ttnn.bfloat16)
+
     def _hidden_norm(self, x, weight):
         """Normalize hidden rows with their stored affine weight. On 31B, split the width so
         RMSNorm's FP32 working buffers fit in L1, including for a single decode row."""
         import ttnn
 
+        x = self._narrow(x)
         if self.norm_shard is None:
             return ops.rms_norm(x, weight, self.cfg.eps)
 
