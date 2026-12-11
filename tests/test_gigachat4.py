@@ -1,0 +1,432 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xylolabs
+"""Synthetic GigaChat4 checkpoint, packed projections, and generation entry points."""
+
+import json
+import sys
+from contextlib import closing
+from types import SimpleNamespace
+
+import pytest
+import torch
+from conftest import write_export
+
+from tensix_runner import cli, generate, models, pcc
+from tensix_runner.bfp import bfp, on_grid
+from tensix_runner.cli import _text_sampling
+from tensix_runner.export import Export, ExportError
+from tensix_runner.models.gigachat4 import split_gdn_weights
+from tensix_runner.models.gigachat4_export import Config, dram_budget, layer_shapes, norm_shapes
+from tensix_runner.serve_worker import _parse_request, _Worker
+
+
+@pytest.fixture
+def gigachat4_export(tmp_path):
+    return make_gigachat4_export(tmp_path)
+
+
+def make_gigachat4_export(tmp_path, layers=2):
+    cfg = {
+        "model_type": "gigachat4",
+        "hidden_size": 64,
+        "vocab_size": 64,
+        "num_hidden_layers": layers,
+        "max_position_embeddings": 128,
+        "full_attention_layers": list(range(1, layers)),
+        "dense_attention_layers": [],
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "intermediate_size": 96,
+        "moe_intermediate_size": 32,
+        "first_k_dense_replace": 1,
+        "n_shared_experts": 1,
+        "n_routed_experts": 32,
+        "num_experts_per_tok": 4,
+        "q_lora_rank": 64,
+        "kv_lora_rank": 32,
+        "qk_rope_head_dim": 32,
+        "qk_nope_head_dim": 32,
+        "v_head_dim": 32,
+        "gated_attention": True,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": 32,
+        "linear_value_head_dim": 32,
+        "linear_sigmoid_gate_scale": 2.0,
+        "index_topk": 4,
+        "index_n_heads": 4,
+        "index_head_dim": 64,
+        "rope_interleave": True,
+        "use_mla_scaling_factor": True,
+        "swiglu_limit": 10.0,
+        "final_logit_softcapping": 30.0,
+    }
+    rng = torch.Generator().manual_seed(17)
+    c = Config(cfg)
+    tensors, formats = {}, {}
+
+    def rand(shape):
+        return torch.randn(shape, generator=rng).mul(0.1).bfloat16()
+
+    for i in range(c.layers):
+        matrices, aux = layer_shapes(c, i)
+        formats[str(i)] = {}
+        for key, shape in matrices.items():
+            fmt = "bfp4" if key.startswith("mlp.experts.") else "bfp8"
+            formats[str(i)][key] = {"format": fmt, "online": False}
+            stored = bfp(rand(shape).float().T.contiguous(), {"bfp4": 3, "bfp8": 7}[fmt]).T
+            tensors[f"model.layers.{i}.{key}.weight"] = stored.contiguous().bfloat16()
+        for key, shape in aux.items():
+            value = (
+                torch.ones(shape, dtype=torch.bfloat16)
+                if "norm" in key and len(shape) == 1
+                else rand(shape)
+            )
+            tensors[f"model.layers.{i}.{key}"] = value
+    for key, shape in norm_shapes("model.norm", c.dim).items():
+        tensors[key] = rand(shape)
+    tensors["model.embed_tokens.weight"] = rand((c.vocab, c.dim))
+    tensors["lm_head.weight"] = rand((c.vocab, c.dim))
+    return write_export(tmp_path / "giga", tensors, formats, cfg)
+
+
+def test_load_layout_and_formats(gigachat4_export, monkeypatch):
+    from tensix_runner.models import gigachat4
+
+    ex = Export(gigachat4_export)
+    layout = ex.gigachat4
+    assert (layout.cfg.mla, layout.cfg.dsa) == ({1}, {1})
+    for spec in layout.selected((0, 1), True):
+        spec.validate(ex)
+    for _, _, fmt, name in ex.matrices():
+        assert on_grid(ex.get(name), fmt)
+    mixed, need, largest = dram_budget(layout, (0, 1), True, 64, 4)
+    eight, _, _ = dram_budget(layout, (0, 1), True, 64, 4, experts="bfp8")
+    assert 0 < largest <= mixed < need and mixed < eight
+    monkeypatch.setattr(gigachat4, "GigaChat4", lambda e, d, **kw: (e, d, kw))
+    assert models.load(ex, None, max_seq=64) == (ex, None, {"max_seq": 64})
+
+
+def test_fused_gdn_row_order_preserves_grid(gigachat4_export):
+    ex = Export(gigachat4_export)
+    c = ex.gigachat4.cfg
+    qkvz, ba = (
+        ex.get(f"model.layers.0.self_attn.in_proj_{name}.weight") for name in ("qkvz", "ba")
+    )
+    qkv, z, ab = split_gdn_weights(c, qkvz, ba)
+    assert on_grid(qkv, "bfp8") and on_grid(z, "bfp8")
+    # Applying the packed matrices to a row reproduces upstream's grouping and BA order.
+    x = torch.arange(c.dim).float()
+    values = (qkvz.float() @ x).reshape(c.k_heads, -1)
+    q, k, v, g = values.split((32, 32, 64, 64), dim=1)
+    want_b, want_a = (ba.float() @ x).reshape(c.k_heads, -1).chunk(2, dim=1)
+    torch.testing.assert_close(qkv.float() @ x, torch.cat([p.flatten() for p in (q, k, v)]))
+    torch.testing.assert_close(z.float() @ x, g.flatten())
+    torch.testing.assert_close(ab.float() @ x, torch.cat([want_a.flatten(), want_b.flatten()]))
+
+
+def test_duplicate_manifest_key(gigachat4_export):
+    path = gigachat4_export / "quant4.json"
+    path.write_text(
+        path.read_text().replace('"lm_head": "bf16"', '"lm_head": "bf16", "lm_head": "bfp8"')
+    )
+    with pytest.raises(ExportError, match="duplicate"):
+        Export(gigachat4_export)
+
+
+def test_chat_template_loop_control(gigachat4_export):
+    (gigachat4_export / "tokenizer_config.json").write_text("{}")
+    (gigachat4_export / "chat_template.jinja").write_text(
+        "{% for msg in messages %}{{ msg.content }}{% break %}{% endfor %}"
+    )
+    ex = Export(gigachat4_export)
+    msgs = [{"role": "user", "content": "first"}, {"role": "user", "content": "second"}]
+    assert generate.chat_prompt(ex, msgs) == "first"
+
+
+def test_chat_modes_and_second_turn(gigachat4_export, monkeypatch):
+    (gigachat4_export / "tokenizer_config.json").write_text("{}")
+    (gigachat4_export / "chat_template.jinja").write_text(
+        "{% for msg in messages %}{{ msg.role }}:"
+        "{% if msg.role == 'assistant' %}<think>{{ msg.reasoning_content | default('') }}"
+        "</think>{% endif %}{{ msg.content }}\n{% endfor %}"
+        "assistant:<think>{% if not reasoning %}</think>{% endif %}"
+    )
+    ex = Export(gigachat4_export)
+    first = [{"role": "user", "content": "France?"}]
+    assert generate.chat_prompt(ex, first, thinking=True).endswith("<think>")
+    assert generate.chat_prompt(ex, first, thinking=False).endswith("<think></think>")
+
+    class Tokenizer:
+        def __init__(self):
+            self.ids = {"<think>": 1, "</think>": 3}
+            self.text = {2: "reason", 4: "\n\nParis"}
+
+        def encode(self, prompt, **_):
+            rendered.append(prompt)
+            return SimpleNamespace(ids=[5])
+
+        def decode(self, ids):
+            return "".join(self.text.get(i, "") for i in ids)
+
+        def token_to_id(self, token):
+            return self.ids.get(token)
+
+    rendered = []
+    tok = Tokenizer()
+    assert generate.gigachat4_reply(tok, [2], (), True) == {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "reason",
+    }
+    turns = iter(("France?", "Japan?"))
+
+    def user_input(_):
+        try:
+            return next(turns)
+        except StopIteration:
+            raise EOFError from None
+
+    monkeypatch.setattr("builtins.input", user_input)
+    monkeypatch.setattr(cli, "_generation_export", lambda _: ex)
+    monkeypatch.setattr(cli, "_open_model", lambda *_: (ex, None, object()))
+    monkeypatch.setattr(generate, "tokenizer", lambda _: tok)
+    monkeypatch.setattr(generate, "generate", lambda *_: ([2, 3, 4, 9], 1.0, 1.0))
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace(close_device=lambda _: None))
+    args = SimpleNamespace(system=None, think=True, do_sample=False, max_new=4, trace=False)
+    assert cli.cmd_chat(args) == 0
+    assert rendered == [
+        "user:France?\nassistant:<think>",
+        "user:France?\nassistant:<think>reason</think>Paris\nuser:Japan?\nassistant:<think>",
+    ]
+
+
+def test_pcc_prompt_ids_reach_the_native_boundaries(gigachat4_export, tmp_path):
+    ex = Export(gigachat4_export)
+    ids = tmp_path / "ids.json"
+    tokens = [i % 64 for i in range(4097)]
+    ids.write_text(json.dumps(tokens))
+    assert pcc.prompt_tokens(ex, 4097, f"@{ids}") == tokens
+    assert pcc.prompt_tokens(ex, 2, "3,2,1") == [3, 2]
+    with pytest.raises(ValueError, match="need 4098"):
+        pcc.prompt_tokens(ex, 4098, f"@{ids}")
+    with pytest.raises(ValueError, match="0..63"):
+        pcc.prompt_tokens(ex, 1, "64")
+
+
+def test_dram_taps_are_fp32(gigachat4_export, monkeypatch):
+    from math import ceil
+
+    layout = Export(gigachat4_export).gigachat4
+    banks = 8
+    before = dram_budget(layout, [0], False, 64, banks)[0]
+    selected = layout.selected
+    monkeypatch.setattr(
+        layout,
+        "selected",
+        lambda *args: (s for s in selected(*args) if not s.name.endswith("conv1d.weight")),
+    )
+    without = dram_budget(layout, [0], False, 64, banks)[0]
+    assert before - without == ceil(ceil(layout.cfg.conv_dim / 32) / banks) * 4096 * layout.cfg.conv
+
+
+def test_giga_context_error(gigachat4_export, monkeypatch):
+    from tensix_runner.models import gigachat4
+
+    mem = SimpleNamespace(
+        total_bytes_free_per_bank=10**9, largest_contiguous_bytes_free_per_bank=10**9
+    )
+    ttnn = SimpleNamespace(BufferType=SimpleNamespace(DRAM=0), get_memory_view=lambda *_: mem)
+    monkeypatch.setitem(sys.modules, "ttnn", ttnn)
+    monkeypatch.setattr(gigachat4, "info", lambda _: SimpleNamespace(dram_banks=8))
+    monkeypatch.setattr(gigachat4.ops, "compute_config", lambda **_: None)
+    model = gigachat4.GigaChat4(Export(gigachat4_export), None, max_seq=32, layers=[], head=False)
+    with pytest.raises(ValueError, match="exceed max_seq 32"):
+        generate.generate(model, [1] * 32, 2)
+
+
+def test_gdn_l2_rounds_each_bf16_operation(monkeypatch):
+    from tensix_runner.models.gigachat4 import GigaDeltaNet
+
+    ttnn = SimpleNamespace(
+        bfloat16=torch.bfloat16,
+        float32=torch.float32,
+        multiply=torch.multiply,
+        reshape=torch.reshape,
+        rms_norm=lambda x, epsilon, **_: (
+            x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + epsilon)
+        ).bfloat16(),
+        rsqrt=torch.rsqrt,
+        square=torch.square,
+        sum=torch.sum,
+        typecast=lambda x, dtype: x.to(dtype),
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", ttnn)
+    monkeypatch.setattr("tensix_runner.ops.compute_config", lambda *_: None)
+    x = torch.randn(1, 1, 2, 64, generator=torch.Generator().manual_seed(12)).bfloat16()
+    qk = x.reshape(1, 2, 2, 32)
+    expected = qk * torch.rsqrt((qk * qk).sum(-1, keepdim=True) + 1e-6)
+    got = GigaDeltaNet._l2(None, x, heads=2, rows=2)
+    torch.testing.assert_close(got, expected, atol=0, rtol=0)
+
+
+@pytest.fixture
+def packed_gigachat4(gigachat4_export, tmp_path):
+    packed = pytest.importorskip("tensix_bfp.packed")
+    out = tmp_path / "packed"
+    packed.pack(gigachat4_export, out)
+    return out
+
+
+def test_packed_gigachat4_logical_exactness(gigachat4_export, packed_gigachat4):
+    plain, tiled = Export(gigachat4_export), Export(packed_gigachat4)
+    assert tiled.records
+    assert tiled.weight_map.keys() == plain.weight_map.keys()
+    for spec in tiled.gigachat4.selected([0, 1], True):
+        spec.validate(tiled)
+        torch.testing.assert_close(tiled.get(spec.name), plain.get(spec.name), atol=0, rtol=0)
+    path = packed_gigachat4 / "tensix_pack.json"
+    manifest = json.loads(path.read_text())
+    rec = next(iter(manifest["tensors"].values()))
+    rec["stored_shape"][0] += 32
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ExportError, match="disagrees with the logical tensor spec"):
+        Export(packed_gigachat4)
+
+
+def test_opt_in_sampling(gigachat4_export, monkeypatch):
+    ex = Export(gigachat4_export)
+    request = {
+        "type": "generate",
+        "id": "giga",
+        "tokens": [2],
+        "stop_ids": [],
+        "max_new": 3,
+        "do_sample": True,
+        "top_k": 8,
+        "top_p": 0.9,
+        "seed": 42,
+    }
+    kind, parsed = _parse_request(json.dumps(request).encode())
+    assert kind == "request"
+    settings = generate.sampling_options(ex, None, 8, 42, 0.9, do_sample=True)
+    assert (settings.top_k, settings.top_p, settings.seed) == (8, 0.9, 42)
+    args = SimpleNamespace(do_sample=True, temperature=None, top_k=8, top_p=0.9, seed=42)
+    assert _text_sampling(ex, args) == {"sampling": settings}
+
+    class Model:
+        max_seq = 32
+
+        def sampler(self, options):
+            assert options == settings
+            return iter([8, 3, 7]).__next__
+
+        def prefill(self, tokens, *, sample):
+            assert tokens == [2]
+            return sample()
+
+        def decode(self, token, pos, *, sample):
+            assert (token, pos) in ((8, 1), (3, 2))
+            return sample()
+
+    assert generate.generate(Model(), [2], 3, sampling=settings)[0] == [8, 3, 7]
+    worker = _Worker(None)
+    worker.model, worker.export, worker.vocab_size = Model(), ex, 64
+    worker.queued_ids["giga"] = 1
+    frames = []
+    monkeypatch.setattr(worker, "_send", frames.append)
+    reply = worker._generate(parsed)
+    assert (reply["type"], reply["n_new"]) == ("done", 3)
+    assert [frame["t"] for frame in frames] == [8, 3, 7]
+    assert generate.sampling_options(ex, 0) is None
+    with pytest.raises(ValueError, match="temperature"):
+        generate.sampling_options(ex, -1)
+
+
+@pytest.mark.device
+@pytest.mark.parametrize("tiles", [False, True])
+def test_tiny_device_generation_and_packing(gigachat4_export, device, tiles, request):
+    from tensix_runner import weights
+
+    ex = Export(request.getfixturevalue("packed_gigachat4") if tiles else gigachat4_export)
+    model = models.load(ex, device, max_seq=32)
+    c = model.cfg
+    prefix = "model.layers.0.self_attn."
+    expected = split_gdn_weights(
+        c, ex.get(prefix + "in_proj_qkvz.weight"), ex.get(prefix + "in_proj_ba.weight")
+    )
+    gdn = model.layers[0].attn
+    for resident, want in zip((gdn.wqkv, gdn.wz, gdn.wab), expected, strict=True):
+        torch.testing.assert_close(weights.unpack(resident), want.T.float(), atol=0, rtol=0)
+    moe = model.layers[1].mlp
+    for proj, packed in zip(("gate", "up", "down"), (moe.gate, moe.up, moe.down), strict=True):
+        want = torch.stack(
+            [
+                ex.get(f"model.layers.1.mlp.experts.{e}.{proj}_proj.weight").T
+                for e in range(c.experts)
+            ]
+        )
+        torch.testing.assert_close(weights.unpack(packed)[0], want.float(), atol=0, rtol=0)
+    prompt = [1, 2, 3, 4, 5]
+    greedy, *_ = generate.generate(model, prompt, 3)
+    assert all(0 <= token < c.vocab for token in greedy) and len(greedy) == 3
+    options = generate.Sampling(1.0, 8, 17, top_p=0.9)
+    sampled, *_ = generate.generate(model, prompt, 3, sampling=options)
+    assert all(0 <= token < c.vocab for token in sampled) and len(sampled) == 3
+    assert generate.generate(model, prompt, 3, sampling=options)[0] == sampled
+
+
+@pytest.mark.device
+def test_top_k_one_keeps_tied_bf16_logits(device, monkeypatch):
+    import ttnn
+
+    from tensix_runner.models.gigachat4 import GigaChat4
+
+    model = object.__new__(GigaChat4)
+    model.device, model.cfg = device, SimpleNamespace(vocab=64)
+    scores = torch.zeros(1, 1, 1, 64, dtype=torch.bfloat16)
+    scores[..., [4, 33]] = 2
+    logits = ttnn.from_torch(scores, layout=ttnn.TILE_LAYOUT, device=device)
+    model.logits = lambda _: logits
+    draws = iter((0.25, 0.75))
+    monkeypatch.setattr(
+        ttnn,
+        "rand",
+        lambda shape, dev, dtype, seed: ttnn.full(
+            shape, next(draws), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=dev
+        ),
+    )
+    sample = model.sampler(generate.Sampling(1.0, 1, 17))
+    assert [sample(None), sample(None)] == [4, 33]
+
+
+@pytest.mark.device
+def test_streamed_generation_keeps_layer_state(device, monkeypatch, tmp_path):
+    import ttnn
+
+    from tensix_runner.models.gigachat4_stream import StreamedGigaChat4
+
+    def continuation(model, prompt):
+        rows = []
+        logits = model.logits
+
+        def record(x):
+            row = logits(x)
+            rows.append(ttnn.to_torch(row))
+            return row
+
+        with monkeypatch.context() as patch:
+            patch.setattr(model, "logits", record)
+            ids, *_ = generate.generate(model, prompt, 3)
+        return ids, torch.stack(rows)
+
+    root = make_gigachat4_export(tmp_path, layers=3)
+    with closing(Export(root)) as export:
+        full = models.load(export, device, max_seq=32)
+        streamed = StreamedGigaChat4(export, device, max_seq=32, resident=(1,))
+        for prompt in ([1, 2, 3, 4, 5], [6, 7, 8]):
+            want, want_logits = continuation(full, prompt)
+            got, got_logits = continuation(streamed, prompt)
+            assert got == want
+            torch.testing.assert_close(got_logits, want_logits, rtol=0, atol=0)

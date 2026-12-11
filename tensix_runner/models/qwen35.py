@@ -368,7 +368,7 @@ class GatedDeltaNet:
         ttnn.deallocate(y)
         return out
 
-    def prefill(self, h, cos, sin, n):
+    def prefill(self, h, cos, sin, n, *, recurrence=None):
         """h [1, 1, T, dim] from position 0, of which the first n rows are real (T a multiple of
         32). Padded rows get beta 0 and g 0, identity steps of the state."""
         import ttnn
@@ -406,15 +406,18 @@ class GatedDeltaNet:
         k = self._l2(ttnn.slice(x, [0, 0, 0, self.kd], [1, 1, T, 2 * self.kd]), c.k_heads, T)
         v = ttnn.slice(x, [0, 0, 0, 2 * self.kd], [1, 1, T, self.conv_dim])
         ttnn.deallocate(x)
-        o, st = ttnn.transformer.chunk_gated_delta_rule(
-            ttnn.reshape(q, (1, T, self.kd)),
-            ttnn.reshape(k, (1, T, self.kd)),
-            ttnn.reshape(v, (1, T, self.vd)),
-            gdec,
-            beta,
-            chunk_size=32,
-            output_final_state=True,
-        )
+        if recurrence is None:
+            o, st = ttnn.transformer.chunk_gated_delta_rule(
+                ttnn.reshape(q, (1, T, self.kd)),
+                ttnn.reshape(k, (1, T, self.kd)),
+                ttnn.reshape(v, (1, T, self.vd)),
+                gdec,
+                beta,
+                chunk_size=32,
+                output_final_state=True,
+            )
+        else:
+            o, st = recurrence(q, k, v, gdec, beta, T, n)
         ttnn.copy(st, self.state)
         ttnn.deallocate(st)
         o = ttnn.to_layout(ttnn.typecast(o, ttnn.bfloat16), ttnn.TILE_LAYOUT)  # [1, T, HV, V]

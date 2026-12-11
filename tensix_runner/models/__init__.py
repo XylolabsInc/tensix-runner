@@ -33,6 +33,7 @@ FAMILIES = {
     "gemma4_unified": "gemma4",
     "glm4_moe_lite": "glm47",
     "minicpm5_moe": "minicpm5",
+    "gigachat4": "gigachat4",
     "Gr00tN1d7": "gr00t_n17",
     "Gr00tN1d6": "gr00t_eagle",
     "gr00t_n1_6": "gr00t_eagle",
@@ -84,6 +85,7 @@ def check_modes(export, *, trace=False, speculative=False):
         raise NotImplementedError(f"granite_speech: {mode}")
     if (trace or speculative) and getattr(export, "model_type", None) in (
         "minicpm5_moe",
+        "gigachat4",
         "flung",
         "lfm3",
         "inkling2_loop",
@@ -185,6 +187,10 @@ def load(export, device, **kw):
         from .minicpm5 import MiniCPM5
 
         return MiniCPM5(export, device, **kw)
+    if family == "gigachat4":
+        from .gigachat4 import GigaChat4
+
+        return GigaChat4(export, device, **kw)
     if family == "gpt_oss":
         from .gpt_oss import GptOss
 

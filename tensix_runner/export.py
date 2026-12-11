@@ -81,6 +81,8 @@ class Export:
             if _tokenizer and self.config.get("model_type") != "qwen3_tts_tokenizer_12hz":
                 raise NotImplementedError("unsupported speech tokenizer")
             self.speech = self.config.get("model_type") in ("qwen3_tts", "qwen3_tts_tokenizer_12hz")
+            # speech_export tile records (unpacked per tensor), not tensix_bfp.packed records
+            self.unpacks_records = self.speech or self.config.get("model_type") == "gigachat4"
             self.records = None
             self.codec = None
             self.inkling = None
@@ -121,7 +123,7 @@ class Export:
             whisper = model_type == "whisper"
             read_options = (
                 {"object_pairs_hook": _unique_records}
-                if glm or chronos or whisper or self.speech
+                if glm or chronos or whisper or self.speech or model_type == "gigachat4"
                 else {}
             )
             if chronos:
@@ -138,6 +140,7 @@ class Export:
                         "flung",
                         GRANITE_VISION,
                         "minicpm5_moe",
+                        "gigachat4",
                     )
                     or self.speech
                     or self.is_qwen35_moe
@@ -189,7 +192,8 @@ class Export:
         self.sha1 = hashlib.sha1(raw if raw is not None else index_bytes).hexdigest()
         self._handles = {}
         self._verified = set()
-        if self.decode_packed and not self.speech and (self.root / "tensix_pack.json").exists():
+        packed = (self.root / "tensix_pack.json").exists()
+        if self.decode_packed and not self.unpacks_records and packed:
             from .packed_export import read_records  # torch, imported only for a packed export
 
             self.records = read_records(self.root, self.weight_map)
@@ -297,6 +301,13 @@ class Export:
             from .models.granite_speech import tensor_names
 
             self.prefix = tensor_names(self.weight_map)[1]
+        elif model_type == "gigachat4":
+            from .models.gigachat4_export import Layout
+            from .speech_export import read_records
+
+            self.prefix = "model."
+            self.records = read_records(self)
+            self.gigachat4 = Layout(self)
         else:
             self.prefix = self._prefix()
         if self.speech:
@@ -806,12 +817,12 @@ class Export:
         return handle
 
     def get(self, name):
-        """One tensor, as stored."""
+        """One logical tensor, decoding tile records where present."""
         if self.inkling is not None:
             return self.inkling.get(name)
         from safetensors import SafetensorError
 
-        if self.records is not None and name in self.records and not self.speech:
+        if self.records is not None and name in self.records and not self.unpacks_records:
             from .packed_export import decode
 
             # Decoded band by band from the shard; the hash is checked until it has passed once.
@@ -864,11 +875,14 @@ class Export:
         if self.inkling is not None:
             return self.inkling.get(name)
         if self.records is not None and name in self.records:
-            if self.speech:
+            if self.unpacks_records:
                 return self.get(name)
             from .packed_export import PackedPart
 
             return PackedPart(self, name)
+        return self._stored_part(name)
+
+    def _stored_part(self, name):
         from safetensors import SafetensorError
 
         try:

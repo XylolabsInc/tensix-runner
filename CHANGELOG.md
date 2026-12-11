@@ -2,6 +2,11 @@
 
 ## Unreleased
 ### Added
+- GigaChat4 (`gigachat4`): GigaChat4-37B-A4B and its base with MLA and sparse attention, BFP8 and mixed BFP4 exports,
+  ChatML reasoning prompts and device sampling; `pcc --prompt-ids` and `--attention-keys`. On Blackhole ttsim the mixed
+  BFP4 export's full-model greedy 8 equals transformers on 5 of 8 prompts; prompts 1 and 3 split at near-ties one bf16
+  step apart, and prompt 7 at an exact tie in the reference. The checkpoint is under the Noncommercial License 1.0.
+- Chat templates render with Jinja loop controls, as transformers renders them.
 - MiniCPM5 MoE (`minicpm5_moe`): MiniCPM5-15B-A2.5B with sigmoid routing and expert bias, BFP8 and BFP4 experts, and
   device sampling; checked on layers 0, 1 and 27 on Blackhole and 0 and 1 on Wormhole ttsim, and with full-model greedy 8
   equal to transformers on Blackhole ttsim (BFP8 export).

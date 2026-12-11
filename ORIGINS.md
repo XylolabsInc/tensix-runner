@@ -25,9 +25,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 123 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 128 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 161 | 0 | documentation |
+| `README.md` | ours |  | 163 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
 | `docs/worker-protocol.md` | ours |  | 231 | 1 | the worker's wire contract, protocol 1 |
 | `docs/zimage-export.md` | ours |  | 180 | 0 | Z-Image-Turbo bundle schema and reference readback |
@@ -44,12 +44,12 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/__init__.py` | ours |  | 3 | 1 | tensix-runner: Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices through ttnn |
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
-| `tensix_runner/cli.py` | ours |  | 771 | 14 | tensix-runner's command line |
+| `tensix_runner/cli.py` | ours |  | 803 | 14 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 45 | 5 |  |
 | `tensix_runner/embedding.py` | ours |  | 100 | 1 | Text embedding batches and CLI |
-| `tensix_runner/export.py` | ours |  | 475 | 4 |  |
+| `tensix_runner/export.py` | ours |  | 484 | 4 |  |
 | `tensix_runner/forecast.py` | ours |  | 50 | 1 | CSV input and forecast output |
-| `tensix_runner/generate.py` | ours |  | 208 | 4 | Prompts, stop tokens and the generation loop |
+| `tensix_runner/generate.py` | ours |  | 219 | 4 | Prompts, stop tokens and the generation loop |
 | `tensix_runner/granite_speech_pcc.py` | ours |  | 87 | 1 | Granite Speech part and transcription comparison against transformers |
 | `tensix_runner/granite_speech_reference.py` | ours |  | 112 | 6 | Granite Speech reference rows recorded with transformers on the CPU |
 | `tensix_runner/granite_vision_input.py` | adapted | IBM's granite-embedding-748m-vision-r2, `processing_modernvbert_granite_naflex_qformer.py` at `7998c8b`, Apache-2.0 | 64 | 2 | NaFlex grid, patches, image prompt and short-query templates; the grid search, the short-query rule and its templates follow the upstream processor |
@@ -57,7 +57,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/image_api.py` | ours |  | 108 | 2 | Image pipeline interface, validation, and PNG output |
 | `tensix_runner/kernels.py` | ours |  | 97 | 3 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 83 | 8 | A layer's paged KV cache for one sequence |
-| `tensix_runner/models/__init__.py` | ours |  | 94 | 1 | The model families, by the checkpoint's model_type |
+| `tensix_runner/models/__init__.py` | ours |  | 96 | 1 | The model families, by the checkpoint's model_type |
 | `tensix_runner/models/chronos3.py` | ours |  | 173 | 8 | Chronos-3 encoder and forecast head |
 | `tensix_runner/models/chronos3_export.py` | ours |  | 165 | 2 | Chronos-3 export validation and weight packing |
 | `tensix_runner/models/chronos3_inputs.py` | ours |  | 96 | 5 | Time series patches and forecast inputs |
@@ -67,6 +67,11 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/gemma4.py` | ours |  | 411 | 22 | Gemma 4's text models (gemma-4-E2B, gemma-4-E4B with per-layer inputs; gemma-4-12B) on one chip |
 | `tensix_runner/models/gemma4_memory.py` | ours |  | 112 | 3 | Gemma 4 DRAM planning and chunked LM head |
 | `tensix_runner/models/gemma4_moe.py` | ours |  | 256 | 10 | Gemma 4 expert packing, routing and grouped matmuls |
+| `tensix_runner/models/gigachat4.py` | ours | [ai-sage GigaChat4 architecture](https://huggingface.co/ai-sage/GigaChat4-37B-A4B-bf16/tree/1d0e8225215d3f23b889c3140a1cd0b1ddb52003) | 339 | 9 | GigaChat4 decoder, short convolution GDN, gated MLA and DSA, and device generation |
+| `tensix_runner/models/gigachat4_export.py` | ours |  | 173 | 3 | GigaChat4 checkpoint declarations and DRAM planning |
+| `tensix_runner/models/gigachat4_moe.py` | ours |  | 59 | 4 | Clipped SwiGLU and sparse device routing and experts |
+| `tensix_runner/models/gigachat4_pcc.py` | ours | [ai-sage pinned public reference](https://huggingface.co/ai-sage/GigaChat4-37B-A4B-bf16/tree/1d0e8225215d3f23b889c3140a1cd0b1ddb52003) | 62 | 3 | CPU reference loader for the pinned Transformers implementation |
+| `tensix_runner/models/gigachat4_stream.py` | ours |  | 37 | 1 | Full-checkpoint validation streaming layers when the weights do not fit DRAM |
 | `tensix_runner/models/glm47.py` | ours |  | 149 | 12 | GLM-4.7-Flash decoder, latent attention and paged cache |
 | `tensix_runner/models/glm47_export.py` | ours |  | 186 | 3 | GLM tensor layout, weight packing and DRAM fit checks |
 | `tensix_runner/models/glm47_moe.py` | ours |  | 126 | 6 | GLM shared and routed experts with optional kernels |
@@ -91,7 +96,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/parakeet_tdt.py` | ours |  | 405 | 6 | Parakeet TDT: FastConformer encoder, LSTM predictor, joint and greedy TDT search on the device |
 | `tensix_runner/models/qwen2.py` | ours |  | 108 | 5 | Qwen2.5 dense on one chip: the Qwen3 decoder with a biased qkv projection |
 | `tensix_runner/models/qwen3.py` | ours |  | 336 | 13 | Qwen3 dense (Qwen3-0.6B to Qwen3-32B) and the Llama family (Llama 3.x, Mistral) on one chip |
-| `tensix_runner/models/qwen35.py` | ours |  | 386 | 12 | Qwen3.5 (Qwen3.5-0.8B to Qwen3.5-27B) on one chip: Gated DeltaNet and gated attention layers |
+| `tensix_runner/models/qwen35.py` | ours |  | 387 | 12 | Qwen3.5 (Qwen3.5-0.8B to Qwen3.5-27B) on one chip: Gated DeltaNet and gated attention layers |
 | `tensix_runner/models/qwen35_moe.py` | ours |  | 244 | 4 | Qwen3.5 MoE routing, expert weights and device kernels |
 | `tensix_runner/models/qwen3_tts.py` | ours |  | 451 | 7 | Qwen3-TTS talker, code predictor and speech synthesis |
 | `tensix_runner/models/qwen3_vl.py` | ours |  | 157 | 3 | Qwen3-VL decoder, image embedding splice and multimodal RoPE |
@@ -123,7 +128,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/ops.py` | ours |  | 309 | 19 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
 | `tensix_runner/packed_export.py` | ours |  | 164 | 2 | tensix-bfp tile records: validation and band-wise decoding to the bf16 grid |
 | `tensix_runner/parakeet_pcc.py` | ours |  | 111 | 2 | Parakeet TDT layer kinds and greedy ids against transformers on the same export |
-| `tensix_runner/pcc.py` | ours |  | 364 | 10 | Layer and model checks against transformers on the same export (the `ref` extra) |
+| `tensix_runner/pcc.py` | ours |  | 382 | 12 | Layer and model checks against transformers on the same export (the `ref` extra) |
 | `tensix_runner/qwen3_vl_check.py` | ours |  | 84 | 2 | Qwen3-VL tensor layout and packing checks |
 | `tensix_runner/qwen3_vl_input.py` | ours |  | 86 | 3 | Still-image preprocessing and Qwen3-VL prompt tokens |
 | `tensix_runner/qwen3_vl_pcc.py` | ours |  | 94 | 2 | Qwen3-VL image prompt checks against transformers |
@@ -155,6 +160,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_gemma4.py` | ours |  | 182 | 15 | Gemma 4 on the host: which layer's KV cache each layer reads, the RoPE frequencies of both layer types (against transformers where it is installed), and gemma-4-12B's KV heads, keys as values and loading without per-layer inputs |
 | `tests/test_gemma4_moe.py` | ours |  | 468 | 14 | Gemma 4 expert packing, routing and memory layout tests |
 | `tests/test_generate.py` | ours |  | 101 | 3 | The chat template, the stop tokens and the greedy loop's bookkeeping, on the host |
+| `tests/test_gigachat4.py` | ours |  | 209 | 7 | Synthetic checkpoint, exact packing, and generation coverage |
 | `tests/test_glm47_attention.py` | ours |  | 107 | 4 | Latent attention, cache and expert conversion tests |
 | `tests/test_glm47_export.py` | ours |  | 135 | 7 | GLM export layout, packing and prompt tests |
 | `tests/test_glm47_moe.py` | ours |  | 121 | 3 | Expert routing and kernel packing tests |
@@ -277,6 +283,10 @@ The Z-Image-Turbo change (`tensix_runner/image_api.py`, `tensix_runner/models/z_
 on 2026-12-11 against tt-metal v0.81.1; both columns of those rows are current.
 The MiniCPM5 MoE change and the shared text-sampling interface (`tensix_runner/models/minicpm5.py`,
 `tensix_runner/models/minicpm5_moe.py`, `tests/test_minicpm5.py` and the files they touch) were counted on
+2026-12-11 against tt-metal v0.81.1; both columns of those rows are current.
+The GigaChat4 change (`tensix_runner/models/gigachat4.py`, `tensix_runner/models/gigachat4_export.py`,
+`tensix_runner/models/gigachat4_moe.py`, `tensix_runner/models/gigachat4_pcc.py`,
+`tensix_runner/models/gigachat4_stream.py`, `tests/test_gigachat4.py` and the files it touches) was counted on
 2026-12-11 against tt-metal v0.81.1; both columns of those rows are current.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates

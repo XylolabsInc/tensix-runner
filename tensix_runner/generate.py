@@ -64,10 +64,13 @@ def chat_prompt(export, messages, thinking=False):
         thinking=thinking,
         bos_token=cfg.get("bos_token") or "",
         eos_token=cfg.get("eos_token") or "",
+        thinking_key="reasoning" if getattr(export, "model_type", None) == "gigachat4" else None,
     )
 
 
-def render_chat_template(template, messages, *, thinking=False, bos_token="", eos_token=""):
+def render_chat_template(
+    template, messages, *, thinking=False, bos_token="", eos_token="", thinking_key=None
+):
     """Render a selected template with the same options as transformers."""
     from jinja2.sandbox import ImmutableSandboxedEnvironment
 
@@ -78,9 +81,9 @@ def render_chat_template(template, messages, *, thinking=False, bos_token="", eo
         """Format the current local time for the chat template."""
         return datetime.datetime.now().strftime(fmt)
 
-    env = ImmutableSandboxedEnvironment(
-        trim_blocks=True, lstrip_blocks=True, extensions=[_GenerationBlock]
-    )
+    # transformers renders chat templates with loop controls ({% break %}, {% continue %}) enabled
+    extensions = [_GenerationBlock, "jinja2.ext.loopcontrols"]
+    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=extensions)
     env.filters["tojson"] = lambda x, indent=None, **kw: json.dumps(
         x, ensure_ascii=False, indent=indent
     )
@@ -89,10 +92,26 @@ def render_chat_template(template, messages, *, thinking=False, bos_token="", eo
     return env.from_string(template).render(
         messages=messages,
         add_generation_prompt=True,
-        enable_thinking=thinking,
         bos_token=bos_token,
         eos_token=eos_token,
+        **{thinking_key or "enable_thinking": thinking},
     )
+
+
+def gigachat4_reply(tok, ids, stop, thinking):
+    """Build ChatML history from the new IDs, including a reasoning block opened by the prompt."""
+    ids = [i for i in ids if i not in stop]
+    start, end = tok.token_to_id("<think>"), tok.token_to_id("</think>")
+    if ids and ids[0] == start:
+        thinking, ids = True, ids[1:]
+    reply = {"role": "assistant"}
+    if thinking:
+        split = ids.index(end) if end in ids else len(ids)
+        reply["reasoning_content"] = tok.decode(ids[:split])
+        reply["content"] = tok.decode(ids[split + 1 :]).removeprefix("\n\n")
+    else:
+        reply["content"] = tok.decode(ids)
+    return reply
 
 
 def template_bos(export, tok):

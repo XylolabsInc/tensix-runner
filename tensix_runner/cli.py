@@ -284,7 +284,7 @@ def _export_checks(ex, layers, head, check, device, host):
             for label, w in ex.projection_parts(layer, proj, name):
                 yield label, fmt, check(w, fmt)
 
-        if qwen_moe:
+        if qwen_moe or ex.model_type == "gigachat4":
             part = ex.part(head)
             # Whole output tiles preserve every exponent group while bounding memory use.
             exact = all(
@@ -598,6 +598,12 @@ def cmd_check(a):
 
             cfg = Config(ex.text_config)
             validate_weights(ex, cfg, range(cfg.layers) if layers is None else layers, head=True)
+        elif ex.model_type == "gigachat4":
+            layout = ex.gigachat4
+            for spec in layout.selected(
+                range(layout.cfg.layers) if layers is None else layers, True
+            ):
+                spec.validate(ex)
         if a.host:
             from .bfp import on_grid
 
@@ -704,6 +710,7 @@ def _check_pcc_args(a, *, lfm3=False):
         or (
             not a.image
             and not getattr(a, "component", None)
+            and getattr(a, "prompt_ids", None) is None
             and (a.drift or a.layers and not lfm3)
             and a.prefill % 32
         )
@@ -721,6 +728,8 @@ def _check_pcc_args(a, *, lfm3=False):
         raise SystemExit("--mtp requires --prefill between 2 and the supported row limit")
     if a.greedy < 0:
         raise SystemExit(f"--greedy is {a.greedy}: it must be 0 or more")
+    if getattr(a, "free_running", False) and (not a.greedy or a.image):
+        raise SystemExit("--free-running requires a text --greedy check")
     if getattr(a, "out", None) and not a.greedy:
         raise SystemExit("--out requires a speech --greedy check")
     if not math.isfinite(a.bar):
@@ -753,6 +762,9 @@ def _check_pcc_args(a, *, lfm3=False):
 
 
 def cmd_pcc(a):
+    explicit = getattr(a, "prompt_ids", None)
+    if explicit is not None and (a.image or getattr(a, "audio", None) or is_chronos3(a.export)):
+        raise SystemExit("--prompt-ids requires a text PCC check")
     if is_chronos3(a.export):
         if any(getattr(a, k, None) for k in ("audio", "stack", "language")):
             raise NotImplementedError("Chronos-3 PCC uses --input and --horizon")
@@ -810,6 +822,7 @@ def cmd_pcc(a):
     dev = None
     bad = []
     try:
+        giga = getattr(ex, "model_type", None) == "gigachat4"
         if getattr(ex, "model_type", None) == "glm4_moe_lite" and (
             a.mtp or a.verify or a.spec or a.window
         ):
@@ -819,6 +832,7 @@ def cmd_pcc(a):
             )
         if a.window and getattr(ex, "model_type", None) in (
             "ministral3",
+            "gigachat4",
             "flung",
             "inkling2_loop",
             "inkling2_loop_text",
@@ -839,6 +853,8 @@ def cmd_pcc(a):
         if getattr(a, "out", None):
             raise NotImplementedError("PCC WAV output requires Qwen3-TTS")
         _text_only(ex)
+        if explicit is not None and not giga and (layers or a.drift) and a.prefill % 32:
+            raise SystemExit("--prefill must be a multiple of 32 for layer checks")
         import ttnn
 
         if a.window and ex.model_type == "qwen2":
@@ -858,12 +874,28 @@ def cmd_pcc(a):
             )
         n = a.prefill + a.decode + (1 if a.mtp else 0)  # MTP reads one token past the prompt
         needed = max(n + a.verify + a.spec + (a.k if a.spec else 0) + 1, a.prefill + a.greedy)
+        if giga and not (a.mtp or a.spec or a.verify):
+            needed = max(n, a.prefill + a.greedy - 1)
         max_seq = getattr(a, "max_seq", None)
         if max_seq is None:
             max_seq = max(256, -(-needed // 32) * 32)
         elif max_seq < needed or max_seq % 32:
             raise SystemExit(f"--max-seq {max_seq} must be a multiple of 32 and at least {needed}")
-        tokens = pcc.prompt_tokens(ex, n)
+        prompt_n = max(n, a.prefill + a.verify + 1) if a.verify and explicit is not None else n
+        tokens = (
+            pcc.prompt_tokens(ex, prompt_n, explicit)
+            if explicit is not None
+            else pcc.prompt_tokens(ex, n)
+        )
+        attention = None
+        if getattr(a, "attention_keys", False):
+            if not giga or not layers or a.verify or a.spec:
+                raise SystemExit("--attention-keys requires GigaChat4 --layers")
+            from .models.gigachat4_pcc import AttentionCheck
+
+            attention = AttentionCheck(ex.gigachat4.cfg, layers, a.prefill, len(tokens))
+            if not attention.layers:
+                raise SystemExit("--attention-keys needs at least one MLA layer")
         dev = open_device(a.device_id)
         print(f"device: {info(dev)}", flush=True)
         t0 = time.monotonic()
@@ -912,7 +944,11 @@ def cmd_pcc(a):
             if plain != spec:
                 bad.append("spec")
         elif a.verify:
-            more = pcc.prompt_tokens(ex, a.prefill + a.verify + 1)
+            more = (
+                tokens[: a.prefill + a.verify + 1]
+                if explicit is not None
+                else pcc.prompt_tokens(ex, a.prefill + a.verify + 1)
+            )
             keep = max(1, a.verify - 1)
             ver, seq, after = pcc.check_verify(
                 model, more, a.prefill, a.verify, keep, log=lambda s: print(s, flush=True)
@@ -931,8 +967,15 @@ def cmd_pcc(a):
                     model, tokens, a.prefill, sparse, lambda s: print(s, flush=True)
                 )
                 bad += [k for k, (same, n, _) in routes.items() if same != n]
+            options = {"attention": attention} if attention is not None else {}
             res = pcc.check_layers(
-                model, tokens, a.prefill, layers, lambda s: print(s, flush=True), overrides
+                model,
+                tokens,
+                a.prefill,
+                layers,
+                lambda s: print(s, flush=True),
+                overrides,
+                **options,
             )
             bad += [k for k, (r, _) in res.items() if not math.isfinite(r) or r < a.bar]
         if a.greedy:
@@ -947,16 +990,24 @@ def cmd_pcc(a):
                     f"the reference gave {len(want)} tokens and {len(logits)} logits rows, "
                     f"not the {a.greedy} asked for"
                 )
+            free = getattr(a, "free_running", False)
             got = [model.prefill(prompt)]  # a stop token is an ordinary token here: N steps run
             for k in range(a.greedy - 1):
-                got.append(model.decode(want[k], a.prefill + k))
-            same, ties, wrong = pcc.compare_greedy(got, want, logits)
+                got.append(model.decode(got[-1] if free else want[k], a.prefill + k))
+            compared = len(got)
+            if free:
+                compared = next(
+                    (i + 1 for i, (g, w) in enumerate(zip(got, want)) if g != w), compared
+                )
+            same, ties, wrong = pcc.compare_greedy(
+                got[:compared], want[:compared], logits[:compared]
+            )
             print(
-                f"greedy: {same} of {a.greedy} steps equal, {len(ties)} ties within bf16 "
+                f"greedy: {same} of {compared} steps equal, {len(ties)} ties within bf16 "
                 f"{ties}, {len(wrong)} other differences {wrong}\n device {got}\n ref    {want}",
                 flush=True,
             )
-            if wrong:
+            if wrong or free and got != want:
                 bad.append("greedy")
     finally:
         try:
@@ -1290,8 +1341,11 @@ def cmd_chat(a):
             out, t_pf, t_dec = g.generate(model, ids, a.max_new, stop, s, **options)
             s.finish()
             print("\n" + _summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
-            content = model.chat_answer(tok, out) if hasattr(model, "chat_answer") else s.shown
-            msgs.append({"role": "assistant", "content": content})
+            if getattr(ex, "model_type", None) == "gigachat4":
+                msgs.append(g.gigachat4_reply(tok, out, stop, a.think))
+            else:
+                content = model.chat_answer(tok, out) if hasattr(model, "chat_answer") else s.shown
+                msgs.append({"role": "assistant", "content": content})
     finally:
         try:
             ttnn.close_device(dev)
@@ -1612,6 +1666,12 @@ def main(argv=None):
         help="prompt rows (text default 32, Whisper audio 4, image the whole expanded prompt)",
     )
     p.add_argument("--decode", type=int, default=2, help="decode steps after the prompt")
+    p.add_argument("--prompt-ids", help="comma-separated token IDs or @path to a JSON array")
+    p.add_argument(
+        "--attention-keys",
+        action="store_true",
+        help="GigaChat4: compare MLA key selection and outputs",
+    )
     p.add_argument(
         "--max-seq", type=int, help="allocated context length for this check (aligned to 32)"
     )
@@ -1620,6 +1680,9 @@ def main(argv=None):
         type=int,
         default=0,
         help="whole model: this many greedy steps, each on transformers' tokens",
+    )
+    p.add_argument(
+        "--free-running", action="store_true", help="greedy steps on each model's own IDs"
     )
     p.add_argument(
         "--mtp",

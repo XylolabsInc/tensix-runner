@@ -9,8 +9,11 @@ prefill wrote. Each output is compared with the reference's by the Pearson corre
 the largest absolute difference. The whole-model check compares greedy tokens step by step, the
 device decoding transformers' tokens."""
 
+import json
 import time
+from contextlib import nullcontext
 from functools import partial
+from pathlib import Path
 
 import torch
 
@@ -21,9 +24,25 @@ def pcc(a, b):
     return float((a @ b) / (a.norm() * b.norm()).clamp_min(1e-30))
 
 
-def prompt_tokens(export, n):
+def prompt_tokens(export, n, explicit=None):
     """The first n tokens of a fixed English text, from the export's tokenizer, after the BOS token
     where the chat template starts with one (Gemma)."""
+    if explicit is not None:
+        try:
+            ids = (
+                json.loads(Path(explicit[1:]).read_text())
+                if explicit.startswith("@")
+                else [int(token) for token in explicit.split(",")]
+            )
+        except (OSError, ValueError) as e:
+            raise ValueError(f"--prompt-ids: {e}") from e
+        vocab = export.text_config["vocab_size"]
+        if not isinstance(ids, list) or any(type(i) is not int or not 0 <= i < vocab for i in ids):
+            raise ValueError(f"--prompt-ids must contain token IDs in 0..{vocab - 1}")
+        if len(ids) < n:
+            raise ValueError(f"--prompt-ids contains {len(ids)} tokens, need {n}")
+        return ids[:n]
+
     from . import generate
 
     tok = generate.tokenizer(export)
@@ -157,6 +176,10 @@ def _hf_model(export, overrides=None, layers=None):
         return _nemotron_reference(export, None if layers is None else max(layers))
     if model_type == "lfm3":
         return _lfm3_reference(export, overrides, layers)
+    if model_type == "gigachat4":
+        from .models.gigachat4_pcc import load_reference
+
+        return load_reference(export, layers)
     from transformers import AutoConfig, AutoModelForCausalLM
 
     kw = {}
@@ -289,7 +312,7 @@ def _glm_reference(export, tokens, layers):
     return result
 
 
-def reference(export, tokens, layers, overrides=None, *, mixers=None):
+def reference(export, tokens, layers, overrides=None, *, mixers=None, attention=None):
     """{layer: (input [n, dim], output [n, dim], per-layer input [n, d] or None)} from
     transformers in float32 on the CPU. overrides: text config values to change (pcc's --window)."""
     model_type = getattr(export, "model_type", None)
@@ -297,6 +320,8 @@ def reference(export, tokens, layers, overrides=None, *, mixers=None):
         return _glm_reference(export, tokens, layers)
     m = _hf_model(export, overrides, layers=layers)
     m.eval()
+    if attention is not None:
+        attention.attach_reference(m)
     rec = {}
     # the decoder layers: model.layers (text models) or model.language_model.layers (multimodal)
     inner = m.model
@@ -457,7 +482,7 @@ def check_lfm3_layers(model, tokens, prefill_n, ref, log=print):
     return out
 
 
-def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None):
+def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None, *, attention=None):
     """Check each layer on the reference's inputs, then decode every position past prefill_n.
 
     A layer that attends over an earlier layer's KV cache runs after that layer. LFM3 accepts
@@ -471,7 +496,8 @@ def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None):
         return check_lfm3_layers(model, tokens, prefill_n, ref, log)
 
     run = sorted(set(layers) | {model.kv_source(i) for i in layers})
-    ref = reference(model.export, tokens, run, reference_overrides(model, overrides))
+    options = {"attention": attention} if attention is not None else {}
+    ref = reference(model.export, tokens, run, reference_overrides(model, overrides), **options)
     out = {}
 
     def record(key, got, want, t0, what):
@@ -483,21 +509,30 @@ def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None):
 
     for i in run:
         x, y, ple = ref[i]
+        track = attention is not None and i in attention.layers
         if ple is not None:
             t0 = time.monotonic()
             got = model.per_layer_input(i, tokens[:prefill_n])
             record((i, "per-layer input"), got, ple[:prefill_n], t0, "per-layer input")
         t0 = time.monotonic()
-        got = model.check_prefill(i, to_device(model.device, x[:prefill_n]), tokens[:prefill_n])
+        ctx = attention.observe(model.layers[i].attn, i, prefill_n - 1) if track else nullcontext()
+        with ctx:
+            got = model.check_prefill(i, to_device(model.device, x[:prefill_n]), tokens[:prefill_n])
         got = ttnn.to_torch(got)
         got = got.reshape(-1, got.shape[-1])[:prefill_n].float()
         record((i, "prefill"), got, y[:prefill_n], t0, f"prefill {prefill_n}")
+        if track:
+            out[i, "prefill attention"] = (attention.compare(i, prefill_n - 1, log), 0.0)
         for p in range(prefill_n, len(tokens)):
             t0 = time.monotonic()
             xd = to_device(model.device, x[p : p + 1], logical=1)
-            got = ttnn.to_torch(model.check_decode(i, xd, tokens[p], p))
+            ctx = attention.observe(model.layers[i].attn, i, p) if track else nullcontext()
+            with ctx:
+                got = ttnn.to_torch(model.check_decode(i, xd, tokens[p], p))
             got = got.reshape(-1, got.shape[-1])[:1].float()
             record((i, p), got, y[p : p + 1], t0, f"decode at {p}")
+            if track:
+                out[i, f"decode attention at {p}"] = (attention.compare(i, p, log), 0.0)
     return out
 
 
