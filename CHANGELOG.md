@@ -115,6 +115,11 @@
   moves these two logits to the tie.
 
 ### Fixed
+- A traced decode is released when a prompt is prefilled (Qwen3 and the families built on its decoder, Qwen3.5,
+  Qwen3-VL) and captured again at the next decode. A trace keeps the device addresses of the buffers its capture
+  freed, so buffers a later prefill allocated could be overwritten by replays: on a Blackhole p300c chip,
+  gemma-4-E2B-it hung in its 4096-token prefill after three traced 128-token decodes (4 of 4 runs); with the
+  release the same bench passes.
 - FLUNG-8B, Granite with a vocabulary that is not a multiple of 32, Hunyuan and Granite Speech take the argmax of
   row-major logits. TT-NN 0.83.0 reduces the last dimension of a tiled tensor on one core: on a Blackhole p300c
   chip that took 370 ms of every FLUNG-8B denoising step (128 rows of 151,936 logits) against 2.5 ms row-major, and

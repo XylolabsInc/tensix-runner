@@ -602,6 +602,7 @@ class Qwen3:
 
         if self._memory is not None:
             self._memory.check_prefill(self.device, len(tokens))
+        self.release_trace()  # the prefill allocates: a live decode trace could overwrite it
         x = self.prefill_layers(self.embed(self.ids(tokens)))
         last = len(tokens) - 1
         # a slice of the whole tensor may be the tensor itself: x is freed only after the head
@@ -700,8 +701,15 @@ class Qwen3:
         are written over later)."""
 
     def release_trace(self):
+        """Drop the decode trace and its persistent inputs; the next traced decode() captures again.
+        A trace keeps the device addresses of the buffers its capture allocated even after they are
+        freed, so a buffer allocated while the trace is live (a prefill's) can be overwritten by the
+        next replay: prefill() releases the trace first."""
         import ttnn
 
-        if self._trace is not None:
+        if getattr(self, "_trace", None) is not None:
             ttnn.release_trace(self.device, self._trace)
         self._trace = None
+        for t in getattr(self, "_trace_in", None) or ():
+            ttnn.deallocate(t)
+        self._trace_in = self._trace_out = None

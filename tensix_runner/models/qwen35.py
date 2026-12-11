@@ -806,6 +806,7 @@ def _borrow():
         [1, 1, T, dim] (before the final norm; the caller frees them)."""
         import ttnn
 
+        self.release_trace()  # the prefill allocates: a live decode trace could overwrite it
         x = self.prefill_layers(self.embed(self.ids(tokens)), len(tokens))
         last = len(tokens) - 1
         row = ttnn.slice(x, [0, 0, last, 0], [1, 1, last + 1, self.cfg.dim])

@@ -403,3 +403,27 @@ def test_linear_takes_the_accumulation_from_its_input(fake_ttnn, monkeypatch):
     dev = object()
     ops.linear(SimpleNamespace(device=lambda: dev), object())
     assert seen == [dev]
+
+
+# traced decode across prompts ----------------------------------------------------------------
+
+
+def test_prefill_releases_the_decode_trace(fake_ttnn):
+    """A live trace keeps the addresses of the buffers its capture freed, so a prefill (which
+    allocates) must release it first; the next traced decode captures again."""
+    from tensix_runner.models.qwen3 import Qwen3
+
+    m = Qwen3.__new__(Qwen3)
+    m.device, m._memory, m.cfg = object(), None, SimpleNamespace(dim=64)
+    inputs = [object(), object(), object()]
+    m._trace, m._trace_in, m._trace_out = 7, list(inputs), object()
+    m.embed = m.ids = lambda *a, **k: object()
+    m.prefill_layers = lambda x: x
+    m.greedy = lambda row, rows: [3]
+    assert m.prefill([1, 2]) == 3
+    fake_ttnn.release_trace.assert_called_once_with(m.device, 7)
+    assert [c.args[0] for c in fake_ttnn.deallocate.call_args_list[: len(inputs)]] == inputs
+    assert m._trace is None and m._trace_in is None and m._trace_out is None
+    fake_ttnn.release_trace.reset_mock()
+    m.prefill([1])  # nothing live: nothing to release
+    fake_ttnn.release_trace.assert_not_called()

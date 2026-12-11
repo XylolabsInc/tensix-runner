@@ -306,6 +306,7 @@ class Qwen3VL(Qwen3):
 
     def prefill(self, tokens, *, image=None):
         """Start a new prompt. Save its decode offset after a successful image prefill."""
+        self.release_trace()  # the prefill allocates: a live decode trace could overwrite it
         self.delta = 0
         if not tokens or len(tokens) > self.max_seq:
             raise ValueError("prompt must contain 1..max_seq tokens")

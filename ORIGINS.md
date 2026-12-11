@@ -25,7 +25,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 153 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 158 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 173 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
@@ -97,11 +97,11 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/nemotron_h_export.py` | ours |  | 179 | 3 | Nemotron-H export validation and memory planning |
 | `tensix_runner/models/parakeet_tdt.py` | ours |  | 405 | 6 | Parakeet TDT: FastConformer encoder, LSTM predictor, joint and greedy TDT search on the device |
 | `tensix_runner/models/qwen2.py` | ours |  | 108 | 5 | Qwen2.5 dense on one chip: the Qwen3 decoder with a biased qkv projection |
-| `tensix_runner/models/qwen3.py` | ours |  | 337 | 13 | Qwen3 dense (Qwen3-0.6B to Qwen3-32B) and the Llama family (Llama 3.x, Mistral) on one chip |
-| `tensix_runner/models/qwen35.py` | ours |  | 387 | 12 | Qwen3.5 (Qwen3.5-0.8B to Qwen3.5-27B) on one chip: Gated DeltaNet and gated attention layers |
+| `tensix_runner/models/qwen3.py` | ours |  | 345 | 13 | Qwen3 dense (Qwen3-0.6B to Qwen3-32B) and the Llama family (Llama 3.x, Mistral) on one chip |
+| `tensix_runner/models/qwen35.py` | ours |  | 388 | 12 | Qwen3.5 (Qwen3.5-0.8B to Qwen3.5-27B) on one chip: Gated DeltaNet and gated attention layers |
 | `tensix_runner/models/qwen35_moe.py` | ours |  | 244 | 4 | Qwen3.5 MoE routing, expert weights and device kernels |
 | `tensix_runner/models/qwen3_tts.py` | ours |  | 451 | 7 | Qwen3-TTS talker, code predictor and speech synthesis |
-| `tensix_runner/models/qwen3_vl.py` | ours |  | 157 | 3 | Qwen3-VL decoder, image embedding splice and multimodal RoPE |
+| `tensix_runner/models/qwen3_vl.py` | ours |  | 158 | 3 | Qwen3-VL decoder, image embedding splice and multimodal RoPE |
 | `tensix_runner/models/qwen3_vl_vision.py` | ours |  | 187 | 10 | Qwen3-VL vision encoder, weight packing and memory planning |
 | `tensix_runner/models/qwen4_moe.py` | ours |  | 1114 | 48 | Qwen4 MoE decoder with 4-stream mHC, PLE, sigmoid GDN and optional kernels |
 | `tensix_runner/models/rldx.py` | ours |  | 210 | 1 | RLDX-1.1 GR-1 policy graph |
@@ -192,7 +192,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_qwen35_moe.py` | ours |  | 307 | 5 | Qwen3.5 MoE export, packing and routing tests |
 | `tests/test_qwen3_tts.py` | ours |  | 346 | 9 | Speech manifests, frame scheduling, sampling and WAV handling |
 | `tests/test_qwen3_vl.py` | ours |  | 552 | 17 | Qwen3-VL image input, tensor layouts and layer checks |
-| `tests/test_review_fixes.py` | ours |  | 167 | 6 | Regression tests for the 2026-11-28 review fixes, mostly on the host with stand-ins for the device; the decode sharding and compute-config tests use ttnn (and ttsim) |
+| `tests/test_review_fixes.py` | ours |  | 184 | 6 | Regression tests for the 2026-11-28 review fixes, mostly on the host with stand-ins for the device; the decode sharding and compute-config tests use ttnn (and ttsim) |
 | `tests/test_qwen4_moe.py` | ours |  | 402 | 7 | Qwen4 MoE host tests, parity references, and Blackhole ttsim 3-layer check |
 | `tests/test_rldx.py` | ours |  | 177 | 4 | GR-1 policy layout, stage and command tests |
 | `tests/test_speech_worker.py` | ours |  | 262 | 7 | Whisper and Qwen3-TTS worker requests on the host |
@@ -303,6 +303,8 @@ counted on 2026-12-11 after the FLUNG-8B check was added, the same way.
 FLUNG-8B sampler fix, the same way.
 `CHANGELOG.md` and `tensix_runner/models/flung.py` were counted again on 2026-12-11 after the FLUNG-8B matmul change, the same way.
 `tensix_runner/models/flung.py` was counted again on 2026-12-11 after joining two nested conditions (ruff SIM102), the same way.
+`CHANGELOG.md`, `tensix_runner/models/qwen3.py`, `tensix_runner/models/qwen35.py`, `tensix_runner/models/qwen3_vl.py`
+and `tests/test_review_fixes.py` were counted again on 2026-12-11 after the trace release, the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,
