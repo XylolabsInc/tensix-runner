@@ -302,6 +302,7 @@ counted on 2026-12-11 after the FLUNG-8B check was added, the same way.
 `CHANGELOG.md`, `tensix_runner/models/flung.py` and `tests/test_flung.py` were counted again on 2026-12-11 after the
 FLUNG-8B sampler fix, the same way.
 `CHANGELOG.md` and `tensix_runner/models/flung.py` were counted again on 2026-12-11 after the FLUNG-8B matmul change, the same way.
+`tensix_runner/models/flung.py` was counted again on 2026-12-11 after joining two nested conditions (ruff SIM102), the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

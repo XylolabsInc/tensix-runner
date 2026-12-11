@@ -684,11 +684,13 @@ class Flung:
     def _time_cond(self, t_tensor, t_ref_tensor=None):
         import ttnn
 
-        if t_tensor.numel() > 1 and bool((t_tensor == t_tensor.reshape(-1)[0]).all()):
-            if t_ref_tensor is None or bool((t_ref_tensor == t_ref_tensor.reshape(-1)[0]).all()):
-                t_tensor = t_tensor.reshape(-1)[:1]
-                if t_ref_tensor is not None:
-                    t_ref_tensor = t_ref_tensor.reshape(-1)[:1]
+        uniform = t_tensor.numel() > 1 and bool((t_tensor == t_tensor.reshape(-1)[0]).all())
+        if uniform and (
+            t_ref_tensor is None or bool((t_ref_tensor == t_ref_tensor.reshape(-1)[0]).all())
+        ):
+            t_tensor = t_tensor.reshape(-1)[:1]
+            if t_ref_tensor is not None:
+                t_ref_tensor = t_ref_tensor.reshape(-1)[:1]
         c = self._mlp_embed(t_tensor, self.t_in, self.t_out)
         if t_ref_tensor is not None:
             mask = ttnn.as_tensor(
