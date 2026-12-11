@@ -25,7 +25,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 134 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 135 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 168 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
@@ -295,6 +295,7 @@ touches) was counted on 2026-12-11 against tt-metal v0.81.1; both columns of tho
 `CHANGELOG.md`, `tensix_runner/models/flung.py`, `tensix_runner/models/granite.py`,
 `tensix_runner/models/granite_speech.py`, `tensix_runner/models/hunyuan.py` and `tests/test_granite.py` were counted
 again on 2026-12-11 after the row-major argmax fix, the same way.
+`CHANGELOG.md` and `tests/test_review_fixes.py` were counted again on 2026-12-11 after the device marks, the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

@@ -328,6 +328,7 @@ def _ttnn():
     return pytest.importorskip("ttnn")
 
 
+@pytest.mark.device
 def test_decode_sharding_follows_the_device_grid(device):
     import ttnn
 
@@ -351,6 +352,7 @@ def test_decode_sharding_follows_the_device_grid(device):
     assert sharded.is_sharded()
 
 
+@pytest.mark.device
 def test_user_grid_is_row_major_over_the_device(device):
     from tensix_runner import ops
 
