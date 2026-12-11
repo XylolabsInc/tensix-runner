@@ -25,9 +25,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 158 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 160 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 173 | 0 | documentation |
+| `README.md` | ours |  | 174 | 0 | documentation |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
 | `docs/worker-protocol.md` | ours |  | 231 | 1 | the worker's wire contract, protocol 1 |
 | `docs/zimage-export.md` | ours |  | 180 | 0 | Z-Image-Turbo bundle schema and reference readback |
@@ -305,6 +305,7 @@ FLUNG-8B sampler fix, the same way.
 `tensix_runner/models/flung.py` was counted again on 2026-12-11 after joining two nested conditions (ruff SIM102), the same way.
 `CHANGELOG.md`, `tensix_runner/models/qwen3.py`, `tensix_runner/models/qwen35.py`, `tensix_runner/models/qwen3_vl.py`
 and `tests/test_review_fixes.py` were counted again on 2026-12-11 after the trace release, the same way.
+`CHANGELOG.md` and `README.md` were counted again on 2026-12-11 after the FLUNG documentation fixes, the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

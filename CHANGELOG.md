@@ -22,7 +22,9 @@
 - `pcc FLUNG-EXPORT --greedy N` compares N denoising steps of the first reply block with the export's own
   FlungModel and sampler in float32 (teacher-forced: the device runs transformers' recorded inputs), counting argmax
   agreement at the 128 positions and the logits PCC of each step; with all 64 steps it also compares the committed
-  block. The generic path loaded FlungModel as a causal LM without its code and exited 1.
+  block. The generic path loaded FlungModel as a causal LM without its code and exited 1. The check imports and runs
+  the export's own Python (FlungModel and generation_flung.py, as transformers' trust_remote_code does), so run it
+  only on exports you trust.
 - NVIDIA-Nemotron-3-Nano-4B (`nemotron_h` dense blocks): the ReLU-squared MLP mixer (`-` in the schedule) and Mamba-2
   geometry read from the config (96 heads of 80 channels, chunk 256); heads that are not tile-wide use the stock
   on-device scan under `--kernels`, and the stock convolution keeps fp32 taps on Wormhole. Checked per layer on
@@ -105,9 +107,9 @@
 - FLUNG-8B keeps TT-NN's matmuls under `--kernels` and takes only the fused KV write and modulation kernels
   from tensix-kernels. The dense reader is built for one-row decode; on FLUNG's 128-row denoising blocks it made
   the 34-layer forward 124 ms against 74 ms (Blackhole p300c, bfp4). With TT-NN's matmuls and the fused kernels a
-  forward is 65 ms, and a 64-step block after a 512-token prompt takes 5.5 s (23.1 s before this release's argmax
-  and top-p changes); without `--kernels` the block is 6.0 s at that depth but grows with the context, since the
-  cache is concatenated at every step.
+  forward is 65 ms, and a 64-step block after a 512-token prompt takes 5.5 s (23.1 s without `--kernels` when top-p
+  sorted all 151,936 logits); without `--kernels` the block is now 6.0 s at that depth but grows with the context,
+  since the cache is concatenated at every step.
 - Pin TT-NN to 0.83.0 and SFPI to 7.96.0.
 - On TT-NN 0.83.0, the Qwen3-0.6B BFP4 greedy check matches 7 of 8 tokens against 8 of 8 on 0.81.1. At the second
   generated token the BF16 head logits of the top two tokens are exactly equal (14.6875); 0.83.0 picks 6172, while
@@ -131,8 +133,8 @@
   over 256 candidates, normalized over the whole row; a row whose nucleus is wider sorts all 151,936 logits).
   Against the export's FlungModel and sampler on a Blackhole p300c chip (bfp4 export, 32-token prompt, all 64 steps
   of the first block): the committed block is the same 128 tokens, and the teacher-forced steps agree at 8,183 of
-  8,192 positions (6 more are bf16 ties) with logits PCC at least 0.992; before, 16 steps agreed at 1,751 of 2,048
-  with PCC down to 0.28.
+  8,192 positions (6 more are bf16 ties) with logits PCC at least 0.992 without `--kernels`, and at 8,180 with PCC
+  at least 0.991 with them; before, 16 steps agreed at 1,751 of 2,048 with PCC down to 0.28.
 - The two device tests in `tests/test_review_fixes.py` carry the `device` mark, so `pytest -m "not device"` opens no
   device.
 - `bench` repeats its prompt sentence past the longest requested `--pp` or `--depth`, so `--depth 4096` runs instead of
