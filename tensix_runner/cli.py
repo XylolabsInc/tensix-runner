@@ -1158,7 +1158,7 @@ def _granite_transcribe(a):
     ex = Export(a.export)
     dev = None
     try:
-        check_modes(ex)
+        check_modes(ex, trace=getattr(a, "trace", False))
         sampling = None
         if a.do_sample:
             temperature = 1.0 if a.temperature is None else a.temperature
@@ -1217,14 +1217,22 @@ def cmd_transcribe(a):
         )
     if parakeet and a.language is not None:
         raise NotImplementedError("Parakeet TDT detects the language; --language is unsupported")
+    trace = bool(getattr(a, "trace", False))
+    if parakeet and trace:
+        raise NotImplementedError("parakeet_tdt: trace")
     ex = Export(a.export)
     dev = None
+    model = None
     try:
 
         def load_model():
-            nonlocal dev
-            dev = open_device(a.device_id, **_mesh(a))
-            return load(ex, dev), tokenizer(ex)
+            nonlocal dev, model
+            dev_kw = _mesh(a)
+            if trace:
+                dev_kw = {**dev_kw, "trace_region_size": a.trace_mb << 20}
+            dev = open_device(a.device_id, **dev_kw)
+            model = load(ex, dev, trace=True) if trace else load(ex, dev)
+            return model, tokenizer(ex)
 
         def show(text):
             print(text, flush=True)
@@ -1240,6 +1248,8 @@ def cmd_transcribe(a):
         transcribe(generation, a.wav, a.language, load_model, show)
     finally:
         try:
+            if model is not None and hasattr(model, "release_trace"):
+                model.release_trace()
             if dev is not None:
                 import ttnn
 
@@ -1683,6 +1693,7 @@ def main(argv=None):
         p.add_argument("--" + name, type=float)
     for name in ("top-k", "subtalker-top-k"):
         p.add_argument("--" + name, type=int)
+    _trace_args(p)
     p.add_argument("--device-id", type=int, default=0)
     _kernel_args(p)
     p.set_defaults(fn=cmd_speak)
@@ -1910,6 +1921,7 @@ def main(argv=None):
     p.add_argument("--top-k", type=int, help="Granite Speech sampling candidates (default 50)")
     p.add_argument("--seed", type=int, help="Granite Speech sampling seed")
     _kernel_args(p)
+    _trace_args(p)
     p.set_defaults(fn=cmd_transcribe)
     for name, fn, what in (
         ("run", cmd_run, "one prompt, printed as it is decoded"),

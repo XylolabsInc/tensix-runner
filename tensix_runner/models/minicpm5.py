@@ -311,18 +311,43 @@ class MiniCPM5Layer(Qwen3Layer):
         else:
             self.mlp = SparseMLP(model, i)
         self.kv = PagedKV(dev, c.kv_heads, c.head_dim, model.max_seq)
+        self.attn_prep_k = None
+        if (
+            kernels.enabled()
+            and isinstance(self.wqkv, kernels.Weight)
+            and 1 <= c.heads <= 64
+            and 1 <= c.kv_heads <= 32
+            and c.head_dim % (2 * TILE) == 0
+        ):
+            try:
+                from attention import prep as _aprep
+            except ImportError:
+                _aprep = None
+            if _aprep is not None and hasattr(_aprep, "attention_prep") and hasattr(_aprep, "gated_join"):
+                self.attn_prep_k = _aprep
         self._gate = None
 
     def _project_qkv(self, x, decode=False):
         """q, k and v of the normed rows; their output gate is kept for _rest."""
-        self._gate = ops.linear(x, self.wgate, ops.fidelity_for(self.qkv_fmt))
+        import ttnn
+
+        mc = ttnn.L1_MEMORY_CONFIG if decode and getattr(self, "attn_prep_k", None) is not None else None
+        self._gate = ops.linear(x, self.wgate, ops.fidelity_for(self.qkv_fmt), mc)
         return super()._project_qkv(x, decode)
 
     def _rest(self, x, o):
         """o * sigmoid(gate), then Qwen3's o_proj, residual adds and MLP."""
         import ttnn
 
-        gated = ttnn.multiply(self._gate, o, input_tensor_a_activations=[ttnn.UnaryOpType.SIGMOID])
+        mc_fn = getattr(o, "memory_config", None)
+        kw = (
+            {"memory_config": o.memory_config()}
+            if mc_fn is not None and o.memory_config().buffer_type == ttnn.BufferType.L1
+            else {}
+        )
+        gated = ttnn.multiply(
+            self._gate, o, input_tensor_a_activations=[ttnn.UnaryOpType.SIGMOID], **kw
+        )
         ttnn.deallocate(self._gate)
         ttnn.deallocate(o)
         self._gate = None
@@ -336,8 +361,6 @@ class MiniCPM5(Qwen3):
     _layer_type = MiniCPM5Layer
 
     def __init__(self, export, device, max_seq=1024, layers=None, head=True, trace=False):
-        if trace:
-            raise NotImplementedError("minicpm5_moe: traced decode")
         c = Config(export.text_config)
         c.check_max_seq(max_seq)
         ids = list(range(c.layers) if layers is None else sorted(set(layers)))
@@ -347,16 +370,19 @@ class MiniCPM5(Qwen3):
         self._ranks = {}
 
     def _load_head(self):
-        """The head as a ttnn matrix at its format (also under --kernels): greedy and sampling
-        both read its logits on the device."""
+        """The head as a fast_linear or ttnn matrix at its format: greedy and sampling both read
+        exact float32 logits on the device."""
         ex = self.export
-        return ops.matrix(self.device, ex.get(ex.head_name), ex.head_format, kernel=False), None
+        use_fast = bool(kernels.enabled() and kernels.fast_linear_mod() is not None)
+        return ops.matrix(self.device, ex.get(ex.head_name), ex.head_format, kernel=use_fast), None
 
     def logits(self, h):
         """float32 logits of normed rows h: the head's matmul writes its float32 sums, so close
         logits are not merged by a bf16 rounding before the argmax or the sampler sees them."""
         import ttnn
 
+        if isinstance(self.head, kernels.Weight):
+            return self.head(h, "hifi4", ttnn.DRAM_MEMORY_CONFIG, out32=True)
         return ttnn.linear(
             h,
             self.head,

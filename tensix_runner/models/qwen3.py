@@ -20,6 +20,7 @@ decode takes one token at a position. Both run eagerly here; the embedding looku
 the head and its argmax run on the device, and only token ids and positions cross to it."""
 
 import math
+import os
 from types import MappingProxyType
 
 import torch
@@ -56,10 +57,30 @@ class Qwen3Layer:
         )
         self.attn_norm = ops.norm_weight(dev, g(p + "input_layernorm.weight"))
         self.mlp_norm = ops.norm_weight(dev, g(p + "post_attention_layernorm.weight"))
+        self.q_norm_tile = self.k_norm_tile = None
         if c.qk_norm:
             q_name, k_name = self._qk_norm_names
-            self.q_norm = ops.norm_weight(dev, g(f"{p}{q_name}.weight"))
-            self.k_norm = ops.norm_weight(dev, g(f"{p}{k_name}.weight"))
+            qn_raw = g(f"{p}{q_name}.weight")
+            kn_raw = g(f"{p}{k_name}.weight")
+            self.q_norm = ops.norm_weight(dev, qn_raw)
+            self.k_norm = ops.norm_weight(dev, kn_raw)
+            if kernels.enabled():
+                import ttnn
+
+                self.q_norm_tile = ttnn.as_tensor(
+                    qn_raw.to(torch.bfloat16).reshape(1, 1, 1, c.head_dim).contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=dev,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                self.k_norm_tile = ttnn.as_tensor(
+                    kn_raw.to(torch.bfloat16).reshape(1, 1, 1, c.head_dim).contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=dev,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
         self.mlp = ops.SwiGLU(
             dev,
             projection(p, "mlp.gate_proj"),
@@ -69,10 +90,27 @@ class Qwen3Layer:
             **self._pack_options,
         )
         self.kv = None
+        self.attn_prep_k = None
         if not getattr(model, "_embedding_only", False):
             self.kv = PagedKV(dev, c.kv_heads, c.head_dim, model.max_seq)
             if c.phi4:
                 self.kv.table()
+            if (
+                type(self) is Qwen3Layer
+                and kernels.enabled()
+                and not self._norm_after_rope
+                and self.window is None
+                and isinstance(self.wqkv, kernels.Weight)
+                and 1 <= c.heads <= 64
+                and 1 <= c.kv_heads <= 32
+                and c.head_dim % (2 * TILE) == 0
+            ):
+                try:
+                    from attention import prep as _aprep
+                except ImportError:
+                    _aprep = None
+                if _aprep is not None and hasattr(_aprep, "attention_prep") and hasattr(_aprep, "gated_join"):
+                    self.attn_prep_k = _aprep
 
     def _projection_weight(self, prefix, proj):
         """Read one stored projection before packing it."""
@@ -186,10 +224,58 @@ class Qwen3Layer:
         import ttnn
 
         c = self.model.cfg
-        h = ops.rows(self._input_norm(x), mcs["users"])
+        users = mcs["users"]  # one decode row, or a verify's T rows as T users
+        if users == 1 and isinstance(self.wqkv, kernels.Weight) and type(self) is Qwen3Layer:
+            h = ops.rows(ops.rms_norm(x, self.attn_norm, c.eps, ttnn.L1_MEMORY_CONFIG), 1)
+        else:
+            h = ops.rows(self._input_norm(x), users)
         qkv = self._project_qkv(h, decode=True)
         ttnn.deallocate(h)
-        users = mcs["users"]  # one decode row, or a verify's T rows as T users
+        if getattr(self, "attn_prep_k", None) is not None and users == 1 and q_scale is None:
+            cos_i = (
+                ttnn.sharded_to_interleaved(cos, ttnn.DRAM_MEMORY_CONFIG)
+                if cos.memory_config().is_sharded()
+                else cos
+            )
+            sin_i = (
+                ttnn.sharded_to_interleaved(sin, ttnn.DRAM_MEMORY_CONFIG)
+                if sin.memory_config().is_sharded()
+                else sin
+            )
+            q_dram, _, _, _ = self.attn_prep_k.attention_prep(
+                ops.rows(qkv, 1),
+                cos_i,
+                sin_i,
+                self.q_norm_tile if c.qk_norm else None,
+                self.k_norm_tile if c.qk_norm else None,
+                heads=c.heads,
+                kv_heads=c.kv_heads,
+                head_dim=c.head_dim,
+                rotary_dim=c.head_dim,
+                gate="none",
+                q_norm=c.qk_norm,
+                k_norm=c.qk_norm,
+                eps=c.eps,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                cache={"k": self.kv.k, "v": self.kv.v, "pos": pos, "page_table": self.kv.table(1)},
+                heads_per_core=kernels.attn_hpc(qkv.device(), c.heads, c.kv_heads, c.head_dim),
+            )
+            ttnn.deallocate(qkv)
+            if cos_i is not cos:
+                ttnn.deallocate(cos_i)
+            if sin_i is not sin:
+                ttnn.deallocate(sin_i)
+            a = self.kv.attend(q_dram, pos, c.attention_scale, ops.compute_config("hifi4"), 1)
+            ttnn.deallocate(q_dram)
+            o = self.attn_prep_k.gated_join(
+                a,
+                None,
+                heads=c.heads,
+                head_dim=c.head_dim,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(a)
+            return self._rest(x, o)
         qkv = ttnn.reshape(qkv, (1, 1, users, qkv.shape[-1]), (1, 1, TILE, qkv.shape[-1]))
         q, k, v = ops.split_qkv(qkv, c.heads, c.kv_heads, mcs["heads"])
         ttnn.deallocate(qkv)
@@ -213,6 +299,23 @@ class Qwen3Layer:
 
         c = self.model.cfg
         n = x.shape[-2]  # both sides of each add at x's rows
+        fuse_res = (
+            n <= TILE
+            and c.residual_multiplier == 1.0
+            and self.attn_scale is None
+            and self.mlp_scale is None
+            and isinstance(self.wo, kernels.Weight)
+            and x.dtype == ttnn.bfloat16
+        )
+        if fuse_res:
+            s = ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt), residual=x)
+            ttnn.deallocate(o)
+            ttnn.deallocate(x)
+            h = ops.rms_norm(s, self.mlp_norm, c.eps, ttnn.L1_MEMORY_CONFIG)
+            out = self.mlp(h, residual=s)
+            ttnn.deallocate(h)
+            ttnn.deallocate(s)
+            return out
         y = ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt))
         y = ops.rows(ops.scale(y, c.residual_multiplier), n)
         ttnn.deallocate(o)
@@ -337,13 +440,23 @@ class Config:
 
 
 def head_for(model, ex, device):
-    """(the head as a ttnn matrix, None), or with the kernels on (None, kernels.Head), which takes
+    """(the head as a ttnn matrix, None), or with the kernels on (None, FastHead / Head), which takes
     its rows from the embedding table when the head is the embedding."""
+    from ..device import chips
+
     w = ex.get(ex.head_name)
     if not kernels.enabled():
         return ops.matrix(device, w, ex.head_format, kernel=False), None
+    if chips(device) > 1:
+        return ops.matrix(device, w, ex.head_format), None
     tied = ex.head_name == ex.embed_name or torch.equal(w, ex.get(ex.embed_name))
-    return None, kernels.Head(device, w, model.embedding if tied else None)
+    table = model.embedding if tied else None
+    if w.shape[-1] % TILE == 0:
+        try:
+            return None, kernels.FastHead(device, w, table, fmt=ex.head_format)
+        except (ImportError, ValueError, RuntimeError):
+            pass
+    return None, kernels.Head(device, w, table)
 
 
 def head_logits(model, h):
@@ -512,8 +625,30 @@ class Qwen3:
         return self._decode_layers(x, cur, idx)
 
     def _decode_layers(self, x, cur, idx, users=1):
+        import ttnn
+
         mcs = self.decode_configs(users)
-        cos, sin, *scale = self._decode_position(idx, mcs["rope"])
+        if (
+            users == 1
+            and self.layers
+            and isinstance(self.rope, HfRope) and not getattr(self.rope, "fp32", False)
+            and all(
+                getattr(self.layers[i], "attn_prep_k", None) is not None
+                or (
+                    hasattr(self.layers[i], "mix")
+                    and (
+                        getattr(self.layers[i].mix, "attn_prep_k", None) is not None
+                        or not hasattr(self.layers[i].mix, "kv")
+                    )
+                )
+                for i in self.layers
+            )
+        ):
+            cos = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT))
+            sin = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.sin_rows, layout=ttnn.TILE_LAYOUT))
+            scale = ()
+        else:
+            cos, sin, *scale = self._decode_position(idx, mcs["rope"])
         for i in sorted(self.layers):
             x = self.layers[i].decode(x, cos, sin, cur, mcs, *scale)
         return x
@@ -549,12 +684,22 @@ class Qwen3:
         """The argmax ids of h's rows (normed) on the device: the head and argmax there."""
         import ttnn
 
+        if getattr(self, "khead", None) is not None and hasattr(self.khead, "pick_device"):
+            return self.khead.pick_device(h, 1)
         logits = head_logits(self, h)
         rm = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(logits)
         top = ttnn.argmax(rm, dim=3)
         ttnn.deallocate(rm)
         return top
+
+    def _read_top1(self, top):
+        """Read row 0's greedy token id from _head_top1()'s device output."""
+        import ttnn
+
+        if getattr(self, "khead", None) is not None and hasattr(self.khead, "read_pick"):
+            return self.khead.read_pick(top, 1)[0]
+        return int(ttnn.to_torch(top).reshape(-1)[0])
 
     def _top1(self, x):
         """The argmax ids of x's rows on the device: the final norm, the head and argmax there."""
@@ -660,17 +805,18 @@ class Qwen3:
         """decode() replayed from a trace: the first call runs the step eagerly on persistent
         inputs (the token id, the position), then captures the same step; later calls copy the
         new id and position into those inputs and replay. Needs a card (ttsim has no traces) and
-        a device opened with a trace region. Not yet run on a card."""
+        a device opened with a trace region."""
         import ttnn
 
-        if self.khead is not None:
-            raise NotImplementedError("--trace with --kernels: the kernels' head is not traced yet")
+        if self.khead is not None and not hasattr(self.khead, "pick_device"):
+            raise NotImplementedError("--trace with --kernels: this head does not support trace")
         host = (self.ids([token], device=False), *self.position(pos, device=False))
         if self._trace is None:
             self._trace_in = [ttnn.to_device(h, self.device) for h in host]
             top = self._decode_step(*self._trace_in)
-            out = int(ttnn.to_torch(top).reshape(-1)[0])
-            ttnn.deallocate(top)
+            out = self._read_top1(top)
+            if self.khead is None:
+                ttnn.deallocate(top)
             tid = ttnn.begin_trace_capture(self.device, cq_id=0)
             self._trace_out = self._decode_step(*self._trace_in)
             ttnn.end_trace_capture(self.device, tid, cq_id=0)
@@ -679,7 +825,7 @@ class Qwen3:
         for h, d in zip(host, self._trace_in):
             ttnn.copy_host_to_device_tensor(h, d)
         ttnn.execute_trace(self.device, self._trace, cq_id=0, blocking=False)
-        return int(ttnn.to_torch(self._trace_out).reshape(-1)[0])
+        return self._read_top1(self._trace_out)
 
     def verify(self, tokens, pos):
         """The greedy token after each of tokens (T of them, at positions pos .. pos + T - 1) as
@@ -712,4 +858,6 @@ class Qwen3:
         self._trace = None
         for t in getattr(self, "_trace_in", None) or ():
             ttnn.deallocate(t)
+        if getattr(self, "_trace_out", None) is not None and getattr(self, "khead", None) is None:
+            ttnn.deallocate(self._trace_out)
         self._trace_in = self._trace_out = None

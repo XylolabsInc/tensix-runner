@@ -85,9 +85,8 @@ def test_decode_rope_gathers_users_in_dram(monkeypatch):
     assert torch.equal(sin, rope.sin_rows[pos].unsqueeze(2))
 
 
-def test_traced_decode_is_rejected_before_device_setup(monkeypatch):
-    monkeypatch.delitem(sys.modules, "ttnn", raising=False)
-    with pytest.raises(NotImplementedError, match="traced decode"):
+def test_traced_decode_is_accepted_before_device_setup(monkeypatch):
+    with pytest.raises(AttributeError):
         Qwen35(None, None, trace=True)
 
 

@@ -6,6 +6,8 @@ The router and shared scalar gate share a BF16 projection. Routing keeps its FP3
 the top-k selection. Only the expert coefficients and shared sigmoid are rounded to BF16.
 """
 
+import os
+from pathlib import Path
 from math import ceil
 
 import torch
@@ -127,6 +129,39 @@ def layer_shapes(c, i):
     return projs, other
 
 
+def default_projection_format(proj: str) -> str:
+    """Default Qwen3.5 MoE Tensix precision rule when `quant4.json` is absent."""
+    if proj in (EXPERT_GATE_UP, EXPERT_DOWN):
+        return "bfp4"
+    if proj in (
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+        "linear_attn.in_proj_qkv",
+        "linear_attn.in_proj_z",
+        "linear_attn.out_proj",
+        SHARED + "gate_proj",
+        SHARED + "up_proj",
+        SHARED + "down_proj",
+    ):
+        return "bfp8"
+    return "bf16"
+
+
+def default_formats(ex, c=None):
+    """Derive {(layer, projection): format} from Qwen3.5 MoE rules when `quant4.json` is absent."""
+    from .qwen35 import Config as Qwen35Config
+
+    cfg = c or Qwen35Config(ex.text_config, moe=True)
+    out = {}
+    for i in range(cfg.layers):
+        projs, _ = layer_shapes(cfg, i)
+        for proj in projs:
+            out[(i, proj)] = default_projection_format(proj)
+    return out
+
+
 def validate_weights(ex, c, layers, head=False):
     """Check the selected safetensors headers and format entries before any device allocations."""
     from safetensors import SafetensorError
@@ -193,13 +228,19 @@ def router_matrix(ex, layer):
 
 
 class ShardedWeight(kernels.Weight):
-    """A stored [out, in] matrix packed with unit scale in the dense reader's DRAM layout."""
+    """A stored [out, in] matrix packed with unit scale in fast_linear or dense_reader DRAM layout."""
 
-    def __init__(self, device, w, fmt):
+    def __init__(self, device, w, fmt, *, fast=True):
         import ttnn
         from common.device import sharded_memcfg
 
         self.n, dim = w.shape
+        self._fast = None
+        fl = kernels.fast_linear_mod() if fast else None
+        if fl is not None and w.ndim == 2 and dim % TILE == 0 and self.n % TILE == 0:
+            self._fast = fl.pack_weight(device, w, weights.dtype(fmt))
+            self.t = self._fast["w"]
+            return
         self.t = ttnn.as_tensor(
             w.T.contiguous().reshape(1, 1, dim, self.n),
             dtype=weights.dtype(fmt),
@@ -361,32 +402,161 @@ class SparseMLP:
         # one output tile, including on the least populated bank of a narrow fixture or model.
         tiles = c.dim // TILE
         banks = min(tiles, self.moe8.resolve_banks(dev))
-        self.pack = self.moe8.pack(
-            dev,
-            *expert_matrices(ex, i),
-            banks=banks,
-            cores_per_bank=min(3, tiles // banks),
-            kblock=False,
-        )
-        self.router = ShardedWeight(dev, router_matrix(ex, i), "bf16").t
         self.route_kw = {"experts": self.cfg.experts, "kind": "softmax", "norm": True, "scale": 1}
         gate, up, down = (SHARED + p + "_proj" for p in ("gate", "up", "down"))
         self.fuse = ex.formats[i, gate] == ex.formats[i, up]
+        self.fused_router = None
+        self.router_sk = None
+        self.router_banks = self.router_cpb = 0
+        self.shared_folded = False
+        self.moe_fast = None
+        self.moe_fast_fid = "hifi4"
+        try:
+            from moe import moe_fast as _mf
+
+            if hasattr(_mf, "gate_up_fast") and hasattr(_mf, "down_fast"):
+                self.moe_fast = _mf
+        except ImportError:
+            pass
+        rf = None
+        try:
+            from moe import router_fused as _rf
+
+            if hasattr(_rf, "pack_router_splitk") and hasattr(_rf, "moe_router_fused"):
+                rf = _rf
+        except ImportError:
+            pass
+        append_shared = getattr(self.moe8, "append_shared_expert", None)
+        shared_fmts = [ex.formats[i, SHARED + n + "_proj"] for n in ("gate", "up", "down")]
+        can_fold = (
+            rf is not None
+            and append_shared is not None
+            and all(f == "bfp4" for f in shared_fmts)
+            and self.cfg.shared == self.cfg.width
+            and self.cfg.k + 1 <= 15
+        )
+        if rf is not None and self.cfg.experts <= 512 and 1 <= self.cfg.k <= 15:
+            kt = c.dim // TILE
+            nt = ceil((self.cfg.experts + (1 if can_fold else 0)) / TILE)
+            chosen = None
+            for b in range(min(banks, kt), 0, -1):
+                if kt % b:
+                    continue
+                per_b = kt // b
+                for cpb in (2, 1):
+                    if per_b % cpb == 0 and b * cpb >= nt:
+                        chosen = (b, cpb)
+                        break
+                if chosen is not None:
+                    break
+            if chosen is not None:
+                rb, rcpb = chosen
+                try:
+                    self.router_sk = rf.pack_router_splitk(
+                        dev,
+                        ex.get(ex.name(i, "mlp.gate")),
+                        ex.get(ex.name(i, "mlp.shared_expert_gate")),
+                        banks=rb,
+                        cores_per_bank=rcpb,
+                    )
+                except (ValueError, RuntimeError):
+                    self.router_sk = None
+                else:
+                    self.fused_router = rf
+                    self.router_banks, self.router_cpb = rb, rcpb
+
+        moe_cache_root = os.environ.get("TENSIX_MOE_CACHE") or os.environ.get("TENSIX_MOE_CACHE_DIR")
+        cached_dir = Path(moe_cache_root) / f"layer_{i:02d}" if moe_cache_root else None
+        if can_fold and self.fused_router is not None and cached_dir is not None and (cached_dir / "meta.json").is_file():
+            import json as _json
+            import numpy as _np
+
+            host_pack = _json.loads((cached_dir / "meta.json").read_text())
+            for _k in ("gu_data", "dn_data", "table"):
+                host_pack[_k] = _np.load(cached_dir / f"{_k}.npy", mmap_mode="r")
+            self.pack = self.moe8.pack_upload(dev, host_pack)
+            self.shared_folded = True
+        elif can_fold and self.fused_router is not None:
+            gu_exp, down_exp = expert_matrices(ex, i)
+            host_pack = self.moe8.pack_host(
+                gu_exp, down_exp, banks, cores_per_bank=min(3, tiles // banks), kblock=False
+            )
+            s_gate = ex.get(ex.name(i, gate)).T
+            s_up = ex.get(ex.name(i, up)).T
+            s_gu = torch.cat([s_up, s_gate], dim=1).contiguous()
+            s_down = ex.get(ex.name(i, down)).T.contiguous()
+            host_pack = append_shared(host_pack, s_gu, s_down)
+            self.pack = self.moe8.pack_upload(dev, host_pack)
+            self.shared_folded = True
+        elif cached_dir is not None and (cached_dir / "meta.json").is_file():
+            import json as _json
+            import numpy as _np
+
+            host_pack = _json.loads((cached_dir / "meta.json").read_text())
+            for _k in ("gu_data", "dn_data", "table"):
+                host_pack[_k] = _np.load(cached_dir / f"{_k}.npy", mmap_mode="r")
+            if int(host_pack["E"]) > self.cfg.experts:
+                e_want = self.cfg.experts
+                tbl = _np.array(host_pack["table"], copy=True)
+                banks_p = int(host_pack["banks"])
+                gu_end = int(tbl[e_want, :banks_p].max())
+                gu_sz = -(-gu_end // 64) * 64
+                estride = (int(host_pack["I"]) // TILE) * int(host_pack["dn_width"]) * 576
+                host_pack["E"] = e_want
+                host_pack["table"] = tbl[:e_want]
+                host_pack["gu_data"] = _np.ascontiguousarray(host_pack["gu_data"][:, :gu_sz])
+                host_pack["dn_data"] = _np.ascontiguousarray(host_pack["dn_data"][:, : e_want * estride])
+            self.pack = self.moe8.pack_upload(dev, host_pack)
+        else:
+            gu_exp, down_exp = expert_matrices(ex, i)
+            self.pack = self.moe8.pack(
+                dev,
+                gu_exp,
+                down_exp,
+                banks=banks,
+                cores_per_bank=min(3, tiles // banks),
+                kblock=False,
+            )
+        self.router = ShardedWeight(dev, router_matrix(ex, i), "bf16", fast=False).t
 
         def shared(proj):
             w, fmt = ex.get(ex.name(i, proj)), ex.formats[i, proj]
             if self.fuse:
-                return ShardedWeight(dev, w, fmt).t
+                return ShardedWeight(dev, w, fmt, fast=False).t
             return ops.matrix(dev, w, fmt, kernel=False)
 
         self.gate, self.up = shared(gate), shared(up)
-        self.down = ShardedWeight(dev, ex.get(ex.name(i, down)), ex.formats[i, down])
+        self.shared_glu_fast = None
+        self.shared_glu_fmt = ex.formats[i, gate]
+        if (
+            self.fuse
+            and not self.shared_folded
+            and ex.formats[i, gate] == ex.formats[i, up]
+            and kernels.fast_linear_mod() is not None
+        ):
+            self.shared_glu_fast = kernels.Weight.glu_fused(
+                dev, ex.get(ex.name(i, gate)), ex.get(ex.name(i, up)), self.shared_glu_fmt
+            )
+        down_w = ex.get(ex.name(i, down))
+        if self.shared_glu_fast is not None and down_w.ndim == 2 and down_w.shape[1] % TILE == 0:
+            self.down = kernels.Weight(dev, down_w, ex.formats[i, down])
+        else:
+            self.down = ShardedWeight(dev, down_w, ex.formats[i, down])
 
-    def _shared_glu(self, x):
+    def _shared_glu(self, x, *, scale_tensor=None, scale_col=0):
         """The short dense-reader GLU or the prompt multicast GLU when its plan fits L1."""
         import ttnn
 
         n, w = x.shape[-2], self.cfg.shared
+        if n == 1 and self.shared_glu_fast is not None:
+            return self.shared_glu_fast.call_glu(
+                x,
+                ops.fidelity_for(self.shared_glu_fmt),
+                0,
+                ttnn.L1_MEMORY_CONFIG,
+                scale_tensor=scale_tensor,
+                scale_col=scale_col,
+            )
         if self.fuse and n <= TILE:
             try:
                 return self.dr.linear(
@@ -428,6 +598,65 @@ class SparseMLP:
         )
         return ttnn.multiply(g, u, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
 
+    def _run_decode_pack(self, x, ids, coeff, k_run):
+        import ttnn
+
+        mf = self.moe_fast
+        use_fast = False
+        if (
+            mf is not None
+            and not self.pack.get("gu_bias", False)
+            and not self.pack.get("kblock", False)
+        ):
+            g_cnt, ncmax = self.moe8.gu_groups(self.pack["I"] // TILE, self.pack["banks"])
+            if g_cnt == 1 and ncmax <= 8 and not self.pack.get("dn8", False) and 1 <= k_run <= 16:
+                use_fast = True
+        if use_fast:
+            kt = self.pack["H"] // TILE
+            it = self.pack["I"] // TILE
+            kw_gu = max(v for v in (8, 4, 2, 1) if kt % v == 0)
+            kw_dn = max(v for v in (8, 4, 2, 1) if it % v == 0)
+            g = x.device().compute_with_storage_grid_size()
+            max_cpb = (g.x * g.y) // self.pack["banks"]
+            cpb = min(4, k_run, max_cpb) if (g.x * g.y >= 100 and k_run >= 4) else self.pack["cpb"]
+            split_last = cpb == 2 and (k_run % 2 == 1)
+            fid = self.moe_fast_fid
+            h = mf.gate_up_fast(
+                x,
+                self.pack,
+                ids,
+                coeff,
+                k_run,
+                cpb=cpb,
+                kw=kw_gu,
+                ring=2,
+                xrows=1,
+                fidelity=fid,
+                act="silu",
+                split_last=split_last,
+                compact=True,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
+            out = mf.down_fast(
+                h,
+                self.pack,
+                ids,
+                k_run,
+                kw=kw_dn,
+                ring=2,
+                xrows=1,
+                fidelity=fid,
+                compact=True,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(h)
+            return ops.rows(out, 1)
+        kw = {"fidelity": "hifi4", "memory_config": ttnn.DRAM_MEMORY_CONFIG}
+        h = self.moe8.gate_up(x, self.pack, ids, coeff, k_run, act="silu", **kw)
+        out = self.moe8.down(h, self.pack, ids, k_run, **kw)
+        ttnn.deallocate(h)
+        return ops.rows(out, 1)
+
     def _short(self, x, logits):
         """Route real rows and apply each coefficient once, before its expert's down matrix."""
         import ttnn
@@ -439,20 +668,44 @@ class SparseMLP:
         self.moe8.route(logits, ids, coeff, k, shared=shared, **self.route_kw)
         kw = {"fidelity": "hifi4", "memory_config": ttnn.DRAM_MEMORY_CONFIG}
         if n == 1:
-            h = self.moe8.gate_up(x, self.pack, ids, coeff, k, act="silu", **kw)
-            routed = self.moe8.down(h, self.pack, ids, k, **kw)
-        else:
-            h = self.moe8.gate_up_rows(x, self.pack, ids, coeff, k, n, act="silu", **kw)
-            routed = self.moe8.down_rows(h, self.pack, ids, k, n, **kw)
+            routed = self._run_decode_pack(x, ids, coeff, k)
+            ttnn.deallocate(ids)
+            ttnn.deallocate(coeff)
+            return routed, shared
+        h = self.moe8.gate_up_rows(x, self.pack, ids, coeff, k, n, act="silu", **kw)
+        routed = self.moe8.down_rows(h, self.pack, ids, k, n, **kw)
+        ttnn.deallocate(h)
+        ttnn.deallocate(ids)
+        ttnn.deallocate(coeff)
         return _rows(routed, 0, n), shared
 
     def _chunk(self, x):
         import ttnn
 
         n = x.shape[-2]
+        if n == 1 and self.fused_router is not None and self.shared_folded:
+            k_eff = self.cfg.k + 1
+            ids = _alloc(x.device(), 1, k_eff, ttnn.uint16)
+            coeff = _alloc(x.device(), 1, k_eff, ttnn.bfloat16)
+            self.fused_router.moe_router_fused(
+                x,
+                self.router_sk,
+                ids,
+                coeff,
+                e=self.cfg.experts,
+                k=self.cfg.k,
+                slot_id=self.cfg.experts,
+                banks=self.router_banks,
+                cores_per_bank=self.router_cpb,
+            )
+            out = self._run_decode_pack(x, ids, coeff, k_eff)
+            ttnn.deallocate(ids)
+            ttnn.deallocate(coeff)
+            return out
         if n % TILE:
             x = ttnn.fill_implicit_tile_padding(x, 0.0)
         logits = self.dr.matmul(x, self.router, None, fidelity="hifi4", out32=True)
+        shared_buf = None
         if n <= TILE:
             routed, gate = self._short(x, logits)
         else:
@@ -467,9 +720,18 @@ class SparseMLP:
                 rows_per_call=self.chunk,
                 route_kw=dict(self.route_kw, shared=True),
             )
-            gate = _rows(buffers["shared"], 0, n)
+            shared_buf = buffers["shared"]
+            gate = _rows(shared_buf, 0, n)
+        ttnn.deallocate(logits)
         shared = ops.linear(self._shared_glu(x), self.down)
-        return ttnn.add(routed, ttnn.multiply(shared, gate))
+        scaled = ttnn.multiply(shared, gate)
+        ttnn.deallocate(shared)
+        if gate is not shared_buf:
+            ttnn.deallocate(gate)
+        out = ttnn.add(routed, scaled)
+        ttnn.deallocate(routed)
+        ttnn.deallocate(scaled)
+        return out
 
     def __call__(self, x, n):
         """Run real rows in order and zero the unused rows of a partial prompt tile."""

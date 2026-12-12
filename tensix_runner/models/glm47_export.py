@@ -155,11 +155,14 @@ class TensorSpec:
         return packed
 
     def matrix(self, export, device):
-        """Upload the checked pack, with the dense reader's bank layout when enabled."""
+        """Upload the checked pack, with fast_linear / dense_reader bank layout when enabled."""
         import ttnn
 
-        w = self.packed(export.get(self.name))
+        raw = export.get(self.name)
+        w = self.packed(raw)
         if kernels.enabled():
+            if kernels.fast_linear_mod() is not None and self.shape[1] % TILE == 0:
+                return kernels.Weight(device, self.order(raw), self.fmt)
             return kernels.Weight.from_packed(device, w)
         return ttnn.to_device(w, device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
@@ -336,6 +339,9 @@ def dram_budget(layout, layers, head, max_seq, banks, use_kernels):
             allocations.extend((2 * max_pairs * ht * 576, c.experts * it * ceil(ht / banks) * 576))
             pages(c.experts, 64)
         tiles(max_seq, c.cache_dim)
+        # Absorbed MLA decode projections W_UK [1, H, content, kv_rank] and W_UV [1, H, kv_rank, value]
+        tiles(c.heads * c.content, c.kv_rank)
+        tiles(c.heads * c.kv_rank, c.value)
     blocks = ceil(max_seq / TILE)
     pages(1, ceil(blocks * 4 / 64) * 64)  # shared identity page table
     if head:

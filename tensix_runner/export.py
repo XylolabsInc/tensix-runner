@@ -156,7 +156,6 @@ class Export:
                         "maxwell_moe",
                     )
                     or self.speech
-                    or self.is_qwen35_moe
                     or (
                         FAMILIES.get(model_type) == "gemma4"
                         and self.text_config.get("enable_moe_block")
@@ -272,6 +271,13 @@ class Export:
                 self.prefix = self._qwen4_prefix()
                 self._default_head_format = "bfp8"
                 self.formats = default_formats(self)
+                return
+            if self.is_qwen35_moe:
+                from .models.qwen35_moe import default_formats as q35_default_formats
+
+                self.prefix = self._qwen4_prefix()
+                self._default_head_format = "bfp8"
+                self.formats = q35_default_formats(self)
                 return
             self._signature = self._shard_signature()
             self.prefix, self._projections = self._find_projections()

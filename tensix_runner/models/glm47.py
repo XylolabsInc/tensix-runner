@@ -94,8 +94,8 @@ class LatentCache:
 
         ttnn.experimental.paged_fill_cache(self.pages, row, self.model.table, batch_idx=0)
 
-    def update(self, row, pos, absolute):
-        """Write the row and expose its page and the earlier pages. SDPA masks the unused tail."""
+    def update_in_place(self, row, pos):
+        """Write one decode row into the paged latent cache without host-dependent slicing."""
         import ttnn
 
         m = self.model
@@ -103,6 +103,15 @@ class LatentCache:
         ttnn.experimental.paged_update_cache(
             self.pages, shard, update_idxs_tensor=pos, page_table=m.table
         )
+        if hasattr(ttnn, "deallocate"):
+            ttnn.deallocate(shard)
+
+    def update(self, row, pos, absolute):
+        """Write the row and expose its page and the earlier pages. SDPA masks the unused tail."""
+        import ttnn
+
+        m = self.model
+        self.update_in_place(row, pos)
         end = (absolute // TILE + 1) * TILE
         seq = ttnn.reshape(self.pages, (1, 1, self.pages.shape[0] * TILE, m.cfg.cache_dim))
         return ttnn.slice(seq, [0, 0, 0, 0], [1, 1, end, m.cfg.cache_dim])
@@ -125,8 +134,28 @@ class Layer:
             norm("self_attn.q_a_layernorm"),
             norm("self_attn.kv_a_layernorm"),
         )
+        import ttnn
+
         self.q_a, self.q_b = matrix("self_attn.q_a_proj"), matrix(Q_B)
         self.kv_a, self.kv_b = matrix(KV_A), matrix("self_attn.kv_b_proj")
+        kv_b_raw = ex.get(specs["self_attn.kv_b_proj.weight"].name)
+        kv_b_3d = kv_b_raw.reshape(self.cfg.heads, self.cfg.content + self.cfg.value, self.cfg.kv_rank)
+        w_uk = kv_b_3d[:, : self.cfg.content, :].unsqueeze(0).contiguous()
+        w_uv = kv_b_3d[:, self.cfg.content :, :].transpose(1, 2).unsqueeze(0).contiguous()
+        self.w_uk = ttnn.as_tensor(
+            w_uk,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.w_uv = ttnn.as_tensor(
+            w_uv,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
         self.o_proj = matrix("self_attn.o_proj")
         self.mlp = SparseMLP(model, specs) if i else load_glu(model, specs, "mlp")
         self.cache = LatentCache(model)
@@ -184,13 +213,79 @@ class Layer:
         del q, k, v, a, latent, kr
         return self.finish(x, o, valid, False)
 
-    def decode(self, x, cos, sin, pos, absolute):
-        """Attend to the updated cache through absolute, using the same position on the device."""
+    def decode(self, x, cos, sin, pos, absolute=None):
+        """Attend to the paged latent cache (absorbed MLA when W_UK/W_UV and flash MLA are available)."""
         import ttnn
 
         c = self.cfg
         q, latent, kr = self.project(x, cos, sin, True)
-        rows = self.cache.update(ttnn.concat([latent, kr], dim=3), pos, absolute)
+        dealloc = getattr(ttnn, "deallocate", None)
+        row = ttnn.concat([latent, kr], dim=3)
+        if dealloc is not None:
+            dealloc(latent)
+            dealloc(kr)
+        w_uk = getattr(self, "w_uk", None)
+        w_uv = getattr(self, "w_uv", None)
+        mla_fn = getattr(ttnn.transformer, "paged_flash_multi_latent_attention_decode", None)
+        if w_uk is not None and w_uv is not None and mla_fn is not None:
+            self.cache.update_in_place(row, pos)
+            if dealloc is not None:
+                dealloc(row)
+            q_c = columns(q, 0, c.content)
+            q_r = columns(q, c.content, c.head_dim)
+            if dealloc is not None:
+                dealloc(q)
+            hifi4 = ops.compute_config("hifi4")
+            q_ct = ttnn.transpose(q_c, 1, 2)
+            if dealloc is not None:
+                dealloc(q_c)
+            q_ab = ttnn.matmul(q_ct, w_uk, compute_kernel_config=hifi4)
+            if dealloc is not None:
+                dealloc(q_ct)
+            q_abs = ttnn.transpose(q_ab, 1, 2)
+            if dealloc is not None:
+                dealloc(q_ab)
+            q_mla = ttnn.concat([q_abs, q_r], dim=3)
+            if dealloc is not None:
+                dealloc(q_abs)
+                dealloc(q_r)
+            a = mla_fn(
+                q_mla,
+                self.cache.pages,
+                head_dim_v=c.kv_rank,
+                page_table_tensor=self.model.table,
+                cur_pos_tensor=pos,
+                is_causal=True,
+                scale=c.head_dim**-0.5,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                compute_kernel_config=hifi4,
+                program_config=self.model.sdpa,
+            )
+            if dealloc is not None:
+                dealloc(q_mla)
+            if a.shape[-2] != c.heads:
+                a_s = ttnn.slice(a, [0, 0, 0, 0], [1, 1, c.heads, c.kv_rank])
+                if dealloc is not None:
+                    dealloc(a)
+                a = a_s
+            at = ttnn.transpose(a, 1, 2)
+            if dealloc is not None:
+                dealloc(a)
+            o_b = ttnn.matmul(at, w_uv, compute_kernel_config=hifi4)
+            if dealloc is not None:
+                dealloc(at)
+            o_h = ttnn.transpose(o_b, 1, 2)
+            if dealloc is not None:
+                dealloc(o_b)
+            rm = ttnn.to_layout(o_h, ttnn.ROW_MAJOR_LAYOUT)
+            if dealloc is not None:
+                dealloc(o_h)
+            o = ttnn.to_layout(ttnn.reshape(rm, (1, 1, 1, c.heads * c.value)), ttnn.TILE_LAYOUT)
+            if dealloc is not None:
+                dealloc(rm)
+            return self.finish(x, o, 1, True)
+
+        rows = self.cache.update(row, pos, absolute)
         k, v = self.expand(columns(rows, 0, c.kv_rank), columns(rows, c.kv_rank, c.cache_dim))
         a = ttnn.transformer.scaled_dot_product_attention_decode(
             q,
@@ -205,7 +300,7 @@ class Layer:
         )
         rm = ttnn.to_layout(a, ttnn.ROW_MAJOR_LAYOUT)
         o = ttnn.to_layout(ttnn.reshape(rm, (1, 1, 1, c.heads * c.value)), ttnn.TILE_LAYOUT)
-        del q, k, v, a, rm, rows, latent, kr
+        del q, k, v, a, rm, rows
         return self.finish(x, o, 1, True)
 
     def finish(self, x, o, valid, decode):
@@ -213,21 +308,25 @@ class Layer:
         import ttnn
 
         n = x.shape[-2]
-        residual = ttnn.add(x, ops.rows(ops.linear(o, self.o_proj), n))
+        if decode and n == 1 and isinstance(self.o_proj, kernels.Weight):
+            residual = ops.linear(o, self.o_proj, residual=x)
+        else:
+            residual = ttnn.add(x, ops.rows(ops.linear(o, self.o_proj), n))
         h = ops.rows(ops.rms_norm(residual, self.mlp_norm, self.cfg.eps), n)
         return ttnn.add(residual, ops.rows(self.mlp(h, valid, decode), n))
 
 
 class Glm47(Qwen3):
-    """Eager GLM decoder with one cache per selected layer and an optional untied BF16 head."""
+    """GLM-4.7-Flash decoder with absorbed paged MLA decode, traced decode, and untied BF16 head."""
 
     def __init__(self, export, device, max_seq=1024, layers=None, head=True, trace=False):
-        if trace:
-            raise NotImplementedError("glm4_moe_lite: traced decode is unsupported")
         layout = export.glm47
         self.cfg = c = layout.cfg
         self.export, self.device, self.max_seq = export, device, max_seq
-        self.trace, self._trace = False, None
+        self.trace, self._trace = bool(trace), None
+        self._memory = None
+        self.tp = False
+        self.head_format = export.head_format
         if not 0 < max_seq <= c.max_positions:
             raise ValueError(f"max_seq {max_seq} outside 1..{c.max_positions}")
         ids = tuple(range(c.layers) if layers is None else sorted(set(layers)))
@@ -257,7 +356,10 @@ class Glm47(Qwen3):
             self.final_norm = ops.norm_weight(device, export.get("model.norm.weight"))
             w = export.get(export.head_name)
             if kernels.enabled():
-                self.khead = kernels.Head(device, w)
+                try:
+                    self.khead = kernels.FastHead(device, w)
+                except (ImportError, ValueError, RuntimeError):
+                    self.khead = kernels.Head(device, w)
             else:
                 self.head = ops.matrix(device, w, export.head_format, kernel=False)
 
@@ -277,9 +379,16 @@ class Glm47(Qwen3):
     def prefill(self, tokens):
         import ttnn
 
+        self.release_trace()
         n = len(tokens)
         x = self.prefill_layers(self.embed(self.ids(tokens)), n)
         return self.greedy(ttnn.slice(x, [0, 0, n - 1, 0], [1, 1, n, self.cfg.dim]), 1)[0]
+
+    def _decode_layers(self, x, cur, idx):
+        cos, sin = self.rope.decode(idx, self.rope_shard)
+        for layer in self.layers.values():
+            x = layer.decode(x, cos, sin, cur)
+        return x
 
     def decode_layers(self, x, pos):
         cur, idx = self.position(pos)
@@ -289,10 +398,9 @@ class Glm47(Qwen3):
         return x
 
     def decode(self, token, pos):
+        if self.trace:
+            return self.decode_traced(token, pos)
         return self.greedy(self.decode_layers(self.embed(self.ids([token]), rows=1), pos), 1)[0]
 
     def verify(self, tokens, pos):
         raise NotImplementedError("glm4_moe_lite: speculative verification is unsupported")
-
-    def decode_traced(self, token, pos):
-        raise NotImplementedError("glm4_moe_lite: traced decode is unsupported")

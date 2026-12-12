@@ -29,6 +29,8 @@ def router_logits(x, router, cfg):
     """float32 logits [1, 1, R, E] of the bf16 rows x [1, 1, R, dim] and the router [dim, E]."""
     import ttnn
 
+    if isinstance(router, kernels.Weight):
+        return router(x, "hifi4", ttnn.DRAM_MEMORY_CONFIG, out32=True)
     device = x.device()
     if ops.bf16_matmul(device):
         w = ttnn.reshape(
@@ -201,7 +203,7 @@ class KernelExperts:
                     raise NotImplementedError(f"layer {layer} {key}: moe8 packs bfp4, not {fmt}")
                 name = f"{ex.prefix}layers.{layer}.{key}"
                 specs[key] = TensorSpec(name, tuple(ex.shape(name)), fmt)
-        self.pack = pack_experts(model, specs)
+        self.pack = pack_experts(model, specs, layer=layer)
 
     def route(self, logits):
         """moe8's ids (uint16) and bf16 weights [1, 1, R, k] of float32 logits [1, 1, R, E]."""
@@ -236,6 +238,59 @@ class KernelExperts:
         c, rows = self.cfg, x.shape[-2]
         options = {"fidelity": "hifi4", "memory_config": ttnn.DRAM_MEMORY_CONFIG}
         if rows == 1:
+            try:
+                from moe import moe_fast as mf
+            except ImportError:
+                mf = None
+            if (
+                mf is not None
+                and hasattr(mf, "gate_up_fast")
+                and hasattr(mf, "down_fast")
+                and isinstance(self.pack, dict)
+                and not self.pack.get("kblock", False)
+                and not self.pack.get("dn8", False)
+                and not self.pack.get("gu_bias", False)
+                and 1 <= c.k <= 16
+            ):
+                kt = self.pack["H"] // TILE
+                it = self.pack["I"] // TILE
+                kw_gu = max(v for v in (8, 4, 2, 1) if kt % v == 0)
+                kw_dn = max(v for v in (8, 4, 2, 1) if it % v == 0)
+                g_grid = self.device.compute_with_storage_grid_size()
+                max_cpb = max(1, (g_grid.x * g_grid.y) // self.pack["banks"])
+                if g_grid.x * g_grid.y >= 100 and c.k >= 4:
+                    max_units = -(-c.k // max_cpb)
+                    cpb_gu = -(-c.k // max_units)
+                else:
+                    cpb_gu = self.pack["cpb"]
+                g_cnt = self.moe8.gu_groups(it, self.pack["banks"])[0]
+                h = mf.gate_up_fast(
+                    x,
+                    self.pack,
+                    ids,
+                    w,
+                    c.k,
+                    cpb=cpb_gu,
+                    kw=kw_gu,
+                    ring=2,
+                    fidelity="hifi3",
+                    act="silu",
+                    compact=(g_cnt == 1),
+                    memory_config=ttnn.L1_MEMORY_CONFIG,
+                )
+                out = mf.down_fast(
+                    h,
+                    self.pack,
+                    ids,
+                    c.k,
+                    kw=kw_dn,
+                    ring=2,
+                    fidelity="hifi3",
+                    compact=True,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                ttnn.deallocate(h)
+                return out
             h = self.moe8.gate_up(x, self.pack, ids, w, c.k, act="silu", **options)
             return self.moe8.down(h, self.pack, ids, c.k, **options)
         h = self.moe8.gate_up_rows(x, self.pack, ids, w, c.k, rows, act="silu", **options)
@@ -258,7 +313,8 @@ class SparseMLP:
         c, ex, dev = model.cfg, model.export, model.device
         self.cfg, self.device = c, dev
         p = f"{ex.prefix}layers.{layer}.mlp."
-        self.router = ops.matrix(dev, ex.get(p + "gate.weight"), "bf16", kernel=False)
+        fast_router = bool(kernels.enabled() and kernels.fast_linear_mod() is not None)
+        self.router = ops.matrix(dev, ex.get(p + "gate.weight"), "bf16", kernel=fast_router)
         bias = ex.get(p + "gate.e_score_correction_bias").float().reshape(1, 1, 1, c.experts)
         self.bias = ttnn.as_tensor(
             bias,
@@ -293,7 +349,7 @@ class SparseMLP:
         ids, w = self.select(x)
         return self.experts(x, ids, w)
 
-    def __call__(self, x):
+    def __call__(self, x, *, residual=None):
         """x [1, 1, T, dim]: the routed experts a tile of rows at a time, plus the shared expert."""
         import ttnn
 
@@ -304,7 +360,7 @@ class SparseMLP:
             block = x if rows == n else ttnn.slice(x, [0, 0, start, 0], [1, 1, start + rows, width])
             blocks.append(ops.rows(self._routed(block), rows))
         routed = blocks[0] if len(blocks) == 1 else ttnn.concat(blocks, dim=2)
-        shared = ops.rows(self.shared(x), n)
+        shared = ops.rows(self.shared(x, residual=residual), n)
         out = ttnn.add(routed, shared)
         ttnn.deallocate(shared)
         ttnn.deallocate(routed)

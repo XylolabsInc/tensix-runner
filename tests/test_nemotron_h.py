@@ -583,7 +583,6 @@ def test_prompt_starts_over_after_interruption(tensor_ops):
     for call in (
         lambda: model.verify([], 0),
         lambda: model.commit(1),
-        lambda: model.decode_traced(1, 1),
     ):
         with pytest.raises(NotImplementedError):
             call()
@@ -625,9 +624,26 @@ def test_packed_layouts(device, small_export, device_backend, layers):
     model = family.NemotronH(small_export, device, max_seq=32, layers=layers, head=0 in layers)
 
     def unpack(t):
+        if isinstance(t, kernels.Weight):
+            t = t.t
         return ttnn.to_torch(ttnn.to_memory_config(t, ttnn.DRAM_MEMORY_CONFIG)).float()
 
     def matrix(t):
+        if isinstance(t, kernels.Weight) and getattr(t, "_fast", None) is not None:
+            k = t._fast["k"]
+            eye = ttnn.from_torch(
+                torch.eye(k, dtype=torch.bfloat16).view(1, 1, k, k),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=device,
+            )
+            out = t(eye, "hifi4", ttnn.DRAM_MEMORY_CONFIG)
+            got = ttnn.to_torch(out).float().reshape(k, -1)[:, : t.n].T
+            ttnn.deallocate(out)
+            ttnn.deallocate(eye)
+            return got
+        if isinstance(t, kernels.Weight):
+            return unpack(t.t).reshape(t.t.shape[-2], t.t.shape[-1])[:, : t.n].T
         return unpack(t).reshape(t.shape[-2], t.shape[-1]).T
 
     def stored(i, suffix):
@@ -642,17 +658,28 @@ def test_packed_layouts(device, small_export, device_backend, layers):
         want = small_export.get(small_export.head_name).float()
         if device_backend:
             head = model.khead.head
-            got = torch.cat([matrix(block) for block, _ in head.blocks])
-            assert torch.equal(unpack(head.rows_t)[: len(want)], want)
+            if hasattr(head, "blocks"):
+                got = torch.cat([matrix(block) for block, _ in head.blocks])
+                assert torch.equal(unpack(head.rows_t)[: len(want)], want)
+            else:
+                got = unpack(head.rows_t).reshape(-1, want.shape[1])[: len(want)]
+                assert head.packed["vocab"] == len(want) and head.packed["dim"] == want.shape[1]
         else:
             got = matrix(model.head)
         assert torch.equal(got[: len(want)], want)
     else:
         moe = model.layers[1].mixer
         for d in ("up", "down"):
-            stack = unpack(getattr(moe, d))[0]
-            for e, mat in enumerate(stack):
-                assert torch.equal(mat.T, stored(1, f"experts.{e}.{d}_proj"))
+            if getattr(moe, "pack", None) is not None:
+                from moe import moe_relu2
+
+                for e in range(moe.cfg.experts):
+                    mat = moe_relu2.unpack_relu2_expert(moe.pack, e, d)
+                    assert torch.equal(mat.T, stored(1, f"experts.{e}.{d}_proj"))
+            else:
+                stack = unpack(getattr(moe, d))[0]
+                for e, mat in enumerate(stack):
+                    assert torch.equal(mat.T, stored(1, f"experts.{e}.{d}_proj"))
             assert torch.equal(
                 matrix(getattr(moe, "shared_" + d)), stored(1, f"shared_experts.{d}_proj")
             )

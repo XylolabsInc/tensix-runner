@@ -313,12 +313,9 @@ def test_runtime_mode_and_device_refusals(tmp_path, monkeypatch):
     root = make_qwen4_export(tmp_path / "exp", with_manifest=True)
     ex = Export(root)
 
-    with pytest.raises(NotImplementedError, match="trace"):
-        check_modes(ex, trace=True)
+    check_modes(ex, trace=True)
     with pytest.raises(NotImplementedError, match="speculative"):
         check_modes(ex, speculative=True)
-    with pytest.raises(NotImplementedError, match="traced decode"):
-        qwen4_moe.Qwen4Moe(ex, None, trace=True)
     with pytest.raises(NotImplementedError, match="speculative verification"):
         qwen4_moe.Qwen4Moe.verify(SimpleNamespace(), [1, 2], 0)
 
@@ -709,6 +706,12 @@ def test_optional_v2_kernel_probe(monkeypatch):
         ("ple", ple_pkg),
         ("ple.gather", ple_g),
         ("ple.fused", ple_f),
+        ("mhc.mega", None),
+        ("moe.moe_fast", None),
+        ("attention", types.ModuleType("attention")),
+        ("attention.prep_kv", None),
+        ("lm_head_topk", types.ModuleType("lm_head_topk")),
+        ("lm_head_topk.fast_head", None),
     ):
         monkeypatch.setitem(sys.modules, name, mod)
 
@@ -762,8 +765,8 @@ def test_optional_v2_kernel_probe(monkeypatch):
 
 def test_pick_mega_grid_and_fast_head_adapter():
     # 8 DRAM banks with H=2048 (wt=64), lowrank=256 (lr_t=8): 8x3 grid (cpb=3) or 8x2 grid (cpb=2).
-    assert qwen4_moe._pick_mega_grid(8, 64, 8, use_combine=True) == (8, 3)
-    assert qwen4_moe._pick_mega_grid(8, 32, 8, use_combine=True) == (8, 3)
+    assert qwen4_moe._pick_mega_grid(8, 64, 8, use_combine=True) == (8, 2)
+    assert qwen4_moe._pick_mega_grid(8, 32, 8, use_combine=True) == (8, 2)
     assert qwen4_moe._pick_mega_grid(8, 16, 8, use_combine=True) == (8, 2)
     assert qwen4_moe._pick_mega_grid(8, 2, 1, use_combine=True) == (2, 1)
     assert qwen4_moe._pick_mega_grid(8, 4, 8, use_combine=True) is None

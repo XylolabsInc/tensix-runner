@@ -458,7 +458,7 @@ class CodecLayer(Qwen3Layer):
 class SpeechStack(Qwen3):
     """A single component with Qwen3's layer math, its own positions and its own paged KV."""
 
-    def __init__(self, export, device, component, max_seq, selected=None):
+    def __init__(self, export, device, component, max_seq, selected=None, *, trace=False):
         import ttnn
 
         if component not in COMPONENTS:
@@ -499,11 +499,32 @@ class SpeechStack(Qwen3):
         if component == "codec-decoder":
             layer_type = CodecLayer
         self.layers = {i: layer_type(self, i) for i in chosen}
+        self.trace = bool(trace)
+        self._trace = None
+        self._trace_x = self._trace_in = self._trace_out = None
         self._mcs = {}
         self.mcs = self.decode_configs(1)
         self.final_norm = ops.norm_weight(device, source.get(prefix + "norm.weight"))
 
+    def release_trace(self):
+        import ttnn
+
+        if self._trace is not None:
+            ttnn.release_trace(self.device, self._trace)
+            self._trace = None
+        if self._trace_x is not None:
+            ttnn.deallocate(self._trace_x)
+            self._trace_x = None
+        if self._trace_in is not None:
+            for t in self._trace_in:
+                ttnn.deallocate(t)
+            self._trace_in = None
+        if self._trace_out is not None:
+            ttnn.deallocate(self._trace_out)
+            self._trace_out = None
+
     def prompt(self, x):
+        self.release_trace()
         n = x.shape[-2]
         cos, sin = self.rope.valid(n)
         x = padded(x)
@@ -520,7 +541,78 @@ class SpeechStack(Qwen3):
         idx = ttnn.to_layout(ttnn.typecast(cur, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)
         return ttnn.reshape(ttnn.to_layout(cur, ttnn.ROW_MAJOR_LAYOUT), (1,)), idx
 
+    def _step_eager(self, x, cur, idx):
+        import ttnn
+
+        y = self._decode_layers(ttnn.clone(x), cur, idx)
+        out = ops.rms_norm(y, self.final_norm, self.cfg.eps)
+        ttnn.deallocate(y)
+        return out
+
+    def prepare_trace(self):
+        """Pre-allocate persistent trace I/O buffers before any trace capture begins."""
+        import ttnn
+
+        if not self.trace or self._trace_x is not None:
+            return
+        self._trace_x = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, 1, self.cfg.dim]),
+            self.activation_dtype,
+            ttnn.TILE_LAYOUT,
+            self.device,
+            ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self._trace_out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, 1, self.cfg.dim]),
+            self.activation_dtype,
+            ttnn.TILE_LAYOUT,
+            self.device,
+            ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self._trace_in = [ttnn.to_device(h, self.device) for h in self.position(0, device=False)]
+
+    def _step_traced(self, x, pos):
+        import ttnn
+
+        x_dram = x
+        if x.memory_config().buffer_type != ttnn.BufferType.DRAM:
+            x_dram = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
+        host = self.position(pos, device=False)
+        if self._trace_x is None:
+            self._trace_x = ttnn.clone(x_dram)
+            self._trace_out = None
+            self._trace_in = [ttnn.to_device(h, self.device) for h in host]
+        else:
+            ttnn.copy(x_dram, self._trace_x)
+            for h, d in zip(host, self._trace_in):
+                ttnn.copy_host_to_device_tensor(h, d)
+        if x_dram is not x:
+            ttnn.deallocate(x_dram)
+        if self._trace is None:
+            out = self._step_eager(self._trace_x, *self._trace_in)
+            if self._trace_out is not None:
+                ttnn.copy(out, self._trace_out)
+                ttnn.deallocate(out)
+                ret = self._trace_out
+            else:
+                ret = out
+            ttnn.synchronize_device(self.device)
+            tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+            tr_out = self._step_eager(self._trace_x, *self._trace_in)
+            if self._trace_out is not None:
+                ttnn.copy(tr_out, self._trace_out)
+                ttnn.deallocate(tr_out)
+            else:
+                self._trace_out = tr_out
+            ttnn.end_trace_capture(self.device, tid, cq_id=0)
+            self._trace = tid
+            return ret
+        ttnn.execute_trace(self.device, self._trace, cq_id=0, blocking=False)
+        return self._trace_out
+
     def step(self, x, pos):
+        if self.trace:
+            return self._step_traced(x, pos)
         return ops.rms_norm(self.decode_layers(x, pos), self.final_norm, self.cfg.eps)
 
 
@@ -529,8 +621,18 @@ class Linear:
 
     def __init__(self, ex, device, name, *, kernel=True, logits=False):
         key = name + ".weight"
+        use_fast_logits = (
+            logits
+            and kernel
+            and kernels.enabled()
+            and kernels.fast_linear_mod() is not None
+            and not fp32_generation(device)
+        )
         self.weight = ops.matrix(
-            device, ex.get(key), ex.tensor_formats.get(key, "bf16"), kernel=kernel and not logits
+            device,
+            ex.get(key),
+            ex.tensor_formats.get(key, "bf16"),
+            kernel=(kernel and not logits) or use_fast_logits,
         )
         self.logit_config = (
             ops.compute_config("hifi4", matmul=True, device=device) if logits else None
@@ -542,6 +644,8 @@ class Linear:
     def _logits(self, x):
         import ttnn
 
+        if isinstance(self.weight, kernels.Weight):
+            return self.weight(x, "hifi4", ttnn.DRAM_MEMORY_CONFIG, out32=True)
         return ttnn.linear(
             x, self.weight, dtype=ttnn.float32, compute_kernel_config=self.logit_config
         )
@@ -588,7 +692,12 @@ class Sampler:
     def remember(self, first):
         import ttnn
 
-        self.seen = ttnn.maximum(self.seen, ttnn.eq(self.ids, ttnn.typecast(first, ttnn.int32)))
+        nxt = ttnn.maximum(self.seen, ttnn.eq(self.ids, ttnn.typecast(first, ttnn.int32)))
+        if hasattr(ttnn, "copy"):
+            ttnn.copy(nxt, self.seen)
+            ttnn.deallocate(nxt)
+        else:
+            self.seen = nxt
 
     def pick(self, logits, step=None, draw=None):
         import ttnn
@@ -723,10 +832,10 @@ def memory_budget(ex, device, context, ref_samples, frame_cap):
 class Generator:
     """One talker step per frame, with a fresh two-row predictor prefill for each first code."""
 
-    def __init__(self, ex, device, max_seq, sampler, *, check_heads=False):
+    def __init__(self, ex, device, max_seq, sampler, *, check_heads=False, trace=False):
         self.ex, self.device, self.tc = ex, device, ex.text_config
-        self.talker = SpeechStack(ex, device, "talker", max_seq)
-        self.predictor = SpeechStack(ex, device, "code-predictor", 32)
+        self.talker = SpeechStack(ex, device, "talker", max_seq, trace=trace)
+        self.predictor = SpeechStack(ex, device, "code-predictor", 32, trace=trace)
         self.sampler = sampler
         self.text_in = Linear(ex, device, "talker.text_projection.linear_fc1")
         self.text_out = Linear(ex, device, "talker.text_projection.linear_fc2")
@@ -741,7 +850,11 @@ class Generator:
         self.heads, self.kernel_heads = [], []
         for i in range(15):
             name = f"talker.code_predictor.lm_head.{i}"
-            if kernels.enabled() and (sampler.greedy or not sampler.config["subtalker_dosample"]):
+            if (
+                kernels.enabled()
+                and (check_heads or kernels.fast_linear_mod() is None)
+                and (sampler.greedy or not sampler.config["subtalker_dosample"])
+            ):
                 self.kernel_heads.append(kernels.Head(device, ex.get(name + ".weight")))
                 if not check_heads:
                     continue
@@ -813,13 +926,63 @@ class Generator:
     def residuals(self, hidden, first):
         import ttnn
 
+        traced_pred = bool(getattr(self.predictor, "trace", False))
         value = self.embed(self.codec, first)
-        prefix = ttnn.concat([hidden, value], dim=2)
 
         def project(x):
             return self.adapter(x) if self.adapter is not None else x
 
-        y = rows(self.predictor.prompt(project(prefix)), 1, 2)
+        if traced_pred and getattr(self, "_res_total", None) is not None:
+            init_tot = ttnn.typecast(value, ttnn.float32)
+            ttnn.copy(init_tot, self._res_total)
+            ttnn.deallocate(init_tot)
+            first_id = int(ttnn.to_torch(first).reshape(-1)[0])
+            code_ids = [first_id]
+            p0 = project(hidden)
+            self.predictor.step(p0, 0)
+            if p0 is not hidden:
+                ttnn.deallocate(p0)
+            p1 = project(value)
+            y = self.predictor.step(p1, 1)
+            if p1 is not value:
+                ttnn.deallocate(p1)
+            val_dtype = value.dtype
+            ttnn.deallocate(value)
+            for j in range(15):
+                if self.kernel_heads:
+                    code = ttnn.zeros(
+                        [1, 1], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device
+                    )
+                    self.kernel_heads[j].head.logits_topk(y, 1, ids_out=code)
+                    code = ttnn.reshape(ttnn.to_layout(code, ttnn.TILE_LAYOUT), (1, 1, 1, 1))
+                else:
+                    lj = self.heads[j](y)
+                    code = self.sampler.pick(lj)
+                    ttnn.deallocate(lj)
+                code_ids.append(int(ttnn.to_torch(code).reshape(-1)[0]))
+                embed = self.embed(self.tables[j], code)
+                ttnn.deallocate(code)
+                emb32 = ttnn.typecast(embed, ttnn.float32)
+                nxt_tot = self._res_total + emb32
+                ttnn.deallocate(emb32)
+                ttnn.copy(nxt_tot, self._res_total)
+                ttnn.deallocate(nxt_tot)
+                if j < 14:
+                    pj = project(embed)
+                    if pj is not embed:
+                        ttnn.deallocate(embed)
+                    y = self.predictor.step(pj, j + 2)
+                    ttnn.deallocate(pj)
+                else:
+                    ttnn.deallocate(embed)
+            return code_ids, ttnn.typecast(self._res_total, val_dtype)
+
+        if traced_pred:
+            self.predictor.step(project(hidden), 0)
+            y = self.predictor.step(project(value), 1)
+        else:
+            prefix = ttnn.concat([hidden, value], dim=2)
+            y = rows(self.predictor.prompt(project(prefix)), 1, 2)
         codes = [first]
         total = ttnn.typecast(value, ttnn.float32)
         for j in range(15):
@@ -845,6 +1008,7 @@ class Generator:
         return ttnn.concat(codes, dim=3), ttnn.typecast(total, value.dtype)
 
     def generate(self, turn, cap, speaker_vector=None, ref_codes=None, *, check_canceled=None):
+        import torch
         import ttnn
 
         if check_canceled is not None:
@@ -853,27 +1017,79 @@ class Generator:
         n = prompt.shape[2]
         if n + cap - 1 > self.talker.max_seq:
             raise ValueError("prompt and generation exceed the allocated talker context")
+        traced = bool(getattr(self.talker, "trace", False) or getattr(getattr(self, "predictor", None), "trace", False))
+        self._res_total = None
         h = rows(self.talker.prompt(prompt), n - 1, n)
-        frames, pages = [], []
-        for step in range(cap):
-            if check_canceled is not None:
-                check_canceled()
-            first = self.sampler.pick(self.head(h), step)
-            if (
-                ttnn.to_torch(ttnn.eq(first, self.tc["codec_eos_token_id"])).item()
-                or step + 1 == cap
-            ):
-                break
-            self.sampler.remember(first)
-            codes, value = self.residuals(h, first)
-            if check_canceled is not None:
-                check_canceled()
-            frames.append(codes)
-            if len(frames) == 32:
-                pages.append(ttnn.concat(frames, dim=2))
-                frames.clear()
-            text = rows(tail, step, step + 1) if tail is not None and step < tail.shape[2] else pad
-            h = self.talker.step(value + text, n + step)
+        if traced:
+            ttnn.deallocate(prompt)
+            for stack in (self.talker, self.predictor):
+                if hasattr(stack, "prepare_trace"):
+                    stack.prepare_trace()
+            self._res_total = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, 1, self.talker.cfg.dim]),
+                ttnn.float32,
+                ttnn.TILE_LAYOUT,
+                self.device,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+        frames, pages, host_frames = [], [], []
+        try:
+            for step in range(cap):
+                if check_canceled is not None:
+                    check_canceled()
+                lh = self.head(h)
+                first = self.sampler.pick(lh, step)
+                if traced:
+                    ttnn.deallocate(lh)
+                if (
+                    ttnn.to_torch(ttnn.eq(first, self.tc["codec_eos_token_id"])).item()
+                    or step + 1 == cap
+                ):
+                    if traced:
+                        ttnn.deallocate(first)
+                    break
+                self.sampler.remember(first)
+                codes, value = self.residuals(h, first)
+                if traced:
+                    ttnn.deallocate(first)
+                if check_canceled is not None:
+                    check_canceled()
+                if traced:
+                    if isinstance(codes, list):
+                        host_frames.append(torch.tensor(codes, dtype=torch.int32).reshape(1, 1, 1, -1))
+                    else:
+                        host_frames.append(ttnn.to_torch(codes).to(torch.int32).reshape(1, 1, 1, -1))
+                        ttnn.deallocate(codes)
+                else:
+                    frames.append(codes)
+                    if len(frames) == 32:
+                        pages.append(ttnn.concat(frames, dim=2))
+                        frames.clear()
+                text = rows(tail, step, step + 1) if tail is not None and step < tail.shape[2] else pad
+                nxt = value + text
+                if traced:
+                    ttnn.deallocate(value)
+                h = self.talker.step(nxt, n + step)
+                if traced:
+                    ttnn.deallocate(nxt)
+        finally:
+            if traced:
+                for stack in (self.talker, self.predictor):
+                    if hasattr(stack, "release_trace"):
+                        stack.release_trace()
+                if self._res_total is not None:
+                    ttnn.deallocate(self._res_total)
+                    self._res_total = None
+        if traced:
+            if not host_frames:
+                return None
+            return ttnn.from_torch(
+                torch.cat(host_frames, dim=2).contiguous(),
+                dtype=ttnn.uint32,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
         if frames:
             pages.append(ttnn.concat(frames, dim=2) if len(frames) > 1 else frames[0])
         # Each concatenation has bounded fan-in, including a full 8192-selection request.
@@ -885,9 +1101,11 @@ class Generator:
         return pages[0] if pages else None
 
     def close(self):
-        """Release both stacks' KV before the vocoder allocates its time-expanded activations."""
-        self.talker.layers.clear()
-        self.predictor.layers.clear()
+        """Release both stacks' traces and KV before the vocoder allocates its activations."""
+        for stack in (self.talker, self.predictor):
+            if hasattr(stack, "release_trace"):
+                stack.release_trace()
+            stack.layers.clear()
 
 
 class SynthesisModel:
@@ -971,7 +1189,7 @@ def synthesize(model, args, open_device, *, read_reference=None, check_canceled=
             ref = ReferenceEncoder(ex.codec, dev)(audio)
         del audio
     sampler = Sampler(dev, options, getattr(args, "greedy", False), getattr(args, "seed", None))
-    generator = Generator(ex, dev, context, sampler)
+    generator = Generator(ex, dev, context, sampler, trace=True) if getattr(args, "trace", False) else Generator(ex, dev, context, sampler)
     try:
         frames = generator.generate(turn, cap, speaker, ref, check_canceled=check_canceled)
     finally:
@@ -1010,7 +1228,9 @@ def speak(ex, args):
 
     def open_speech_device():
         nonlocal dev
-        dev = open_device(args.device_id)
+        trace = getattr(args, "trace", False)
+        trace_mb = getattr(args, "trace_mb", 64)
+        dev = open_device(args.device_id, trace_region_size=(trace_mb << 20) if trace else 0)
         return dev
 
     try:

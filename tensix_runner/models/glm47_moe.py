@@ -6,6 +6,9 @@ normalization and the weighted sum stay on the device for both TT-NN and moe8.
 
 import math
 
+import os
+from pathlib import Path
+
 import torch
 
 from .. import kernels, ops, weights
@@ -16,11 +19,14 @@ from .glm47_export import GLU, TILE
 class PromptGLU(ops.SwiGLU):
     """Use the dense reader for decode and the exact prefill_glu program where its plan fits."""
 
-    def __init__(self, gate, up, down, fmts):
+    def __init__(self, gate, up, down, fmts, *, glu_weight=None):
         self.gate, self.up, self.down, self.fmts = gate, up, down, fmts
+        self._glu_weight = glu_weight
         self.bfp4_lofi = False  # SwiGLU's fidelity choice reads it: GLM keeps HiFi4
 
     def __call__(self, x, valid=None, decode=False):
+        if getattr(self, "_glu_weight", None) is not None:
+            return super().__call__(x)
         if decode or not isinstance(self.gate, kernels.Weight):
             return super().__call__(x)
         import ttnn
@@ -63,7 +69,23 @@ class PromptGLU(ops.SwiGLU):
 def load_glu(model, specs, prefix):
     """The three checked matrices of a dense, shared or numbered SwiGLU."""
     projs = [specs[f"{prefix}.{proj}.weight"] for proj in GLU]
-    return PromptGLU(*(s.matrix(model.export, model.device) for s in projs), [s.fmt for s in projs])
+    fmts = [s.fmt for s in projs]
+    if (
+        kernels.enabled()
+        and kernels.fast_linear_mod() is not None
+        and fmts[0] == fmts[1]
+        and projs[0].shape == projs[1].shape
+        and projs[0].shape[1] % TILE == 0
+    ):
+        g_raw, u_raw = model.export.get(projs[0].name), model.export.get(projs[1].name)
+        projs[0].packed(g_raw)
+        projs[1].packed(u_raw)
+        glu_w = kernels.Weight.glu_fused(
+            model.device, projs[0].order(g_raw), projs[1].order(u_raw), fmts[0]
+        )
+        down_w = projs[2].matrix(model.export, model.device)
+        return PromptGLU(None, None, down_w, fmts, glu_weight=glu_w)
+    return PromptGLU(*(s.matrix(model.export, model.device) for s in projs), fmts)
 
 
 def expert_values(export, specs, c):
@@ -128,17 +150,28 @@ def verify_stripes(host, gu, down, specs):
             raise ExportError(f"{spec.name}: striped BFP4 tiles differ from the TT-NN pack")
 
 
-def pack_experts(model, specs):
+def pack_experts(model, specs, layer=None):
     """Verify moe8's host half of pack before uploading its single resident expert pack."""
     from common.device import dram_banks
     from moe import moe8
 
     dev = model.device
-    gu, down = expert_values(model.export, specs, model.cfg)
     banks = dram_banks(dev)
     grid = dev.compute_with_storage_grid_size()
     cpb = min(3, max(1, grid.x * grid.y // banks))
-    host = moe8.pack_host(gu, down, banks, cores_per_bank=cpb, kblock=False)
+    base = os.environ.get("TENSIX_MOE_CACHE_DIR")
+    cdir = Path(base) / f"layer_{layer:02d}" if (base and layer is not None) else None
+    if cdir is not None and (cdir / "meta.json").is_file():
+        try:
+            return moe8.pack_cached(dev, cdir, cores_per_bank=cpb, banks=banks, kblock=False, verify=True)
+        except Exception:
+            pass
+    gu, down = expert_values(model.export, specs, model.cfg)
+    kw = {}
+    if cdir is not None:
+        cdir.mkdir(parents=True, exist_ok=True)
+        kw["cache"] = cdir
+    host = moe8.pack_host(gu, down, banks, cores_per_bank=cpb, kblock=False, **kw)
     verify_stripes(host, gu, down, specs)
     return moe8.pack_upload(dev, host)
 
@@ -239,6 +272,67 @@ class SparseMLP:
             ids, w = self.kernel_route(logits)
             options = {"fidelity": "hifi4", "memory_config": ttnn.DRAM_MEMORY_CONFIG}
             if decode:
+                try:
+                    from moe import moe_fast as mf
+                except ImportError:
+                    mf = None
+                if (
+                    mf is not None
+                    and hasattr(mf, "down_fast")
+                    and isinstance(self.pack, dict)
+                    and not self.pack.get("kblock", False)
+                    and not self.pack.get("dn8", False)
+                    and not self.pack.get("gu_bias", False)
+                    and 1 <= c.k <= 16
+                ):
+                    kt = self.pack["H"] // TILE
+                    it = self.pack["I"] // TILE
+                    kw_gu = max(v for v in (8, 4, 2, 1) if kt % v == 0)
+                    kw_dn = max(v for v in (8, 4, 2, 1) if it % v == 0)
+                    g_grid = self.device.compute_with_storage_grid_size()
+                    max_cpb = max(1, (g_grid.x * g_grid.y) // self.pack["banks"])
+                    cpb_gu = min(c.k, max_cpb) if (g_grid.x * g_grid.y >= 100 and c.k >= 4) else self.pack["cpb"]
+                    g_cnt = moe8.gu_groups(it, self.pack["banks"])[0]
+                    if hasattr(mf, "gate_up_fast"):
+                        h = mf.gate_up_fast(
+                            x,
+                            self.pack,
+                            ids,
+                            w,
+                            c.k,
+                            cpb=cpb_gu,
+                            kw=kw_gu,
+                            ring=2,
+                            fidelity="hifi3",
+                            act="silu",
+                            compact=(g_cnt == 1),
+                            memory_config=ttnn.L1_MEMORY_CONFIG,
+                        )
+                    else:
+                        h = moe8.gate_up(
+                            x,
+                            self.pack,
+                            ids,
+                            w,
+                            c.k,
+                            act="silu",
+                            cpb=cpb_gu,
+                            fidelity="hifi4",
+                            memory_config=ttnn.L1_MEMORY_CONFIG,
+                        )
+                    out = mf.down_fast(
+                        h,
+                        self.pack,
+                        ids,
+                        c.k,
+                        kw=kw_dn,
+                        ring=2,
+                        fidelity="hifi4",
+                        compact=True,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    ttnn.deallocate(h)
+                    return out
                 h = moe8.gate_up(x, self.pack, ids, w, c.k, act="silu", **options)
                 return moe8.down(h, self.pack, ids, c.k, **options)
             h = moe8.gate_up_rows(x, self.pack, ids, w, c.k, rows, act="silu", **options)

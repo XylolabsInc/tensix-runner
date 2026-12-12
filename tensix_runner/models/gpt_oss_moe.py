@@ -4,6 +4,8 @@
 the export through the stock matmuls or the optional banked BFP4 kernel pack."""
 
 import math
+import os
+from pathlib import Path
 
 import torch
 
@@ -67,7 +69,9 @@ def _verify_kernel_pack(pack, gate_up, down, gu_bias, layer):
     offsets = ttnn.to_torch(pack["gu_table"]).int().numpy()
     kt, it = pack["H"] // TILE, pack["I"] // TILE
     _, group_width = moe8.gu_groups(it, banks)
-    tb = 576
+    tb = int(pack.get("tb", 576))
+    kblock = bool(pack.get("kblock", True))
+    val_fn = moe8.bfp8_values if tb == 1088 else moe8.bfp4_values
     for e in range(pack["E"]):
         pairs = np.empty((kt, it, 2, tb), dtype=np.uint8)
         dtiles = np.empty((it, kt, tb), dtype=np.uint8)
@@ -101,35 +105,87 @@ def _verify_kernel_pack(pack, gate_up, down, gu_bias, layer):
             ("up", pairs[:, :, 1], u),
             ("down", dtiles, down[e]),
         ):
-            standard = canonical(w, "bfp4", layer, e, name)
-            got = moe8.bfp4_values(tiles, kblock=True).swapaxes(1, 2).reshape(w.shape)
-            if not torch.equal(torch.from_numpy(got), weights.unpack(standard).T):
+            got = val_fn(tiles, kblock=kblock).swapaxes(1, 2).reshape(w.shape)
+            if not torch.equal(torch.from_numpy(got), w.float()):
                 raise ExportError(f"layer {layer} expert {e} {name}: inexact banked pack")
+
+
+def _cache_dir(layer):
+    base = os.environ.get("TENSIX_MOE_CACHE_DIR") or os.environ.get("TENSIX_MOE_CACHE")
+    if not base:
+        return None
+    return Path(base) / f"layer_{layer:02d}"
 
 
 def kernel_pack(ex, layer, c, device):
     """Pack just this layer, putting all up columns before all gates for moe8.pack."""
+    import ttnn
+
+    name = ex.name(layer, EXPERT_GU)
+    fmt = ex.formats[layer, EXPERT_GU]
+    kblock = ex.manifest.get("expert_blocks") == "inputs"
+    dtype = ttnn.bfloat8_b if fmt == "bfp8" else ttnn.bfloat4_b
+    b = ex.get(name + "_bias")
+    gu_bias = torch.cat((b[:, 1::2], b[:, ::2]), dim=-1)
+    cdir = _cache_dir(layer)
+    cache_ok = cdir is not None
+    if cdir is not None and (cdir / "meta.json").is_file():
+        from moe import moe8
+
+        tiles = c.dim // TILE
+        banks = min(tiles, moe8.resolve_banks(device))
+        try:
+            kw_c = {
+                "cores_per_bank": min(3, tiles // banks),
+                "banks": banks,
+                "kblock": kblock,
+                "gu_bias": gu_bias,
+                "verify": True,
+            }
+            if fmt == "bfp8":
+                kw_c["dtype"] = dtype
+            return moe8.pack_cached(device, cdir, **kw_c)
+        except Exception:
+            cache_ok = False
     gu = torch.empty((c.experts, c.dim, 2 * c.intermediate), dtype=torch.bfloat16)
     down = torch.empty((c.experts, c.intermediate, c.dim), dtype=torch.bfloat16)
-    name = ex.name(layer, EXPERT_GU)
     stored, down_slice = ex.part(name), ex.part(ex.name(layer, EXPERT_DOWN))
     for e in range(c.experts):
         w = stored[e]
         gu[e, :, : c.intermediate] = w[:, 1::2]
         gu[e, :, c.intermediate :] = w[:, ::2]
         down[e] = down_slice[e]
-    b = ex.get(name + "_bias")
-    gu_bias = torch.cat((b[:, 1::2], b[:, ::2]), dim=-1)
-    pack = kernels.pack_moe(device, gu, down, gu_bias=gu_bias, kblock=True)
+    kw = {"gu_bias": gu_bias, "kblock": kblock}
+    if fmt == "bfp8":
+        kw["dtype"] = dtype
+    if cache_ok and cdir is not None:
+        cdir.mkdir(parents=True, exist_ok=True)
+        kw["cache"] = cdir
+    pack = kernels.pack_moe(device, gu, down, **kw)
     _verify_kernel_pack(pack, gu, down, gu_bias, layer)
     return pack
 
 
-def _scatter(logits, ids, scores):
+def _best_kw(tiles):
+    return next(v for v in (8, 9, 6, 5, 4, 3, 2, 1) if tiles % v == 0)
+
+
+def _scatter(logits, ids, scores, *, mc=None):
     """Routing rows [1,1,S,E] with one coefficient at each selected expert."""
     import ttnn
 
-    zeros = ttnn.zeros_like(logits, dtype=ttnn.bfloat16)
+    if mc is not None:
+        l_bf = ttnn.typecast(logits, ttnn.bfloat16, memory_config=mc)
+        zeros = ttnn.multiply(l_bf, 0.0, memory_config=mc)
+        ttnn.deallocate(l_bf)
+        ids32 = ttnn.typecast(ids, ttnn.uint32, memory_config=mc)
+        sc_bf = ttnn.typecast(scores, ttnn.bfloat16, memory_config=mc)
+        out = ttnn.scatter(zeros, -1, ids32, sc_bf, memory_config=mc)
+        ttnn.deallocate(zeros)
+        ttnn.deallocate(ids32)
+        ttnn.deallocate(sc_bf)
+        return out
+    zeros = ttnn.multiply(ttnn.typecast(logits, ttnn.bfloat16), 0.0)
     return ttnn.scatter(
         zeros, -1, ttnn.typecast(ids, ttnn.uint32), ttnn.typecast(scores, ttnn.bfloat16)
     )
@@ -205,9 +261,14 @@ class Experts:
         )
         self.pack = None
         bd = ex.get(root + EXPERT_DOWN + "_bias")
-        if kernels.enabled() and fmt == "bfp4":
+        if kernels.enabled() and fmt in ("bfp4", "bfp8") and ex.formats[layer, EXPERT_DOWN] == fmt:
             self.pack = kernel_pack(ex, layer, c, device)
             self.down_bias = tile_tensor(device, bd.reshape(1, 1, c.experts, c.dim))
+            self.down_bias_w = (
+                ops.matrix(device, bd.T.contiguous(), "bf16")
+                if kernels.fast_linear_mod() is not None and c.experts % TILE == 0 and c.dim % TILE == 0
+                else None
+            )
             return
         gu = ex.get(root + EXPERT_GU + "_bias")
         self.experts = []
@@ -266,16 +327,79 @@ class Experts:
 
         if decode:
             shape = (1, 1, 1, PICKS)
-            opts = {"layout": ttnn.TILE_LAYOUT, "device": x.device()}
-            ids = ttnn.zeros(shape, dtype=ttnn.uint16, **opts)
-            scores = ttnn.zeros(shape, dtype=ttnn.bfloat16, **opts)
+            l1 = ttnn.L1_MEMORY_CONFIG
+            opts = {"layout": ttnn.TILE_LAYOUT, "device": x.device(), "memory_config": l1}
+            ids = ttnn.empty(shape, dtype=ttnn.uint16, **opts)
+            scores = ttnn.empty(shape, dtype=ttnn.bfloat16, **opts)
             moe8.route(logits, ids, scores, PICKS, kind="softmax")
-            h = moe8.gate_up(
-                x, self.pack, ids, scores, PICKS, act="swiglu_oai", loaders=2, fidelity="hifi4"
-            )
-            y = moe8.down(h, self.pack, ids, PICKS, fidelity="hifi4")
-            coeffs = _scatter(logits, ids, scores)
-            return ttnn.add(y, ops.linear(coeffs, self.down_bias))
+            gu_kw = _best_kw(self.pack["H"] // TILE)
+            dn_kw = _best_kw(self.pack["I"] // TILE)
+            h = y = None
+            if os.environ.get("TENSIX_MOE_FAST", "1") != "0":
+                try:
+                    from moe import moe_fast
+
+                    fid = "hifi4" if int(self.pack.get("tb", 576)) != 576 else "hifi3"
+                    gu_cpb = moe8._clamp_cpb(x.device(), self.pack["banks"], PICKS)
+                    h = moe_fast.gate_up_fast(
+                        x,
+                        self.pack,
+                        ids,
+                        scores,
+                        PICKS,
+                        cpb=gu_cpb,
+                        kw=gu_kw,
+                        xrows=1,
+                        act="swiglu_oai",
+                        fidelity=fid,
+                        memory_config=l1,
+                    )
+                    dn_ring = 4 if dn_kw <= 2 else 2
+                    y = moe_fast.down_fast(
+                        h,
+                        self.pack,
+                        ids,
+                        PICKS,
+                        kw=dn_kw,
+                        ring=dn_ring,
+                        xrows=1,
+                        fidelity=fid,
+                        memory_config=l1,
+                    )
+                except (ImportError, ValueError):
+                    if h is not None:
+                        ttnn.deallocate(h)
+                    h = y = None
+            if y is None:
+                h = moe8.gate_up(
+                    x,
+                    self.pack,
+                    ids,
+                    scores,
+                    PICKS,
+                    kw=gu_kw,
+                    act="swiglu_oai",
+                    loaders=2,
+                    fidelity="hifi3",
+                    memory_config=l1,
+                )
+                y = moe8.down(h, self.pack, ids, PICKS, kw=dn_kw, fidelity="hifi3")
+            ttnn.deallocate(h)
+            coeffs = _scatter(logits, ids, scores, mc=l1)
+            ttnn.deallocate(ids)
+            ttnn.deallocate(scores)
+            db_w = getattr(self, "down_bias_w", None)
+            if db_w is not None:
+                out = ops.linear(coeffs, db_w, mc=l1, residual=y)
+                ttnn.deallocate(coeffs)
+                ttnn.deallocate(y)
+                return out
+            bias_y = ops.linear(coeffs, self.down_bias, mc=l1)
+            ttnn.deallocate(coeffs)
+            out = ttnn.add(y, bias_y, memory_config=l1)
+            ttnn.deallocate(y)
+            ttnn.deallocate(bias_y)
+            return out
 
         n = x.shape[-2]
         if n % TILE:

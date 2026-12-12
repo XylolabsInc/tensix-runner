@@ -118,6 +118,49 @@ def enabled():
     return _STATE["dr"] is not None
 
 
+
+
+
+
+def fast_linear_mod():
+    """Return dense_reader.fast_linear when enabled and available, else None."""
+    root = _STATE["path"]
+    if root is None or not (root / "dense_reader" / "fast_linear.py").is_file():
+        return None
+    if os.environ.get("TENSIX_FAST_LINEAR", "1") == "0":
+        return None
+    from dense_reader import fast_linear
+
+    return fast_linear
+
+
+def fast_rmsnorm_mod():
+    """Return dense_reader.fast_rmsnorm when enabled and available, else None."""
+    root = _STATE["path"]
+    if root is None or not (root / "dense_reader" / "fast_rmsnorm.py").is_file():
+        return None
+    if os.environ.get("TENSIX_FAST_RMSNORM", "1") == "0":
+        return None
+    from dense_reader import fast_rmsnorm
+
+    return fast_rmsnorm
+
+
+def attn_hpc(device, heads, kv_heads=0, head_dim=128, gate="none"):
+    """Smallest heads_per_core >= 2 that fits attention_prep on device (bit-identical output)."""
+    import math
+
+    g = device.compute_with_storage_grid_size()
+    max_cores = g.x * g.y
+    nt = max(1, head_dim // 32)
+    ng = min(heads * nt, max(1, (heads * nt) // 8)) if gate != "none" else 0
+    for hpc in (2, 4, 8, 16, 32):
+        need = math.ceil(heads / hpc) + (2 * math.ceil(kv_heads / hpc) if kv_heads else 0) + ng
+        if need <= max_cores:
+            return hpc
+    return 32
+
+
 def where():
     """The tensix-kernels checkout in use, or None."""
     return _STATE["path"]
@@ -136,12 +179,18 @@ def pack_moe(device, gate_up, down, **kwargs):
 
 class Weight:
     """A PyTorch [out, in] matrix as a dense-reader weight [1, 1, in, out] at fmt, DRAM
-    width-sharded by default, or interleaved with the runner's exact packer."""
+    width-sharded by default (subblock-major fast_linear when available), or interleaved with the
+    runner's exact packer."""
 
-    def __init__(self, device, w, fmt, *, interleaved=False):
+    def __init__(self, device, w, fmt, *, interleaved=False, fast=True, mesh_axis="col"):
         import ttnn
 
+        from .device import chips
+
         self.n = w.shape[0]
+        self._fast = None
+        self.mesh_split = False
+        self.mesh_axis = "none"
         if interleaved:
             from .weights import pack
 
@@ -149,7 +198,36 @@ class Weight:
             self.t = ttnn.unsqueeze_to_4D(packed)
         else:
             dtype = {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}[fmt]
-            self.t, _ = _STATE["dr"].native_weight(device, w.float(), dtype)
+            fl = fast_linear_mod() if fast else None
+            if fl is not None and w.ndim == 2 and w.shape[1] % 32 == 0:
+                n_chips = chips(device)
+                kw = {"mesh_chips": n_chips, **({"mesh_axis": mesh_axis} if mesh_axis != "col" else {})} if n_chips > 1 else {}
+                self._fast = fl.pack_weight(device, w, dtype, **kw)
+                self.t = self._fast["w"]
+                self.mesh_split = bool(self._fast.get("mesh_split", False))
+                self.mesh_axis = self._fast.get("mesh_axis", "none")
+            else:
+                self.t, _ = _STATE["dr"].native_weight(device, w.float(), dtype)
+
+    @classmethod
+    def glu_fused(cls, device, gate, up, fmt):
+        """Pack [gate | up] into one interleaved subblock-major fast_linear weight."""
+        import ttnn
+
+        fl = fast_linear_mod()
+        if fl is None:
+            raise RuntimeError("fast_linear is not available")
+        dtype = {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}[fmt]
+        from .device import chips
+
+        n_chips = chips(device)
+        kw = {"mesh_chips": n_chips} if n_chips > 1 else {}
+        weight = cls.__new__(cls)
+        weight.n = gate.shape[0]
+        weight._fast = fl.pack_weight(device, gate, dtype, glu_up=up, **kw)
+        weight.t = weight._fast["w"]
+        weight.mesh_split = bool(weight._fast.get("mesh_split", False))
+        return weight
 
     @classmethod
     def from_packed(cls, device, packed):
@@ -160,6 +238,7 @@ class Weight:
         rows, cols = packed.shape
         weight = cls.__new__(cls)
         weight.n = cols
+        weight._fast = None
         weight.t = ttnn.to_device(
             ttnn.reshape(packed, (1, 1, rows, cols)),
             device,
@@ -170,6 +249,10 @@ class Weight:
     def __call__(self, x, fidelity, mc, *, out32=False):
         import ttnn
 
+        fast = getattr(self, "_fast", None)
+        if fast is not None:
+            fl = fast_linear_mod()
+            return fl.matmul(x, fast, fidelity=fidelity, memory_config=mc, out32=out32)
         options = {"out32": True} if out32 else {}
         y = _STATE["dr"].matmul(x, self.t, None, fidelity=fidelity, memory_config=mc, **options)
         if y.shape[-1] != self.n:  # padding columns of a bank count that does not divide out
@@ -177,6 +260,75 @@ class Weight:
             ttnn.deallocate(y)
             y = z
         return y
+
+    def call_glu(self, x, fidelity, act, mc, *, scale_tensor=None, scale_col=0):
+        fast = getattr(self, "_fast", None)
+        if fast is None or not fast.get("glu"):
+            raise RuntimeError("call_glu requires a glu_fused Weight")
+        fl = fast_linear_mod()
+        kw = {"scale_tensor": scale_tensor, "scale_col": scale_col} if scale_tensor is not None else {}
+        return fl.matmul(x, fast, fidelity=fidelity, glu_act=act, memory_config=mc, **kw)
+
+    def can_relu2(self, x):
+        return getattr(self, "_fast", None) is not None and not self._fast.get("glu") and x.shape[-2] == 1
+
+    def call_relu2(self, x, fidelity, mc):
+        fl = fast_linear_mod()
+        return fl.matmul(x, self._fast, fidelity=fidelity, glu_act=2, memory_config=mc)
+
+    def glu(self, x, up, fidelity, act, mc):
+        import ttnn
+
+        y = _STATE["dr"].matmul(
+            x,
+            self.t,
+            None,
+            w_up=up.t,
+            glu=True,
+            glu_act=act,
+            fidelity=fidelity,
+            memory_config=mc,
+        )
+        if y.shape[-1] != self.n:
+            z = ttnn.slice(y, [0, 0, 0, 0], [1, 1, y.shape[-2], self.n], memory_config=mc)
+            ttnn.deallocate(y)
+            y = z
+        return y
+
+    def can_residual(self, x, res):
+        import ttnn
+
+        fast = getattr(self, "_fast", None)
+        if fast is not None:
+            return (
+                not fast.get("glu", False)
+                and not getattr(self, "mesh_split", False)
+                and res.dtype == ttnn.bfloat16
+                and res.layout == ttnn.TILE_LAYOUT
+                and res.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+                and tuple(res.shape)[-2:] == (x.shape[-2], self.n)
+            )
+        return (
+            self.t.shape[-1] == self.n
+            and res.dtype == ttnn.bfloat16
+            and res.layout == ttnn.TILE_LAYOUT
+            and res.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+            and tuple(res.shape)[-2:] == (x.shape[-2], self.n)
+        )
+
+    def residual(self, x, res, fidelity, mc):
+        fast = getattr(self, "_fast", None)
+        if fast is not None:
+            fl = fast_linear_mod()
+            return fl.matmul(x, fast, fidelity=fidelity, residual=res, memory_config=mc)
+        return _STATE["dr"].matmul(
+            x,
+            self.t,
+            None,
+            residual=res,
+            fidelity=fidelity,
+            memory_config=mc,
+        )
 
 
 class Head:
@@ -267,8 +419,79 @@ class Head:
             ):
                 raise ValueError("head_lofi requires unscaled bfloat4_b vocabulary scan blocks")
 
+    def pick_device(self, h, rows=1):
+        """Run the device top-k scan + exact rescore into the persistent pick tensor (trace-safe)."""
+        if rows > HEAD_ROWS:
+            raise ValueError(f"{rows} rows: the head takes at most {HEAD_ROWS} rows a call")
+        self.head.logits_topk(h, rows)
+        return self.head.picks[rows]
+
+    def read_pick(self, pick_t, rows=1):
+        """Read chosen token ids from a pick_device() output tensor."""
+        from lm_head_topk import head_pick
+
+        return [int(t) for t in head_pick.tokens(pick_t, rows)[0]]
+
     def __call__(self, h, rows):
         """The ids of h's first rows (h normed, [1, 1, >= rows, dim] bf16 TILE), up to HEAD_ROWS."""
         if rows > HEAD_ROWS:
             raise ValueError(f"{rows} rows: the head takes at most {HEAD_ROWS} rows a call")
         return [int(t) for t in self.head(h, rows)]
+
+
+class FastHead:
+    """Single-dispatch BFP4/BFP8 top-k scan + exact BF16/FP32 rescore via lm_head_topk.fast_head."""
+
+    def __init__(self, device, w, table=None, fmt="bfp4", *, rescore=True):
+        import torch
+        import ttnn
+        from lm_head_topk.fast_head import FastDeviceHead
+
+        vocab, dim = w.shape
+        if dim % 32 != 0:
+            raise ValueError(f"FastHead requires dim % 32 == 0, got {dim}")
+        self.vocab = vocab
+        self.dim = dim
+        self.fmt = fmt
+        g = device.compute_with_storage_grid_size()
+        dg = device.dram_grid_size()
+        banks = max(1, dg.x * dg.y)
+        cpb = min(6, max(2, (g.x * g.y) // banks))
+        kw = next(v for v in (8, 9, 6, 5, 4, 3, 2, 1) if (dim // 32) % v == 0)
+        scan_dtype = ttnn.bfloat8_b if fmt == "bfp8" else ttnn.bfloat4_b
+        scan_fid = "hifi4" if fmt == "bfp8" else "lofi"
+        self.head = FastDeviceHead(
+            device,
+            w.to(torch.bfloat16),
+            rows=table,
+            logits="float32",
+            device_pick=True,
+            rescore=rescore,
+            cpb=cpb,
+            kw=kw,
+            dtype=scan_dtype,
+            fidelity=scan_fid,
+        )
+
+    def pick_device(self, h, rows=1):
+        if rows != 1:
+            raise ValueError(f"FastHead.pick_device supports rows=1 only, got {rows}")
+        self.head.logits_topk(h, 1)
+        return self.head.picks[1]
+
+    def read_pick(self, pick_t, rows=1):
+        from lm_head_topk import head_pick
+
+        return [int(t) for t in head_pick.tokens(pick_t, rows)[0]]
+
+    def __call__(self, h, rows):
+        if rows == 1:
+            return [int(t) for t in self.head(h, 1)]
+        import ttnn
+
+        out = []
+        for r in range(rows):
+            row = ttnn.slice(h, [0, 0, r, 0], [1, 1, r + 1, self.dim])
+            out.append(int(self.head(row, 1)[0]))
+            ttnn.deallocate(row)
+        return out

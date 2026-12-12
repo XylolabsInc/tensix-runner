@@ -133,8 +133,9 @@ def memory_budget(ex, c, ids, context, head, banks, alignment, compact=False, co
                 pack_banks = min(ht, banks)
                 base, extra = divmod(it, pack_banks)
                 pairs = e * base + (e // pack_banks) * extra + min(e % pack_banks, extra)
-                b.pages(pack_banks, pairs * 2 * ht * TILE_BYTES["bfp4"])
-                b.pages(pack_banks, e * it * ceil_div(ht, pack_banks) * TILE_BYTES["bfp4"])
+                etb = TILE_BYTES[ex.formats[layer, GU]]
+                b.pages(pack_banks, pairs * 2 * ht * etb)
+                b.pages(pack_banks, e * it * ceil_div(ht, pack_banks) * etb)
                 b.pages(e, 16 * 4)  # byte offsets into each bank
                 b.workspace(row * h, row * h, row * h, 4 * context * e, 2 * 32 * min(e, 32 * k) * i)
             else:
@@ -166,7 +167,7 @@ def memory_budget(ex, c, ids, context, head, banks, alignment, compact=False, co
             b.workspace(
                 b.striped(block, 2 * h), 2 * block * h, 4 * 32 * block, 4 * 32 * block, page=4096
             )
-        elif native:
+        elif native and chips == 1:
             chunks = 16
             block = ceil_div(vocab, 32 * chunks) * 32
             b.matrix(h, block, "bf16", sharded=True, copies=chunks)
@@ -177,7 +178,7 @@ def memory_budget(ex, c, ids, context, head, banks, alignment, compact=False, co
                 b.pages(32, 32 * 4)  # the rescore and pick output for this row count
             b.workspace(32 * block * 2)
         else:
-            b.matrix(h, vocab, ex.head_format, split=True)
+            b.matrix(h, vocab, ex.head_format, sharded=native, split=True)
             b.workspace(32 * vocab * 2, 32 * vocab * 2)
     return b
 

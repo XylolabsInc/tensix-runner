@@ -232,7 +232,7 @@ def dram_budget(c, fmts, max_seq, head, banks, kernel):
         matrix(h, q + 2 * kv, 1088, kernel)
         matrix(q, h, 1088, kernel)
         matrix(h, e, 2048)
-        if kernel and fmt == "bfp4":
+        if kernel and fmt in ("bfp4", "bfp8"):
             # Each pack bank holds at most ceil(I-tiles/pack-banks) gate/up pairs per expert.
             pack_banks = min(banks, h // TILE)
             pairs = math.ceil(d / (TILE * pack_banks))
@@ -260,7 +260,7 @@ def dram_budget(c, fmts, max_seq, head, banks, kernel):
     # Prefill QKV, rotated heads, attention and residuals. Experts work on one tile of rows.
     matrix(max_seq, q + 2 * kv + h, 2048, count=4)
     matrix(TILE, max(h, d, c.vocab if head else 0), 4096, count=8)
-    if kernel and "bfp4" in fmts:
+    if kernel and any(f in ("bfp4", "bfp8") for f in fmts):
         # Grouped routing may put each expert's few rows in a separate padded tile.
         matrix((e + 4) * TILE, h, 2048, count=3)
     return sum(size * count for size, count in pages), max(size for size, _ in pages)
@@ -288,7 +288,7 @@ def check_matrices(ex, layers, ok, host, device):
                         record(f"layer {i} expert {expert} {kind} ({fmt})", ok(w, fmt))
             else:
                 record(f"layer {i} {proj} ({fmt})", ok(ex.get(name), fmt))
-        if device is not None and kernels.enabled() and ex.formats[i, EXPERT_GU] == "bfp4":
+        if device is not None and kernels.enabled() and ex.formats[i, EXPERT_GU] in ("bfp4", "bfp8"):
             from .gpt_oss_moe import kernel_pack
 
             kernel_pack(ex, i, c, device)
@@ -327,12 +327,25 @@ class GptOssLayer:
         self.scale = 1 / math.sqrt(c.head_dim)
         sinks = get("self_attn.sinks")
         self.sink = ttnn.multiply(tile_tensor(dev, sinks.reshape(1, c.heads, 1, 1)), 1 / self.scale)
-        self.chunked = (c.heads, c.kv_heads) == (64, 8)
-        if not self.chunked:
+        self.grouped_decode = c.kv_heads > 1
+        if self.grouped_decode:
+            gqa = c.heads // c.kv_heads
+            rows_t = math.ceil(gqa / TILE) * TILE
+            self.decode_sinks = []
+            for g in range(c.kv_heads):
+                cols = torch.zeros(rows_t, TILE, dtype=torch.bfloat16)
+                cols[:gqa, 0] = sinks[g * gqa : (g + 1) * gqa]
+                self.decode_sinks.append(ttnn.multiply(tile_tensor(dev, cols), 1 / self.scale))
+            self.kvs = [PagedKV(dev, 1, c.head_dim, model.max_seq) for _ in range(c.kv_heads)]
+            self._kv_table = self.kvs[0].table()
+            self.kv = self.kvs[0]
+        else:
             cols = torch.zeros(math.ceil(c.heads / TILE) * TILE, TILE, dtype=torch.bfloat16)
             cols[: c.heads, 0] = sinks
             self.decode_sink = ttnn.multiply(tile_tensor(dev, cols), 1 / self.scale)
-        self.kv = PagedKV(dev, c.kv_heads, c.head_dim, model.max_seq)
+            self.kvs = None
+            self._kv_table = None
+            self.kv = PagedKV(dev, c.kv_heads, c.head_dim, model.max_seq)
         self.experts = Experts(ex, i, dev, c, model.expert_programs)
 
     def _attention_args(self):
@@ -351,8 +364,13 @@ class GptOssLayer:
     def _qkv(self, x):
         import ttnn
 
+        mc = ttnn.L1_MEMORY_CONFIG if x.shape[-2] == 1 else ttnn.DRAM_MEMORY_CONFIG
         h = ops.rms_norm(x, self.attn_norm, self.model.cfg.eps)
-        return ops.rows(ttnn.add(ops.linear(h, self.wqkv), self.bqkv), x.shape[-2])
+        proj = ops.linear(h, self.wqkv, mc=mc)
+        ttnn.deallocate(h)
+        out = ops.rows(ttnn.add(proj, self.bqkv, memory_config=mc), x.shape[-2])
+        ttnn.deallocate(proj)
+        return out
 
     def prefill(self, x, cos, sin):
         """Rotate Q and K at their prompt positions and fill this layer's own cache."""
@@ -368,47 +386,160 @@ class GptOssLayer:
         )
         q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, is_decode_mode=False)
         k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, is_decode_mode=False)
-        self.kv.fill(k, v)
+        if self.grouped_decode:
+            for g, kv in enumerate(self.kvs):
+                kv.fill(k[:, g : g + 1, :, :], v[:, g : g + 1, :, :], page_table=self._kv_table)
+        else:
+            self.kv.fill(k, v)
         a = ttnn.transformer.scaled_dot_product_attention(
             q, k, v, is_causal=True, **self._attention_args()
         )
         o = ttnn.experimental.nlp_concat_heads(a, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         return self._rest(x, o, False)
 
-    def _chunk_attention(self, q, p):
-        """Repeat the query over its absolute 32-position chunk and keep the causal row at p."""
+    def decode(self, x, cos, sin, cur, mcs=None):
+        """Write the real token's K and V before attending with exact per-head sinks (trace-safe)."""
         import ttnn
 
-        q = ttnn.to_memory_config(q, ttnn.DRAM_MEMORY_CONFIG)
-        # A row-major repeat copies the one real query, excluding the tile's padding rows.
-        q = ttnn.reshape(ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT), (1, q.shape[2], 1, q.shape[3]))
-        q = ttnn.to_layout(ttnn.repeat(q, (1, 1, TILE, 1)), ttnn.TILE_LAYOUT)
-        offset = p % TILE
-        a = ttnn.transformer.chunked_scaled_dot_product_attention(
-            q, self.kv.k, self.kv.v, self.kv.table(), p - offset, **self._attention_args()
-        )
-        joined = ttnn.experimental.nlp_concat_heads(a, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        return joined[:, :, offset : offset + 1, :]
+        c = self.model.cfg
+        mcs = self.model.mcs if mcs is None else mcs
+        qkv = self._qkv(x)
+        if qkv.memory_config().buffer_type != ttnn.BufferType.L1:
+            qkv_l1 = ttnn.to_memory_config(qkv, ttnn.L1_MEMORY_CONFIG)
+            if qkv is not x:
+                ttnn.deallocate(qkv)
+            qkv = qkv_l1
+        opts = self._attention_args()
+        if c.types[self.i] == "full_attention":
+            opts["program_config"] = self.kv._sdpa
+        elif getattr(self.model, "sliding_sdpa", None) is not None:
+            opts["program_config"] = self.model.sliding_sdpa
+        if self.grouped_decode:
+            l1 = ttnn.L1_MEMORY_CONFIG
+            gqa = c.heads // c.kv_heads
+            use_grouped_k = False
+            if kernels.enabled():
+                try:
+                    from attention import prep as attn_prep
 
-    def decode(self, x, cos, sin, cur, p):
-        """Write the real token's K and V before attending to its visible cache positions."""
-        import ttnn
-
-        c, mcs = self.model.cfg, self.model.mcs
-        q, k, v = ttnn.experimental.nlp_create_qkv_heads_decode(
-            ttnn.to_memory_config(self._qkv(x), ttnn.L1_MEMORY_CONFIG),
-            num_heads=c.heads,
-            num_kv_heads=c.kv_heads,
-            memory_config=mcs["heads"],
-        )
-        q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, is_decode_mode=True)
-        k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, is_decode_mode=True)
-        self.kv.update(k, v, cur)
-        del k, v
-        if self.chunked:
-            o = self._chunk_attention(q, p)
+                    use_grouped_k = hasattr(attn_prep, "attention_prep_grouped") and hasattr(
+                        attn_prep, "gated_join_grouped"
+                    )
+                except ImportError:
+                    use_grouped_k = False
+            if use_grouped_k:
+                cos_i = (
+                    ops.rows(ttnn.sharded_to_interleaved(cos, l1), 1)
+                    if cos.memory_config().is_sharded()
+                    else ops.rows(cos, 1)
+                )
+                sin_i = (
+                    ops.rows(ttnn.sharded_to_interleaved(sin, l1), 1)
+                    if sin.memory_config().is_sharded()
+                    else ops.rows(sin, 1)
+                )
+                q_list = attn_prep.attention_prep_grouped(
+                    ops.rows(qkv, 1),
+                    cos_i,
+                    sin_i,
+                    heads=c.heads,
+                    kv_heads=c.kv_heads,
+                    head_dim=c.head_dim,
+                    rotary_dim=c.head_dim,
+                    caches=[(kv.k, kv.v) for kv in self.kvs],
+                    pos=cur,
+                    page_table=self._kv_table,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                if qkv is not x:
+                    ttnn.deallocate(qkv)
+                if cos_i is not cos:
+                    ttnn.deallocate(cos_i)
+                if sin_i is not sin:
+                    ttnn.deallocate(sin_i)
+                ags = []
+                for g, kv in enumerate(self.kvs):
+                    opts["attention_sink"] = self.decode_sinks[g]
+                    ag = ttnn.transformer.paged_scaled_dot_product_attention_decode(
+                        q_list[g],
+                        kv.k,
+                        kv.v,
+                        page_table_tensor=self._kv_table,
+                        cur_pos_tensor=cur,
+                        **opts,
+                    )
+                    ttnn.deallocate(q_list[g])
+                    ags.append(ag)
+                o = attn_prep.gated_join_grouped(
+                    ags, heads=c.heads, head_dim=c.head_dim, memory_config=l1
+                )
+                for ag in ags:
+                    ttnn.deallocate(ag)
+            else:
+                q_tot, kv_tot = c.heads * c.head_dim, c.kv_heads * c.head_dim
+                q_grp, hd = gqa * c.head_dim, c.head_dim
+                g_out_mc = mcs.get("group_sdpa_out", mcs["heads"])
+                outs = []
+                for g, kv in enumerate(self.kvs):
+                    qg_s = ttnn.slice(qkv, [0, 0, 0, g * q_grp], [1, 1, 1, (g + 1) * q_grp], memory_config=l1)
+                    kg_s = ttnn.slice(
+                        qkv, [0, 0, 0, q_tot + g * hd], [1, 1, 1, q_tot + (g + 1) * hd], memory_config=l1
+                    )
+                    vg_s = ttnn.slice(
+                        qkv,
+                        [0, 0, 0, q_tot + kv_tot + g * hd],
+                        [1, 1, 1, q_tot + kv_tot + (g + 1) * hd],
+                        memory_config=l1,
+                    )
+                    qkv_g = ttnn.concat([qg_s, kg_s, vg_s], dim=3, memory_config=l1)
+                    ttnn.deallocate(qg_s)
+                    ttnn.deallocate(kg_s)
+                    ttnn.deallocate(vg_s)
+                    qg, kg, vg = ttnn.experimental.nlp_create_qkv_heads_decode(
+                        qkv_g, num_heads=gqa, num_kv_heads=1, memory_config=mcs["heads"]
+                    )
+                    ttnn.deallocate(qkv_g)
+                    qg = ttnn.experimental.rotary_embedding_hf(qg, cos, sin, is_decode_mode=True)
+                    kg = ttnn.experimental.rotary_embedding_hf(kg, cos, sin, is_decode_mode=True)
+                    kv.update(kg, vg, cur, page_table=self._kv_table)
+                    ttnn.deallocate(kg)
+                    ttnn.deallocate(vg)
+                    opts["attention_sink"] = self.decode_sinks[g]
+                    ag = ttnn.transformer.paged_scaled_dot_product_attention_decode(
+                        qg,
+                        kv.k,
+                        kv.v,
+                        page_table_tensor=self._kv_table,
+                        cur_pos_tensor=cur,
+                        **opts,
+                    )
+                    ttnn.deallocate(qg)
+                    ag_sh = ttnn.to_memory_config(ag, g_out_mc)
+                    ttnn.deallocate(ag)
+                    og = ttnn.experimental.nlp_concat_heads_decode(ag_sh, num_heads=gqa)
+                    ttnn.deallocate(ag_sh)
+                    og_l1 = ops.rows(ttnn.to_memory_config(og, l1), 1)
+                    ttnn.deallocate(og)
+                    outs.append(og_l1)
+                if qkv is not x:
+                    ttnn.deallocate(qkv)
+                o = ttnn.concat(outs, dim=3, memory_config=l1)
+                for og_l1 in outs:
+                    ttnn.deallocate(og_l1)
         else:
-            opts = self._attention_args()
+            q, k, v = ttnn.experimental.nlp_create_qkv_heads_decode(
+                qkv,
+                num_heads=c.heads,
+                num_kv_heads=c.kv_heads,
+                memory_config=mcs["heads"],
+            )
+            if qkv is not x:
+                ttnn.deallocate(qkv)
+            q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, is_decode_mode=True)
+            k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, is_decode_mode=True)
+            self.kv.update(k, v, cur)
+            ttnn.deallocate(k)
+            ttnn.deallocate(v)
             opts["attention_sink"] = self.decode_sink
             a = ttnn.transformer.paged_scaled_dot_product_attention_decode(
                 q,
@@ -418,18 +549,33 @@ class GptOssLayer:
                 cur_pos_tensor=cur,
                 **opts,
             )
-            a = ttnn.to_memory_config(a, mcs["sdpa_out"])
-            o = ttnn.experimental.nlp_concat_heads_decode(a, num_heads=c.heads)
-            o = ops.rows(ttnn.to_memory_config(o, ttnn.DRAM_MEMORY_CONFIG), 1)
+            ttnn.deallocate(q)
+            a_sh = ttnn.to_memory_config(a, mcs["sdpa_out"])
+            ttnn.deallocate(a)
+            o_sh = ttnn.experimental.nlp_concat_heads_decode(a_sh, num_heads=c.heads)
+            ttnn.deallocate(a_sh)
+            o = ops.rows(ttnn.to_memory_config(o_sh, ttnn.L1_MEMORY_CONFIG), 1)
+            ttnn.deallocate(o_sh)
         return self._rest(x, o, True)
 
     def _rest(self, x, o, decode):
         import ttnn
 
-        y = ops.rows(ttnn.add(ops.linear(o, self.wo), self.bo), x.shape[-2])
-        residual = ttnn.add(x, y)
+        mc = ttnn.L1_MEMORY_CONFIG if decode else ttnn.DRAM_MEMORY_CONFIG
+        proj = ops.linear(o, self.wo, mc=mc)
+        if decode:
+            ttnn.deallocate(o)
+        y = ops.rows(ttnn.add(proj, self.bo, memory_config=mc), x.shape[-2])
+        ttnn.deallocate(proj)
+        residual = ttnn.add(x, y, memory_config=mc)
+        ttnn.deallocate(y)
         h = ops.rms_norm(residual, self.mlp_norm, self.model.cfg.eps)
-        return ttnn.add(residual, self.experts(h, decode))
+        exp = self.experts(h, decode)
+        ttnn.deallocate(h)
+        out = ttnn.add(residual, exp, memory_config=mc)
+        ttnn.deallocate(residual)
+        ttnn.deallocate(exp)
+        return out
 
 
 class GptOss(Qwen3):
@@ -468,10 +614,28 @@ class GptOss(Qwen3):
             )
         self.expert_programs = expert_programs(chip, c, fmts[0] if fmts else None)
         self.sdpa = ops.sdpa_config(device)
+        self.sliding_sdpa = ops.sdpa_config(device, min(128, c.window & -c.window))
         self._load(export, device, max_seq, ids, head, trace, c, inv=c.inv_freq())
 
     def _load_rope(self, inv):
         return super()._load_rope(inv, amplitude=self.cfg.gain)
+
+    def decode_configs(self, users=1):
+        mcs = super().decode_configs(users)
+        if "group_sdpa_out" not in mcs:
+            import ttnn
+
+            c = self.cfg
+            gqa = c.heads // c.kv_heads
+            grid = ops.user_grid(self.device, users)
+            mcs["group_sdpa_out"] = ttnn.create_sharded_memory_config(
+                shape=(math.ceil(gqa / TILE) * TILE, c.head_dim),
+                core_grid=grid,
+                strategy=ttnn.ShardStrategy.HEIGHT,
+                orientation=ttnn.ShardOrientation.ROW_MAJOR,
+                use_height_and_width_as_shard_shape=True,
+            )
+        return mcs
 
     def _load_head(self):
         """Load the untied head and configure its 32-bit device pick for the real vocabulary."""
@@ -479,6 +643,11 @@ class GptOss(Qwen3):
         fmt = self.export.head_format
         if not kernels.enabled():
             return ops.matrix(self.device, w, fmt, kernel=False), None
+        if w.shape[-1] % TILE == 0:
+            try:
+                return None, kernels.FastHead(self.device, w, None, fmt=fmt, rescore=False)
+            except (ImportError, ValueError, RuntimeError, TypeError):
+                pass
         from lm_head_topk.lmhead import DeviceHead
 
         return None, DeviceHead(
@@ -491,23 +660,6 @@ class GptOss(Qwen3):
             logits="float32",
             fidelity=ops.fidelity_for(fmt),
         )
-
-    def check_decode(self, i, x, token, p):
-        """Run one layer on its reference input and its own updated cache at position p."""
-        cur, idx = self.position(p)
-        cos, sin = self.rope.decode(idx, self.mcs["rope"])
-        return self.layers[i].decode(x, cos, sin, cur, p)
-
-    def decode_layers(self, x, pos):
-        cur, idx = self.position(pos)
-        cos, sin = self.rope.decode(idx, self.mcs["rope"])
-        for i in sorted(self.layers):
-            x = self.layers[i].decode(x, cos, sin, cur, pos)
-        return x
-
-    def decode(self, token, pos):
-        x = self.decode_layers(self.embed(self.ids([token]), rows=1), pos)
-        return int(self.greedy(x, 1)[0])
 
     def greedy_normed(self, h, rows):
         """Return ordinary token IDs for both the stock argmax and the kernel's 32-bit pick."""

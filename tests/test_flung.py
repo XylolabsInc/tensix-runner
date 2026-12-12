@@ -164,8 +164,7 @@ def test_sde_backtrack_euler_and_stable_stop_deterministic():
 def test_export_and_cli_host_check_flung(tmp_path):
     """Export reads flat FLUNG quant4.json and `tensix-runner check --host` verifies all grids."""
     assert FAMILIES["flung"] == "flung"
-    with pytest.raises(NotImplementedError):
-        check_modes(SimpleNamespace(model_type="flung"), trace=True)
+    check_modes(SimpleNamespace(model_type="flung"), trace=True)
     with pytest.raises(NotImplementedError):
         check_modes(SimpleNamespace(model_type="flung"), speculative=True)
 

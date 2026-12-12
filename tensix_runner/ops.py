@@ -125,6 +125,16 @@ def matrix(device, w, fmt, kernel=True, *, interleaved=False):
 
     n = chips(device)
     if n > 1:
+        if (
+            kernel
+            and kernels.enabled()
+            and not interleaved
+            and kernels.fast_linear_mod() is not None
+            and w.ndim == 2
+            and w.shape[1] % TILE == 0
+            and os.environ.get("TENSIX_MESH_FAST_LINEAR", "1") != "0"
+        ):
+            return kernels.Weight(device, w, fmt, interleaved=False)
         split = w.shape[0] % (TILE * n) == 0
         t = ttnn.as_tensor(
             w.T.contiguous(),
@@ -533,6 +543,19 @@ def rms_norm(x, w, eps, mc=None):
     mc = mc or ttnn.DRAM_MEMORY_CONFIG
     if 0 in x.shape:
         return ttnn.empty_like(x, memory_config=mc)
+    if (
+        kernels.enabled()
+        and not x.is_sharded()
+        and not mc.is_sharded()
+        and x.dtype == ttnn.bfloat16
+        and x.layout == ttnn.TILE_LAYOUT
+        and width % TILE == 0
+        and math.prod(tuple(x.shape)[:-1]) == 1
+        and (w is None or (w.dtype == ttnn.bfloat16 and w.layout == ttnn.ROW_MAJOR_LAYOUT))
+    ):
+        frms = kernels.fast_rmsnorm_mod()
+        if frms is not None:
+            return frms.rms_norm(x, w, eps, memory_config=mc)
     config = compute_config("hifi4")
     if x.is_sharded():
         if width % TILE:
@@ -582,11 +605,32 @@ def rms_norm(x, w, eps, mc=None):
     return _blocked_rms_norm(x, w, eps, mc, l1, _block_columns(x, w is not None, l1))
 
 
-def linear(x, w, fidelity="hifi4", mc=None):
+def linear(x, w, fidelity="hifi4", mc=None, *, residual=None):
     import ttnn
 
     if isinstance(w, kernels.Weight):
-        return w(x, fidelity, mc or ttnn.DRAM_MEMORY_CONFIG)
+        out_mc = mc or ttnn.DRAM_MEMORY_CONFIG
+        if getattr(w, "mesh_split", False):
+            loc_mc = ttnn.L1_MEMORY_CONFIG if x.shape[-2] <= TILE else ttnn.DRAM_MEMORY_CONFIG
+            y_local = w(x, fidelity, loc_mc)
+            if getattr(w, "mesh_axis", "col") == "row":
+                y = ttnn.all_reduce(y_local, memory_config=out_mc)
+            else:
+                y = ttnn.all_gather(y_local, dim=len(y_local.shape) - 1, memory_config=out_mc)
+            ttnn.deallocate(y_local)
+            if residual is not None:
+                z = ttnn.add(residual, y, memory_config=out_mc)
+                ttnn.deallocate(y)
+                return z
+            return y
+        if residual is not None and w.can_residual(x, residual):
+            return w.residual(x, residual, fidelity, out_mc)
+        y = w(x, fidelity, out_mc)
+        if residual is not None:
+            z = ttnn.add(residual, y, memory_config=out_mc)
+            ttnn.deallocate(y)
+            return z
+        return y
     split = id(w) in _COLUMN_SPLIT  # each chip computes its columns; the gather makes the full row
     out = ttnn.DRAM_MEMORY_CONFIG if split else mc or ttnn.DRAM_MEMORY_CONFIG
     program = decode_program(x, w, out)
@@ -598,7 +642,11 @@ def linear(x, w, fidelity="hifi4", mc=None):
         **({"program_config": program} if program is not None else {}),
     )
     if split:
-        return ttnn.all_gather(y, dim=3, memory_config=mc or ttnn.DRAM_MEMORY_CONFIG)
+        y = ttnn.all_gather(y, dim=3, memory_config=mc or ttnn.DRAM_MEMORY_CONFIG)
+    if residual is not None:
+        z = ttnn.add(residual, y, memory_config=mc or ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(y)
+        return z
     return y
 
 
@@ -708,26 +756,100 @@ def fidelity_for(fmt, *, bfp4_lofi=False):
 class SwiGLU:
     """gate, up and down: down(silu(gate(x)) * up(x))."""
 
+    _glu_act = 0
+
     def __init__(self, device, gate, up, down, fmts, *, interleaved=False, bfp4_lofi=False):
+        from .device import chips
+
         self.fmts = fmts
         self.bfp4_lofi = bfp4_lofi
+        self._glu_weight = None
         layout = {"interleaved": True} if interleaved else {}
-        self.gate = matrix(device, gate, fmts[0], **layout)
-        self.up = matrix(device, up, fmts[1], **layout)
-        self.down = matrix(device, down, fmts[2], **layout)
+        n_chips = chips(device)
+        mesh_ok = n_chips == 1 or (
+            gate.shape[0] % (TILE * n_chips) == 0
+            and os.environ.get("TENSIX_MESH_FAST_LINEAR", "1") != "0"
+        )
+        if (
+            kernels.enabled()
+            and not interleaved
+            and mesh_ok
+            and fmts[0] == fmts[1]
+            and gate.shape == up.shape
+            and gate.shape[1] % TILE == 0
+            and kernels.fast_linear_mod() is not None
+        ):
+            self._glu_weight = kernels.Weight.glu_fused(device, gate, up, fmts[0])
+            self.gate = self.up = None
+        else:
+            self.gate = matrix(device, gate, fmts[0], **layout)
+            self.up = matrix(device, up, fmts[1], **layout)
+        if (
+            self._glu_weight is not None
+            and getattr(self._glu_weight, "mesh_split", False)
+            and n_chips > 1
+            and down.shape[1] % (TILE * n_chips) == 0
+            and os.environ.get("TENSIX_MESH_ROW_DOWN", "1") != "0"
+        ):
+            self.down = kernels.Weight(device, down, fmts[2], interleaved=False, mesh_axis="row")
+        else:
+            self.down = matrix(device, down, fmts[2], **layout)
 
     def _fidelity(self, fmt):
         return fidelity_for(fmt, bfp4_lofi=True) if self.bfp4_lofi else fidelity_for(fmt)
 
-    def __call__(self, x):
+    def __call__(self, x, *, residual=None, mc=None):
         import ttnn
 
+        if getattr(self, "_glu_weight", None) is not None:
+            out_mc = ttnn.L1_MEMORY_CONFIG if x.shape[-2] <= TILE else ttnn.DRAM_MEMORY_CONFIG
+            if getattr(self._glu_weight, "mesh_split", False):
+                if getattr(self.down, "mesh_axis", "col") == "row":
+                    a = self._glu_weight.call_glu(
+                        x, self._fidelity(self.fmts[0]), self._glu_act, out_mc
+                    )
+                else:
+                    a_local = self._glu_weight.call_glu(
+                        x, self._fidelity(self.fmts[0]), self._glu_act, out_mc
+                    )
+                    a = ttnn.all_gather(a_local, dim=3, memory_config=out_mc)
+                    ttnn.deallocate(a_local)
+            else:
+                a = self._glu_weight.call_glu(
+                    x, self._fidelity(self.fmts[0]), self._glu_act, out_mc
+                )
+            kw = {"residual": residual} if residual is not None else {}
+            y = linear(a, self.down, self._fidelity(self.fmts[2]), mc, **kw)
+            ttnn.deallocate(a)
+            return y
+        if (
+            isinstance(self.gate, kernels.Weight)
+            and isinstance(self.up, kernels.Weight)
+            and self.fmts[0] == self.fmts[1]
+            and x.shape[-2] <= TILE
+            and tuple(self.gate.t.padded_shape) == tuple(self.up.t.padded_shape)
+            and str(self.gate.t.memory_config()) == str(self.up.t.memory_config())
+            and self.gate.t.memory_config().buffer_type == ttnn.BufferType.DRAM
+            and self.gate.t.memory_config().memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED
+        ):
+            a = self.gate.glu(
+                x,
+                self.up,
+                self._fidelity(self.fmts[0]),
+                self._glu_act,
+                ttnn.L1_MEMORY_CONFIG,
+            )
+            kw = {"residual": residual} if residual is not None else {}
+            y = linear(a, self.down, self._fidelity(self.fmts[2]), **kw)
+            ttnn.deallocate(a)
+            return y
         g = linear(x, self.gate, self._fidelity(self.fmts[0]))
         u = linear(x, self.up, self._fidelity(self.fmts[1]))
         a = self._gated(g, u)
         ttnn.deallocate(g)
         ttnn.deallocate(u)
-        y = linear(a, self.down, self._fidelity(self.fmts[2]))
+        kw = {"residual": residual} if residual is not None else {}
+        y = linear(a, self.down, self._fidelity(self.fmts[2]), **kw)
         ttnn.deallocate(a)
         return y
 
@@ -739,6 +861,8 @@ class SwiGLU:
 
 class GeluTanhMLP(SwiGLU):
     """down(gelu(gate(x)) * up(x)) with GELU's tanh form (transformers' gelu_pytorch_tanh)."""
+
+    _glu_act = 1
 
     def _gated(self, g, u):
         import ttnn

@@ -111,9 +111,9 @@ def tiny(tmp_path):
 def test_family_and_modes():
     assert FAMILIES["minicpm5_moe"] == "minicpm5"
     ex = SimpleNamespace(model_type="minicpm5_moe")
-    for mode in ({"trace": True}, {"speculative": True}):
-        with pytest.raises(NotImplementedError, match="minicpm5_moe"):
-            check_modes(ex, **mode)
+    check_modes(ex, trace=True)
+    with pytest.raises(NotImplementedError, match="minicpm5_moe"):
+        check_modes(ex, speculative=True)
 
 
 def test_published_config():
@@ -245,6 +245,7 @@ def test_load_splits_stay_on_their_grids(tiny):
         ex.close()
 
 
+@pytest.mark.device
 def test_packing_is_exact_with_ttnn(tiny, device):  # ttnn 0.83 packs BFP through a cluster
     ttnn = pytest.importorskip("ttnn")
     from tensix_runner import weights

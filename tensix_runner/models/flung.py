@@ -9,6 +9,7 @@ generation_flung.py.
 """
 
 import math
+import os
 from dataclasses import dataclass
 
 import torch
@@ -344,19 +345,27 @@ class FlungBlockDevice:
         p = f"blocks.{i}."
         fmts = model.tensor_formats
 
-        def mat(suffix):
+        use_fast = os.environ.get("TENSIX_FLUNG_FAST_LINEAR", "0") == "1"
+
+        def mat(suffix, *, allow_fast=True):
             name = p + suffix + ".weight"
             fmt = fmts.get(name, "bf16")
-            # stock matmuls even under --kernels: the dense reader is built for one-row decode and
-            # is slower on FLUNG's 128-row blocks; the kernels still give the fused KV write and
-            # modulation ops (kernels.flung_ops)
-            return ops.matrix(dev, ex.get(name), fmt, kernel=False), fmt
+            return ops.matrix(dev, ex.get(name), fmt, kernel=(use_fast and allow_fast)), fmt
 
-        self.mod1, self.mod1_fmt = mat("mod1.lin")
-        self.mod2, self.mod2_fmt = mat("mod2.lin")
+        self.mod1, self.mod1_fmt = mat("mod1.lin", allow_fast=False)
+        self.mod2, self.mod2_fmt = mat("mod2.lin", allow_fast=False)
         self.qkv, self.qkv_fmt = mat("attn.qkv")
         self.proj, self.proj_fmt = mat("attn.proj")
-        self.mlp0, self.mlp0_fmt = mat("mlp.0")
+        mlp0_name = p + "mlp.0.weight"
+        self.mlp0_fmt = fmts.get(mlp0_name, "bf16")
+        mlp0_w = ex.get(mlp0_name)
+        mid = model.cfg.mlp_hidden
+        if use_fast and mlp0_w.shape[0] == 2 * mid and mid % TILE == 0 and mlp0_w.shape[1] % TILE == 0:
+            self.mlp0_glu = kernels.Weight.glu_fused(dev, mlp0_w[:mid], mlp0_w[mid:], self.mlp0_fmt)
+            self.mlp0 = None
+        else:
+            self.mlp0_glu = None
+            self.mlp0 = ops.matrix(dev, mlp0_w, self.mlp0_fmt, kernel=use_fast)
         self.mlp2, self.mlp2_fmt = mat("mlp.2")
         self.q_norm = ops.norm_weight(dev, ex.get(p + "attn.norm.query_norm.scale"))
         self.k_norm = ops.norm_weight(dev, ex.get(p + "attn.norm.key_norm.scale"))
@@ -471,16 +480,21 @@ class FlungBlockDevice:
             shift2, scale2_p1, gate2 = self._mod3(c, self.mod2, self.mod2_fmt)
         h2 = self._ln_mod(x, scale2_p1, shift2)
         bfp4_lofi = self.model.bfp4_lofi
-        gu = ops.linear(h2, self.mlp0, ops.fidelity_for(self.mlp0_fmt, bfp4_lofi=bfp4_lofi))
-        if (
-            fops is not None
-            and int(gu.shape[-2]) % TILE == 0
-            and int(gu.shape[-1]) % (2 * TILE) == 0
-        ):
-            act = fops[1](gu)
+        if getattr(self, "mlp0_glu", None) is not None:
+            act = self.mlp0_glu.call_glu(
+                h2, ops.fidelity_for(self.mlp0_fmt, bfp4_lofi=bfp4_lofi), 0, ttnn.DRAM_MEMORY_CONFIG
+            )
         else:
-            mid = self.model.cfg.mlp_hidden
-            act = ttnn.multiply(ttnn.silu(gu[..., :mid]), gu[..., mid : 2 * mid])
+            gu = ops.linear(h2, self.mlp0, ops.fidelity_for(self.mlp0_fmt, bfp4_lofi=bfp4_lofi))
+            if (
+                fops is not None
+                and int(gu.shape[-2]) % TILE == 0
+                and int(gu.shape[-1]) % (2 * TILE) == 0
+            ):
+                act = fops[1](gu)
+            else:
+                mid = self.model.cfg.mlp_hidden
+                act = ttnn.multiply(ttnn.silu(gu[..., :mid]), gu[..., mid : 2 * mid])
         m = ops.linear(act, self.mlp2, ops.fidelity_for(self.mlp2_fmt, bfp4_lofi=bfp4_lofi))
         x = self._res_gate(x, m, gate2)
         if rows != x.shape[-2]:
@@ -505,10 +519,8 @@ class Flung:
     ):
         import ttnn
 
-        if trace:
-            raise NotImplementedError("FLUNG does not support traced autoregressive decode")
         self.export, self.device, self.max_seq = export, device, max_seq
-        self.trace = False
+        self.trace = bool(trace)
         self.cfg = c = FlungConfig(export.config, max_seq=max_seq)
         self.tensor_formats = parse_flat_formats(export.manifest)
         self.bfp4_lofi = (
@@ -558,11 +570,16 @@ class Flung:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
+        use_fast = False
+
         # Conditioning modules
-        def linear_pair(prefix):
+        def linear_pair(prefix, *, allow_fast=False):
             wname = prefix + ".weight"
             w = ops.matrix(
-                device, export.get(wname), self.tensor_formats.get(wname, "bf16"), kernel=False
+                device,
+                export.get(wname),
+                self.tensor_formats.get(wname, "bf16"),
+                kernel=(use_fast and allow_fast),
             )
             b = (
                 ttnn.as_tensor(
@@ -577,9 +594,9 @@ class Flung:
             )
             return w, b
 
-        self.self_cond = linear_pair("self_cond_proj") if c.self_conditioning else None
+        self.self_cond = linear_pair("self_cond_proj", allow_fast=True) if c.self_conditioning else None
         self.input_head = (
-            linear_pair("input_head.proj")
+            linear_pair("input_head.proj", allow_fast=True)
             if "input_head.proj.weight" in export.weight_map
             else None
         )
@@ -587,7 +604,7 @@ class Flung:
         self.t_out = linear_pair("time_embed.mlp.out_layer")
         self.rt_in = linear_pair("ref_time_embed.mlp.in_layer")
         self.rt_out = linear_pair("ref_time_embed.mlp.out_layer")
-        self.flow_head = linear_pair("flow_velocity_head")
+        self.flow_head = linear_pair("flow_velocity_head", allow_fast=True)
 
         self.head = self.head_bias = self.embedding = self.embedding_norm_t = None
         if head:
@@ -608,7 +625,7 @@ class Flung:
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             self.head = ops.matrix(
-                device, export.get("output_head.proj.weight"), "bf16", kernel=False
+                device, export.get("output_head.proj.weight"), "bf16", kernel=use_fast
             )
             self.head_bias = ttnn.as_tensor(
                 export.get("output_head.proj.bias").to(torch.bfloat16).reshape(1, 1, 1, -1),
@@ -808,31 +825,42 @@ class Flung:
         self._prefix_len = len(padded)
         return caches
 
-    TOP_P_CANDIDATES = 256  # ttnn.topk width for the nucleus; a wider nucleus takes the full sort
+    TOP_P_CANDIDATES = 256  # primary ttnn.topk width; widens to TOP_P_CANDIDATES_WIDE before full sort
+    TOP_P_CANDIDATES_WIDE = 2048
 
     @staticmethod
     def _top_p_device(scaled, top_p, candidates=TOP_P_CANDIDATES):
         """generation_flung.top_p_mask on the device: keep the smallest top-ranked set of tokens whose softmax
         mass reaches top_p (the top token always), -inf elsewhere. A token is kept when the mass ranked above it
         is at most top_p, so the threshold is the smallest kept value of each row (ties at it are kept too).
-        The ranking comes from ttnn.topk over the `candidates` largest values, normalized over the whole row;
-        when they hold less than top_p of some row's mass, the whole row is sorted instead (ttnn.sort, about
-        100 times slower at FLUNG's 151,936 logits). Returns (masked logits, whether the sort ran)."""
+        Tries ttnn.topk over `candidates` (then TOP_P_CANDIDATES_WIDE) normalized over the whole row before
+        falling back to full ttnn.sort, producing identical thresholds without the 100x sort cliff on diffuse
+        rows. Returns (masked logits, whether the full sort ran)."""
         import ttnn
 
         if top_p >= 1.0:
             return scaled, False
         hifi4 = ops.compute_config("hifi4")
         rows = int(scaled.shape[-2])
+        vocab = int(scaled.shape[-1])
         s32 = ttnn.typecast(scaled, ttnn.float32)
-        vals, _ = ttnn.topk(scaled, candidates, dim=-1)
-        v32 = ttnn.typecast(vals, ttnn.float32)
-        top = ttnn.slice(v32, [0, 0, 0, 0], [1, 1, rows, 1])
-        z = ttnn.sum(ttnn.exp(ttnn.subtract(s32, top)), dim=-1, keepdim=True)
-        p = ttnn.divide(ttnn.exp(ttnn.subtract(v32, top)), z)
-        cum = ttnn.cumsum(p, dim=-1)
-        held = ttnn.slice(cum, [0, 0, 0, candidates - 1], [1, 1, rows, candidates])
-        sorted_all = float(ttnn.to_torch(ttnn.min(held, dim=-2, keepdim=True)).min()) < top_p
+        tiers = [candidates]
+        if Flung.TOP_P_CANDIDATES_WIDE > candidates and Flung.TOP_P_CANDIDATES_WIDE < vocab:
+            tiers.append(Flung.TOP_P_CANDIDATES_WIDE)
+        top = z = v32 = p = cum = None
+        sorted_all = True
+        for k_try in tiers:
+            vals, _ = ttnn.topk(scaled, k_try, dim=-1)
+            v32 = ttnn.typecast(vals, ttnn.float32)
+            if top is None:
+                top = ttnn.slice(v32, [0, 0, 0, 0], [1, 1, rows, 1])
+                z = ttnn.sum(ttnn.exp(ttnn.subtract(s32, top)), dim=-1, keepdim=True)
+            p = ttnn.divide(ttnn.exp(ttnn.subtract(v32, top)), z)
+            cum = ttnn.cumsum(p, dim=-1)
+            held = ttnn.slice(cum, [0, 0, 0, k_try - 1], [1, 1, rows, k_try])
+            if float(ttnn.to_torch(ttnn.min(held, dim=-2, keepdim=True)).min()) >= top_p:
+                sorted_all = False
+                break
         if sorted_all:
             v32, _ = ttnn.sort(s32, dim=-1, descending=True)
             p = ttnn.softmax(v32, dim=-1, compute_kernel_config=hifi4)
@@ -983,81 +1011,207 @@ class Flung:
         gen = self._gen
         self._rng_step += 1
 
-        def gaussian():
-            z = torch.randn((1, 1, BLOCK_SIZE, self.cfg.embed_rep_dim), generator=gen)
-            return ttnn.as_tensor(
-                z.to(torch.bfloat16).contiguous(),
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                device=self.device,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
+        noise_buf = None
 
-        ts = time_grid(steps)
-        pos = torch.arange(start, start + BLOCK_SIZE, dtype=torch.float32)
-        x = gaussian()
-        hint = ttnn.zeros_like(x)
-        prev_ids, unchanged = None, 0
-        committed = None
-        for i in range(steps):
-            t = float(ts[i])
-            t_next = float(ts[i + 1])
-            if t > EPS_MIN:
-                a = min(1.0, max(0.0, 1.0 - SDE_GAMMA * max(0.0, t - t_next)))
-                s = 1.0 - a * (1.0 - t)
-                std = math.sqrt(max(0.0, s * s - (a * t) ** 2))
-                x = ttnn.add(ttnn.multiply(x, float(a)), ttnn.multiply(gaussian(), float(std)))
-                t = s
-            step1_tt = (
-                ttnn.as_tensor(
-                    torch.tensor([[i + 1]], dtype=torch.int32),
-                    dtype=ttnn.uint32,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
+        def gaussian(alloc=False):
+            nonlocal noise_buf
+            z = torch.randn((1, 1, BLOCK_SIZE, self.cfg.embed_rep_dim), generator=gen)
+            if alloc or not hasattr(ttnn, "copy_host_to_device_tensor") or not hasattr(ttnn, "from_torch"):
+                return ttnn.as_tensor(
+                    z.to(torch.bfloat16).contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
                     device=self.device,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
-                if self._flung_ops is not None and self._mod_luts_rm
-                else None
+            z_host = ttnn.from_torch(
+                z.to(torch.bfloat16).contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=None,
             )
-            t_vec = torch.full((BLOCK_SIZE,), t, dtype=torch.float32)
-            t_ref_vec = torch.full((BLOCK_SIZE,), t_next, dtype=torch.float32)
-            logits, _, r = self.forward_block(
-                x,
-                t_vec,
+            if noise_buf is None:
+                noise_buf = ttnn.to_device(z_host, self.device)
+            else:
+                ttnn.copy_host_to_device_tensor(z_host, noise_buf)
+            return noise_buf
+
+        ts = time_grid(steps)
+        pos = torch.arange(start, start + BLOCK_SIZE, dtype=torch.float32)
+        rope = self._rope_device_tables(pos)
+        x = gaussian(alloc=True)
+        hint = ttnn.zeros_like(x)
+        prev_ids, unchanged = None, 0
+        committed = None
+        use_trace = bool(
+            getattr(self, "trace", False)
+            and self._flung_ops is not None
+            and self._mod_luts_rm
+            and kv_works is not None
+            and steps > 1
+        )
+        tid = None
+        trace_x = trace_hint = trace_step1 = tr_logits = tr_r = tr_ids = None
+
+        def _step1_host(step_idx):
+            return ttnn.from_torch(
+                torch.tensor([[step_idx]], dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=None,
+            )
+
+        need_step_ids = bool(stable_stop)
+
+        def _run_traced_step():
+            lg, _, rv = self.forward_block(
+                trace_x,
+                None,
                 pos,
-                self_cond=hint,
-                caches=None if kv_works is not None else self._caches,
+                self_cond=trace_hint,
+                caches=None,
                 kv_works=kv_works,
                 kv_write_offset=kv_offset,
-                step1_tt=step1_tt,
-                t_ref=t_ref_vec,
+                step1_tt=trace_step1,
+                rope_tables=rope,
                 return_flow=True,
             )
-            ids = ttnn.to_torch(ttnn.argmax(ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT), dim=-1))
-            ids = ids.reshape(-1).to(torch.int64).tolist()
-            if prev_ids is not None:
-                unchanged = unchanged + 1 if ids == prev_ids else 0
-            if i == steps - 1:
-                committed = ids
-                break
-            prev_ids = ids
-            x0 = hint = self._clean_estimate_device(logits, temperature, top_p)
-            if t_next > EPS_MIN:
-                x = ttnn.add(
-                    ttnn.multiply(x0, float(1.0 - t_next)),
-                    ttnn.multiply(gaussian(), float(t_next)),
+            ids_d = (
+                ttnn.argmax(ttnn.to_layout(lg, ttnn.ROW_MAJOR_LAYOUT), dim=-1)
+                if need_step_ids
+                else None
+            )
+            return lg, rv, ids_d
+
+        try:
+            if use_trace:
+                trace_x = ttnn.allocate_tensor_on_device(
+                    x.shape,
+                    ttnn.bfloat16,
+                    ttnn.TILE_LAYOUT,
+                    self.device,
+                    ttnn.DRAM_MEMORY_CONFIG,
                 )
-            else:
-                dt = float(t_next - t)
-                inv_t = float(1.0 / max(t, EPS_MIN))
-                vel = ttnn.add(
-                    ttnn.multiply(ttnn.subtract(x, x0), inv_t),
-                    ttnn.multiply(r, FLOW_RESIDUAL_SCALE),
+                trace_hint = ttnn.allocate_tensor_on_device(
+                    hint.shape,
+                    ttnn.bfloat16,
+                    ttnn.TILE_LAYOUT,
+                    self.device,
+                    ttnn.DRAM_MEMORY_CONFIG,
                 )
-                x = ttnn.add(x, ttnn.multiply(vel, dt))
-            if stable_stop and unchanged >= stable_stop:
-                committed = ids
-                break
+                trace_step1 = ttnn.to_device(_step1_host(1), self.device)
+            for i in range(steps):
+                t = float(ts[i])
+                t_next = float(ts[i + 1])
+                if t > EPS_MIN:
+                    a = min(1.0, max(0.0, 1.0 - SDE_GAMMA * max(0.0, t - t_next)))
+                    s = 1.0 - a * (1.0 - t)
+                    std = math.sqrt(max(0.0, s * s - (a * t) ** 2))
+                    x = ttnn.add(ttnn.multiply(x, float(a)), ttnn.multiply(gaussian(), float(std)))
+                    t = s
+                eager_outputs = None
+                if use_trace:
+                    ttnn.copy(x, trace_x)
+                    ttnn.copy(hint, trace_hint)
+                    if x is not trace_x:
+                        ttnn.deallocate(x)
+                    if hint is not trace_hint:
+                        ttnn.deallocate(hint)
+                    x, hint = trace_x, trace_hint
+                    ttnn.copy_host_to_device_tensor(_step1_host(i + 1), trace_step1)
+                    if tid is None:
+                        logits, r, ids_dev = _run_traced_step()
+                        eager_outputs = tuple(t_o for t_o in (logits, r, ids_dev) if t_o is not None)
+                        tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                        tr_logits, tr_r, tr_ids = _run_traced_step()
+                        ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                        ids = (
+                            ttnn.to_torch(ids_dev).reshape(-1).to(torch.int64).tolist()
+                            if need_step_ids or i == steps - 1
+                            else None
+                        )
+                    else:
+                        ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
+                        logits, r = tr_logits, tr_r
+                        if need_step_ids:
+                            ids = ttnn.to_torch(tr_ids).reshape(-1).to(torch.int64).tolist()
+                        elif i == steps - 1:
+                            ids_final = ttnn.argmax(
+                                ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT), dim=-1
+                            )
+                            ids = ttnn.to_torch(ids_final).reshape(-1).to(torch.int64).tolist()
+                            ttnn.deallocate(ids_final)
+                        else:
+                            ids = None
+                else:
+                    step1_tt = (
+                        ttnn.as_tensor(
+                            torch.tensor([[i + 1]], dtype=torch.int32),
+                            dtype=ttnn.uint32,
+                            layout=ttnn.ROW_MAJOR_LAYOUT,
+                            device=self.device,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        )
+                        if self._flung_ops is not None and self._mod_luts_rm
+                        else None
+                    )
+                    t_vec = torch.full((BLOCK_SIZE,), t, dtype=torch.float32)
+                    t_ref_vec = torch.full((BLOCK_SIZE,), t_next, dtype=torch.float32)
+                    logits, _, r = self.forward_block(
+                        x,
+                        t_vec,
+                        pos,
+                        self_cond=hint,
+                        caches=None if kv_works is not None else self._caches,
+                        kv_works=kv_works,
+                        kv_write_offset=kv_offset,
+                        step1_tt=step1_tt,
+                        t_ref=t_ref_vec,
+                        rope_tables=rope,
+                        return_flow=True,
+                    )
+                    if need_step_ids or i == steps - 1:
+                        ids = ttnn.to_torch(
+                            ttnn.argmax(ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT), dim=-1)
+                        )
+                        ids = ids.reshape(-1).to(torch.int64).tolist()
+                    else:
+                        ids = None
+                if need_step_ids and prev_ids is not None:
+                    unchanged = unchanged + 1 if ids == prev_ids else 0
+                if i == steps - 1:
+                    committed = ids
+                    if eager_outputs is not None:
+                        for t_out in eager_outputs:
+                            ttnn.deallocate(t_out)
+                    break
+                prev_ids = ids
+                x0 = hint = self._clean_estimate_device(logits, temperature, top_p)
+                if t_next > EPS_MIN:
+                    x = ttnn.add(
+                        ttnn.multiply(x0, float(1.0 - t_next)),
+                        ttnn.multiply(gaussian(), float(t_next)),
+                    )
+                else:
+                    dt = float(t_next - t)
+                    inv_t = float(1.0 / max(t, EPS_MIN))
+                    vel = ttnn.add(
+                        ttnn.multiply(ttnn.subtract(x, x0), inv_t),
+                        ttnn.multiply(r, FLOW_RESIDUAL_SCALE),
+                    )
+                    x = ttnn.add(x, ttnn.multiply(vel, dt))
+                if eager_outputs is not None:
+                    for t_out in eager_outputs:
+                        ttnn.deallocate(t_out)
+                if stable_stop and unchanged >= stable_stop:
+                    committed = ids
+                    break
+        finally:
+            if tid is not None:
+                ttnn.release_trace(self.device, tid)
+            for t_buf in (tr_logits, tr_r, tr_ids, trace_x, trace_hint, trace_step1, noise_buf):
+                if t_buf is not None:
+                    ttnn.deallocate(t_buf)
 
         # Commit clean (t=0) KV cache for the newly finalized 128-token block
         x_clean = self.clean_state_from_ids(committed)
@@ -1070,6 +1224,7 @@ class Flung:
             kv_works=kv_works,
             kv_write_offset=kv_offset,
             static_step0=bool(self._mod_step0),
+            rope_tables=rope,
         )
         self._caches = kv_works if kv_works is not None else self._append_kv(self._caches, cur_kvs)
         self._prefix_len = start + BLOCK_SIZE
@@ -1102,6 +1257,7 @@ class Flung:
         step1_tt=None,
         static_step0=False,
         t_ref=None,
+        rope_tables=None,
         return_flow=False,
     ):
         """Run all loaded FlungBlocks on one block [1, 1, L, D] and return (logits, cur_kvs[, r])."""
@@ -1112,7 +1268,7 @@ class Flung:
             step1_tt is not None and self._flung_ops is not None and bool(self._mod_luts_rm)
         )
         c = None if use_lut else self._time_cond(t_tensor, t_ref)
-        rope = self._rope_device_tables(positions)
+        rope = rope_tables if rope_tables is not None else self._rope_device_tables(positions)
         cur_kvs = {}
         for i in sorted(self.layers):
             past = caches.get(i) if caches is not None else None

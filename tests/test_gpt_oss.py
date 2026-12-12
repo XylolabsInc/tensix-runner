@@ -297,15 +297,11 @@ def test_full_and_layer_budgets(fmt, kernel):
     assert c.vocab % (32 * family.head_chunks(c.vocab)) == 0
 
 
-def test_worker_rejects_trace_before_opening_device(checkpoint, monkeypatch):
-    from tensix_runner import device
-
-    open_device = MagicMock()
-    monkeypatch.setattr(device, "open_device", open_device)
-    request = {"dir": str(checkpoint), "trace": True, "kernels": False}
-    reply = serve_worker._Worker(None)._load(request)
-    assert reply == {"type": "error", "kind": "load", "msg": "gpt_oss: trace"}
-    open_device.assert_not_called()
+def test_modes_allow_trace_and_reject_speculative(checkpoint):
+    ex = Export(checkpoint)
+    models.check_modes(ex, trace=True)
+    with pytest.raises(NotImplementedError, match="gpt_oss: speculative decode and MTP"):
+        models.check_modes(ex, speculative=True)
 
 
 @pytest.mark.parametrize("factor", [32.0, 7.5])
@@ -735,9 +731,6 @@ def test_banked_tile_and_bias_order(bfp4_checkpoint, monkeypatch):
         ["pcc", "--mtp"],
         ["pcc", "--spec", "2"],
         ["pcc", "--verify", "2"],
-        ["run", "hello", "--trace"],
-        ["chat", "--trace"],
-        ["bench", "--trace"],
     ],
 )
 def test_cli_refuses_unsupported_modes_before_tokenizing(checkpoint, args, monkeypatch):

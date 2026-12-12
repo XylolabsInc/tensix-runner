@@ -166,8 +166,7 @@ def test_missing_duplicate_expert_and_prediction(indexed):
         Export(ex.root)
     with pytest.raises(NotImplementedError, match="47"):
         load(ex, None, layers=[47], head=False)
-    with pytest.raises(NotImplementedError, match="traced"):
-        load(ex, None, trace=True)
+    assert hasattr(Glm47, "decode_traced")
     with pytest.raises(NotImplementedError, match="speculative"):
         Glm47.verify(None, [], 0)
 

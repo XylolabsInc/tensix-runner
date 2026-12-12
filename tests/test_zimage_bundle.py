@@ -680,6 +680,7 @@ def test_native_tile_transfer_and_fusion(admitted_bundle, monkeypatch):
         ),
     ],
 )
+@pytest.mark.device
 def test_device_packed_values(admitted_bundle, device, part, qkv, gate):
     import ttnn
 

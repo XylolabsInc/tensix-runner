@@ -2,6 +2,30 @@
 
 ## Unreleased
 ### Added
+- Multi-chip tensor-parallel `fast_linear` packing (column-sharded and row-sharded MLP `down_proj` with `all_reduce`),
+  native `bfloat8_b` banked MoE support (`gemma4_moe`, `gpt_oss_moe`), grouped `relu2` MoE prefill (`nemotron_h`),
+  fused shared-expert scalar multiplication (`qwen4_moe`, `qwen35_moe`), overlapped GDN conv+decode (`qwen35`), and
+  persistent noise buffers / skipped intermediate argmax in traced `flung` decoding.
+- MoE, speech, diffusion, and hybrid decode fast paths: `gpt-oss-20b` cached banked BFP4 MoE pack + `moe_fast` (`swiglu_oai`,
+  `gu_bias`, `kblock`, `cpb=4`, `xrows=1`) + single-launch `attention_prep_grouped`/`gated_join_grouped`
+  + `sliding_attention` `k_chunk_size=128` + L1 `down_bias` fusion + `--trace`; `Nemotron-H` banked
+  `moe_relu2` + `fast_rmsnorm.gated_group_rmsnorm` + 52-layer L1 fused-residual decode + `--trace`;
+  `Qwen3-TTS` dual-stack (`talker` + `code-predictor`) persistent-buffer trace capture; `Whisper`
+  decoder trace capture; `FLUNG-8B` traced denoising with 2-tier `top_p` over systolic GEMM; and
+  `MiniCPM5` `moe_fast` decode routing.
+- Multi-bank dense linear, MLA, and norm fusion fast paths: `ShardedWeight` upgraded to `fast_linear` across Qwen3.5/Qwen4 dense
+  projections, fused GDN `[in_proj_qkv | in_proj_z]` single projection, tuned `gate_up_fast` (`cpb<=4`,
+  `xrows=1`) with L1 decode intermediates, `FastHead` format-aware `bfloat8_b` HiFi4 scan for BFP8 heads,
+  Gemma 4 fused post-norm+residual+scalar and single-op router norm (`K <= 4096`), GLM-4.7-Flash absorbed
+  MLA with traced decode, FLUNG 2-tier `top_p` candidate ladder, and default format fallback for
+  `qwen35_moe` exports without `quant4.json`.
+- Wired `dense_reader.fast_linear` (subblock-major TRID-ring GEMV + fused interleaved SwiGLU/GeGLU + overlapped
+  residual), `dense_reader.fast_rmsnorm`, `attention_prep(heads_per_core=attn_hpc(...))`, and `lm_head_topk.fast_head`
+  into the `--kernels` path across Llama/Qwen3, Qwen3.5/Qwen3.6/Qwen3.8/Qwen4, Gemma-4, Nemotron-H, and GLM-4.7.
+- Enabled TT-NN trace capture (`--trace`) for Qwen3.5 (`qwen35`), Qwen4 MoE (`qwen4_moe`), Gemma-4 MoE
+  (`gemma4_moe`), and Nemotron-H (`nemotron_h`).
+- Fixed Nemotron-H `--kernels` decode (`sdpa_decode` DRAM Q + `gated_join(gate=None)`), Sico-GUI-9B mixed `q/k/v`
+  and `a/b` formats under `--kernels`, and unmarked device tests (`@pytest.mark.device`).
 - `--chips 4` on `pcc`, `run`, `chat` and `bench`: tensor parallel over four visible chips as one 1 x 4 mesh (1D
   fabric, with a 1 x 4 descriptor such as `p300_x2_mesh_graph_descriptor.textproto`). Each matrix keeps a quarter of
   its output columns when the width is divisible by 128; other widths and the KV cache stay replicated. On four

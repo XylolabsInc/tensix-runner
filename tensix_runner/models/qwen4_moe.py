@@ -19,6 +19,7 @@ from __future__ import annotations
 import inspect
 import json
 import math
+import os
 from dataclasses import dataclass
 from math import ceil
 from pathlib import Path
@@ -947,12 +948,12 @@ def _pick_mega_grid(dram_banks: int, wt: int, lr_t: int, *, use_combine: bool):
     nt = lr_t + (1 if use_combine else 0)
     if not 2 <= nt <= 16:
         return None
-    min_g = max(2 if use_combine else 1, lr_t)
+    min_g = max(2 if use_combine else 1, nt)
     best = None
     for b in range(min(dram_banks, wt), 0, -1):
         q_b, r_b = divmod(wt, b)
         b_lens = [q_b + (1 if i < r_b else 0) for i in range(b)]
-        for cpb in (3, 2, 1):
+        for cpb in (4, 3, 2, 1):
             g = b * cpb
             if g < min_g or g > TILE:
                 continue
@@ -963,7 +964,7 @@ def _pick_mega_grid(dram_banks: int, wt: int, lr_t: int, *, use_combine: bool):
             min_nj, max_nj = min(njs), max(njs)
             if min_nj < 1 or max_nj > 6 or (max_nj > 4 and min_nj < 4):
                 continue
-            score = (max_nj <= 4, b, cpb)
+            score = (max_nj <= 4, b, -cpb)
             if best is None or score > best[0]:
                 best = (score, (b, cpb))
     return None if best is None else best[1]
@@ -1111,9 +1112,9 @@ class HyperConnection:
             use_combine=self.use_combine,
             eps=self.eps,
             lowrank=self.lowrank,
-            out_mem=ttnn.DRAM_MEMORY_CONFIG,
+            out_mem=ttnn.L1_MEMORY_CONFIG if self.use_combine else ttnn.DRAM_MEMORY_CONFIG,
             hyper_mem=ttnn.DRAM_MEMORY_CONFIG,
-            inject_mem=ttnn.DRAM_MEMORY_CONFIG,
+            inject_mem=ttnn.L1_MEMORY_CONFIG,
             router_sk=self.mega_router if use_router else None,
             ids_out=ids_out if use_router else None,
             w_out=w_out if use_router else None,
@@ -1127,7 +1128,7 @@ class HyperConnection:
             fast_topk=2,
             live_face=True,
             local_const=True,
-            live_out=False,
+            live_out=bool(self.use_combine and os.environ.get("TENSIX_MHC_LIVE_OUT", "0") == "1"),
         )
 
     def _init_mhc_kernels(self, mhc, dev, w_down_raw, w_up_raw, w_inj_raw):
@@ -1352,20 +1353,27 @@ class SigmoidGatedDeltaNet(qwen35.GatedDeltaNet):
     with matching keyword arguments, falling back to stock TT-NN Gated Delta Rule ops otherwise.
     """
 
+    _gdn_output_gate_type = "sigmoid"
+
     def __init__(self, model, i: int):
         super().__init__(model, i)
         import ttnn
 
-        ex = model.export
-        p = f"{ex.prefix}layers.{i}.linear_attn."
-        nw = ex.get(p + "norm.weight").bfloat16().reshape(1, 1, 1, model.cfg.v_dim)
-        self.norm_tile = ttnn.as_tensor(
-            nw,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=model.device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        if not hasattr(self, "norm_tile"):
+            ex = model.export
+            p = f"{ex.prefix}layers.{i}.linear_attn."
+            nw = ex.get(p + "norm.weight").bfloat16().reshape(1, 1, 1, model.cfg.v_dim)
+            self.norm_tile = ttnn.as_tensor(
+                nw,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=model.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        if self.gdn_decode_k is not None and not _has_param(
+            getattr(self.gdn_decode_k, "gated_delta_decode", None), "output_gate_type"
+        ):
+            self.gdn_decode_k = None
 
     def _out(self, o, z):
         import ttnn
@@ -1417,50 +1425,8 @@ class SigmoidGatedDeltaNet(qwen35.GatedDeltaNet):
         return fn(x, gdec, beta, self.state, **kwargs)
 
     def decode(self, h, cos, sin, pos, mcs):
-        if mcs["users"] == 1 and self.model.opt_kernels.gdn_decode is not None:
-            import ttnn
-
-            c = self.model.cfg
-            qkv = ops.linear(h, self.wqkv, ops.fidelity_for(self.qkv_fmt))
-            z = ops.rows(ops.linear(h, self.wz, ops.fidelity_for(self.z_fmt)), 1)
-            gdec, beta = self._gates(h, 1)
-            k_len = c.conv
-            qkv = ops.rows(qkv, 1)
-            acc = ttnn.multiply(qkv, self.taps[k_len - 1])
-            for j in range(k_len - 1):
-                acc = ttnn.add(acc, ttnn.multiply(self.conv_state[j], self.taps[j]))
-            for j in range(k_len - 2):
-                ttnn.copy(self.conv_state[j + 1], self.conv_state[j])
-            ttnn.copy(qkv, self.conv_state[k_len - 2])
-            ttnn.deallocate(qkv)
-            x = ttnn.silu(acc)
-            ttnn.deallocate(acc)
-            res = self._kernel_decode_sigmoid(x, gdec, beta, z)
-            if res is not None:
-                ttnn.deallocate(x)
-                ttnn.deallocate(z)
-                ttnn.deallocate(gdec)
-                ttnn.deallocate(beta)
-                o = res[0] if isinstance(res, tuple) else res
-                y = ttnn.reshape(o, (1, 1, 1, self.vd))
-                out = ops.linear(y, self.wout, ops.fidelity_for(self.out_fmt))
-                ttnn.deallocate(y)
-                return out
-            q = self._l2(ttnn.slice(x, [0, 0, 0, 0], [1, 1, 1, self.kd]), c.k_heads)
-            kk = self._l2(ttnn.slice(x, [0, 0, 0, self.kd], [1, 1, 1, 2 * self.kd]), c.k_heads)
-            v = ttnn.reshape(
-                ttnn.slice(x, [0, 0, 0, 2 * self.kd], [1, 1, 1, self.conv_dim]),
-                (1, 1, c.v_heads, c.v_dim),
-            )
-            ttnn.deallocate(x)
-            z_4d = ttnn.reshape(z, (1, 1, c.v_heads, c.v_dim))
-            o, st = ttnn.transformer.fused_recurrent_gated_delta_rule(
-                q, kk, v, gdec, beta, initial_state=self.state, output_final_state=True
-            )
-            ttnn.copy(st, self.state)
-            ttnn.deallocate(st)
-            o = ttnn.to_layout(ttnn.typecast(o, ttnn.bfloat16), ttnn.TILE_LAYOUT)
-            return self._out(o, z_4d)
+        if mcs["users"] == 1 and self.gdn_decode_k is not None:
+            return self._decode_fused_kernel(h)
         return super().decode(h, cos, sin, pos, mcs)
 
 
@@ -1480,8 +1446,11 @@ class Qwen4GatedAttention(qwen35.GatedAttention):
         self.wqkv_fused = None
         self.q_norm_tile = self.k_norm_tile = None
 
+        # Keep exact BF16 KV cache via qwen35.GatedAttention (which already uses fused
+        # attention_prep + gated_join); attn_prep_kv stores BFP8 KV.
         can_fuse = (
-            apkv is not None
+            False
+            and apkv is not None
             and len(set(fmts)) == 1
             and 1 <= c.heads <= TILE
             and 1 <= c.kv_heads <= TILE
@@ -1788,7 +1757,10 @@ class Qwen4SparseMLP:
                 else:
                     self.fused_router = rf
                     self.router_banks, self.router_cpb = b, cpb
-                    if can_fold_shared:
+                    if can_fold_shared and getattr(self.base_mlp, "shared_folded", False):
+                        self.folded_pack = self.base_mlp.pack
+                        self.shared_folded = True
+                    elif can_fold_shared:
                         moe8 = model.moe_kernels[1]
                         gu, down = qwen35_moe.expert_matrices(ex, i)
                         tiles = c.dim // TILE
@@ -1820,9 +1792,12 @@ class Qwen4SparseMLP:
             kt = pack["H"] // TILE
             it = pack["I"] // TILE
             kw_gu = max(v for v in (8, 4, 2, 1) if kt % v == 0)
-            kw_dn = max(v for v in (8, 4, 2, 1) if it % v == 0)
-            cpb = pack["cpb"]
+            kw_dn = max(v for v in (4, 2, 1) if it % v == 0)
+            g = x.device().compute_with_storage_grid_size()
+            max_cpb = (g.x * g.y) // pack["banks"]
+            cpb = min(4, k_run, max_cpb) if (g.x * g.y >= 100 and k_run >= 4) else pack["cpb"]
             split_last = cpb == 2 and (k_run % 2 == 1)
+            fid = "hifi4"
             h = mf.gate_up_fast(
                 x,
                 pack,
@@ -1832,8 +1807,8 @@ class Qwen4SparseMLP:
                 cpb=cpb,
                 kw=kw_gu,
                 ring=2,
-                xrows=0,
-                fidelity="lofi",
+                xrows=1,
+                fidelity=fid,
                 act="silu",
                 split_last=split_last,
                 compact=True,
@@ -1847,9 +1822,9 @@ class Qwen4SparseMLP:
                 kw=kw_dn,
                 ring=2,
                 xrows=1,
-                fidelity="lofi",
+                fidelity=fid,
                 compact=True,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
             )
             ttnn.deallocate(h)
             return ops.rows(out, 1)
@@ -1867,17 +1842,36 @@ class Qwen4SparseMLP:
         m = self.cfg
         if self.shared_folded:
             return self._run_pack_decode(x, self.folded_pack, ids, w, m.k + 1)
+        if (
+            self.base_mlp.shared_glu_fast is not None
+            and isinstance(self.base_mlp.down, kernels.Weight)
+            and os.environ.get("TENSIX_FUSED_SHARED_SCALE", "1") != "0"
+        ):
+            routed = self._run_pack_decode(x, self.base_mlp.pack, ids, w, m.k)
+            sh_h = self.base_mlp._shared_glu(x, scale_tensor=w, scale_col=m.k)
+            out = ops.linear(
+                sh_h,
+                self.base_mlp.down,
+                ops.fidelity_for(self.base_mlp.shared_glu_fmt),
+                ttnn.L1_MEMORY_CONFIG,
+                residual=routed,
+            )
+            ttnn.deallocate(sh_h)
+            ttnn.deallocate(routed)
+            return out
         w_rm = ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT)
         gate_rm = ttnn.slice(w_rm, [0, 0, 0, m.k], [1, 1, 1, m.k + 1])
         gate = ttnn.to_layout(gate_rm, ttnn.TILE_LAYOUT)
         ttnn.deallocate(gate_rm)
         ttnn.deallocate(w_rm)
         routed = self._run_pack_decode(x, self.base_mlp.pack, ids, w, m.k)
-        shared = ops.linear(self.base_mlp._shared_glu(x), self.base_mlp.down)
-        scaled = ttnn.multiply(shared, gate)
+        sh_h = self.base_mlp._shared_glu(x)
+        shared = ops.linear(sh_h, self.base_mlp.down, ops.fidelity_for(self.base_mlp.shared_glu_fmt), ttnn.L1_MEMORY_CONFIG)
+        ttnn.deallocate(sh_h)
+        scaled = ttnn.multiply(shared, gate, memory_config=ttnn.L1_MEMORY_CONFIG)
         ttnn.deallocate(shared)
         ttnn.deallocate(gate)
-        out = ttnn.add(routed, scaled)
+        out = ttnn.add(routed, scaled, memory_config=ttnn.L1_MEMORY_CONFIG)
         ttnn.deallocate(routed)
         ttnn.deallocate(scaled)
         return out
@@ -2154,21 +2148,40 @@ class PleLayer:
                 device=dev,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
+            ple_meta = (self.multipliers, self.vocab_sizes, self.offsets)
             self.ple_table_k = self.ple_gather_k.PleTable(
-                dev, pages, tinfo["total_rows"], eos_token_id=self.eos_token_id
+                dev, pages, tinfo["total_rows"], meta=ple_meta, eos_token_id=self.eos_token_id
             )
             return
 
         if self.ple_gather_k is not None and self.ple_head_dim == PLE_ROW_DIM:
-            # Stream shard by shard to avoid holding full BF16 PLE table in host RAM.
+            ple_meta = (self.multipliers, self.vocab_sizes, self.offsets)
+            cache_bin = os.environ.get("TENSIX_PLE_CACHE")
+            expected_bytes = ceil(tinfo["total_rows"] / PLE_PAGE_ROWS) * PLE_PAGE_BYTES
+            if cache_bin and Path(cache_bin).is_file() and Path(cache_bin).stat().st_size == expected_bytes:
+                raw = torch.from_file(
+                    cache_bin, shared=False, size=expected_bytes // 4, dtype=torch.int32
+                ).reshape(-1, PLE_PAGE_WORDS)
+                pages = ttnn.as_tensor(
+                    raw.contiguous(),
+                    dtype=ttnn.uint32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=dev,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                self.ple_table_k = self.ple_gather_k.PleTable(
+                    dev, pages, tinfo["total_rows"], meta=ple_meta, eos_token_id=self.eos_token_id
+                )
+                return
             packed_parts = []
             scale_parts = []
             for name in tinfo["names"]:
                 shard_w = ex.get(name)
-                p_i32, sc_bf16 = pack_ple_int2_b32_sym(shard_w)
+                for start in range(0, shard_w.shape[0], 262144):
+                    p_i32, sc_bf16 = pack_ple_int2_b32_sym(shard_w[start : start + 262144])
+                    packed_parts.append(p_i32)
+                    scale_parts.append(sc_bf16)
                 del shard_w
-                packed_parts.append(p_i32)
-                scale_parts.append(sc_bf16)
             pages_i32 = pack_ple_int2_pages(
                 torch.cat(packed_parts, dim=0), torch.cat(scale_parts, dim=0)
             )
@@ -2181,7 +2194,7 @@ class PleLayer:
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             self.ple_table_k = self.ple_gather_k.PleTable(
-                dev, pages, tinfo["total_rows"], eos_token_id=self.eos_token_id
+                dev, pages, tinfo["total_rows"], meta=ple_meta, eos_token_id=self.eos_token_id
             )
             return
 
@@ -2300,6 +2313,8 @@ class PleLayer:
             prev_context=None,
         )
         self.prev_context = next_prev
+        if self.ple_table_k is not None and self.ple_table_k.meta is not None:
+            self.ple_table_k.reset_history(self.prev_context)
         emb = self._gather(row_ids, t)
 
         key_all = ops.linear(emb, self.key_proj, ops.fidelity_for(self.key_fmt))
@@ -2375,22 +2390,32 @@ class PleLayer:
             ttnn.deallocate(gn_rm)
         return tuple(out_streams)
 
-    def decode(self, hyper, token: int):
+    def decode(self, hyper, token: int | None = None, *, tok_t=None):
         """Apply single-token PLE to `hyper [1, 1, 4, H]` and advance the 9-slot conv ring."""
         import ttnn
 
-        row_ids, next_prev = ngram_row_ids(
-            [token],
-            self.multipliers,
-            self.vocab_sizes,
-            self.offsets,
-            eos_token_id=self.eos_token_id,
-            ngram_size=self.ngram_size,
-            heads_per_ngram=self.heads_per_ngram,
-            prev_context=self.prev_context,
-        )
-        self.prev_context = next_prev
-        emb = ops.rows(self._gather(row_ids, 1), 1)
+        if tok_t is not None and self.ple_table_k is not None and self.ple_table_k.meta is not None:
+            emb = ops.rows(
+                self.ple_gather_k.ple_gather_int2(
+                    self.ple_table_k, tok_t, seq_len=1, hash_mode=True, to_tile=True
+                ),
+                1,
+            )
+        else:
+            row_ids, next_prev = ngram_row_ids(
+                [token],
+                self.multipliers,
+                self.vocab_sizes,
+                self.offsets,
+                eos_token_id=self.eos_token_id,
+                ngram_size=self.ngram_size,
+                heads_per_ngram=self.heads_per_ngram,
+                prev_context=self.prev_context,
+            )
+            self.prev_context = next_prev
+            if self.ple_table_k is not None and self.ple_table_k.meta is not None:
+                self.ple_table_k.reset_history(self.prev_context)
+            emb = ops.rows(self._gather(row_ids, 1), 1)
         key_flat = ops.rows(ops.linear(emb, self.key_proj, ops.fidelity_for(self.key_fmt)), 1)
         val_row = ops.rows(ops.linear(emb, self.value_proj, ops.fidelity_for(self.val_fmt)), 1)
         ttnn.deallocate(emb)
@@ -2547,6 +2572,7 @@ class Qwen4Layer:
         mcs,
         token: int | None = None,
         *,
+        tok_t=None,
         normed_a=None,
         pending_inject=None,
         defer_inject: bool = False,
@@ -2554,7 +2580,7 @@ class Qwen4Layer:
         import ttnn
 
         if self.ple is not None:
-            if token is None:
+            if token is None and tok_t is None:
                 raise ValueError(f"layer {self.i}: PLE decode requires the current token id")
             if pending_inject is not None:
                 prev_hc, prev_y, prev_inj = pending_inject
@@ -2563,7 +2589,7 @@ class Qwen4Layer:
             if normed_a is not None:
                 ttnn.deallocate(normed_a)
                 normed_a = None
-            hyper = self.ple.decode(hyper, token)
+            hyper = self.ple.decode(hyper, token, tok_t=tok_t)
 
         if self.attn_hc.mega_k is not None and self.mlp_hc.mega_k is not None and normed_a is None:
             if pending_inject is not None:
@@ -2588,14 +2614,14 @@ class Qwen4Layer:
                     ttnn.uint16,
                     ttnn.TILE_LAYOUT,
                     self.model.device,
-                    ttnn.DRAM_MEMORY_CONFIG,
+                    ttnn.L1_MEMORY_CONFIG,
                 )
                 w_t = ttnn.allocate_tensor_on_device(
                     ttnn.Shape((1, 1, 1, k_eff)),
                     ttnn.bfloat16,
                     ttnn.TILE_LAYOUT,
                     self.model.device,
-                    ttnn.DRAM_MEMORY_CONFIG,
+                    ttnn.L1_MEMORY_CONFIG,
                 )
                 mixed_m, inj_m, h_new = self.mlp_hc.decode_mega(
                     hyper,
@@ -2656,6 +2682,15 @@ class _FastHeadAdapter:
     def __init__(self, inner):
         self._head = inner
 
+    def pick_device(self, x, rows: int = 1):
+        self._head.logits_topk(x, rows=rows)
+        return self._head.picks[rows]
+
+    def read_pick(self, pick_t, rows: int = 1):
+        from lm_head_topk import head_pick
+
+        return [int(t) for t in head_pick.tokens(pick_t, rows)[0]]
+
     def __call__(self, x, rows: int = 1):
         return [int(v) for v in self._head(x, rows=rows).reshape(-1).tolist()]
 
@@ -2667,9 +2702,6 @@ class Qwen4Moe:
     """Qwen4 MoE on one Blackhole chip (prefill, decode, and per-layer PCC interface)."""
 
     def __init__(self, export, device, max_seq=1024, layers=None, head=True, trace=False):
-        if trace:
-            raise NotImplementedError("Qwen4 MoE traced decode is not supported yet")
-
         import ttnn
 
         if device.arch() != ttnn.device.Arch.BLACKHOLE:
@@ -2745,17 +2777,11 @@ class Qwen4Moe:
                 use_combine=False,
             )
             if kernels.enabled():
-                fh = self.opt_kernels.fast_head
                 head_w = ex.get(ex.head_name)
-                if fh is not None and ex.head_format == "bfp4" and c.dim % TILE == 0:
-                    grid = device.compute_with_storage_grid_size()
-                    cpb = 2 if self.device_info.dram_banks * 2 <= grid.x * grid.y else 1
-                    kw = max(v for v in (8, 4, 2, 1) if (c.dim // TILE) % v == 0)
+                if c.dim % TILE == 0:
                     try:
-                        self.khead = _FastHeadAdapter(
-                            fh.FastDeviceHead(device, head_w, device_pick=True, cpb=cpb, kw=kw)
-                        )
-                    except (ValueError, RuntimeError):
+                        self.khead = kernels.FastHead(device, head_w, fmt=ex.head_format)
+                    except (ImportError, ValueError, RuntimeError):
                         self.khead = kernels.Head(device, head_w, fmt=ex.head_format)
                 else:
                     self.khead = kernels.Head(device, head_w, fmt=ex.head_format)
@@ -2787,6 +2813,7 @@ class Qwen4Moe:
         """Prefill prompt tokens and return the greedy next token id."""
         import ttnn
 
+        self.release_trace()
         n = len(tokens)
         e = self.embed(self.ids(tokens))
         streams = (e, *(ttnn.clone(e) for _ in range(self.cfg.hc_count - 1)))
@@ -2799,11 +2826,11 @@ class Qwen4Moe:
         ttnn.deallocate(mixed)
         return out
 
-    def decode(self, token, pos):
-        """Decode one token at `pos` and return the greedy next token id."""
+    def _decode_step(self, ids, cur, idx, *, token: int | None = None):
+        """Run one device-only decode step from persistent device inputs to top-1 device tensor."""
         import ttnn
 
-        e = self.embed(self.ids([token]), rows=1)
+        e = self.embed(ids, rows=1)
         e_rm = ttnn.to_layout(e, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(e)
         h_rm = ttnn.concat([e_rm] * self.cfg.hc_count, dim=2)
@@ -2811,8 +2838,16 @@ class Qwen4Moe:
         hyper = ttnn.to_layout(h_rm, ttnn.TILE_LAYOUT)
         ttnn.deallocate(h_rm)
 
-        cur, idx = self.position(pos)
-        cos, sin = self.rope.decode(idx, self.mcs["rope"])
+        if all(
+            getattr(self.layers[i].mix, "attn_prep_k", None) is not None
+            or getattr(self.layers[i].mix, "prep_kv", None) is not None
+            or not hasattr(self.layers[i].mix, "kv")
+            for i in self.layers
+        ):
+            cos = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT))
+            sin = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.sin_rows, layout=ttnn.TILE_LAYOUT))
+        else:
+            cos, sin = self.rope.decode(idx, self.mcs["rope"])
         pending = None
         layer_ids = sorted(self.layers)
         for pos_idx, i in enumerate(layer_ids):
@@ -2833,6 +2868,7 @@ class Qwen4Moe:
                     cur,
                     self.mcs,
                     token=token,
+                    tok_t=ids if token is None else None,
                     pending_inject=pending,
                     defer_inject=True,
                 )
@@ -2844,6 +2880,7 @@ class Qwen4Moe:
                     cur,
                     self.mcs,
                     token=token,
+                    tok_t=ids if token is None else None,
                     pending_inject=pending,
                     defer_inject=False,
                 )
@@ -2872,8 +2909,29 @@ class Qwen4Moe:
             ttnn.deallocate(hyper)
             mixed = self.hc_mixer.decode_mix(normed)
             ttnn.deallocate(normed)
-        out = self.greedy_normed(mixed, 1)[0]
+        top = self._head_top1(mixed)
         ttnn.deallocate(mixed)
+        return top
+
+    def decode(self, token, pos):
+        """Decode one token at `pos` and return the greedy next token id."""
+        import ttnn
+
+        if self.trace:
+            return self.decode_traced(token, pos)
+        ids = self.ids([token])
+        cur, idx = self.position(pos)
+        use_dev_ple = any(
+            l.ple is not None and l.ple.ple_table_k is not None and l.ple.ple_table_k.meta is not None
+            for l in self.layers.values()
+        )
+        top = self._decode_step(ids, cur, idx, token=None if use_dev_ple else token)
+        out = self._read_top1(top)
+        if self.khead is None:
+            ttnn.deallocate(top)
+        ttnn.deallocate(ids)
+        ttnn.deallocate(cur)
+        ttnn.deallocate(idx)
         return out
 
     # pcc.py layer-check hooks -------------------------------------------------------------------
@@ -2914,7 +2972,9 @@ def _borrow():
         "embed",
         "position",
         "_head_top1",
+        "_read_top1",
         "greedy_normed",
+        "decode_traced",
         "decode_configs",
         "kv_source",
         "release_trace",

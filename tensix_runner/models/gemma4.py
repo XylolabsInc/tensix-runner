@@ -43,6 +43,7 @@ The embedding is scaled by sqrt(hidden_size). The head's logit softcap (tanh(x /
 keeps the logits' order, so the greedy argmax runs without it."""
 
 import math
+import os
 
 import torch
 
@@ -331,7 +332,39 @@ class Gemma4Layer:
             w = g("self_attn.q_proj")
             self.kv = None
         self.wq = ops.matrix(dev, w, self.q_fmt)
-        self.q_norm = ops.norm_weight(dev, g("self_attn.q_norm"))
+        qn_raw = g("self_attn.q_norm")
+        self.q_norm = ops.norm_weight(dev, qn_raw)
+        self.attn_prep_k = None
+        self.q_norm_tile = self.k_norm_tile = None
+        if (
+            kernels.enabled()
+            and 1 <= c.heads <= 64
+            and 0 <= self.kv_heads <= 32
+            and self.hd % (2 * TILE) == 0
+        ):
+            try:
+                from attention import prep as _aprep
+            except ImportError:
+                _aprep = None
+            if _aprep is not None and hasattr(_aprep, "attention_prep") and hasattr(_aprep, "gated_join"):
+                import ttnn
+
+                self.attn_prep_k = _aprep
+                self.q_norm_tile = ttnn.as_tensor(
+                    qn_raw.to(torch.bfloat16).reshape(1, 1, 1, self.hd).contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=dev,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                if self.kv is not None:
+                    self.k_norm_tile = ttnn.as_tensor(
+                        g("self_attn.k_norm").to(torch.bfloat16).reshape(1, 1, 1, self.hd).contiguous(),
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=dev,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
         self.o_fmt = fmt("self_attn.o_proj")
         self.wo = ops.matrix(dev, g("self_attn.o_proj"), self.o_fmt)
         norms = [
@@ -378,7 +411,9 @@ class Gemma4Layer:
     def window(self):
         return self.model.cfg.window if self.type == SLIDING else None
 
-    def _norm(self, x, name):
+    def _norm(self, x, name, mc=None):
+        if mc is not None:
+            return self.model._hidden_norm(x, self.norms[name], mc=mc)
         return self.model._hidden_norm(x, self.norms[name])
 
     def _qkv(self, h, mc=None):
@@ -464,7 +499,59 @@ class Gemma4Layer:
 
         c = self.model.cfg
         users, sh = mcs["users"], mcs[self.hd]
-        h = ops.rows(self._norm(x, "input_layernorm"), users)
+        use_l1 = users == 1 and isinstance(self.wq, kernels.Weight)
+        h = ops.rows(self._norm(x, "input_layernorm", ttnn.L1_MEMORY_CONFIG if use_l1 else None), users)
+        if getattr(self, "attn_prep_k", None) is not None and users == 1:
+            qkv = ops.linear(h, self.wq, self._fidelity(self.q_fmt), ttnn.L1_MEMORY_CONFIG)
+            ttnn.deallocate(h)
+            cos_i = (
+                ttnn.sharded_to_interleaved(cos, ttnn.DRAM_MEMORY_CONFIG)
+                if cos.memory_config().is_sharded()
+                else cos
+            )
+            sin_i = (
+                ttnn.sharded_to_interleaved(sin, ttnn.DRAM_MEMORY_CONFIG)
+                if sin.memory_config().is_sharded()
+                else sin
+            )
+            kv_from_k = self.kv is not None and self.model.compact and self.type == FULL
+            cache = (
+                {"k": self.kv.k, "v": self.kv.v, "pos": pos, "page_table": self.kv.table(1)}
+                if self.kv is not None
+                else None
+            )
+            q_dram, _, _, _ = self.attn_prep_k.attention_prep(
+                ops.rows(qkv, 1),
+                cos_i,
+                sin_i,
+                self.q_norm_tile,
+                self.k_norm_tile if self.kv is not None else None,
+                heads=c.heads,
+                kv_heads=self.kv_heads if self.kv is not None else 0,
+                head_dim=self.hd,
+                rotary_dim=self.hd,
+                gate="none",
+                q_norm=True,
+                k_norm=self.kv is not None,
+                v_norm=self.kv is not None,
+                kv_from_k=kv_from_k,
+                eps=c.eps,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                cache=cache,
+                heads_per_core=kernels.attn_hpc(qkv.device(), c.heads, self.kv_heads if self.kv is not None else 0, self.hd),
+            )
+            ttnn.deallocate(qkv)
+            if cos_i is not cos:
+                ttnn.deallocate(cos_i)
+            if sin_i is not sin:
+                ttnn.deallocate(sin_i)
+            kv = self.kv if self.kv is not None else self.model.layers[self.src].kv
+            a = kv.attend(q_dram, pos, 1.0, ops.compute_config("hifi4"), 1, self.window)
+            ttnn.deallocate(q_dram)
+            o_mc = ttnn.L1_MEMORY_CONFIG if isinstance(self.wo, kernels.Weight) else ttnn.DRAM_MEMORY_CONFIG
+            o = self.attn_prep_k.gated_join(a, None, heads=c.heads, head_dim=self.hd, memory_config=o_mc)
+            ttnn.deallocate(a)
+            return self._rest(x, o, ple)
         qkv = self._qkv(h, ttnn.L1_MEMORY_CONFIG)
         ttnn.deallocate(h)
         w = qkv.shape[-1]
@@ -494,7 +581,8 @@ class Gemma4Layer:
         a = ttnn.to_memory_config(a, sh["sdpa_out"])
         o = ttnn.experimental.nlp_concat_heads_decode(a, num_heads=c.heads)
         ttnn.deallocate(a)
-        o = ops.rows(ttnn.to_memory_config(o, ttnn.DRAM_MEMORY_CONFIG), users)
+        o_mc = ttnn.L1_MEMORY_CONFIG if (users == 1 and isinstance(self.wo, kernels.Weight)) else ttnn.DRAM_MEMORY_CONFIG
+        o = ops.rows(ttnn.to_memory_config(o, o_mc), users)
         return self._rest(x, o, ple)
 
     def _rest(self, x, o, ple):
@@ -519,15 +607,98 @@ class Gemma4Layer:
             ttnn.deallocate(t)
             return out
 
+        fr = kernels.fast_rmsnorm_mod() if (n == 1 and kernels.enabled()) else None
+        eps = self.model.cfg.eps
+        if fr is not None:
+            y = ops.rows(ops.linear(o, self.wo, self._fidelity(self.o_fmt), ttnn.L1_MEMORY_CONFIG), n)
+            ttnn.deallocate(o)
+            xw = widen(x)
+            s = fr.rms_norm(
+                y,
+                self.norms["post_attention_layernorm"],
+                eps,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                residual=xw,
+            )
+            ttnn.deallocate(y)
+            ttnn.deallocate(xw)
+            h = self._norm(s, "pre_feedforward_layernorm", ttnn.L1_MEMORY_CONFIG)
+            m = ops.rows(self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG), n)
+            ttnn.deallocate(h)
+            if self.model.cfg.moe:
+                dense = fr.rms_norm(
+                    m, self.norms["post_feedforward_layernorm_1"], eps, memory_config=ttnn.L1_MEMORY_CONFIG
+                )
+                ttnn.deallocate(m)
+                z = self._norm(s, "pre_feedforward_layernorm_2", ttnn.L1_MEMORY_CONFIG)
+                routed = self.experts(s, z)
+                ttnn.deallocate(z)
+                m = fr.rms_norm(
+                    routed,
+                    self.norms["post_feedforward_layernorm_2"],
+                    eps,
+                    memory_config=ttnn.L1_MEMORY_CONFIG,
+                    residual=dense,
+                )
+                ttnn.deallocate(routed)
+                ttnn.deallocate(dense)
+            if not self.model.cfg.ple_dim:
+                out = fr.rms_norm(
+                    m,
+                    self.norms["post_feedforward_layernorm"],
+                    eps,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    residual=s,
+                    scalar=self.scalar,
+                )
+                ttnn.deallocate(m)
+                ttnn.deallocate(s)
+                return out
+            s_next = fr.rms_norm(
+                m,
+                self.norms["post_feedforward_layernorm"],
+                eps,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                residual=s,
+            )
+            ttnn.deallocate(m)
+            ttnn.deallocate(s)
+            s = s_next
+            gate = ops.rows(
+                ops.linear(self.model._narrow(s), self.ple_gate, self._fidelity(self.ple_fmts[0])),
+                n,
+            )
+            a = ops.gelu_tanh(gate)
+            ttnn.deallocate(gate)
+            a2 = ttnn.multiply(a, ple)
+            ttnn.deallocate(a)
+            ttnn.deallocate(ple)
+            y = ops.rows(
+                ops.linear(a2, self.ple_proj, self._fidelity(self.ple_fmts[1]), ttnn.L1_MEMORY_CONFIG), n
+            )
+            ttnn.deallocate(a2)
+            out = fr.rms_norm(
+                y,
+                self.norms["post_per_layer_input_norm"],
+                eps,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                residual=s,
+                scalar=self.scalar,
+            )
+            ttnn.deallocate(y)
+            ttnn.deallocate(s)
+            return out
+
         y = ops.rows(ops.linear(o, self.wo, self._fidelity(self.o_fmt)), n)
         ttnn.deallocate(o)
         s = add(widen(x), widen(self._norm_free(y, "post_attention_layernorm")))
-        h = self._norm(s, "pre_feedforward_layernorm")
+        mlp_mc = ttnn.L1_MEMORY_CONFIG if (n == 1 and kernels.enabled()) else None
+        h = self._norm(s, "pre_feedforward_layernorm", mlp_mc)
         m = ops.rows(self.mlp(h), n)
         ttnn.deallocate(h)
         if self.model.cfg.moe:
             dense = self._norm_free(m, "post_feedforward_layernorm_1")
-            z = self._norm(s, "pre_feedforward_layernorm_2")
+            z = self._norm(s, "pre_feedforward_layernorm_2", mlp_mc)
             routed = self.experts(s, z)
             ttnn.deallocate(z)
             m = add(dense, self._norm_free(routed, "post_feedforward_layernorm_2"))
@@ -678,7 +849,7 @@ class Gemma4(Qwen3):
             self.final_norm = ops.norm_weight(device, ex.get(f"{p}norm.weight"))
             if not self.compact:
                 if kernels.enabled() and (
-                    self.head_lofi or self.topk_swar or ex.head_format != "bf16"
+                    self.head_lofi or self.topk_swar
                 ):
                     w = ex.get(ex.head_name)
                     tied = ex.head_name == ex.embed_name or torch.equal(w, ex.get(ex.embed_name))
@@ -701,19 +872,24 @@ class Gemma4(Qwen3):
             return x
         return ttnn.typecast(x, ttnn.bfloat16)
 
-    def _hidden_norm(self, x, weight):
+    def _hidden_norm(self, x, weight, mc=None):
         """Normalize hidden rows with their stored affine weight. On 31B, split the width so
         RMSNorm's FP32 working buffers fit in L1, including for a single decode row."""
         import ttnn
 
         x = self._narrow(x)
+        out_mc = mc or ttnn.DRAM_MEMORY_CONFIG
+        if x.shape[-2] == 1 and kernels.enabled():
+            fr = kernels.fast_rmsnorm_mod()
+            if fr is not None:
+                return fr.rms_norm(x, weight, self.cfg.eps, memory_config=out_mc)
         if self.norm_shard is None:
-            return ops.rms_norm(x, weight, self.cfg.eps)
+            return ops.rms_norm(x, weight, self.cfg.eps) if mc is None else ops.rms_norm(x, weight, self.cfg.eps, mc)
 
         def norm(tile):
             local = ttnn.to_memory_config(tile, self.norm_shard)
             y = ops.rms_norm(local, weight, self.cfg.eps, self.norm_shard)
-            return ttnn.to_memory_config(y, ttnn.DRAM_MEMORY_CONFIG)
+            return ttnn.to_memory_config(y, out_mc if tile.shape[-2] <= TILE else ttnn.DRAM_MEMORY_CONFIG)
 
         rows, width = x.shape[-2], x.shape[-1]
         if rows <= TILE:
@@ -866,8 +1042,23 @@ class Gemma4(Qwen3):
         return x
 
     def _decode_layers(self, x, cur, idx, users=1):
+        import ttnn
+
         mcs = self.decode_configs(users)
-        rope = {k: r.decode(idx, mcs[r.head_dim]["heads"]) for k, r in self.ropes.items()}
+        if (
+            users == 1
+            and self.layers
+            and all(getattr(self.layers[i], "attn_prep_k", None) is not None for i in self.layers)
+        ):
+            rope = {
+                k: (
+                    ttnn.unsqueeze_to_4D(ttnn.embedding(idx, r.cos_rows, layout=ttnn.TILE_LAYOUT)),
+                    ttnn.unsqueeze_to_4D(ttnn.embedding(idx, r.sin_rows, layout=ttnn.TILE_LAYOUT)),
+                )
+                for k, r in self.ropes.items()
+            }
+        else:
+            rope = {k: r.decode(idx, mcs[r.head_dim]["heads"]) for k, r in self.ropes.items()}
         for i in sorted(self.layers):
             layer = self.layers[i]
             x = layer.decode(x, *rope[layer.type], cur, mcs, self._ple.pop(i, None))

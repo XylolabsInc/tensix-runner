@@ -63,17 +63,15 @@ def check_modes(export, *, trace=False, speculative=False):
     """Check requested execution modes before opening a device or rendering a prompt."""
     if (trace or speculative) and getattr(export, "model_type", None) == "z_image_turbo":
         raise NotImplementedError("Z-Image-Turbo supports eager caption prefill")
-    if (trace or speculative) and getattr(export, "model_type", None) == "gpt_oss":
-        mode = "trace" if trace else "speculative decode and MTP"
-        raise NotImplementedError(f"gpt_oss: {mode}")
+    if speculative and getattr(export, "model_type", None) in ("gpt_oss", "minicpm5_moe", "flung"):
+        raise NotImplementedError(f"{export.model_type}: speculative decode and MTP")
     if (trace or speculative) and getattr(export, "model_type", None) == "chronos3":
         raise NotImplementedError("Chronos-3 supports raw singleton forecasting")
     if (trace or speculative) and getattr(export, "model_type", None) == "maxwell_moe":
         mode = "trace" if trace else "speculative decode and MTP"
         raise NotImplementedError(f"maxwell_moe: {mode}")
-    if (trace or speculative) and getattr(export, "is_qwen4_moe", False):
-        mode = "trace" if trace else "speculative decode and MTP"
-        raise NotImplementedError(f"qwen4_moe: {mode}")
+    if speculative and getattr(export, "is_qwen4_moe", False):
+        raise NotImplementedError("qwen4_moe: speculative decode and MTP")
     if speculative and getattr(export, "model_type", None) in (
         "Gr00tN1d7",
         "Gr00tN1d6",
@@ -91,9 +89,7 @@ def check_modes(export, *, trace=False, speculative=False):
         mode = "trace" if trace else "speculative decode and MTP"
         raise NotImplementedError(f"granite_speech: {mode}")
     if (trace or speculative) and getattr(export, "model_type", None) in (
-        "minicpm5_moe",
         "gigachat4",
-        "flung",
         "lfm3",
         "glm4v",
         "glm4v_text",
@@ -139,7 +135,7 @@ def load(export, device, **kw):
     if family == "whisper":
         from .whisper import Whisper
 
-        if "max_seq" in kw or "trace" in kw:
+        if "max_seq" in kw:
             raise NotImplementedError("Whisper requires transcribe or pcc --audio")
         return Whisper(export, device, **kw)
     if family == "parakeet_tdt":

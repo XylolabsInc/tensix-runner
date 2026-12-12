@@ -281,6 +281,7 @@ def check_native_grid(gu, down):
             assert weights.check(projection.T, "bfp4")
 
 
+@pytest.mark.device
 def test_native_grid(checkpoint):
     pytest.importorskip("ttnn")
     try:

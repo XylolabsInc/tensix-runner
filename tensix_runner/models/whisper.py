@@ -6,7 +6,7 @@ import math
 
 import torch
 
-from .. import ops
+from .. import kernels, ops
 from ..device import info
 from ..kv import PagedKV
 from .whisper_config import TOKEN_TABLE, Generation, parameters, settings
@@ -224,10 +224,12 @@ def _capacity(export, device, selected, full):
 class Whisper:
     """One chip, with either both complete towers or the selected blocks used by a layer check."""
 
-    def __init__(self, export, device, *, stack=None, layers=None):
+    def __init__(self, export, device, *, stack=None, layers=None, trace=False):
         import ttnn
 
         self.export, self.device, self.cfg = export, device, export.speech_config
+        self.trace = bool(trace)
+        self._trace = self._trace_in = self._trace_out = None
         c = self.cfg
         selected = {
             s: c.select(s, layers) if stack in (None, s) else () for s in ("encoder", "decoder")
@@ -264,7 +266,8 @@ class Whisper:
 
             self.tokens = table(TOKEN_TABLE)
             self.learned = table("model.decoder.embed_positions.weight")
-            self.head = ops.matrix(device, export.get(TOKEN_TABLE), "bf16", kernel=False)
+            use_fast = bool(kernels.enabled() and kernels.fast_linear_mod() is not None)
+            self.head = ops.matrix(device, export.get(TOKEN_TABLE), "bf16", kernel=use_fast)
             self.eligible = {
                 mode: _tile(
                     device, self.generation.allowed(mode).float().reshape(1, 1, 1, -1), ttnn.float32
@@ -280,10 +283,30 @@ class Whisper:
             self.masks[rows] = _tile(self.device, mask)
         return self.masks[rows]
 
+    def release_trace(self):
+        """Release any captured decoder trace before replacing window cross-KV/page buffers."""
+        if getattr(self, "_trace", None) is not None:
+            import ttnn
+
+            ttnn.release_trace(self.device, self._trace)
+            self._trace = None
+        if getattr(self, "_trace_in", None) is not None:
+            import ttnn
+
+            for tensor in self._trace_in:
+                ttnn.deallocate(tensor)
+            self._trace_in = None
+        if getattr(self, "_trace_out", None) is not None:
+            import ttnn
+
+            ttnn.deallocate(self._trace_out)
+            self._trace_out = None
+
     def start_window(self, waveform):
         """Encode one window and prepare every decoder layer for a fresh prompt."""
         import ttnn
 
+        self.release_trace()
         hidden = ttnn.add(self.audio(waveform), self.positions)
         for layer in self.encoder.values():
             hidden = layer(hidden)
@@ -291,19 +314,23 @@ class Whisper:
         for layer in self.decoder.values():
             layer.set_memory(memory)
 
+    def _id_tensor(self, values, *, device=True):
+        import ttnn
+
+        padded_ids = values + [0] * (padded(len(values)) - len(values))
+        return ttnn.from_torch(
+            torch.tensor([padded_ids], dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.device if device else None,
+        )
+
     def hidden(self, ids, start=0):
         """Gather token and position rows, then run causal and cross attention in each block."""
         import ttnn
 
         def gather(table, values):
-            padded_ids = values + [0] * (padded(len(values)) - len(values))
-            indices = ttnn.from_torch(
-                torch.tensor([padded_ids], dtype=torch.int32),
-                dtype=ttnn.uint32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=self.device,
-            )
-            return ttnn.embedding(indices, table, layout=ttnn.TILE_LAYOUT)
+            return ttnn.embedding(self._id_tensor(values), table, layout=ttnn.TILE_LAYOUT)
 
         x = ttnn.add(
             gather(self.tokens, ids), gather(self.learned, list(range(start, start + len(ids))))
@@ -317,28 +344,77 @@ class Whisper:
             x = layer(x, position)
         return _normalize(x, self.decoder_norm)
 
-    def position(self, index):
+    def position(self, index, *, device=True):
         import ttnn
 
         return ttnn.from_torch(
-            torch.tensor([index], dtype=torch.int32), dtype=ttnn.int32, device=self.device
+            torch.tensor([index], dtype=torch.int32),
+            dtype=ttnn.int32,
+            device=self.device if device else None,
         )
 
-    def pick(self, hidden, row, mode):
-        """Mask float32 vocabulary logits before taking the lowest maximal ID on the device."""
+    def _pick_device(self, hidden, row, mode):
+        """Mask float32 vocabulary logits and return the argmax device tensor."""
         import ttnn
 
         from ..whisper_audio import fp32_product
 
         x = ttnn.slice(hidden, (0, 0, row, 0), (1, 1, row + 1, self.cfg.dim))
-        logits = fp32_product(x, self.head, linear=True)
+        if isinstance(self.head, kernels.Weight):
+            logits = self.head(x, "hifi4", ttnn.DRAM_MEMORY_CONFIG, out32=True)
+        else:
+            logits = fp32_product(x, self.head, linear=True)
         logits = ttnn.pad(
             logits, [(0, 0)] * 3 + [(0, padded(self.cfg.vocab) - self.cfg.vocab)], 0.0
         )
         allowed = self.eligible[mode]
         masked = ttnn.where(allowed, logits, -math.inf)
-        index = ttnn.argmax(ttnn.to_layout(masked, ttnn.ROW_MAJOR_LAYOUT), dim=3)
+        return ttnn.argmax(ttnn.to_layout(masked, ttnn.ROW_MAJOR_LAYOUT), dim=3)
+
+    def pick(self, hidden, row, mode):
+        """Mask float32 vocabulary logits before taking the lowest maximal ID on the device."""
+        import ttnn
+
+        index = self._pick_device(hidden, row, mode)
         return int(ttnn.to_torch(index).flatten()[0])
+
+    def _decode_pick_step(self, tok_ids, pos_ids, cur_pos):
+        """Run one traced-safe single-token decoder step and return the masked argmax device id."""
+        import ttnn
+
+        x = ttnn.add(
+            ttnn.embedding(tok_ids, self.tokens, layout=ttnn.TILE_LAYOUT),
+            ttnn.embedding(pos_ids, self.learned, layout=ttnn.TILE_LAYOUT),
+        )
+        x = ops.rows(ttnn.reshape(x, (1, 1, TILE, self.cfg.dim)), 1)
+        for layer in self.decoder.values():
+            x = layer(x, cur_pos)
+        h = _normalize(x, self.decoder_norm)
+        return self._pick_device(h, 0, "later")
+
+    def _decode_pick_traced(self, token, start):
+        """Decode one token after the window prefix using a per-window TT-NN trace."""
+        import ttnn
+
+        host = (
+            self._id_tensor([token], device=False),
+            self._id_tensor([start], device=False),
+            self.position(start, device=False),
+        )
+        if self._trace is None:
+            self._trace_in = [ttnn.to_device(h, self.device) for h in host]
+            top = self._decode_pick_step(*self._trace_in)
+            out = int(ttnn.to_torch(top).flatten()[0])
+            ttnn.deallocate(top)
+            tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+            self._trace_out = self._decode_pick_step(*self._trace_in)
+            ttnn.end_trace_capture(self.device, tid, cq_id=0)
+            self._trace = tid
+            return out
+        for h, d in zip(host, self._trace_in, strict=True):
+            ttnn.copy_host_to_device_tensor(h, d)
+        ttnn.execute_trace(self.device, self._trace, cq_id=0, blocking=False)
+        return int(ttnn.to_torch(self._trace_out).flatten()[0])
 
     def free_tokens(self, waveform, language=None, limit=None):
         """Start fresh caches and return greedy free IDs, including EOS, for exactly one window."""
@@ -353,10 +429,14 @@ class Whisper:
         count = self.cfg.target - len(prefix)
         steps = count if limit is None else min(limit, count)
         for offset in range(steps):
-            token = self.pick(x, row, mode)
+            if offset == 0:
+                token = self.pick(x, row, mode)
+            elif getattr(self, "trace", False):
+                token = self._decode_pick_traced(ids[-1], len(prefix) + offset - 1)
+            else:
+                x = self.hidden([ids[-1]], start=len(prefix) + offset - 1)
+                token = self.pick(x, 0, "later")
             ids.append(token)
             if token == g.eos or offset + 1 == steps:
                 break
-            x = self.hidden([token], start=len(prefix) + offset)
-            row, mode = 0, "later"
         return ids

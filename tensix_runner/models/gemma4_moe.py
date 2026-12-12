@@ -6,6 +6,8 @@ format. Both read the same folded down weights and return one weighted hidden ro
 
 import inspect
 import math
+import os
+from pathlib import Path
 
 import torch
 
@@ -151,11 +153,13 @@ def kernel_route(c):
 
 
 def kernel_pack(ex, layer, c, banks):
-    """Use the paired kernel pack only for layers whose two banks are both BFP4."""
+    """Use the paired kernel pack for layers whose two banks share BFP4 or BFP8."""
+    fmt = ex.formats[layer, GU]
     return (
         kernel_route(c)
         and banks <= 16
-        and all(ex.formats[layer, proj] == "bfp4" for proj in (GU, DOWN))
+        and fmt in ("bfp4", "bfp8")
+        and ex.formats[layer, DOWN] == fmt
     )
 
 
@@ -168,13 +172,27 @@ class ExpertBanks:
         self.pack = None
         banks = device.dram_grid_size()
         if kernel_pack(ex, layer, c, banks.x * banks.y):
-            self.pack = kernels.pack_moe(
-                device,
-                _bank(ex, layer, GU, c, up_first=True),
-                _bank(ex, layer, DOWN, c, up_first=False),
-                gu_bias=None,
-                kblock=False,
-            )
+            fmt = ex.formats[layer, GU]
+            dt = ttnn.bfloat8_b if fmt == "bfp8" else ttnn.bfloat4_b
+            mc_root = os.environ.get("TENSIX_MOE_CACHE") or os.environ.get("TENSIX_MOE_CACHE_DIR")
+            cdir = Path(mc_root) / f"layer_{layer:02d}" if mc_root else None
+            kw_dt = {"dtype": dt} if fmt == "bfp8" else {}
+            if cdir is not None and (cdir / "meta.json").is_file():
+                from moe import moe8
+
+                self.pack = moe8.pack_cached(
+                    device, cdir, cores_per_bank=min(3, (c.dim // TILE) // (banks.x * banks.y)), kblock=False, verify=False, **kw_dt
+                )
+            else:
+                self.pack = kernels.pack_moe(
+                    device,
+                    _bank(ex, layer, GU, c, up_first=True),
+                    _bank(ex, layer, DOWN, c, up_first=False),
+                    gu_bias=None,
+                    kblock=False,
+                    cache=cdir,
+                    **kw_dt,
+                )
         else:
 
             def upload(proj):
@@ -218,8 +236,11 @@ def _read_pack(pack):
         rows = ttnn.to_torch(pack[name]).reshape(-1, banks, 64)
         return rows.transpose(0, 1).contiguous().view(banks, -1).numpy()
 
+    tb = int(pack.get("tb", 576))
+    val_fn = moe8.bfp8_values if tb == 1088 else moe8.bfp4_values
+
     def matrix(data, rows, cols):
-        tiles = moe8.bfp4_values(data.reshape(rows, cols, 576))
+        tiles = val_fn(data.reshape(rows, cols, tb))
         return torch.from_numpy(tiles.transpose(0, 2, 1, 3).reshape(rows * TILE, cols * TILE))
 
     gu, down = bank_bytes("gu"), bank_bytes("dn")
@@ -233,7 +254,7 @@ def _read_pack(pack):
             offset = int(offsets[e, b])
             for pair in range(0, count, group_width // 2):
                 pairs = min(group_width // 2, count - pair)
-                size = kt * pairs * 2 * 576
+                size = kt * pairs * 2 * tb
                 values = matrix(gu[b, offset : offset + size], kt, 2 * pairs)
                 begin = (start + pair) * TILE
                 for j, dest in enumerate((gate, up)):
@@ -244,8 +265,8 @@ def _read_pack(pack):
             first = pack["dn_cols"][b][0]
             for col, width in pack["dn_core"][b]:
                 if width:
-                    offset = (e * pack["dn_width"] + col) * it * 576
-                    values = matrix(down[b, offset : offset + width * it * 576], it, width)
+                    offset = (e * pack["dn_width"] + col) * it * tb
+                    values = matrix(down[b, offset : offset + width * it * tb], it, width)
                     d[:, (first + col) * TILE : (first + col + width) * TILE] = values
         yield from (gate.T, up.T, d.T)
 
@@ -316,9 +337,11 @@ def _kernel_route(logits, c):
 
     shape = [1, 1, logits.shape[-2], c.top_k]
 
+    mc = ttnn.L1_MEMORY_CONFIG if logits.shape[-2] == 1 else ttnn.DRAM_MEMORY_CONFIG
+
     def buffer(dtype):
         return ttnn.allocate_tensor_on_device(
-            ttnn.Shape(shape), dtype, ttnn.TILE_LAYOUT, logits.device(), ttnn.DRAM_MEMORY_CONFIG
+            ttnn.Shape(shape), dtype, ttnn.TILE_LAYOUT, logits.device(), mc
         )
 
     ids, prob = buffer(ttnn.uint16), buffer(ttnn.bfloat16)
@@ -487,13 +510,15 @@ class RoutedExperts:
         )
         self.workspace = workspace if workspace is not None else GroupedWorkspace()
         self.router = ops.matrix(device, ex.get(ex.name(layer, "router.proj")), "bf16")
+        scale_raw = ex.get(ex.name(layer, "router.scale"))
         self.scale = ttnn.as_tensor(
-            ex.get(ex.name(layer, "router.scale")).reshape(1, 1, 1, c.dim),
+            scale_raw.reshape(1, 1, 1, c.dim),
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             device=device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        self.router_norm_w = ops.norm_weight(device, scale_raw) if kernels.enabled() else None
         self.banks = ExpertBanks(ex, layer, c, device)
         if self.banks.pack is None:
             self.sparsity = ttnn.zeros(
@@ -509,6 +534,23 @@ class RoutedExperts:
         """Normalize and scale the residual before producing a tile of unrounded router scores."""
         import ttnn
 
+        fr = kernels.fast_rmsnorm_mod() if residual.shape[-2] == 1 else None
+        if (
+            fr is not None
+            and self.router_norm_w is not None
+            and residual.dtype == ttnn.bfloat16
+            and isinstance(self.router, kernels.Weight)
+        ):
+            x = fr.rms_norm(
+                residual,
+                self.router_norm_w,
+                self.cfg.eps,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+                scalar=self.cfg.dim**-0.5,
+            )
+            out = self.router(x, "hifi4", ttnn.L1_MEMORY_CONFIG, out32=True)
+            ttnn.deallocate(x)
+            return ops.rows(out, 1)
         x = ops.rms_norm(ttnn.typecast(residual, ttnn.float32), None, self.cfg.eps)
         x = ttnn.multiply(x, ttnn.typecast(self.scale, ttnn.float32))
         x = ttnn.multiply(x, self.cfg.dim**-0.5)
@@ -554,8 +596,65 @@ class RoutedExperts:
             fid = self.expert_fidelity
             extra = {"loaders": self.moe_loaders} if self.moe_loaders is not None else {}
             if rows == 1:
+                mf = None
+                if (
+                    not extra
+                    and not pack.get("gu_bias", False)
+                    and not pack.get("kblock", False)
+                    and not pack.get("dn8", False)
+                    and 1 <= c.top_k <= 16
+                ):
+                    try:
+                        from moe import moe_fast as _mf
+
+                        if hasattr(_mf, "gate_up_fast") and hasattr(_mf, "down_fast"):
+                            g_cnt, ncmax = moe8.gu_groups(pack["I"] // TILE, pack["banks"])
+                            if g_cnt == 1 and ncmax <= 8:
+                                mf = _mf
+                    except ImportError:
+                        mf = None
+                if mf is not None:
+                    kt = pack["H"] // TILE
+                    it = pack["I"] // TILE
+                    kw_gu = max(v for v in (8, 4, 2, 1) if kt % v == 0)
+                    kw_dn = max(v for v in (8, 4, 2, 1) if it % v == 0)
+                    g = self.device.compute_with_storage_grid_size()
+                    max_cpb = (g.x * g.y) // pack["banks"]
+                    cpb = min(4, c.top_k, max_cpb) if (g.x * g.y >= 100 and c.top_k >= 4) else pack["cpb"]
+                    split_last = cpb == 2 and (c.top_k % 2 == 1)
+                    ffid = fid
+                    h = mf.gate_up_fast(
+                        z,
+                        pack,
+                        ids,
+                        w,
+                        c.top_k,
+                        cpb=cpb,
+                        kw=kw_gu,
+                        ring=2,
+                        xrows=1,
+                        fidelity=ffid,
+                        act="gelu_tanh",
+                        split_last=split_last,
+                        compact=False,
+                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                    )
+                    out = mf.down_fast(
+                        h,
+                        pack,
+                        ids,
+                        c.top_k,
+                        kw=kw_dn,
+                        ring=2,
+                        xrows=1,
+                        fidelity=ffid,
+                        compact=False,
+                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                    )
+                    ttnn.deallocate(h)
+                    return ops.rows(out, 1)
                 h = moe8.gate_up(z, pack, ids, w, c.top_k, act="gelu_tanh", fidelity=fid, **extra)
-                return _call_moe8_down(
+                out = _call_moe8_down(
                     moe8.down,
                     h,
                     pack,
@@ -565,6 +664,8 @@ class RoutedExperts:
                     split_share=self.moe_down_split_share,
                     **extra,
                 )
+                ttnn.deallocate(h)
+                return out
             z = ttnn.fill_implicit_tile_padding(z, 0.0)
             h = moe8.gate_up_rows(
                 z, pack, ids, w, c.top_k, rows, act="gelu_tanh", fidelity=fid, **extra
