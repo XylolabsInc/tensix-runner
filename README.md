@@ -251,6 +251,14 @@ output width does not split into whole tiles is kept whole on both chips. Use th
 the p300 mesh graph descriptor. Gemma 4's DRAM plan counts each chip's share.
 `--kernels` runs on one chip only, and MoE expert weights are not split yet.
 
+## Four chips (experimental)
+
+Use the same commands with `--chips 4`, four visible devices and a 1 x 4 line
+descriptor that fits the live links. Set `TT_MESH_GRAPH_DESC_PATH` before starting
+the process. Test the line with an all-gather first. Each chip gets a quarter of
+the output columns when the width is divisible by 128. Other widths and the KV
+cache stay replicated. Check greedy tokens before benchmarking a new placement.
+
 ## Compare with transformers
 
 ```

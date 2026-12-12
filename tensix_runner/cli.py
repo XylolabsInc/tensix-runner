@@ -1496,9 +1496,9 @@ def _kernel_args(p, help_text="a tensix-kernels checkout to run matrices with it
         "--chips",
         type=int,
         default=1,
-        choices=(1, 2),
-        help="run on this many visible chips as one tensor-parallel mesh (matrices split by "
-        "output columns; set TT_VISIBLE_DEVICES to the two chips of one p300c board)",
+        choices=(1, 2, 4),
+        help="split output columns over a 1 x N mesh. Set TT_VISIBLE_DEVICES to the N chips "
+        "and TT_MESH_GRAPH_DESC_PATH to the matching line descriptor",
     )
     p.add_argument(
         "--kernels",
