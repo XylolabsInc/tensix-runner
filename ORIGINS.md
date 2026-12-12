@@ -25,9 +25,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 225 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 233 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 220 | 0 | documentation |
+| `README.md` | ours |  | 225 | 0 | documentation |
 | `docs/ming-image-export.md` | ours |  | 111 | 0 | Ming-Image-0.2-Design bundle schema, pipeline and checks |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
 | `docs/worker-protocol.md` | ours |  | 232 | 1 | the worker's wire contract, protocol 1 |
@@ -170,6 +170,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_families.py` | ours |  | 29 | 1 | Every model class's prefill and decode reach only methods the class has (borrowed methods included) |
 | `tests/test_flung.py` | ours |  | 157 | 11 | FLUNG-8B RoPE, SwiGLU, manifest, and sampling host tests |
 | `tests/test_forecast_worker.py` | ours |  | 218 | 6 | Chronos-3 forecast requests in the worker, on the host |
+| `tests/test_four_chip_cli.py` | ours |  | 32 | 3 | Four-chip CLI and 1 x 4 mesh creation unit tests |
 | `tests/test_gemma4.py` | ours |  | 182 | 15 | Gemma 4 on the host: which layer's KV cache each layer reads, the RoPE frequencies of both layer types (against transformers where it is installed), and gemma-4-12B's KV heads, keys as values and loading without per-layer inputs |
 | `tests/test_gemma4_moe.py` | ours |  | 475 | 14 | Gemma 4 expert packing, routing and memory layout tests |
 | `tests/test_generate.py` | ours |  | 101 | 3 | The chat template, the stop tokens and the greedy loop's bookkeeping, on the host |
@@ -364,6 +365,7 @@ layer streaming was reached from `load`, the same way.
 `CHANGELOG.md`, `tensix_runner/pcc.py` and `tests/test_packed_load.py` were counted again on 2026-12-12 after the
 Qwen3.5 packed-reference fix, the same way.
 `README.md` and `CHANGELOG.md` were counted again on 2026-12-12 after the TT-QuietBox 2 results table, the same way.
+`CHANGELOG.md`, `README.md`, `tensix_runner/cli.py` and `tests/test_four_chip_cli.py` were counted on 2026-12-13 after adding `--chips 4`, the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

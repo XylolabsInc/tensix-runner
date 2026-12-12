@@ -49,7 +49,7 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | Phi-4 | Phi-4-mini-instruct (BFP4) | Blackhole | layers (0, 31) with `--max-seq 4128` |
 | Qwen2.5 | Qwen2.5-7B-Instruct | Blackhole | layers |
 | GLM-4.7-Flash | GLM-4.7-Flash (BFP4) | Blackhole | layers |
-| MiniCPM5 MoE | MiniCPM5-15B-A2.5B (BFP8; BFP4 experts checked on layers 0 and 1) | Blackhole, Wormhole | full model on Blackhole, layers (0, 1) on Wormhole |
+| MiniCPM5 MoE | MiniCPM5-15B-A2.5B (BFP8; BFP4 experts run on layers 0 and 1) | Blackhole, Wormhole | full model on Blackhole, layers (0, 1) on Wormhole |
 | Granite | granite-3.3-8b-instruct (BFP8) | Blackhole | layers |
 | Ministral 3 | Ministral-3-14B-Instruct-2512 (text BFP4) | Blackhole | layers (0, 39) |
 | gpt-oss | gpt-oss-20b (BFP4) | Blackhole | layers (0, 1) |
@@ -76,10 +76,10 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | LFM3 | LFM3-1.7B (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
 | LFM3 | LFM3-Omni-2B text decoder (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
 | Granite Embedding Vision (`embed`: texts, images, `--multi-vector`) | granite-embedding-748m-vision-r2 (BFP8) | Blackhole | full model for texts; images with 4 of 27 vision layers (on Wormhole ttsim one token of a 208-token document drifts in text layers 10-21, PCC 0.964; unexplained) |
-| Z-Image-Turbo (`image`, worker `image_generate`) | Z-Image-Turbo (BFP8) | Blackhole | full pipeline at 256x256 with 2 steps: latent PCC 0.9997 and RGB PSNR 43.4 dB against the CPU reference; on a reduced bundle the worker and `image` give identical pixels; on silicon 256x256 is checked, and 1024x1024 gives wrong images (fix pending) |
+| Z-Image-Turbo (`image`, worker `image_generate`) | Z-Image-Turbo (BFP8) | Blackhole | full pipeline at 256x256 with 2 steps: latent PCC 0.9997 and RGB PSNR 43.4 dB against the CPU reference; on a reduced bundle the worker and `image` give identical pixels; on silicon 256x256 runs, and 1024x1024 gives wrong images (fix pending) |
 | GigaChat4 | GigaChat4-37B-A4B (BFP4 routed experts) | Blackhole | full model: greedy 8 equal on 5 of 8 prompts, the other 3 split at ties |
 | GLM-4.6V | GLM-4.6V-Flash text decoder (BFP8, BFP4) | Blackhole | full model (BFP8) |
-| Ming-Image (text-to-image, `tensix-runner image`) | Ming-Image-0.2-Design (BFP8) | Blackhole, Wormhole | layers; staged end-to-end on a reduced copy on Blackhole (RGBA PSNR 49.7 dB against the reference); on Blackhole silicon 256x256 is checked (RGBA PSNR 36.6 dB against the CPU reference), and larger sizes share Z-Image's VAE, whose 1024x1024 fix is pending |
+| Ming-Image (text-to-image, `tensix-runner image`) | Ming-Image-0.2-Design (BFP8) | Blackhole, Wormhole | layers; staged end-to-end on a reduced copy on Blackhole (RGBA PSNR 49.7 dB against the reference); on Blackhole silicon 256x256 reaches RGBA PSNR 36.6 dB against the CPU reference, and larger sizes share Z-Image's VAE, whose 1024x1024 fix is pending |
 
 **Experimental.** GigaChat4-37B-A4B and its base share the `gigachat4` loader for BFP8 and mixed BFP4 exports, with greedy decoding and device sampling (`--temperature` or `--do-sample`; the worker's `temperature` or `do_sample`).
 A folder that does not fit one chip's DRAM runs with layer streaming in the default eager path,
@@ -90,7 +90,7 @@ For GigaChat4, `pcc --prompt-ids @ids.json` takes a JSON array of token IDs. Wit
 
 GLM-4.6V-Flash text support is experimental. It accepts BFP4 and BFP8 exports and decodes greedily by
 default; `--temperature` or `--do-sample` samples on the device with `--top-k` from 1 to 32. On
-Blackhole ttsim the BFP8 export's full-model greedy 8 equals transformers; Wormhole is not checked yet.
+Blackhole ttsim the BFP8 export's full-model greedy 8 equals transformers; Wormhole has not run yet.
 
 ## Results on a TT-QuietBox 2 (Blackhole)
 
@@ -205,7 +205,7 @@ normalizes that prefix. Ctrl-C cancels and exits 130.
 tensix-runner image EXPORT_DIR "a red cube on a table" --out cube.png --size 256x256 --steps 9 --seed 42
 ```
 
-1024x1024 gives wrong images on Blackhole silicon (fix pending); 256x256 is checked on silicon.
+1024x1024 gives wrong images on Blackhole silicon (fix pending); 256x256 runs on silicon.
 
 Use a Z-Image-Turbo bundle ([export schema](docs/zimage-export.md)). `--size` must be one of the
 bundle's supported shapes (default 1024x1024), `--steps` is 2 to 100 (default 9) and `--guidance`
@@ -313,7 +313,7 @@ tensix-runner check exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --device   # and th
 `check` passes when every matrix, the LM head included, comes back bit for bit after packing at its format. Only
 `--host` covers bf16 matrices. `--layers 0,1` limits the layers, not the head.
 
-An export packed by `tensix_bfp.packed` (a `tensix_pack.json` beside the shards, BFP matrices stored as U8 tile records; a packed Qwen3-0.6B BFP4 export is 58 % of the size of its bf16-grid release) loads for every family except inkling2_loop, Cohere Transcribe and Kandinsky-ImageSR, which refuse it: each record is validated and decoded, band by band, to the bf16 grid of the unpacked export (`-0.0` loads as `+0.0`). `pcc` builds its transformers reference from the decoded tensors; Chronos-3's reference refuses a packed export.
+An export packed by `tensix_bfp.packed` (a `tensix_pack.json` beside the shards, BFP matrices stored as U8 tile records; a packed Qwen3-0.6B BFP4 export is 58 % of the size of its bf16-grid release) loads for every family except inkling2_loop, Cohere Transcribe and Kandinsky-ImageSR, which refuse it: each record is hash-matched and decoded, band by band, to the bf16 grid of the unpacked export (`-0.0` loads as `+0.0`). `pcc` builds its transformers reference from the decoded tensors; Chronos-3's reference refuses a packed export.
 
 ## Command options
 

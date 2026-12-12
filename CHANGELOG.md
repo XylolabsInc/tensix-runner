@@ -2,6 +2,14 @@
 
 ## Unreleased
 ### Added
+- `--chips 4` on `pcc`, `run`, `chat` and `bench`: tensor parallel over four visible chips as one 1 x 4 mesh (1D
+  fabric, with a 1 x 4 descriptor such as `p300_x2_mesh_graph_descriptor.textproto`). Each matrix keeps a quarter of
+  its output columns when the width is divisible by 128; other widths and the KV cache stay replicated. On four
+  Blackhole chips of a TT-QuietBox 2 (2 x p300c, stock clocks, traced plain decode, batch 1, TT-NN 0.83.0),
+  gemma-4-31B BFP8 reaches 1391.05 tok/s prefill (pp512) and 15.58 / 14.57 tok/s decode (tg128 at depth 0 / 4096,
+  226.1 W, 14.56 J/tok) with layer PCC 0.999991 or higher on layers 0, 30 and 59 and greedy 31 of 32 equal plus
+  1 bf16 tie (0 other differences); gemma-4-31B BFP4 reaches 1398.69 tok/s prefill and 15.86 / 14.80 tok/s decode
+  (220.2 W, 13.96 J/tok) with layer PCC 0.999990 or higher and greedy 32 of 32 equal.
 - README: measured results on a TT-QuietBox 2 for six models (Qwen3-4B, Llama-3.1-8B, Qwen3.5-9B, gemma-4-12B,
   gemma-4-26B-A4B and gemma-4-31B on two chips), each row linked to its model card.
 - Automatic layer streaming for a whole GigaChat4 folder that does not fit device DRAM; streamed
