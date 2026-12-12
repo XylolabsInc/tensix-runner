@@ -81,7 +81,10 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | GLM-4.6V | GLM-4.6V-Flash text decoder (BFP8, BFP4) | Blackhole | full model (BFP8) |
 | Ming-Image (text-to-image, `tensix-runner image`) | Ming-Image-0.2-Design (BFP8) | Blackhole, Wormhole | layers; staged end-to-end on a reduced copy on Blackhole (RGBA PSNR 49.7 dB against the reference); on Blackhole silicon 256x256 is checked (RGBA PSNR 36.6 dB against the CPU reference), and larger sizes share Z-Image's VAE, whose 1024x1024 fix is pending |
 
-**Experimental.** GigaChat4-37B-A4B and its base share the `gigachat4` loader for BFP8 and mixed BFP4 exports, with greedy decoding and device sampling (`--temperature` or `--do-sample`; the worker's `temperature` or `do_sample`). The all-BFP8 export is a control for selected layers or devices with more DRAM. On Blackhole ttsim the mixed BFP4 export's full-model greedy 8 equals transformers on 5 of 8 prompts; prompts 1 and 3 split at near-ties one bf16 step apart, and prompt 7 at an exact tie in the reference. The checkpoint is under the Noncommercial License 1.0, so its exports are for noncommercial use only.
+**Experimental.** GigaChat4-37B-A4B and its base share the `gigachat4` loader for BFP8 and mixed BFP4 exports, with greedy decoding and device sampling (`--temperature` or `--do-sample`; the worker's `temperature` or `do_sample`).
+A folder that does not fit one chip's DRAM runs with layer streaming in the default eager path,
+which is slow because streamed layers are uploaded each step.
+The all-BFP8 export is a control for selected layers or devices with more DRAM. On Blackhole ttsim the mixed BFP4 export's full-model greedy 8 equals transformers on 5 of 8 prompts; prompts 1 and 3 split at near-ties one bf16 step apart, and prompt 7 at an exact tie in the reference. The checkpoint is under the Noncommercial License 1.0, so its exports are for noncommercial use only.
 
 For GigaChat4, `pcc --prompt-ids @ids.json` takes a JSON array of token IDs. With `--layers`, add `--attention-keys` to compare the last prefill query and each decode query on the selected MLA layers. For example, an array of 2,049 IDs with `--layers 3 --prefill 2048 --decode 1 --attention-keys` crosses the first sparse-attention boundary. Add `--free-running` to a `--greedy` check to let each model use its own generated prefix.
 

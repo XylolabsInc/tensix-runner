@@ -25,9 +25,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 219 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 221 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 199 | 0 | documentation |
+| `README.md` | ours |  | 202 | 0 | documentation |
 | `docs/ming-image-export.md` | ours |  | 111 | 0 | Ming-Image-0.2-Design bundle schema, pipeline and checks |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
 | `docs/worker-protocol.md` | ours |  | 232 | 1 | the worker's wire contract, protocol 1 |
@@ -45,7 +45,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/__init__.py` | ours |  | 3 | 1 | tensix-runner: Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices through ttnn |
 | `tensix_runner/__main__.py` | ours |  | 1 | 1 |  |
 | `tensix_runner/bfp.py` | adapted | Xylolabs' tensix-bfp-gptq, `tensix_bfp/bfp.py` at `d67a977`, Apache-2.0 | 24 | 1 | `bfp()` as is; `on_grid()` reduced to the formats the runner loads |
-| `tensix_runner/cli.py` | ours |  | 831 | 14 | tensix-runner's command line |
+| `tensix_runner/cli.py` | ours |  | 834 | 14 | tensix-runner's command line |
 | `tensix_runner/device.py` | ours |  | 62 | 8 |  |
 | `tensix_runner/embedding.py` | ours |  | 100 | 1 | Text embedding batches and CLI |
 | `tensix_runner/export.py` | ours |  | 509 | 4 |  |
@@ -59,7 +59,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/image_api.py` | ours |  | 131 | 2 | Image pipeline interface, validation, and PNG output |
 | `tensix_runner/kernels.py` | ours |  | 97 | 3 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 83 | 8 | A layer's paged KV cache for one sequence |
-| `tensix_runner/models/__init__.py` | ours |  | 107 | 1 | The model families, by the checkpoint's model_type |
+| `tensix_runner/models/__init__.py` | ours |  | 113 | 1 | The model families, by the checkpoint's model_type |
 | `tensix_runner/models/chronos3.py` | ours |  | 173 | 8 | Chronos-3 encoder and forecast head |
 | `tensix_runner/models/chronos3_export.py` | ours |  | 166 | 2 | Chronos-3 export validation and weight packing |
 | `tensix_runner/models/chronos3_inputs.py` | ours |  | 96 | 5 | Time series patches and forecast inputs |
@@ -73,7 +73,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/gigachat4_export.py` | ours |  | 173 | 3 | GigaChat4 checkpoint declarations and DRAM planning |
 | `tensix_runner/models/gigachat4_moe.py` | ours |  | 59 | 4 | Clipped SwiGLU and sparse device routing and experts |
 | `tensix_runner/models/gigachat4_pcc.py` | ours | [ai-sage pinned public reference](https://huggingface.co/ai-sage/GigaChat4-37B-A4B-bf16/tree/1d0e8225215d3f23b889c3140a1cd0b1ddb52003) | 62 | 3 | CPU reference loader for the pinned Transformers implementation |
-| `tensix_runner/models/gigachat4_stream.py` | ours |  | 37 | 1 | Full-checkpoint validation streaming layers when the weights do not fit DRAM |
+| `tensix_runner/models/gigachat4_stream.py` | ours |  | 56 | 1 | Full-checkpoint validation streaming layers when the weights do not fit DRAM |
 | `tensix_runner/models/glm47.py` | ours |  | 149 | 12 | GLM-4.7-Flash decoder, latent attention and paged cache |
 | `tensix_runner/models/glm47_export.py` | ours |  | 186 | 3 | GLM tensor layout, weight packing and DRAM fit checks |
 | `tensix_runner/models/glm47_moe.py` | ours |  | 127 | 6 | GLM shared and routed experts with optional kernels |
@@ -173,7 +173,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_gemma4.py` | ours |  | 182 | 15 | Gemma 4 on the host: which layer's KV cache each layer reads, the RoPE frequencies of both layer types (against transformers where it is installed), and gemma-4-12B's KV heads, keys as values and loading without per-layer inputs |
 | `tests/test_gemma4_moe.py` | ours |  | 475 | 14 | Gemma 4 expert packing, routing and memory layout tests |
 | `tests/test_generate.py` | ours |  | 101 | 3 | The chat template, the stop tokens and the greedy loop's bookkeeping, on the host |
-| `tests/test_gigachat4.py` | ours |  | 209 | 7 | Synthetic checkpoint, exact packing, and generation coverage |
+| `tests/test_gigachat4.py` | ours |  | 316 | 8 | Synthetic checkpoint, exact packing, and generation coverage |
 | `tests/test_glm47_attention.py` | ours |  | 107 | 4 | Latent attention, cache and expert conversion tests |
 | `tests/test_glm47_export.py` | ours |  | 141 | 7 | GLM export layout, packing and prompt tests |
 | `tests/test_glm47_moe.py` | ours |  | 121 | 3 | Expert routing and kernel packing tests |
@@ -358,6 +358,9 @@ the float32 residual stream, the same way.
 The Ming-Image-0.2-Design change (`tensix_runner/models/ming_image/`, `tools/ming_image/`, `docs/ming-image-export.md`,
 `tests/test_ming_image.py` and the files it touches, including the shared Z-Image modules) was counted on 2026-12-12
 against tt-metal v0.81.1; both columns of those rows are current.
+`CHANGELOG.md`, `README.md`, `tensix_runner/cli.py`, `tensix_runner/models/__init__.py`,
+`tensix_runner/models/gigachat4_stream.py` and `tests/test_gigachat4.py` were counted again on 2026-12-12 after GigaChat4
+layer streaming was reached from `load`, the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

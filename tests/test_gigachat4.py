@@ -25,6 +25,11 @@ def gigachat4_export(tmp_path):
     return make_gigachat4_export(tmp_path)
 
 
+@pytest.fixture(scope="module")
+def gigachat4_load_export(tmp_path_factory):
+    return make_gigachat4_export(tmp_path_factory.mktemp("gigachat4-load"))
+
+
 def make_gigachat4_export(tmp_path, layers=2):
     cfg = {
         "model_type": "gigachat4",
@@ -91,9 +96,7 @@ def make_gigachat4_export(tmp_path, layers=2):
     return write_export(tmp_path / "giga", tensors, formats, cfg)
 
 
-def test_load_layout_and_formats(gigachat4_export, monkeypatch):
-    from tensix_runner.models import gigachat4
-
+def test_load_layout_and_formats(gigachat4_export):
     ex = Export(gigachat4_export)
     layout = ex.gigachat4
     assert (layout.cfg.mla, layout.cfg.dsa) == ({1}, {1})
@@ -104,8 +107,195 @@ def test_load_layout_and_formats(gigachat4_export, monkeypatch):
     mixed, need, largest = dram_budget(layout, (0, 1), True, 64, 4)
     eight, _, _ = dram_budget(layout, (0, 1), True, 64, 4, experts="bfp8")
     assert 0 < largest <= mixed < need and mixed < eight
+
+
+@pytest.mark.parametrize("resident", [(1,), ()])
+@pytest.mark.parametrize("options", [{}, {"layers": None, "head": True, "trace": False}])
+@pytest.mark.parametrize("need,largest,free,contiguous", [(5, 1, 4, 3), (4, 3, 4, 2)])
+def test_load_streams_when_whole_model_does_not_fit(
+    gigachat4_load_export, monkeypatch, capsys, need, largest, free, contiguous, resident, options
+):
+    from tensix_runner.models import gigachat4, gigachat4_stream
+
+    ex = Export(gigachat4_load_export)
+    device = object()
+    gib, banks = 1024**3, 4
+    view = SimpleNamespace(
+        total_bytes_free_per_bank=free * gib,
+        largest_contiguous_bytes_free_per_bank=contiguous * gib,
+    )
+    dram = object()
+
+    def memory_view(dev, buffer):
+        assert dev is device and buffer is dram
+        return view
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ttnn",
+        SimpleNamespace(BufferType=SimpleNamespace(DRAM=dram), get_memory_view=memory_view),
+    )
+    monkeypatch.setattr(gigachat4_stream.kernels, "enabled", lambda: False)
+    monkeypatch.setattr(gigachat4_stream, "info", lambda dev: SimpleNamespace(dram_banks=banks))
+    budgets, choices = [], []
+
+    def budget(*args):
+        budgets.append(args)
+        return 0, need * gib, largest * gib
+
+    def choose(*args):
+        choices.append(args)
+        return resident
+
+    monkeypatch.setattr(gigachat4_stream, "dram_budget", budget)
+    monkeypatch.setattr(gigachat4_stream, "resident_layers", choose)
+    monkeypatch.setattr(gigachat4, "GigaChat4", lambda *args, **kw: pytest.fail("whole model"))
+    monkeypatch.setattr(gigachat4_stream, "StreamedGigaChat4", lambda *args: args)
+    result = models.load(ex, device, max_seq=64, **options)
+    assert result == (ex, device, 64, resident)
+    assert budgets == [(ex.gigachat4, (0, 1), True, 64, banks)]
+    assert choices == [(ex.gigachat4, 64, banks, free * gib, contiguous * gib)]
+    detail = (
+        f"; largest allocation needs {largest:.2f} GiB per bank, {contiguous:.2f} GiB contiguous"
+        if largest > contiguous
+        else ""
+    )
+    assert capsys.readouterr().err == (
+        f"gigachat4: {len(resident)} of 2 layers resident, "
+        f"{2 - len(resident)} streamed from host each step "
+        f"(the folder needs {need * banks:.2f} GiB of device DRAM, "
+        f"{free * banks:.2f} GiB free{detail})\n"
+    )
+
+
+def test_load_whole_model_when_dram_fits(gigachat4_load_export, monkeypatch, capsys):
+    from tensix_runner.models import gigachat4, gigachat4_stream
+
+    ex, device = Export(gigachat4_load_export), object()
+    view = SimpleNamespace(total_bytes_free_per_bank=20, largest_contiguous_bytes_free_per_bank=10)
+    ttnn = SimpleNamespace(BufferType=SimpleNamespace(DRAM=0), get_memory_view=lambda *_: view)
+    monkeypatch.setitem(sys.modules, "ttnn", ttnn)
+    monkeypatch.setattr(
+        gigachat4_stream.kernels, "enabled", lambda: pytest.fail("streaming selected")
+    )
+    monkeypatch.setattr(gigachat4_stream, "info", lambda _: SimpleNamespace(dram_banks=4))
+    monkeypatch.setattr(gigachat4_stream, "dram_budget", lambda *_: (0, 20, 10))
+    monkeypatch.setattr(
+        gigachat4_stream, "resident_layers", lambda *_: pytest.fail("streaming selected")
+    )
     monkeypatch.setattr(gigachat4, "GigaChat4", lambda e, d, **kw: (e, d, kw))
-    assert models.load(ex, None, max_seq=64) == (ex, None, {"max_seq": 64})
+    assert models.load(ex, device, max_seq=64, trace=False) == (
+        ex,
+        device,
+        {"max_seq": 64, "trace": False},
+    )
+    assert capsys.readouterr().err == ""
+
+
+def test_load_streaming_needs_room_for_a_layer(gigachat4_load_export, monkeypatch, capsys):
+    from tensix_runner.models import gigachat4_stream
+
+    gib = 1024**3
+    view = SimpleNamespace(
+        total_bytes_free_per_bank=3 * gib, largest_contiguous_bytes_free_per_bank=2 * gib
+    )
+    ttnn = SimpleNamespace(BufferType=SimpleNamespace(DRAM=0), get_memory_view=lambda *_: view)
+    monkeypatch.setitem(sys.modules, "ttnn", ttnn)
+    monkeypatch.setattr(gigachat4_stream.kernels, "enabled", lambda: False)
+    monkeypatch.setattr(gigachat4_stream, "info", lambda _: SimpleNamespace(dram_banks=4))
+    monkeypatch.setattr(gigachat4_stream, "dram_budget", lambda *_: (0, 4 * gib, gib))
+    with pytest.raises(ValueError, match="needs DRAM for the head, rotary tables and a layer"):
+        models.load(Export(gigachat4_load_export), None, max_seq=64)
+    assert capsys.readouterr().err == ""
+
+
+def test_load_refuses_kernels_with_streaming(gigachat4_load_export, monkeypatch, capsys):
+    from tensix_runner.models import gigachat4_stream
+
+    view = SimpleNamespace(total_bytes_free_per_bank=20, largest_contiguous_bytes_free_per_bank=10)
+    ttnn = SimpleNamespace(BufferType=SimpleNamespace(DRAM=0), get_memory_view=lambda *_: view)
+    monkeypatch.setitem(sys.modules, "ttnn", ttnn)
+    monkeypatch.setattr(gigachat4_stream, "info", lambda _: SimpleNamespace(dram_banks=4))
+    monkeypatch.setattr(gigachat4_stream, "dram_budget", lambda *_: (0, 21, 10))
+    monkeypatch.setattr(gigachat4_stream.kernels, "enabled", lambda: True)
+    with pytest.raises(NotImplementedError, match="--kernels with layer streaming"):
+        models.load(Export(gigachat4_load_export), None, max_seq=64)
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("selection", [{"layers": [0]}, {"layers": []}, {"head": False}])
+def test_load_selected_layers_keeps_dram_error(
+    gigachat4_load_export, monkeypatch, capsys, selection
+):
+    from tensix_runner.models import gigachat4, gigachat4_stream
+
+    ex, device = Export(gigachat4_load_export), object()
+    view = SimpleNamespace(total_bytes_free_per_bank=20, largest_contiguous_bytes_free_per_bank=10)
+    ttnn = SimpleNamespace(BufferType=SimpleNamespace(DRAM=0), get_memory_view=lambda *_: view)
+    monkeypatch.setitem(sys.modules, "ttnn", ttnn)
+    monkeypatch.setattr(gigachat4, "info", lambda _: SimpleNamespace(dram_banks=4))
+    monkeypatch.setattr(gigachat4, "dram_budget", lambda *_: (0, 21, 10))
+    monkeypatch.setattr(gigachat4_stream, "info", lambda _: pytest.fail("streaming considered"))
+    with pytest.raises(ValueError, match="gigachat4: requires 84 DRAM bytes"):
+        models.load(ex, device, max_seq=64, **selection)
+    assert capsys.readouterr().err == ""
+
+
+def test_load_refuses_trace_before_streaming(gigachat4_load_export, monkeypatch):
+    from tensix_runner.models import gigachat4_stream
+
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace())
+    monkeypatch.setattr(gigachat4_stream, "info", lambda _: pytest.fail("streaming considered"))
+    with pytest.raises(NotImplementedError, match="gigachat4: traced decode"):
+        models.load(Export(gigachat4_load_export), None, max_seq=64, trace=True)
+
+
+@pytest.mark.parametrize("max_seq", [0, 129, True, 1.5])
+def test_load_keeps_invalid_context_error(gigachat4_load_export, monkeypatch, max_seq):
+    from tensix_runner.models import gigachat4_stream
+
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace())
+    monkeypatch.setattr(gigachat4_stream, "info", lambda _: pytest.fail("streaming considered"))
+    with pytest.raises(ValueError, match="outside 1..128"):
+        models.load(Export(gigachat4_load_export), None, max_seq=max_seq)
+
+
+@pytest.mark.parametrize("option", ["bfp4_lofi", "head_lofi", "topk_swar", "passes", "kernels"])
+def test_load_refuses_unsupported_options(gigachat4_load_export, option):
+    with pytest.raises(NotImplementedError, match=option.replace("_", "-")):
+        models.load(Export(gigachat4_load_export), None, **{option: True})
+
+
+@pytest.mark.parametrize("flags", [["--layers", "1", "--greedy", "1"], ["--drift"]])
+def test_pcc_inspection_keeps_all_layers_resident(gigachat4_load_export, monkeypatch, flags):
+    from tensix_runner import device
+
+    dev = object()
+    monkeypatch.delenv("TENSIX_KERNELS", raising=False)
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace(close_device=lambda _: None))
+    monkeypatch.setattr(device, "open_device", lambda *args, **kw: dev)
+    monkeypatch.setattr(device, "info", lambda _: "stub device")
+
+    def check_load(export, device, **kw):
+        assert device is dev
+        assert tuple(kw["layers"]) == (0, 1)
+        raise ValueError("whole model selected")
+
+    monkeypatch.setattr(models, "load", check_load)
+    with pytest.raises(ValueError, match="whole model selected"):
+        cli.main(
+            [
+                "pcc",
+                str(gigachat4_load_export),
+                "--prompt-ids",
+                "1,2,3,4",
+                "--prefill",
+                "2",
+                "--decode",
+                "0",
+                *flags,
+            ]
+        )
 
 
 def test_fused_gdn_row_order_preserves_grid(gigachat4_export):

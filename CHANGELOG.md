@@ -2,6 +2,8 @@
 
 ## Unreleased
 ### Added
+- Automatic layer streaming for a whole GigaChat4 folder that does not fit device DRAM; streamed
+  layers are uploaded from the host on each prefill and decode step.
 - Maxwell-V1-Flash (`maxwell_moe`): MoE decoder with the 4-stream Sinkhorn mHC, the HC head and sigmoid routing with
   expert bias, for contexts up to 2048 tokens (greedy; `--kernels` and trace are refused). The full BFP4 export's
   greedy 8 equals transformers (8 of 8 steps) on a Blackhole p300c chip.

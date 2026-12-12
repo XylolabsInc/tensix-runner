@@ -947,13 +947,17 @@ def cmd_pcc(a):
         options = _lofi_options(a)
         if a.window and ex.model_type == "lfm3":
             options["window"] = a.window
+        model_layers = (
+            None if a.greedy or a.drift or ((a.verify or a.spec) and not layers) else layers or []
+        )
+        if giga and model_layers is None and (layers or a.drift):
+            # These checks inspect model.layers, so they need every selected layer resident.
+            model_layers = range(ex.gigachat4.cfg.layers)
         model = load(
             ex,
             dev,
             max_seq=max_seq,
-            layers=None
-            if a.greedy or a.drift or ((a.verify or a.spec) and not layers)
-            else layers or [],
+            layers=model_layers,
             head=a.greedy > 0 or a.verify > 0 or a.spec > 0 or a.drift or a.mtp,
             **options,
         )

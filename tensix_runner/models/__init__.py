@@ -204,7 +204,23 @@ def load(export, device, **kw):
         return MiniCPM5(export, device, **kw)
     if family == "gigachat4":
         from .gigachat4 import GigaChat4
+        from .gigachat4_stream import StreamedGigaChat4, streamed_layers
 
+        unsupported = kw.keys() - {"max_seq", "layers", "head", "trace"}
+        if unsupported:
+            flags = ", ".join(f"--{name.replace('_', '-')}" for name in sorted(unsupported))
+            raise NotImplementedError(f"gigachat4: unsupported options: {flags}")
+        max_seq = kw.get("max_seq", 1024)
+        resident = streamed_layers(
+            export,
+            device,
+            max_seq,
+            layers=kw.get("layers"),
+            head=kw.get("head", True),
+            trace=kw.get("trace", False),
+        )
+        if resident is not None:
+            return StreamedGigaChat4(export, device, max_seq, resident)
         return GigaChat4(export, device, **kw)
     if family == "glm4v_text":
         from .glm4v_text import Glm4vText

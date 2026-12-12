@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
-"""Run full-checkpoint validation when all GigaChat4 weights cannot fit in DRAM."""
+"""Run GigaChat4 with transient layers when its weights cannot fit in DRAM."""
 
+import sys
+
+from .. import kernels
+from ..device import info
 from .gigachat4 import GigaChat4, Layer
 from .gigachat4_export import dram_budget
 
@@ -27,6 +31,43 @@ def resident_layers(layout, max_seq, banks, free, contiguous):
         if streamed and all(fits((*resident, i), available) for i in streamed):
             return tuple(sorted(resident))
     raise ValueError("GigaChat4 streaming needs DRAM for the head, rotary tables and a layer")
+
+
+def streamed_layers(export, device, max_seq=1024, *, layers=None, head=True, trace=False):
+    """Choose resident layers for a whole model that does not fit, else return None."""
+    if layers is not None or not head or trace:
+        return None
+    layout = export.gigachat4
+    if type(max_seq) is not int or not 0 < max_seq <= layout.cfg.max_positions:
+        return None
+
+    import ttnn
+
+    banks = info(device).dram_banks
+    ids = tuple(range(layout.cfg.layers))
+    _, need, largest = dram_budget(layout, ids, True, max_seq, banks)
+    view = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
+    free = view.total_bytes_free_per_bank
+    contiguous = view.largest_contiguous_bytes_free_per_bank
+    if need <= free and largest <= contiguous:
+        return None
+    if kernels.enabled():
+        raise NotImplementedError("gigachat4: --kernels with layer streaming")
+    resident = resident_layers(layout, max_seq, banks, free, contiguous)
+    detail = (
+        f"; largest allocation needs {largest / 1024**3:.2f} GiB per bank, "
+        f"{contiguous / 1024**3:.2f} GiB contiguous"
+        if largest > contiguous
+        else ""
+    )
+    print(
+        f"gigachat4: {len(resident)} of {len(ids)} layers resident, "
+        f"{len(ids) - len(resident)} streamed from host each step "
+        f"(the folder needs {need * banks / 1024**3:.2f} GiB of device DRAM, "
+        f"{free * banks / 1024**3:.2f} GiB free{detail})",
+        file=sys.stderr,
+    )
+    return resident
 
 
 class StreamedGigaChat4(GigaChat4):
