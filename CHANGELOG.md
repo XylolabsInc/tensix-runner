@@ -162,6 +162,13 @@
   moves these two logits to the tie.
 
 ### Fixed
+- Z-Image-Turbo's VAE (shared by Ming-Image) decodes 1024x1024 correctly on Blackhole silicon. With 32-row height
+  slices and the activation block height left to TT-NN, the decoder's first convolution (16 to 512 channels on a
+  128x128 map) gave wrong output (PCC 0.48 against PyTorch; 0.99999 with a block height of 32 or 8-row slices), so
+  every 1024 image was noise. The 1024 decoder now admits only 8-row slices; with each stage fed the reference input,
+  all 136 stages agree at PCC 0.99996 or better, and a held-out prompt's 1024 image has a PSNR of 24.8 dB to BF16
+  (8.7 dB before). The 256 path is unchanged. `tools/zimage/vae_stages.py` and `tools/zimage/conv_slices.py` check the
+  decoder stage by stage and one convolution against PyTorch.
 - `pcc` builds the transformers reference of a packed Qwen3.5 export: a text-only model class now gets the text part
   of a composite config, as `Auto*.from_pretrained` gives it (before, `Qwen3_5Config` had no `vocab_size`).
 - Inkling-2 / Varloop exports are refused with a plain message by `run`, `chat`, `bench`, `pcc` and the worker, since

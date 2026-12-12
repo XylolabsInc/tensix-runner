@@ -25,12 +25,12 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 233 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 240 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 225 | 0 | documentation |
+| `README.md` | ours |  | 227 | 0 | documentation |
 | `docs/ming-image-export.md` | ours |  | 111 | 0 | Ming-Image-0.2-Design bundle schema, pipeline and checks |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
-| `docs/worker-protocol.md` | ours |  | 232 | 1 | the worker's wire contract, protocol 1 |
+| `docs/worker-protocol.md` | ours |  | 233 | 1 | the worker's wire contract, protocol 1 |
 | `docs/zimage-export.md` | ours |  | 180 | 0 | Z-Image-Turbo bundle schema and reference readback |
 | `pyproject.toml` | ours |  | 23 | 0 | package metadata |
 | `scripts/download.sh` | ours |  | 6 | 1 |  |
@@ -121,6 +121,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/whisper_config.py` | ours |  | 112 | 5 | Whisper export declarations and audio front-end checks |
 | `tensix_runner/models/z_image/__init__.py` | ours |  | 0 | 0 | Z-Image model package |
 | `tensix_runner/models/z_image/_metal.py` | ours |  | 32 | 8 | Launch and schedule bundled Metalium data-movement programs |
+| `tensix_runner/models/z_image/_vae_plan.py` | ours |  | 15 | 1 | VAE height-slice plan: strip rows, slice count, block height and the admitted 1024 strips |
 | `tensix_runner/models/z_image/bundle.py` | ours |  | 337 | 8 | Z-Image bundle validation and native tile loading |
 | `tensix_runner/models/z_image/caption.py` | ours |  | 61 | 5 | Z-Image tokenizer and cache-free Qwen3 prefill |
 | `tensix_runner/models/z_image/dit.py` | ours |  | 170 | 7 | Native DiT weights, projections, refiners and joint blocks |
@@ -135,7 +136,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/z_image/rng.py` | ours |  | 40 | 1 | Index-addressed Philox normal stream through generic_op and TT-NN |
 | `tensix_runner/models/z_image/rotary.cpp` | ours |  | 38 | 4 | FP32 rotary gathers and rotate-half row layout |
 | `tensix_runner/models/z_image/schedule.py` | ours |  | 27 | 2 | FP32 fixed-shift schedule and Euler update |
-| `tensix_runner/models/z_image/vae.py` | ours |  | 202 | 18 | BF16 decode-only VAE and device memory admission |
+| `tensix_runner/models/z_image/vae.py` | ours |  | 201 | 18 | BF16 decode-only VAE and device memory admission |
 | `tensix_runner/ops.py` | ours |  | 373 | 21 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
 | `tensix_runner/packed_export.py` | ours |  | 164 | 2 | tensix-bfp tile records: validation and band-wise decoding to the bf16 grid |
 | `tensix_runner/parakeet_pcc.py` | ours |  | 111 | 2 | Parakeet TDT layer kinds and greedy ids against transformers on the same export |
@@ -198,7 +199,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_origins.py` | ours |  | 20 | 4 | every tracked file is listed in ORIGINS.md exactly once |
 | `tests/test_packed_load.py` | ours |  | 232 | 7 | Packed synthetic exports decode bit for bit; record and shard refusals |
 | `tests/test_parakeet_tdt.py` | ours |  | 146 | 5 | Parakeet TDT on a tiny synthetic checkpoint against transformers; packing and transcribe entry points |
-| `tests/test_pcc.py` | ours |  | 46 | 1 | The greedy check's bookkeeping on the host: bfloat16's spacing and the tie rule |
+| `tests/test_pcc.py` | ours |  | 46 | 2 | The greedy check's bookkeeping on the host: bfloat16's spacing and the tie rule |
 | `tests/test_phi4.py` | ours |  | 242 | 6 | Phi-4 loading, LongRoPE and DRAM fit checks |
 | `tests/test_qwen2.py` | ours |  | 198 | 5 | Qwen2.5 on the host: config refusals, the DRAM budget, the biased qkv projection and the 14B guard |
 | `tests/test_qwen3.py` | ours |  | 257 | 16 | the Llama family on the host: RoPE against transformers, config refusals, loading without q/k norms |
@@ -216,13 +217,17 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_zimage_bundle.py` | ours |  | 423 | 14 | Bundle, native tile and denoise scheduling tests |
 | `tests/test_zimage_device.py` | ours |  | 260 | 8 | DiT device parity against the step-1 oracles and 256x256 fixtures |
 | `tests/test_zimage_oracles.py` | ours |  | 110 | 7 | Z-Image-Turbo host oracle parity |
-| `tests/test_zimage_vae.py` | ours |  | 188 | 9 | BF16 VAE, RGB bytes, and DRAM allocation replay checks |
+| `tests/test_zimage_vae.py` | ours |  | 191 | 9 | BF16 VAE, RGB bytes, and DRAM allocation replay checks |
+| `tests/test_zimage_vae_diagnostics.py` | ours |  | 79 | 5 | Z-Image VAE stage-check and single-convolution tools on the host |
+| `tests/test_zimage_vae_plan.py` | ours |  | 17 | 1 | Z-Image VAE slice-plan arithmetic |
 | `tools/ming_image/device_check.py` | ours |  | 261 | 14 | Ming-Image per-layer and end-to-end device checks against a reference capture |
 | `tools/ming_image/reduce_bundle.py` | ours |  | 61 | 4 | Ming-Image reduced-layer bundle copy for simulator end-to-end checks |
 | `tools/ming_image/reference.py` | ours |  | 127 | 10 | Ming-Image CPU reference capture with the upstream code |
+| `tools/zimage/conv_slices.py` | ours |  | 61 | 8 | One VAE convolution on the device against PyTorch, by strip rows and block height |
 | `tools/zimage/oracles.py` | ours |  | 72 | 2 | Z-Image-Turbo FP32 seed, schedule, patch and rotary oracles |
 | `tools/zimage/reduce_bundle.py` | ours |  | 76 | 9 | Smaller Z-Image bundles with a few DiT blocks for smoke tests |
 | `tools/zimage/reference.py` | ours |  | 170 | 14 | CPU Diffusers boundary tracing |
+| `tools/zimage/vae_stages.py` | ours |  | 161 | 15 | The device VAE decoder stage by stage against a float32 PyTorch reference |
 
 ## Method
 
@@ -366,6 +371,10 @@ layer streaming was reached from `load`, the same way.
 Qwen3.5 packed-reference fix, the same way.
 `README.md` and `CHANGELOG.md` were counted again on 2026-12-12 after the TT-QuietBox 2 results table, the same way.
 `CHANGELOG.md`, `README.md`, `tensix_runner/cli.py` and `tests/test_four_chip_cli.py` were counted on 2026-12-13 after adding `--chips 4`, the same way.
+The Z-Image VAE 1024 fix (`tensix_runner/models/z_image/vae.py`, `tensix_runner/models/z_image/_vae_plan.py`,
+`tools/zimage/vae_stages.py`, `tools/zimage/conv_slices.py`, `tests/test_zimage_vae*.py`, `CHANGELOG.md`, `README.md`,
+`docs/worker-protocol.md` and `docs/ming-image-export.md`) was counted on 2026-12-12, the same way.
+`tests/test_pcc.py` was counted again on 2026-12-12 (its tt-metal column had been stale since f46e7e1), the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

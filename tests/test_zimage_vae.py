@@ -34,7 +34,8 @@ UPSAMPLERS = tuple(f"up{i}-upsample" for i in range(3))
 
 
 @pytest.mark.parametrize(("fits", "fragmented"), [(True, False), (False, False), (False, True)])
-def test_vae_retiles_or_rejects_before_weight_allocation(monkeypatch, fits, fragmented):
+@pytest.mark.parametrize("size", [256, 1024])
+def test_vae_retiles_or_rejects_before_weight_allocation(monkeypatch, fits, fragmented, size):
     mib = 1 << 20
     span = ProgramL1(640 * 1024, 630 * 1024, 0, 64, (4, 8), "blackhole")
     dram = SimpleNamespace(
@@ -54,21 +55,25 @@ def test_vae_retiles_or_rejects_before_weight_allocation(monkeypatch, fits, frag
     monkeypatch.setattr(vae, "program_l1", lambda _: span)
     planned = []
 
-    def profile(_device, _read, size, strip_rows):
-        assert size == 1024
+    accepted_rows = 16 if size == 256 else 8
+
+    def profile(_device, _read, profile_size, strip_rows):
+        assert profile_size == size
         planned.append(strip_rows)
-        combined = 600 * 1024 if fragmented or (fits and strip_rows <= 16) else 700 * 1024
-        return vae._MemoryUsage(combined, 320 * 1024, 1600 * mib, 200 * mib, 96 * mib)
+        combined = (
+            600 * 1024 if fragmented or (fits and strip_rows <= accepted_rows) else 700 * 1024
+        )
+        return vae._MemoryUsage(combined, 320 * 1024, 800 * mib, 100 * mib, 96 * mib)
 
     build = Mock()
     monkeypatch.setattr(vae, "_profile_decoder", profile, raising=False)
     monkeypatch.setattr(vae, "_DecoderLayers", build, raising=False)
     if fits:
         read = Mock()
-        decoder = vae.VAEDecoder(device, read, 1024)
-        assert planned == [32, 16] and decoder.memory.fits_l1(span)
+        decoder = vae.VAEDecoder(device, read, size)
+        assert planned == ([32, 16] if size == 256 else [8]) and decoder.memory.fits_l1(span)
         build.assert_not_called()
-        latent = SimpleNamespace(shape=(1, 16, 128, 128))
+        latent = SimpleNamespace(shape=(1, 16, size // 8, size // 8))
         monkeypatch.setattr(vae, "program_l1", lambda _: replace(span, physical=580 * 1024))
         with pytest.raises(ValueError, match="insufficient contiguous L1"):
             decoder.decode_rgb(latent)
@@ -77,12 +82,12 @@ def test_vae_retiles_or_rejects_before_weight_allocation(monkeypatch, fits, frag
         monkeypatch.delenv("ZIMAGE_VAE_TIMING", raising=False)
         assert decoder.decode_rgb(latent) is build.return_value.return_value
         assert decoder.decode_rgb(latent) is build.return_value.return_value
-        build.assert_called_once_with(device, read, 1024, 16)
+        build.assert_called_once_with(device, read, size, accepted_rows)
         assert build.return_value.call_count == 2
     else:
-        with pytest.raises(ValueError, match="no 1024x1024 VAE program fits"):
-            vae.VAEDecoder(device, lambda _name: None, 1024)
-        assert planned[-1] == 1
+        with pytest.raises(ValueError, match=f"no {size}x{size} VAE candidate fits"):
+            vae.VAEDecoder(device, lambda _name: None, size)
+        assert planned == ([32, 16, 8, 4, 2, 1] if size == 256 else [8])
         build.assert_not_called()
 
 

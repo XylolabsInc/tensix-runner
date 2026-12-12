@@ -52,8 +52,8 @@ Each weight component has `config.json`, `model.safetensors.index.json` and shar
 ones also `quant4.json` and `tensix_pack.json` (the tile format of tensix-bfp-gptq's `packed.py`,
 format 1, including stacked 3-D tensors). `manifest.json` lists every component file with its
 length and SHA-256; the root `config.json` names the source revisions, the recipe and the
-supported square sizes. On Blackhole silicon 256x256 is checked; larger sizes share Z-Image's VAE,
-whose 1024x1024 decode gives wrong images on silicon (fix pending).
+supported square sizes. On Blackhole silicon 256x256 runs; larger sizes share Z-Image's VAE,
+which matches its reference at every stage at 1024x1024 on silicon.
 
 | Weights | `bfp8` | `mixed` |
 |---|---|---|

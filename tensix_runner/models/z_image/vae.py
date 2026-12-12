@@ -15,13 +15,13 @@ from safetensors import safe_open
 
 from ... import ops
 from ...device import program_l1
+from ._vae_plan import STRIP_ROWS, admission_rows, conv_plan
 from .dit import _BiasedLinear
 from .pixels import pack_rgb
 
 GROUPS = 32
 EPSILON = 1e-6
 UP_WIDTHS = (512, 512, 256, 128)
-STRIP_ROWS = 32
 _MIB = 1 << 20
 _ACTIVATION_BYTES = {256: 160 * _MIB, 1024: 2048 * _MIB}
 _PREPARED_AND_SCRATCH_BYTES = 1024 * _MIB
@@ -106,7 +106,7 @@ def _admit(device, read, size):
             f"insufficient DRAM for {size}x{size} VAE: "
             f"need {budget // _MIB} MiB with a {largest // _MIB} MiB interleaved map"
         )
-    for strip_rows in (STRIP_ROWS, 16, 8, 4, 2, 1):
+    for strip_rows in admission_rows(size):
         usage = _profile_decoder(device, read, size, strip_rows)
         if usage.fits_l1(span) and (
             usage.dram <= budget
@@ -115,7 +115,7 @@ def _admit(device, read, size):
         ):
             return strip_rows, usage
     raise ValueError(
-        f"no {size}x{size} VAE program fits the L1 and DRAM budgets on grid {span.grid} "
+        f"no {size}x{size} VAE candidate fits the L1 and DRAM budgets on grid {span.grid} "
         f"(L1 {usage.l1_total} bytes required, {min(span.physical, _L1_BUDGET_BYTES)} available, "
         f"L1 buffers {usage.l1_buffers} bytes required, {span.ordinary} available, "
         f"DRAM {usage.dram_per_bank} bytes per bank, largest {usage.largest_per_bank}, "
@@ -173,17 +173,17 @@ class _Conv:
         }
         # TT-NN stages the true input halo for each strip and writes the result into DRAM.
         # Bound wide strips by the element count of 32 rows of a 128x512 feature map.
-        strip_rows = min(max_rows, STRIP_ROWS * 128 * 512 // (side * in_channels))
+        _, slices, block_h = conv_plan(side, in_channels, max_rows)
         self.program = {
             "conv_config": ttnn.Conv2dConfig(
                 weights_dtype=ttnn.bfloat16,
                 config_tensors_in_dram=True,
-                act_block_h_override=32 if strip_rows < STRIP_ROWS else 0,
+                act_block_h_override=block_h,
             ),
             "compute_config": ops.compute_config(matmul=True, device=device),
             "slice_config": ttnn.Conv2dSliceConfig(
                 slice_type=ttnn.Conv2dSliceConfig.SliceTypeEnum.DRAMSliceHeight,
-                num_slices=-(-side // strip_rows),
+                num_slices=slices,
             ),
         }
         prepare = dict(
