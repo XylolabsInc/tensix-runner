@@ -25,7 +25,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 221 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 223 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 202 | 0 | documentation |
 | `docs/ming-image-export.md` | ours |  | 111 | 0 | Ming-Image-0.2-Design bundle schema, pipeline and checks |
@@ -139,7 +139,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/ops.py` | ours |  | 373 | 21 | Small building blocks on ttnn shared by the models: compute configs, matrices, norms and the MLP |
 | `tensix_runner/packed_export.py` | ours |  | 164 | 2 | tensix-bfp tile records: validation and band-wise decoding to the bf16 grid |
 | `tensix_runner/parakeet_pcc.py` | ours |  | 111 | 2 | Parakeet TDT layer kinds and greedy ids against transformers on the same export |
-| `tensix_runner/pcc.py` | ours |  | 467 | 14 | Layer and model checks against transformers on the same export (the `ref` extra) |
+| `tensix_runner/pcc.py` | ours |  | 473 | 14 | Layer and model checks against transformers on the same export (the `ref` extra) |
 | `tensix_runner/qwen3_vl_check.py` | ours |  | 84 | 2 | Qwen3-VL tensor layout and packing checks |
 | `tensix_runner/qwen3_vl_input.py` | ours |  | 86 | 3 | Still-image preprocessing and Qwen3-VL prompt tokens |
 | `tensix_runner/qwen3_vl_pcc.py` | ours |  | 94 | 2 | Qwen3-VL image prompt checks against transformers |
@@ -195,7 +195,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_nemotron_h.py` | ours |  | 550 | 11 | Nemotron-H layout, reference and mixer tests, including the dense 4B schedule |
 | `tests/test_ops.py` | ours |  | 348 | 5 | compute_config's matmul accumulation: bf16 on ttsim's Wormhole only, fp32 everywhere else (needs the ttnn package, no device) |
 | `tests/test_origins.py` | ours |  | 20 | 4 | every tracked file is listed in ORIGINS.md exactly once |
-| `tests/test_packed_load.py` | ours |  | 217 | 6 | Packed synthetic exports decode bit for bit; record and shard refusals |
+| `tests/test_packed_load.py` | ours |  | 232 | 7 | Packed synthetic exports decode bit for bit; record and shard refusals |
 | `tests/test_parakeet_tdt.py` | ours |  | 146 | 5 | Parakeet TDT on a tiny synthetic checkpoint against transformers; packing and transcribe entry points |
 | `tests/test_pcc.py` | ours |  | 46 | 1 | The greedy check's bookkeeping on the host: bfloat16's spacing and the tie rule |
 | `tests/test_phi4.py` | ours |  | 242 | 6 | Phi-4 loading, LongRoPE and DRAM fit checks |
@@ -361,6 +361,8 @@ against tt-metal v0.81.1; both columns of those rows are current.
 `CHANGELOG.md`, `README.md`, `tensix_runner/cli.py`, `tensix_runner/models/__init__.py`,
 `tensix_runner/models/gigachat4_stream.py` and `tests/test_gigachat4.py` were counted again on 2026-12-12 after GigaChat4
 layer streaming was reached from `load`, the same way.
+`CHANGELOG.md`, `tensix_runner/pcc.py` and `tests/test_packed_load.py` were counted again on 2026-12-12 after the
+Qwen3.5 packed-reference fix, the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

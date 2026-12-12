@@ -358,15 +358,27 @@ def from_export(cls, export, path, **kw):
 
         kw["config"] = AutoConfig.from_pretrained(path, local_files_only=True)
     kw.setdefault("local_files_only", True)
-    mapping = getattr(cls, "_model_mapping", None)
-    if mapping is not None:
-        if type(kw["config"]) not in mapping:
-            raise NotImplementedError(
-                f"{type(kw['config']).__name__}: a packed export needs a transformers model class"
-            )
-        cls = mapping[type(kw["config"])]
+    cls, kw["config"] = model_class(cls, kw["config"])
     state = {name: export.get(name) for name in export.weight_map}
     return cls.from_pretrained(None, state_dict=state, **kw)
+
+
+def model_class(cls, config):
+    """(model class, config) for loading without a path, as Auto*.from_pretrained resolves them:
+    an Auto class gives way to the config's own model class, and a text-only class takes the text
+    part of a composite config (Qwen3.5's Qwen3_5Config keeps vocab_size in text_config)."""
+    mapping = getattr(cls, "_model_mapping", None)
+    if mapping is None:
+        return cls, config
+    if type(config) not in mapping:
+        raise NotImplementedError(
+            f"{type(config).__name__}: a packed export needs a transformers model class"
+        )
+    cls = mapping[type(config)]
+    text = getattr(config, "sub_configs", {}).get("text_config")
+    if text is not None and getattr(cls, "config_class", None) is text:
+        config = config.get_text_config()
+    return cls, config
 
 
 def _glm_reference(export, tokens, layers):

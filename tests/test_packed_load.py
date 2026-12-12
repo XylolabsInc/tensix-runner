@@ -79,6 +79,27 @@ def test_packed_export_runs_in_transformers(tmp_path):
     assert torch.equal(logits[0], logits[1])
 
 
+def test_packed_reference_takes_the_text_config_of_a_composite_config():
+    """A text-only class gets the text part of a composite config, as Auto*.from_pretrained gives
+    it: Qwen3.5's Qwen3_5Config keeps vocab_size in text_config (an AttributeError otherwise)."""
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Qwen3_5Config"):
+        pytest.skip("transformers without Qwen3.5")
+    from tensix_runner import pcc
+
+    config = transformers.Qwen3_5Config()
+    cls, got = pcc.model_class(transformers.AutoModelForCausalLM, config)
+    assert cls.config_class is type(config.get_text_config())
+    assert got is config.get_text_config() and got.vocab_size == config.get_text_config().vocab_size
+    qwen3 = transformers.Qwen3Config()
+    cls, got = pcc.model_class(transformers.AutoModelForCausalLM, qwen3)
+    assert cls is transformers.Qwen3ForCausalLM and got is qwen3
+    assert pcc.model_class(transformers.Qwen3ForCausalLM, qwen3) == (
+        transformers.Qwen3ForCausalLM,
+        qwen3,
+    )
+
+
 def test_qwen3_vl(vl_export, tmp_path):  # noqa: F811
     assert_twin(vl_export.root, tmp_path, at_pack=AT_PACK, at_least=4)
 

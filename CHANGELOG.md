@@ -152,6 +152,8 @@
   moves these two logits to the tie.
 
 ### Fixed
+- `pcc` builds the transformers reference of a packed Qwen3.5 export: a text-only model class now gets the text part
+  of a composite config, as `Auto*.from_pretrained` gives it (before, `Qwen3_5Config` had no `vocab_size`).
 - Inkling-2 / Varloop exports are refused with a plain message by `run`, `chat`, `bench`, `pcc` and the worker, since
   the runner has no device forward for them yet; before, `bench` stopped with an AttributeError on `prefill`.
 - Chronos-3 exports load whatever shard layout their index describes. A repacked release (every Chronos-3 `*-packed`
