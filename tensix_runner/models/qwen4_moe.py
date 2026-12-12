@@ -1096,12 +1096,20 @@ class HyperConnection:
         inject_col=None,
         ids_out=None,
         w_out=None,
+        next_is_mega=False,
     ):
         """Run single-dispatch mhc_mega_op ([inject+]pre + down_up [+ router])."""
         import ttnn
 
         m = self.model.cfg.moe
         use_router = self.mega_router is not None and ids_out is not None and w_out is not None
+        l1_hyper = bool(next_is_mega and os.environ.get("TENSIX_MHC_L1_HYPER", "1") != "0")
+        live_out_env = os.environ.get("TENSIX_MHC_LIVE_OUT")
+        live_out = (
+            (live_out_env == "1")
+            if live_out_env is not None
+            else bool(self.use_combine and next_is_mega)
+        )
         return self.mega_k.mhc_mega_op(
             hyper,
             self.mega_gamma,
@@ -1112,8 +1120,8 @@ class HyperConnection:
             use_combine=self.use_combine,
             eps=self.eps,
             lowrank=self.lowrank,
-            out_mem=ttnn.L1_MEMORY_CONFIG if self.use_combine else ttnn.DRAM_MEMORY_CONFIG,
-            hyper_mem=ttnn.DRAM_MEMORY_CONFIG,
+            out_mem=ttnn.L1_MEMORY_CONFIG,
+            hyper_mem=ttnn.L1_MEMORY_CONFIG if l1_hyper else ttnn.DRAM_MEMORY_CONFIG,
             inject_mem=ttnn.L1_MEMORY_CONFIG,
             router_sk=self.mega_router if use_router else None,
             ids_out=ids_out if use_router else None,
@@ -1128,7 +1136,7 @@ class HyperConnection:
             fast_topk=2,
             live_face=True,
             local_const=True,
-            live_out=bool(self.use_combine and os.environ.get("TENSIX_MHC_LIVE_OUT", "0") == "1"),
+            live_out=live_out,
         )
 
     def _init_mhc_kernels(self, mhc, dev, w_down_raw, w_up_raw, w_inj_raw):
@@ -2595,14 +2603,14 @@ class Qwen4Layer:
             if pending_inject is not None:
                 _prev_hc, prev_y, prev_inj = pending_inject
                 mixed_a, inj_a, h_new = self.attn_hc.decode_mega(
-                    hyper, branch_out=prev_y, inject_col=prev_inj
+                    hyper, branch_out=prev_y, inject_col=prev_inj, next_is_mega=True
                 )
                 ttnn.deallocate(hyper)
                 ttnn.deallocate(prev_y)
                 ttnn.deallocate(prev_inj)
                 hyper = h_new
             else:
-                mixed_a, inj_a, _ = self.attn_hc.decode_mega(hyper)
+                mixed_a, inj_a, _ = self.attn_hc.decode_mega(hyper, next_is_mega=True)
 
             y_a = self.mix.decode(ops.rows(mixed_a, 1), cos, sin, pos, mcs)
             ttnn.deallocate(mixed_a)
@@ -2629,6 +2637,7 @@ class Qwen4Layer:
                     inject_col=inj_a,
                     ids_out=ids_t,
                     w_out=w_t,
+                    next_is_mega=bool(defer_inject),
                 )
                 ttnn.deallocate(hyper)
                 ttnn.deallocate(y_a)
@@ -2640,7 +2649,10 @@ class Qwen4Layer:
                 ttnn.deallocate(mixed_m)
             else:
                 mixed_m, inj_m, h_new = self.mlp_hc.decode_mega(
-                    hyper, branch_out=ops.rows(y_a, 1), inject_col=inj_a
+                    hyper,
+                    branch_out=ops.rows(y_a, 1),
+                    inject_col=inj_a,
+                    next_is_mega=bool(defer_inject),
                 )
                 ttnn.deallocate(hyper)
                 ttnn.deallocate(y_a)

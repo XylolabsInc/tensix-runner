@@ -2,6 +2,7 @@
 
 ## Unreleased
 ### Added
+- Multi-chip head-sharded attention (`gemma4`) and local per-chip top-1 LM head reduction (`qwen3`), `FastHead` BFP4 scan with `share=0.50` and exact BF16/FP32 rescoring (`kernels`, `gpt_oss`), `mhc_mega` L1 `hyper`/`live_out` routing (`qwen4_moe`), L1 `GatedAttention` output projection (`qwen35`), single-pass sparse `k=32` top-p embedding estimate (`flung`), and horizontal QKV fusion with intermediate deallocation (`chronos3`).
 - Multi-chip tensor-parallel `fast_linear` packing (column-sharded and row-sharded MLP `down_proj` with `all_reduce`),
   native `bfloat8_b` banked MoE support (`gemma4_moe`, `gpt_oss_moe`), grouped `relu2` MoE prefill (`nemotron_h`),
   fused shared-expert scalar multiplication (`qwen4_moe`, `qwen35_moe`), overlapped GDN conv+decode (`qwen35`), and

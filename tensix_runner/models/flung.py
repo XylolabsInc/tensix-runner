@@ -877,9 +877,95 @@ class Flung:
         import ttnn
 
         if temperature > 0.0:
-            scaled, sorted_all = self._top_p_device(
-                ttnn.multiply(logits, float(1.0 / temperature)), top_p
-            )
+            scaled_in = ttnn.multiply(logits, float(1.0 / temperature))
+            if (
+                top_p < 1.0
+                and self.embedding is not None
+                and hasattr(ttnn, "topk")
+                and hasattr(ttnn, "embedding")
+                and os.environ.get("TENSIX_FLUNG_SPARSE_TOPP", "1") != "0"
+            ):
+                hifi4 = ops.compute_config("hifi4")
+                rows = int(scaled_in.shape[-2])
+                vocab = int(scaled_in.shape[-1])
+                s32 = ttnn.typecast(scaled_in, ttnn.float32)
+                tiers = [t_k for t_k in (32, self.TOP_P_CANDIDATES, self.TOP_P_CANDIDATES_WIDE) if t_k < vocab]
+                top = z = v32 = p_k = cum_k = None
+                sorted_all = True
+                for k_try in tiers:
+                    vals, idxs = ttnn.topk(scaled_in, k_try, dim=-1)
+                    v32 = ttnn.typecast(vals, ttnn.float32)
+                    if top is None:
+                        top = ttnn.slice(v32, [0, 0, 0, 0], [1, 1, rows, 1])
+                        z = ttnn.sum(ttnn.exp(ttnn.subtract(s32, top)), dim=-1, keepdim=True)
+                    p_k = ttnn.divide(ttnn.exp(ttnn.subtract(v32, top)), z)
+                    cum_k = ttnn.cumsum(p_k, dim=-1)
+                    above_k = ttnn.subtract(cum_k, p_k)
+                    if k_try == 32 and rows * k_try < vocab:
+                        above_last = ttnn.slice(above_k, [0, 0, 0, k_try - 1], [1, 1, rows, k_try])
+                        if float(ttnn.to_torch(ttnn.min(above_last, dim=-2, keepdim=True)).min()) > top_p:
+                            kept_k = ttnn.where(ttnn.le(above_k, float(top_p)), v32, float("inf"))
+                            tau_k = ttnn.min(kept_k, dim=-1, keepdim=True)
+                            keep_k = ttnn.typecast(ttnn.ge(v32, tau_k), ttnn.float32)
+                            w_k = ttnn.multiply(ttnn.exp(ttnn.subtract(v32, top)), keep_k)
+                            probs_k = ttnn.typecast(
+                                ttnn.divide(w_k, ttnn.sum(w_k, dim=-1, keepdim=True)), ttnn.bfloat16
+                            )
+                            idxs_rm0 = ttnn.to_layout(idxs, ttnn.ROW_MAJOR_LAYOUT)
+                            idxs_rm = ttnn.reshape(idxs_rm0, (1, rows * k_try))
+                            emb_0 = ttnn.embedding(idxs_rm, self.embedding, layout=ttnn.TILE_LAYOUT)
+                            emb_k = ttnn.reshape(emb_0, (1, rows, k_try, self.cfg.embed_rep_dim))
+                            probs_rm0 = ttnn.to_layout(probs_k, ttnn.ROW_MAJOR_LAYOUT)
+                            probs_rm = ttnn.reshape(probs_rm0, (1, rows, 1, k_try))
+                            probs_4d = ttnn.to_layout(probs_rm, ttnn.TILE_LAYOUT)
+                            out_mm = ttnn.matmul(
+                                probs_4d,
+                                emb_k,
+                                compute_kernel_config=ops.compute_config(
+                                    "hifi4", matmul=True, device=self.device
+                                ),
+                            )
+                            out_rm0 = ttnn.to_layout(out_mm, ttnn.ROW_MAJOR_LAYOUT)
+                            out_rm = ttnn.reshape(out_rm0, (1, 1, rows, self.cfg.embed_rep_dim))
+                            out = ttnn.to_layout(out_rm, ttnn.TILE_LAYOUT)
+                            for t_d in (
+                                scaled_in, s32, vals, idxs, v32, top, z, p_k, cum_k, above_k,
+                                above_last, kept_k, tau_k, keep_k, w_k, probs_k, idxs_rm, emb_k,
+                                probs_rm, probs_4d, out_mm, out_rm,
+                            ):
+                                ttnn.deallocate(t_d)
+                            return out
+                        ttnn.deallocate(above_last)
+                    held = ttnn.slice(cum_k, [0, 0, 0, k_try - 1], [1, 1, rows, k_try])
+                    if float(ttnn.to_torch(ttnn.min(held, dim=-2, keepdim=True)).min()) >= top_p:
+                        ttnn.deallocate(held)
+                        ttnn.deallocate(vals)
+                        ttnn.deallocate(idxs)
+                        sorted_all = False
+                        break
+                    for t_d in (held, vals, idxs, v32, p_k, cum_k, above_k):
+                        ttnn.deallocate(t_d)
+                if sorted_all:
+                    v32, _ = ttnn.sort(s32, dim=-1, descending=True)
+                    p_k = ttnn.softmax(v32, dim=-1, compute_kernel_config=hifi4)
+                    cum_k = ttnn.cumsum(p_k, dim=-1)
+                    above_k = ttnn.subtract(cum_k, p_k)
+                self._top_p_sorts += int(sorted_all)
+                kept = ttnn.where(ttnn.le(above_k, float(top_p)), v32, float("inf"))
+                tau = ttnn.min(kept, dim=-1, keepdim=True)
+                keep = ttnn.typecast(ttnn.ge(s32, tau), scaled_in.dtype)
+                scaled = ttnn.where(keep, scaled_in, float("-inf"))
+                probs = ttnn.softmax(scaled, dim=-1, compute_kernel_config=hifi4)
+                out = ttnn.matmul(
+                    ttnn.typecast(probs, ttnn.bfloat16),
+                    self.embedding_norm_t,
+                    compute_kernel_config=ops.compute_config("hifi4", matmul=True, device=self.device),
+                )
+                for t_d in (scaled_in, s32, top, z, v32, p_k, cum_k, above_k, kept, tau, keep, scaled, probs):
+                    if t_d is not None:
+                        ttnn.deallocate(t_d)
+                return out
+            scaled, sorted_all = self._top_p_device(scaled_in, top_p)
             self._top_p_sorts += int(sorted_all)
             probs = ttnn.softmax(scaled, dim=-1, compute_kernel_config=ops.compute_config("hifi4"))
             return ttnn.matmul(

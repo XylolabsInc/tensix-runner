@@ -314,6 +314,39 @@ class Gemma4Layer:
         def fmt(proj):
             return ex.formats.get((i, proj), "bf16")
 
+        from ..device import chips
+
+        n_chips = chips(dev)
+        self.attn_prep_k = None
+        self.q_norm_tile = self.k_norm_tile = None
+        _aprep = None
+        if (
+            kernels.enabled()
+            and 1 <= c.heads <= 64
+            and 0 <= self.kv_heads <= 32
+            and self.hd % (2 * TILE) == 0
+        ):
+            try:
+                from attention import prep as _aprep_mod
+
+                if hasattr(_aprep_mod, "attention_prep") and hasattr(_aprep_mod, "gated_join"):
+                    _aprep = _aprep_mod
+            except ImportError:
+                _aprep = None
+
+        self.head_sharded = bool(
+            n_chips > 1
+            and _aprep is not None
+            and kernels.fast_linear_mod() is not None
+            and c.heads % n_chips == 0
+            and self.kv_heads % n_chips == 0
+            and (c.heads * self.hd) % (TILE * n_chips) == 0
+            and (self.kv_heads * self.hd) % (TILE * n_chips) == 0
+            and os.environ.get("TENSIX_MESH_HEAD_SHARD", "1") != "0"
+        )
+        self.local_heads = c.heads // n_chips if self.head_sharded else c.heads
+        self.local_kv_heads = self.kv_heads // n_chips if self.head_sharded else self.kv_heads
+
         if self.src == i:
             use_k_for_v = c.k_eq_v and self.type == FULL
             names = "qk" if use_k_for_v else "qkv"
@@ -324,9 +357,15 @@ class Gemma4Layer:
             blocks = [g(f"self_attn.{n}_proj") for n in names]
             if use_k_for_v and not model.compact:
                 blocks.append(blocks[-1])
-            w = torch.cat(blocks, dim=0)
+            if self.head_sharded:
+                per_chip = [b.chunk(n_chips, dim=0) for b in blocks]
+                w = torch.cat(
+                    [torch.cat([pc[r] for pc in per_chip], dim=0) for r in range(n_chips)], dim=0
+                )
+            else:
+                w = torch.cat(blocks, dim=0)
             self.k_norm = ops.norm_weight(dev, g("self_attn.k_norm"))
-            self.kv = PagedKV(dev, self.kv_heads, self.hd, model.max_seq)
+            self.kv = PagedKV(dev, self.local_kv_heads, self.hd, model.max_seq)
         else:  # KV-sharing: q only
             self.q_fmt = fmt("self_attn.q_proj")
             w = g("self_attn.q_proj")
@@ -334,39 +373,30 @@ class Gemma4Layer:
         self.wq = ops.matrix(dev, w, self.q_fmt)
         qn_raw = g("self_attn.q_norm")
         self.q_norm = ops.norm_weight(dev, qn_raw)
-        self.attn_prep_k = None
-        self.q_norm_tile = self.k_norm_tile = None
-        if (
-            kernels.enabled()
-            and 1 <= c.heads <= 64
-            and 0 <= self.kv_heads <= 32
-            and self.hd % (2 * TILE) == 0
-        ):
-            try:
-                from attention import prep as _aprep
-            except ImportError:
-                _aprep = None
-            if _aprep is not None and hasattr(_aprep, "attention_prep") and hasattr(_aprep, "gated_join"):
-                import ttnn
+        if _aprep is not None:
+            import ttnn
 
-                self.attn_prep_k = _aprep
-                self.q_norm_tile = ttnn.as_tensor(
-                    qn_raw.to(torch.bfloat16).reshape(1, 1, 1, self.hd).contiguous(),
+            self.attn_prep_k = _aprep
+            self.q_norm_tile = ttnn.as_tensor(
+                qn_raw.to(torch.bfloat16).reshape(1, 1, 1, self.hd).contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            if self.kv is not None:
+                self.k_norm_tile = ttnn.as_tensor(
+                    g("self_attn.k_norm").to(torch.bfloat16).reshape(1, 1, 1, self.hd).contiguous(),
                     dtype=ttnn.bfloat16,
                     layout=ttnn.TILE_LAYOUT,
                     device=dev,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
-                if self.kv is not None:
-                    self.k_norm_tile = ttnn.as_tensor(
-                        g("self_attn.k_norm").to(torch.bfloat16).reshape(1, 1, 1, self.hd).contiguous(),
-                        dtype=ttnn.bfloat16,
-                        layout=ttnn.TILE_LAYOUT,
-                        device=dev,
-                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    )
         self.o_fmt = fmt("self_attn.o_proj")
-        self.wo = ops.matrix(dev, g("self_attn.o_proj"), self.o_fmt)
+        if self.head_sharded:
+            self.wo = kernels.Weight(dev, g("self_attn.o_proj"), self.o_fmt, interleaved=False, mesh_axis="row")
+        else:
+            self.wo = ops.matrix(dev, g("self_attn.o_proj"), self.o_fmt)
         norms = [
             "input_layernorm",
             "post_attention_layernorm",
@@ -420,9 +450,12 @@ class Gemma4Layer:
         """Project the attention heads. In the compact layout duplicate only the projected raw K."""
         import ttnn
 
-        qkv = ops.linear(h, self.wq, self._fidelity(self.q_fmt), mc)
-        if self.model.compact and self.type == FULL:
-            start = self.model.cfg.heads * self.hd
+        if getattr(self, "head_sharded", False):
+            qkv = self.wq(h, self._fidelity(self.q_fmt), mc or ttnn.DRAM_MEMORY_CONFIG)
+        else:
+            qkv = ops.linear(h, self.wq, self._fidelity(self.q_fmt), mc)
+        if self.model.compact and self.type == FULL and getattr(self, "kv", True) is not None:
+            start = getattr(self, "local_heads", self.model.cfg.heads) * self.hd
             raw_k = ttnn.slice(qkv, [0, 0, 0, start], list(qkv.shape))
             qkv = ttnn.concat([qkv, raw_k], dim=-1, memory_config=mc or ttnn.DRAM_MEMORY_CONFIG)
         return qkv
@@ -454,8 +487,8 @@ class Gemma4Layer:
         if self.kv is not None:
             q, k, v = ttnn.experimental.nlp_create_qkv_heads(
                 qkv,
-                num_heads=c.heads,
-                num_kv_heads=self.kv_heads,
+                num_heads=self.local_heads,
+                num_kv_heads=self.local_kv_heads,
                 transpose_k_heads=False,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
@@ -469,7 +502,7 @@ class Gemma4Layer:
                 m.prefill_kv[self.i] = (k, v)
         else:
             T = qkv.shape[-2]
-            q = ttnn.transpose(ttnn.reshape(qkv, (1, T, c.heads, self.hd)), 1, 2)
+            q = ttnn.transpose(ttnn.reshape(qkv, (1, T, self.local_heads, self.hd)), 1, 2)
             k, v = m.prefill_kv[self.src]
         ttnn.deallocate(qkv)
         q = self._head_norm(q, self.q_norm, False)
@@ -502,7 +535,10 @@ class Gemma4Layer:
         use_l1 = users == 1 and isinstance(self.wq, kernels.Weight)
         h = ops.rows(self._norm(x, "input_layernorm", ttnn.L1_MEMORY_CONFIG if use_l1 else None), users)
         if getattr(self, "attn_prep_k", None) is not None and users == 1:
-            qkv = ops.linear(h, self.wq, self._fidelity(self.q_fmt), ttnn.L1_MEMORY_CONFIG)
+            if getattr(self, "head_sharded", False):
+                qkv = self.wq(h, self._fidelity(self.q_fmt), ttnn.L1_MEMORY_CONFIG)
+            else:
+                qkv = ops.linear(h, self.wq, self._fidelity(self.q_fmt), ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(h)
             cos_i = (
                 ttnn.sharded_to_interleaved(cos, ttnn.DRAM_MEMORY_CONFIG)
@@ -520,14 +556,16 @@ class Gemma4Layer:
                 if self.kv is not None
                 else None
             )
+            lh = self.local_heads
+            lkv = self.local_kv_heads if self.kv is not None else 0
             q_dram, _, _, _ = self.attn_prep_k.attention_prep(
                 ops.rows(qkv, 1),
                 cos_i,
                 sin_i,
                 self.q_norm_tile,
                 self.k_norm_tile if self.kv is not None else None,
-                heads=c.heads,
-                kv_heads=self.kv_heads if self.kv is not None else 0,
+                heads=lh,
+                kv_heads=lkv,
                 head_dim=self.hd,
                 rotary_dim=self.hd,
                 gate="none",
@@ -538,7 +576,7 @@ class Gemma4Layer:
                 eps=c.eps,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 cache=cache,
-                heads_per_core=kernels.attn_hpc(qkv.device(), c.heads, self.kv_heads if self.kv is not None else 0, self.hd),
+                heads_per_core=kernels.attn_hpc(qkv.device(), lh, lkv, self.hd),
             )
             ttnn.deallocate(qkv)
             if cos_i is not cos:
@@ -549,7 +587,7 @@ class Gemma4Layer:
             a = kv.attend(q_dram, pos, 1.0, ops.compute_config("hifi4"), 1, self.window)
             ttnn.deallocate(q_dram)
             o_mc = ttnn.L1_MEMORY_CONFIG if isinstance(self.wo, kernels.Weight) else ttnn.DRAM_MEMORY_CONFIG
-            o = self.attn_prep_k.gated_join(a, None, heads=c.heads, head_dim=self.hd, memory_config=o_mc)
+            o = self.attn_prep_k.gated_join(a, None, heads=lh, head_dim=self.hd, memory_config=o_mc)
             ttnn.deallocate(a)
             return self._rest(x, o, ple)
         qkv = self._qkv(h, ttnn.L1_MEMORY_CONFIG)
@@ -558,7 +596,7 @@ class Gemma4Layer:
         qkv = ttnn.reshape(qkv, (1, 1, users, w), (1, 1, TILE, w))
         if self.kv is not None:
             q, k, v = ttnn.experimental.nlp_create_qkv_heads_decode(
-                qkv, num_heads=c.heads, num_kv_heads=self.kv_heads, memory_config=sh["heads"]
+                qkv, num_heads=self.local_heads, num_kv_heads=self.local_kv_heads, memory_config=sh["heads"]
             )
             ttnn.deallocate(qkv)
             k = self._head_norm(k, self.k_norm, True)
@@ -570,7 +608,7 @@ class Gemma4Layer:
             kv = self.kv
         else:  # q only: [1, users, heads, head_dim], sharded as nlp_create_qkv_heads_decode does
             q = ttnn.interleaved_to_sharded(
-                ttnn.reshape(qkv, (1, users, c.heads, self.hd)), sh["heads"]
+                ttnn.reshape(qkv, (1, users, self.local_heads, self.hd)), sh["heads"]
             )
             ttnn.deallocate(qkv)
             kv = self.model.layers[self.src].kv
@@ -579,7 +617,7 @@ class Gemma4Layer:
         a = kv.attend(q, pos, 1.0, ops.compute_config("hifi4"), users, self.window)
         ttnn.deallocate(q)
         a = ttnn.to_memory_config(a, sh["sdpa_out"])
-        o = ttnn.experimental.nlp_concat_heads_decode(a, num_heads=c.heads)
+        o = ttnn.experimental.nlp_concat_heads_decode(a, num_heads=self.local_heads)
         ttnn.deallocate(a)
         o_mc = ttnn.L1_MEMORY_CONFIG if (users == 1 and isinstance(self.wo, kernels.Weight)) else ttnn.DRAM_MEMORY_CONFIG
         o = ops.rows(ttnn.to_memory_config(o, o_mc), users)

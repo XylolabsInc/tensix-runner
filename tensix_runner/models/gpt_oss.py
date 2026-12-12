@@ -10,6 +10,7 @@ or call (200012) and continues across the channel boundary end (200007).
 
 import json
 import math
+import os
 
 import torch
 
@@ -644,10 +645,12 @@ class GptOss(Qwen3):
         if not kernels.enabled():
             return ops.matrix(self.device, w, fmt, kernel=False), None
         if w.shape[-1] % TILE == 0:
-            try:
-                return None, kernels.FastHead(self.device, w, None, fmt=fmt, rescore=False)
-            except (ImportError, ValueError, RuntimeError, TypeError):
-                pass
+            want_rescore = os.environ.get("TENSIX_GPTOSS_FAST_HEAD_RESCORE", "1") != "0"
+            for use_rescore in ((True, False) if want_rescore else (False,)):
+                try:
+                    return None, kernels.FastHead(self.device, w, None, fmt=fmt, rescore=use_rescore)
+                except (ImportError, ValueError, RuntimeError, TypeError, MemoryError):
+                    pass
         from lm_head_topk.lmhead import DeviceHead
 
         return None, DeviceHead(

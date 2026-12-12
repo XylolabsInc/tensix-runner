@@ -458,17 +458,20 @@ class FastHead:
         banks = max(1, dg.x * dg.y)
         cpb = min(6, max(2, (g.x * g.y) // banks))
         kw = next(v for v in (8, 9, 6, 5, 4, 3, 2, 1) if (dim // 32) % v == 0)
-        scan_dtype = ttnn.bfloat8_b if fmt == "bfp8" else ttnn.bfloat4_b
-        scan_fid = "hifi4" if fmt == "bfp8" else "lofi"
+        bfp4_scan = rescore and os.environ.get("TENSIX_FAST_HEAD_BFP4_SCAN", "1") != "0"
+        scan_dtype = ttnn.bfloat4_b if (bfp4_scan or fmt != "bfp8") else ttnn.bfloat8_b
+        scan_fid = "lofi" if scan_dtype == ttnn.bfloat4_b else "hifi4"
         self.head = FastDeviceHead(
             device,
             w.to(torch.bfloat16),
             rows=table,
             logits="float32",
+            top=16,
             device_pick=True,
             rescore=rescore,
             cpb=cpb,
             kw=kw,
+            share=0.50,
             dtype=scan_dtype,
             fidelity=scan_fid,
         )

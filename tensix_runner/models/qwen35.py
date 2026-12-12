@@ -353,7 +353,8 @@ class GatedAttention:
             )
             ttnn.deallocate(a)
             ttnn.deallocate(gate_t)
-            out = ops.linear(y, self.wo, ops.fidelity_for(self.o_fmt))
+            out_mc = ttnn.L1_MEMORY_CONFIG if isinstance(self.wo, kernels.Weight) else None
+            out = ops.linear(y, self.wo, ops.fidelity_for(self.o_fmt), out_mc)
             ttnn.deallocate(y)
             return out
         if self.wqkv_fused is not None:

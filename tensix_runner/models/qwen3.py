@@ -686,6 +686,21 @@ class Qwen3:
 
         if getattr(self, "khead", None) is not None and hasattr(self.khead, "pick_device"):
             return self.khead.pick_device(h, 1)
+        if (
+            getattr(self.head, "mesh_split", False)
+            and getattr(self.head, "mesh_axis", "col") == "col"
+            and getattr(self.head, "_fast", None) is not None
+            and int(self.head._fast["n_out"]) % TILE == 0
+            and h.shape[-2] == 1
+            and os.environ.get("TENSIX_MESH_LOCAL_HEAD", "1") != "0"
+        ):
+            y_local = self.head(h, ops.fidelity_for(self.export.head_format), ttnn.DRAM_MEMORY_CONFIG)
+            max_v = ttnn.max(y_local, dim=3, keepdim=True)
+            rm = ttnn.to_layout(y_local, ttnn.ROW_MAJOR_LAYOUT)
+            ttnn.deallocate(y_local)
+            idx_l = ttnn.argmax(rm, dim=3)
+            ttnn.deallocate(rm)
+            return (max_v, idx_l)
         logits = head_logits(self, h)
         rm = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(logits)
@@ -699,6 +714,12 @@ class Qwen3:
 
         if getattr(self, "khead", None) is not None and hasattr(self.khead, "read_pick"):
             return self.khead.read_pick(top, 1)[0]
+        if isinstance(top, tuple):
+            max_v, idx_l = top
+            vs = [float(ttnn.to_torch(t).reshape(-1)[0]) for t in ttnn.get_device_tensors(max_v)]
+            ixs = [int(ttnn.to_torch(t).reshape(-1)[0]) for t in ttnn.get_device_tensors(idx_l)]
+            best = max(range(len(vs)), key=lambda r: vs[r])
+            return best * int(self.head._fast["n_out"]) + ixs[best]
         return int(ttnn.to_torch(top).reshape(-1)[0])
 
     def _top1(self, x):
@@ -718,6 +739,11 @@ class Qwen3:
         if self.khead is not None:
             return self.khead(h, rows)
         top = self._head_top1(h)
+        if isinstance(top, tuple):
+            out = [self._read_top1(top)]
+            for t_d in top:
+                ttnn.deallocate(t_d)
+            return out
         out = ttnn.to_torch(top).reshape(-1)[:rows].tolist()
         ttnn.deallocate(top)
         return out
@@ -797,8 +823,9 @@ class Qwen3:
             ttnn.deallocate(x)
             return out
         top = self._decode_step(self.ids([token]), *self.position(pos))
-        out = int(ttnn.to_torch(top).reshape(-1)[0])
-        ttnn.deallocate(top)
+        out = self._read_top1(top)
+        for t_d in (top if isinstance(top, tuple) else (top,)):
+            ttnn.deallocate(t_d)
         return out
 
     def decode_traced(self, token, pos):
@@ -816,7 +843,8 @@ class Qwen3:
             top = self._decode_step(*self._trace_in)
             out = self._read_top1(top)
             if self.khead is None:
-                ttnn.deallocate(top)
+                for t_d in (top if isinstance(top, tuple) else (top,)):
+                    ttnn.deallocate(t_d)
             tid = ttnn.begin_trace_capture(self.device, cq_id=0)
             self._trace_out = self._decode_step(*self._trace_in)
             ttnn.end_trace_capture(self.device, tid, cq_id=0)
@@ -859,5 +887,6 @@ class Qwen3:
         for t in getattr(self, "_trace_in", None) or ():
             ttnn.deallocate(t)
         if getattr(self, "_trace_out", None) is not None and getattr(self, "khead", None) is None:
-            ttnn.deallocate(self._trace_out)
+            for t_d in (self._trace_out if isinstance(self._trace_out, tuple) else (self._trace_out,)):
+                ttnn.deallocate(t_d)
         self._trace_in = self._trace_out = None

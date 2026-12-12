@@ -183,8 +183,25 @@ class Chronos3:
         self.batches = _plan(device, layout, self.ids, self.lengths, horizon)
         layout.validate_grid()
         self.weights = {}
+        self._qkv_fused = {}
+        fused_skip = set()
+        for idx in self.ids:
+            pref = f"encoder.block.{idx}.layer.0.self_attention"
+            qkv_names = tuple(f"{pref}.{p}.weight" for p in ("q", "k", "v"))
+            qkv_biases = tuple(f"{pref}.{p}.bias" for p in ("q", "k", "v"))
+            if (
+                all(n in layout.shapes for n in qkv_names)
+                and not any(b in layout.shapes for b in qkv_biases)
+                and len({layout.tensor_formats.get(n, "bf16") for n in qkv_names}) == 1
+            ):
+                fmt_qkv = layout.tensor_formats.get(qkv_names[0], "bf16")
+                ws = [pad_matrix(export.get(n)) for n in qkv_names]
+                self._qkv_fused[pref] = ops.matrix(
+                    device, torch.cat(ws, dim=0), fmt_qkv, kernel=False
+                )
+                fused_skip.update(qkv_names)
         for name, shape in layout.shapes.items():
-            if not _used(name, self.ids):
+            if not _used(name, self.ids) or name in fused_skip:
                 continue
             w = export.get(name)
             if len(shape) == 2:
@@ -277,37 +294,81 @@ class Chronos3:
         prefix = f"{layer}.self_attention"
         normed = self.norm(x, f"{layer}.layer_norm")
 
+        qkv_w = getattr(self, "_qkv_fused", {}).get(prefix)
+        if qkv_w is not None:
+            qkv = ops.linear(normed, qkv_w)
+            ttnn.deallocate(normed)
+            inner = self.cfg.inner
+            projs = {
+                "q": section(qkv, -1, 0, inner),
+                "k": section(qkv, -1, inner, 2 * inner),
+                "v": section(qkv, -1, 2 * inner, 3 * inner),
+            }
+            ttnn.deallocate(qkv)
+        else:
+            projs = {p: self.project(normed, f"{prefix}.{p}") for p in ("q", "k", "v")}
+            ttnn.deallocate(normed)
+
         def project_heads(p):
-            projected = self.project(normed, f"{prefix}.{p}")
-            return ttnn.permute(
-                ttnn.reshape(projected, (b, t, self.cfg.heads, HEAD_DIM)), (0, 2, 1, 3)
-            )
+            projected = projs[p]
+            rs = ttnn.reshape(projected, (b, t, self.cfg.heads, HEAD_DIM))
+            out_h = ttnn.permute(rs, (0, 2, 1, 3))
+            ttnn.deallocate(projected)
+            return out_h
 
         def rotate(p):
-            h = ttnn.typecast(self.norm(project_heads(p), f"{prefix}.{p}_norm"), ttnn.float32)
+            ph = project_heads(p)
+            nh = self.norm(ph, f"{prefix}.{p}_norm")
+            ttnn.deallocate(ph)
+            h = ttnn.typecast(nh, ttnn.float32)
+            ttnn.deallocate(nh)
             if p == "q":
                 gain = ttnn.multiply(data.length_factor, self.weights[f"{prefix}.logn_gain"])
-                h = ttnn.multiply(h, gain)
+                h2 = ttnn.multiply(h, gain)
+                ttnn.deallocate(h)
+                ttnn.deallocate(gain)
+                h = h2
             low, high = section(h, -1, 0, 32), section(h, -1, 32, 64)
+            ttnn.deallocate(h)
             low_cos, high_cos = ttnn.multiply(low, data.cos), ttnn.multiply(high, data.cos)
             low_sin, high_sin = ttnn.multiply(low, data.sin), ttnn.multiply(high, data.sin)
-            turned = ttnn.concat(
-                (ttnn.subtract(low_cos, high_sin), ttnn.add(high_cos, low_sin)), dim=-1
-            )
-            return ttnn.typecast(turned, ttnn.bfloat16)
+            ttnn.deallocate(low)
+            ttnn.deallocate(high)
+            s0 = ttnn.subtract(low_cos, high_sin)
+            s1 = ttnn.add(high_cos, low_sin)
+            ttnn.deallocate(low_cos)
+            ttnn.deallocate(high_cos)
+            ttnn.deallocate(low_sin)
+            ttnn.deallocate(high_sin)
+            turned = ttnn.concat((s0, s1), dim=-1)
+            ttnn.deallocate(s0)
+            ttnn.deallocate(s1)
+            out_r = ttnn.typecast(turned, ttnn.bfloat16)
+            ttnn.deallocate(turned)
+            return out_r
 
+        q_h, k_h, v_h = rotate("q"), rotate("k"), project_heads("v")
         attended = ttnn.transformer.scaled_dot_product_attention(
-            rotate("q"),
-            rotate("k"),
-            project_heads("v"),
+            q_h,
+            k_h,
+            v_h,
             attn_mask=data.mask,
             is_causal=False,
             scale=1.0,
             program_config=self.sdpa,
             compute_kernel_config=ops.compute_config(),
         )
-        merged = ttnn.reshape(ttnn.permute(attended, (0, 2, 1, 3)), (b, 1, t, self.cfg.inner))
-        return ttnn.add(x, self.project(merged, f"{prefix}.o"))
+        ttnn.deallocate(q_h)
+        ttnn.deallocate(k_h)
+        ttnn.deallocate(v_h)
+        perm_a = ttnn.permute(attended, (0, 2, 1, 3))
+        ttnn.deallocate(attended)
+        merged = ttnn.reshape(perm_a, (b, 1, t, self.cfg.inner))
+        o_proj = self.project(merged, f"{prefix}.o")
+        ttnn.deallocate(merged)
+        out = ttnn.add(x, o_proj)
+        ttnn.deallocate(o_proj)
+        return out
 
     def block(self, x, index, data, record=None):
         """One pre-norm encoder block, optionally returning the three residual checkpoints."""
