@@ -25,9 +25,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 264 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 266 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 227 | 0 | documentation |
+| `README.md` | ours |  | 236 | 0 | documentation |
 | `docs/ming-image-export.md` | ours |  | 111 | 0 | Ming-Image-0.2-Design bundle schema, pipeline and checks |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
 | `docs/worker-protocol.md` | ours |  | 233 | 1 | the worker's wire contract, protocol 1 |
@@ -57,16 +57,16 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/granite_vision_input.py` | adapted | IBM's granite-embedding-748m-vision-r2, `processing_modernvbert_granite_naflex_qformer.py` at `7998c8b`, Apache-2.0 | 64 | 2 | NaFlex grid, patches, image prompt and short-query templates; the grid search, the short-query rule and its templates follow the upstream processor |
 | `tensix_runner/granite_vision_pcc.py` | ours |  | 74 | 5 | Granite-Embedding-748M-Vision-R2 layer and embedding checks against transformers |
 | `tensix_runner/image_api.py` | ours |  | 131 | 2 | Image pipeline interface, validation, and PNG output |
-| `tensix_runner/kernels.py` | ours |  | 175 | 5 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
+| `tensix_runner/kernels.py` | ours |  | 176 | 5 | The optional tensix-kernels path: the dense reader (a weight-streaming matmul launched through ttnn.generic_op) for the model's matrices |
 | `tensix_runner/kv.py` | ours |  | 83 | 8 | A layer's paged KV cache for one sequence |
 | `tensix_runner/models/__init__.py` | ours |  | 110 | 1 | The model families, by the checkpoint's model_type |
-| `tensix_runner/models/chronos3.py` | ours |  | 173 | 8 | Chronos-3 encoder and forecast head |
+| `tensix_runner/models/chronos3.py` | ours |  | 195 | 8 | Chronos-3 encoder and forecast head |
 | `tensix_runner/models/chronos3_export.py` | ours |  | 166 | 2 | Chronos-3 export validation and weight packing |
 | `tensix_runner/models/chronos3_inputs.py` | ours |  | 96 | 5 | Time series patches and forecast inputs |
 | `tensix_runner/models/chronos3_pcc.py` | ours |  | 121 | 3 | Forecast and layer comparison against the CPU reference |
 | `tensix_runner/models/cohere_transcribe_v2.py` | ours |  | 295 | 6 | Cohere Transcribe 2.0 and 2.0-Nano Conformer ASR runner with single-bucket trace lifecycle and 10 ms alignment |
-| `tensix_runner/models/flung.py` | ours |  | 510 | 31 | FLUNG-8B semi-AR flow-matching Text-DiT runner and sampling |
-| `tensix_runner/models/gemma4.py` | ours |  | 479 | 29 | Gemma 4's text models (gemma-4-E2B, gemma-4-E4B with per-layer inputs; gemma-4-12B) on one chip |
+| `tensix_runner/models/flung.py` | ours |  | 565 | 31 | FLUNG-8B semi-AR flow-matching Text-DiT runner and sampling |
+| `tensix_runner/models/gemma4.py` | ours |  | 494 | 29 | Gemma 4's text models (gemma-4-E2B, gemma-4-E4B with per-layer inputs; gemma-4-12B) on one chip |
 | `tensix_runner/models/gemma4_memory.py` | ours |  | 118 | 3 | Gemma 4 DRAM planning and chunked LM head |
 | `tensix_runner/models/gemma4_moe.py` | ours |  | 286 | 14 | Gemma 4 expert packing, routing and grouped matmuls |
 | `tensix_runner/models/gigachat4.py` | ours | [ai-sage GigaChat4 architecture](https://huggingface.co/ai-sage/GigaChat4-37B-A4B-bf16/tree/1d0e8225215d3f23b889c3140a1cd0b1ddb52003) | 339 | 9 | GigaChat4 decoder, short convolution GDN, gated MLA and DSA, and device generation |
@@ -78,7 +78,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/glm47_export.py` | ours |  | 190 | 3 | GLM tensor layout, weight packing and DRAM fit checks |
 | `tensix_runner/models/glm47_moe.py` | ours |  | 156 | 9 | GLM shared and routed experts with optional kernels |
 | `tensix_runner/models/glm4v_text.py` | ours | GLM-4.6V-Flash config at `411bb4d` and Transformers GLM4V at `v5.13.0` | 252 | 9 | Native text decoder, partial M-RoPE, published BFP4 layout and device sampling |
-| `tensix_runner/models/gpt_oss.py` | ours |  | 331 | 14 | gpt-oss decoder, manifest checks and sink attention |
+| `tensix_runner/models/gpt_oss.py` | ours |  | 333 | 14 | gpt-oss decoder, manifest checks and sink attention |
 | `tensix_runner/models/gpt_oss_moe.py` | ours |  | 172 | 5 | gpt-oss routed experts and BFP4 weight packing |
 | `tensix_runner/models/gr00t_eagle.py` | ours |  | 166 | 6 | GR00T-N1.6, N1.5, and N1-2B Eagle-backbone VLA pure-TILE DiT runner |
 | `tensix_runner/models/gr00t_n17.py` | ours |  | 683 | 13 | GR00T-N1.7-3B VLA policy runner with zero-RM pure-TILE AlternateVLDiT |
@@ -106,13 +106,13 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/models/nemotron_h_export.py` | ours |  | 179 | 3 | Nemotron-H export validation and memory planning |
 | `tensix_runner/models/parakeet_tdt.py` | ours |  | 405 | 6 | Parakeet TDT: FastConformer encoder, LSTM predictor, joint and greedy TDT search on the device |
 | `tensix_runner/models/qwen2.py` | ours |  | 108 | 5 | Qwen2.5 dense on one chip: the Qwen3 decoder with a biased qkv projection |
-| `tensix_runner/models/qwen3.py` | ours |  | 397 | 17 | Qwen3 dense (Qwen3-0.6B to Qwen3-32B) and the Llama family (Llama 3.x, Mistral) on one chip |
-| `tensix_runner/models/qwen35.py` | ours |  | 488 | 21 | Qwen3.5 (Qwen3.5-0.8B to Qwen3.5-27B) on one chip: Gated DeltaNet and gated attention layers |
+| `tensix_runner/models/qwen3.py` | ours |  | 411 | 17 | Qwen3 dense (Qwen3-0.6B to Qwen3-32B) and the Llama family (Llama 3.x, Mistral) on one chip |
+| `tensix_runner/models/qwen35.py` | ours |  | 489 | 21 | Qwen3.5 (Qwen3.5-0.8B to Qwen3.5-27B) on one chip: Gated DeltaNet and gated attention layers |
 | `tensix_runner/models/qwen35_moe.py` | ours |  | 340 | 6 | Qwen3.5 MoE routing, expert weights and device kernels |
 | `tensix_runner/models/qwen3_tts.py` | ours |  | 529 | 13 | Qwen3-TTS talker, code predictor and speech synthesis |
 | `tensix_runner/models/qwen3_vl.py` | ours |  | 158 | 3 | Qwen3-VL decoder, image embedding splice and multimodal RoPE |
 | `tensix_runner/models/qwen3_vl_vision.py` | ours |  | 187 | 10 | Qwen3-VL vision encoder, weight packing and memory planning |
-| `tensix_runner/models/qwen4_moe.py` | ours |  | 1142 | 47 | Qwen4 MoE decoder with 4-stream mHC, PLE, sigmoid GDN and optional kernels |
+| `tensix_runner/models/qwen4_moe.py` | ours |  | 1145 | 48 | Qwen4 MoE decoder with 4-stream mHC, PLE, sigmoid GDN and optional kernels |
 | `tensix_runner/models/rldx.py` | ours |  | 210 | 1 | RLDX-1.1 GR-1 policy graph |
 | `tensix_runner/models/rldx_action.py` | ours |  | 82 | 1 | GR-1 action flow and joint projections |
 | `tensix_runner/models/rldx_io.py` | ours |  | 125 | 5 | GR-1 export, observations and token positions |
@@ -150,12 +150,24 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/speech_export.py` | ours |  | 113 | 2 | Speech export indices and BFP tile records |
 | `tensix_runner/speech_pcc.py` | ours |  | 138 | 1 | Speech layer comparison against the offline reference |
 | `tensix_runner/speech_reference.py` | ours |  | 129 | 5 | Reference layer rows recorded with the qwen-tts package |
+| `tensix_runner/strata/__init__.py` | ours |  | 3 | 1 | four-chip Blackhole Strata runners package marker |
+| `tensix_runner/strata/bh_kda_mla.py` | ours |  | 922 | 18 | Blackhole KDA, absorbed MLA, clamped SwiGLU and mHC blocks |
+| `tensix_runner/strata/bh_tp4_ops.py` | ours |  | 293 | 13 | Megatron TP4+EP4 tensor-parallel linear, norm and mesh ops |
+| `tensix_runner/strata/glm53_runner.py` | ours |  | 435 | 10 | four-chip Strata runner for GLM-5.3-Flash (45 layers) |
+| `tensix_runner/strata/ling32_runner.py` | ours |  | 394 | 11 | four-chip Strata runner for Ling-3.2-air (42 layers) |
+| `tensix_runner/strata/pack_glm53_mckp.py` | ours |  | 183 | 11 | GLM-5.3-Flash mixed-precision Strata (MCKP) store packer |
+| `tensix_runner/strata/pack_qwen38_full.py` | ours |  | 190 | 8 | Qwen3.8-Flash-Next Strata store packer |
+| `tensix_runner/strata/paths.py` | ours |  | 34 | 2 | configurable path resolution for Strata stores, caches, kernels and descriptors |
+| `tensix_runner/strata/prepack_bfp4_bh_ep4.py` | ours |  | 89 | 4 | EP4 BFP4_R expert weight prepacker |
+| `tensix_runner/strata/prepack_glm53_bh_ep4.py` | ours |  | 110 | 4 | GLM-5.3-Flash EP4 mixed-precision expert prepacker |
+| `tensix_runner/strata/qwen38_runner.py` | ours |  | 999 | 15 | four-chip Strata runner for Qwen3.8-Flash-Next (48 layers) |
+| `tensix_runner/strata/transcode_ling32_strata.py` | ours |  | 230 | 9 | Ling-3.2-air Strata store transcoder |
 | `tensix_runner/weights.py` | ours |  | 17 | 2 | Weights packed for TT-NN exactly as the export stores them |
 | `tensix_runner/whisper_audio.py` | ours |  | 167 | 2 | Audio windows and log-mel features on the device |
 | `tensix_runner/whisper_pcc.py` | ours |  | 77 | 3 | Whisper layer and transcription comparison against transformers |
 | `tests/conftest.py` | ours |  | 40 | 5 | Shared fixtures |
 | `tests/data/NOTICE` | ours |  | 2 | 1 | Attribution for the image fixture |
-| `tests/data/tensor.png` | adapted | Tenstorrent's tt-metal, `docs/source/ttnn/ttnn/images/tensor.png` at `v0.81.1`, Apache-2.0 | 0 | 0 | Unmodified binary image. Copyright 2026 Tenstorrent USA, Inc., in `tests/data/NOTICE`. SHA-256 `6112230de3507d7ca43ac9bc7bd79f12c8cf098b43592ee6cfecf77a1fe2fd3f` |
+| `tests/data/tensor.png` | adapted | Tenstorrent's tt-metal, `docs/source/ttnn/ttnn/images/tensor.png` at `v0.81.1`, Apache-2.0 | 64 | 0 | Unmodified binary image. Copyright 2026 Tenstorrent USA, Inc., in `tests/data/NOTICE`. SHA-256 `6112230de3507d7ca43ac9bc7bd79f12c8cf098b43592ee6cfecf77a1fe2fd3f` |
 | `tests/packed_twin.py` | ours |  | 68 | 6 | Pack an export with tensix_bfp.packed and compare every tensor with the unpacked one |
 | `tests/test_bfp.py` | ours |  | 21 | 2 | The torch grid check: bfp() on hand-computed blocks and on_grid() on rounded and raw weights |
 | `tests/test_bounds.py` | ours |  | 244 | 2 | Count and length checks before the runner runs: speculation's k, the greedy check's lengths and allocation, the benchmark's lengths, zero and negative generation counts, and a pcc command line that checks nothing |
@@ -213,10 +225,11 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_review_fixes.py` | ours |  | 184 | 6 | Regression tests for the 2026-11-28 review fixes, mostly on the host with stand-ins for the device; the decode sharding and compute-config tests use ttnn (and ttsim) |
 | `tests/test_rldx.py` | ours |  | 177 | 4 | GR-1 policy layout, stage and command tests |
 | `tests/test_speech_worker.py` | ours |  | 262 | 7 | Whisper and Qwen3-TTS worker requests on the host |
+| `tests/test_strata_runner.py` | ours |  | 35 | 1 | host tests for tensix_runner.strata paths and stage specs |
 | `tests/test_tensor_parallel.py` | ours |  | 42 | 5 | Two-chip tensor parallel: column split, gather, per-chip DRAM plan and a one-row product on a 1 x 2 mesh |
 | `tests/test_wave2_host.py` | ours |  | 89 | 4 | host unit tests for absorbed MLA, 2-tier top-p, and Wave 2 fast paths |
 | `tests/test_wave3_host.py` | ours |  | 202 | 5 | host unit tests for Wave 3 GptOss, Qwen3-TTS, MiniCPM5, Whisper, and Flung fast paths |
-| `tests/test_wave4_host.py` | ours |  | 57 | 3 | host-only unit tests for multi-chip fast_linear, BFP8 MoE, and grouped relu2 paths |
+| `tests/test_wave4_host.py` | ours |  | 120 | 9 | host-only unit tests for multi-chip fast_linear, BFP8 MoE, and grouped relu2 paths |
 | `tests/test_whisper.py` | ours |  | 263 | 4 | Whisper audio features, export checks and layer comparisons |
 | `tests/test_zimage_bundle.py` | ours |  | 423 | 14 | Bundle, native tile and denoise scheduling tests |
 | `tests/test_zimage_device.py` | ours |  | 260 | 8 | DiT device parity against the step-1 oracles and 256x256 fixtures |

@@ -2,6 +2,7 @@
 
 ## Unreleased
 ### Added
+- `tensix_runner.strata`: added four-chip Blackhole `TP4+EP4` (plus `TP2+PP2` and `PP4`) Strata runners, ops, and weight packers for Qwen3.8-Flash-Next (`qwen38_runner`), Ling-3.2-air (`ling32_runner`), and GLM-5.3-Flash (`glm53_runner`), backed by configurable path helpers (`paths.py`), Megatron `TP4+EP4` ops (`bh_tp4_ops`), KDA/MLA/mHC blocks (`bh_kda_mla`), and store packers (`pack_qwen38_full`, `transcode_ling32_strata`, `pack_glm53_mckp`, `prepack_bfp4_bh_ep4`, `prepack_glm53_bh_ep4`).
 - Multi-chip head-sharded attention (`gemma4`) and local per-chip top-1 LM head reduction (`qwen3`), `FastHead` BFP4 scan with `share=0.50` and exact BF16/FP32 rescoring (`kernels`, `gpt_oss`), `mhc_mega` L1 `hyper`/`live_out` routing (`qwen4_moe`), L1 `GatedAttention` output projection (`qwen35`), single-pass sparse `k=32` top-p embedding estimate (`flung`), and horizontal QKV fusion with intermediate deallocation (`chronos3`).
 - Multi-chip tensor-parallel `fast_linear` packing (column-sharded and row-sharded MLP `down_proj` with `all_reduce`),
   native `bfloat8_b` banked MoE support (`gemma4_moe`, `gpt_oss_moe`), grouped `relu2` MoE prefill (`nemotron_h`),

@@ -340,6 +340,22 @@ For `pcc`, `--greedy`, `--spec` and `--window` are nonnegative. `--verify` is ze
 `--mtp` requires `--prefill` 2 to 32 (2 to 8 with kernels). For `bench`, `--pp`, `--tg` and `--repeat` are positive,
 and `--depth` is nonnegative; `--pp` and `--depth` accept comma-separated values.
 
+## Four-chip Strata runners
+
+`tensix_runner.strata` runs 4-chip Blackhole `TP4+EP4` (and `TP2+PP2` / `PP4`) mixed-precision Strata stores
+using the `strata` kernels in [tensix-kernels](https://github.com/XylolabsInc/tensix-kernels):
+
+| Runner | Model | Modes |
+|---|---|---|
+| `python -m tensix_runner.strata.qwen38_runner` | Qwen3.8-Flash-Next (48 layers, 185B) | `tp4ep4`, `tp2pp2`, `pp4` |
+| `python -m tensix_runner.strata.ling32_runner` | Ling-3.2-air (42 layers, 100B+) | `tp4ep4`, `tp2pp2`, `pp4` |
+| `python -m tensix_runner.strata.glm53_runner` | GLM-5.3-Flash (45 layers, 320B) | `tp4ep4`, `tp2pp2`, `pp4` |
+
+Set `TENSIX_KERNELS` to your `tensix-kernels` checkout and pass `--store DIR`, `--cache-dir DIR`, `--mgd FILE`,
+and `--out-json FILE` (or `TENSIX_STRATA_STORE`, `TENSIX_STRATA_CACHE`, `TENSIX_1X4_MGD`, `TENSIX_STRATA_RESULTS`).
+Weight packers live alongside the runners (`pack_qwen38_full`, `transcode_ling32_strata`, `pack_glm53_mckp`,
+`prepack_bfp4_bh_ep4`, `prepack_glm53_bh_ep4`).
+
 ## Tests
 
 ```
