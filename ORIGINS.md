@@ -25,9 +25,9 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 223 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 225 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
-| `README.md` | ours |  | 202 | 0 | documentation |
+| `README.md` | ours |  | 220 | 0 | documentation |
 | `docs/ming-image-export.md` | ours |  | 111 | 0 | Ming-Image-0.2-Design bundle schema, pipeline and checks |
 | `docs/rldx-validation.md` | ours |  | 555 | 2 | RLDX-1.1 GR-1 export and simulator results |
 | `docs/worker-protocol.md` | ours |  | 232 | 1 | the worker's wire contract, protocol 1 |
@@ -363,6 +363,7 @@ against tt-metal v0.81.1; both columns of those rows are current.
 layer streaming was reached from `load`, the same way.
 `CHANGELOG.md`, `tensix_runner/pcc.py` and `tests/test_packed_load.py` were counted again on 2026-12-12 after the
 Qwen3.5 packed-reference fix, the same way.
+`README.md` and `CHANGELOG.md` were counted again on 2026-12-12 after the TT-QuietBox 2 results table, the same way.
 
 1. **Line comparison.** Every line of 30 or more characters (whitespace-normalized), every line counted and duplicates
    included, of each file in the table was looked up in tt-metal v0.81.1 (its source checkout at tag `v0.81.1`,

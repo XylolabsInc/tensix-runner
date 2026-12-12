@@ -92,6 +92,28 @@ GLM-4.6V-Flash text support is experimental. It accepts BFP4 and BFP8 exports an
 default; `--temperature` or `--do-sample` samples on the device with `--top-k` from 1 to 32. On
 Blackhole ttsim the BFP8 export's full-model greedy 8 equals transformers; Wormhole is not checked yet.
 
+## Results on a TT-QuietBox 2 (Blackhole)
+
+| Model | Folder | Chips | Prefill pp512 (tok/s) | Decode tg128 (tok/s) | Decode power (W) |
+|---|---|---:|---:|---:|---:|
+| [Qwen3-4B](https://huggingface.co/Xylolabs/Qwen3-4B-Tenstorrent-Tensix) | `bfp4-mlp-packed` | 1 | 7,197 | 44.9 | 64.3 |
+| [Llama-3.1-8B](https://huggingface.co/Xylolabs/Llama-3.1-8B-Tenstorrent-Tensix) | `bfp8-packed` | 1 | 4,662 | 32.0 | 71.9 |
+| [Qwen3.5-9B](https://huggingface.co/Xylolabs/Qwen3.5-9B-Tenstorrent-Tensix) | `bfp4-packed` | 1 | 3,267 | 20.3 | 52.0 |
+| [gemma-4-12B](https://huggingface.co/Xylolabs/gemma-4-12B-Tenstorrent-Tensix) | `bfp4-packed` | 1 | 2,675 | 18.5 | 61.3 |
+| [gemma-4-26B-A4B](https://huggingface.co/Xylolabs/gemma-4-26B-A4B-Tenstorrent-Tensix) | `bfp4-packed` with `--kernels` | 1 | 1,719 | 19.0 | 45.6 |
+| [gemma-4-31B](https://huggingface.co/Xylolabs/gemma-4-31B-Tenstorrent-Tensix) | `bfp8` | 2 (tensor parallel) | 1,232 | 12.2 | 128.7 |
+
+All rows use batch 1, plain decode (no MTP), and the default exact decode program. Decode is traced for Qwen3-4B
+(`bfp4-mlp-packed`), Llama-3.1-8B (`bfp8-packed`), gemma-4-12B (`bfp4-packed`), gemma-4-31B (`bfp8`). Decode is eager
+for Qwen3.5-9B (`bfp4-packed`), gemma-4-26B-A4B (`bfp4-packed`). The throughput is the mean of 3 runs of
+`tensix-runner bench FOLDER --pp 512 --tg 128 --depth 0,4096 --max-seq 4224 --repeat 3`, with `--trace` on the traced
+rows, `--kernels` on gemma-4-26B-A4B and `--chips 2` on gemma-4-31B. "Decode power" is the mean chip power over a
+separate 512-token decode run, summed over the chips for multi-chip rows. For each row, all 32 greedy tokens agree with
+transformers on the same weights, counting ties where the two top logits are within one bfloat16 step. Runner commits
+[f46e7e1](https://github.com/XylolabsInc/tensix-runner/tree/f46e7e1c998196e3cef4bb003921c764799c7c52),
+[5fd3503](https://github.com/XylolabsInc/tensix-runner/tree/5fd350392f5354d3226a7308a6cccb6106af653b). Software versions
+are TT-NN 0.83.0, KMD 2.12.0, firmware 19.15.0. Compute grid 11 × 10. Firmware power limit 125 W a chip.
+
 ## Install
 
 Linux x86_64 with Python 3.12.

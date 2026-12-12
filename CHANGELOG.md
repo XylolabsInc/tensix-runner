@@ -2,6 +2,8 @@
 
 ## Unreleased
 ### Added
+- README: measured results on a TT-QuietBox 2 for six models (Qwen3-4B, Llama-3.1-8B, Qwen3.5-9B, gemma-4-12B,
+  gemma-4-26B-A4B and gemma-4-31B on two chips), each row linked to its model card.
 - Automatic layer streaming for a whole GigaChat4 folder that does not fit device DRAM; streamed
   layers are uploaded from the host on each prefill and decode step.
 - Maxwell-V1-Flash (`maxwell_moe`): MoE decoder with the 4-stream Sinkhorn mHC, the HC head and sigmoid routing with
