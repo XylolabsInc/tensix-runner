@@ -405,6 +405,19 @@ def test_qwen2_allocator_error_includes_cache_size(stub_export, stub_ttnn, monke
         load(ex, None, max_seq=256, head=False)
 
 
+def test_qwen2_rope_theta_reads_rope_scaling_and_rejects_conflicts():
+    tc = config(7)
+    tc.pop("rope_theta")
+    tc["rope_scaling"] = {"rope_type": "default", "rope_theta": 500000.0}
+    assert Qwen2Config(tc).theta == 500000.0
+
+    tc_conflict = config(7)
+    tc_conflict["rope_scaling"] = {"rope_type": "default", "rope_theta": 500000.0}
+    tc_conflict["rope_parameters"] = {"rope_type": "default", "rope_theta": 1000000.0}
+    with pytest.raises(ExportError, match="conflicting rope_theta"):
+        Qwen2Config(tc_conflict)
+
+
 @pytest.mark.device
 @pytest.mark.export
 def test_qwen2_fused_projection_round_trip(device, export_dir):

@@ -82,7 +82,14 @@ class Qwen2Config(Config):
                 )
             if rope.keys() - {"rope_type", "type", "rope_theta", "partial_rotary_factor"}:
                 raise NotImplementedError(f"Qwen2 requires default RoPE in {field}")
-        theta = (tc.get("rope_parameters") or {}).get("rope_theta", tc.get("rope_theta", 1e4))
+        rp = tc.get("rope_parameters") or {}
+        rs = tc.get("rope_scaling") or {}
+        if "rope_theta" in rp and "rope_theta" in rs and rp["rope_theta"] != rs["rope_theta"]:
+            raise ExportError(
+                f"Qwen2 conflicting rope_theta in rope_parameters ({rp['rope_theta']!r}) "
+                f"and rope_scaling ({rs['rope_theta']!r})"
+            )
+        theta = rp.get("rope_theta", rs.get("rope_theta", tc.get("rope_theta", 1e4)))
         if not isinstance(theta, (int, float)) or not math.isfinite(theta) or theta <= 0:
             raise ExportError(f"Qwen2 rope_theta must be positive and finite, got {theta!r}")
         return theta, None
