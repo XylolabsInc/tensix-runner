@@ -37,7 +37,10 @@ def open_device(device_id=0, l1_small_size=24576, trace_region_size=0, chips=1):
                 "--chips opens the visible chips from the first: leave --device-id at 0"
             )
         _read_first_copy()
-        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+        import os
+        f_name = os.environ.get("TENSIX_FABRIC_CONFIG", "FABRIC_1D").strip().upper()
+        f_cfg = getattr(ttnn.FabricConfig, f_name, ttnn.FabricConfig.FABRIC_1D)
+        ttnn.set_fabric_config(f_cfg)
         return ttnn.open_mesh_device(
             ttnn.MeshShape(1, chips),
             l1_small_size=l1_small_size,

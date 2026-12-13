@@ -48,13 +48,38 @@ class Qwen3Layer:
         def fmt(proj):
             return ex.formats[(i, proj)]
 
+        from ..device import chips
+
+        n_chips = chips(dev)
+        self.head_sharded = (
+            n_chips > 1
+            and type(self) is Qwen3Layer
+            and not self._norm_after_rope
+            and self.window is None
+            and c.heads % n_chips == 0
+            and c.kv_heads % n_chips == 0
+            and (c.heads // n_chips) * c.head_dim % TILE == 0
+            and (c.kv_heads // n_chips) * c.head_dim % TILE == 0
+            and os.environ.get("TENSIX_MESH_HEAD_SHARD", "1") != "0"
+        )
+        self.local_heads = c.heads // n_chips if self.head_sharded else c.heads
+        self.local_kv_heads = c.kv_heads // n_chips if self.head_sharded else c.kv_heads
         self.wqkv = self._load_qkv(p, fmt)
         self.o_fmt = fmt("self_attn.o_proj")
         g = ex.get
         projection = self._projection_weight
-        self.wo = ops.matrix(
-            dev, projection(p, "self_attn.o_proj"), self.o_fmt, **self._pack_options
-        )
+        o_w = projection(p, "self_attn.o_proj")
+        if self.head_sharded:
+            if kernels.enabled() and kernels.fast_linear_mod() is not None:
+                self.wo = kernels.Weight(dev, o_w, self.o_fmt, mesh_axis="row")
+            else:
+                self.head_sharded = False
+                self.local_heads = c.heads
+                self.local_kv_heads = c.kv_heads
+                self.wqkv = self._load_qkv(p, fmt)
+                self.wo = ops.matrix(dev, o_w, self.o_fmt, **self._pack_options)
+        else:
+            self.wo = ops.matrix(dev, o_w, self.o_fmt, **self._pack_options)
         self.attn_norm = ops.norm_weight(dev, g(p + "input_layernorm.weight"))
         self.mlp_norm = ops.norm_weight(dev, g(p + "post_attention_layernorm.weight"))
         self.q_norm_tile = self.k_norm_tile = None
@@ -92,7 +117,7 @@ class Qwen3Layer:
         self.kv = None
         self.attn_prep_k = None
         if not getattr(model, "_embedding_only", False):
-            self.kv = PagedKV(dev, c.kv_heads, c.head_dim, model.max_seq)
+            self.kv = PagedKV(dev, self.local_kv_heads, c.head_dim, model.max_seq)
             if c.phi4:
                 self.kv.table()
             if (
@@ -101,8 +126,8 @@ class Qwen3Layer:
                 and not self._norm_after_rope
                 and self.window is None
                 and isinstance(self.wqkv, kernels.Weight)
-                and 1 <= c.heads <= 64
-                and 1 <= c.kv_heads <= 32
+                and 1 <= self.local_heads <= 64
+                and 1 <= self.local_kv_heads <= 32
                 and c.head_dim % (2 * TILE) == 0
             ):
                 try:
@@ -118,11 +143,21 @@ class Qwen3Layer:
 
     def _load_qkv(self, prefix, fmt):
         """Pack the three projection weights as one matrix at their shared format."""
+        from ..device import chips
+
         i = self.i
         qkv_fmts = {fmt(f"self_attn.{n}_proj") for n in "qkv"}
         assert len(qkv_fmts) == 1, f"layer {i}: q, k and v in different formats {qkv_fmts}"
         self.qkv_fmt = qkv_fmts.pop()
-        wqkv = torch.cat([self._projection_weight(prefix, f"self_attn.{n}_proj") for n in "qkv"])
+        q_w, k_w, v_w = [self._projection_weight(prefix, f"self_attn.{n}_proj") for n in "qkv"]
+        if getattr(self, "head_sharded", False):
+            n_chips = chips(self.model.device)
+            qs = q_w.chunk(n_chips, dim=0)
+            ks = k_w.chunk(n_chips, dim=0)
+            vs = v_w.chunk(n_chips, dim=0)
+            wqkv = torch.cat([torch.cat((qs[r], ks[r], vs[r]), dim=0) for r in range(n_chips)], dim=0)
+        else:
+            wqkv = torch.cat([q_w, k_w, v_w])
         return ops.matrix(self.model.device, wqkv, self.qkv_fmt, **self._pack_options)
 
     def _project_qkv(self, x, decode=False):
@@ -130,6 +165,17 @@ class Qwen3Layer:
         import ttnn
 
         mc = ttnn.L1_MEMORY_CONFIG if decode else None
+        if getattr(self, "head_sharded", False):
+            fid = ops.fidelity_for(self.qkv_fmt)
+            out_mc = mc or ttnn.DRAM_MEMORY_CONFIG
+            if isinstance(self.wqkv, kernels.Weight):
+                return self.wqkv(x, fid, out_mc)
+            return ttnn.linear(
+                x,
+                self.wqkv,
+                compute_kernel_config=ops.compute_config(fid, matmul=True, device=x.device()),
+                memory_config=out_mc,
+            )
         return ops.linear(x, self.wqkv, ops.fidelity_for(self.qkv_fmt), mc)
 
     def _head_norm(self, x, w, decode):
@@ -207,7 +253,9 @@ class Qwen3Layer:
         h = self._input_norm(x)
         qkv = self._project_qkv(h)
         ttnn.deallocate(h)
-        q, k, v = ops.split_qkv(qkv, c.heads, c.kv_heads)
+        lh = getattr(self, "local_heads", c.heads)
+        lkv = getattr(self, "local_kv_heads", c.kv_heads)
+        q, k, v = ops.split_qkv(qkv, lh, lkv)
         ttnn.deallocate(qkv)
         q, k = self._rotate_qk(q, k, cos, sin, False)
         if q_scale is not None:
@@ -242,14 +290,16 @@ class Qwen3Layer:
                 if sin.memory_config().is_sharded()
                 else sin
             )
+            lh = getattr(self, "local_heads", c.heads)
+            lkv = getattr(self, "local_kv_heads", c.kv_heads)
             q_dram, _, _, _ = self.attn_prep_k.attention_prep(
                 ops.rows(qkv, 1),
                 cos_i,
                 sin_i,
                 self.q_norm_tile if c.qk_norm else None,
                 self.k_norm_tile if c.qk_norm else None,
-                heads=c.heads,
-                kv_heads=c.kv_heads,
+                heads=lh,
+                kv_heads=lkv,
                 head_dim=c.head_dim,
                 rotary_dim=c.head_dim,
                 gate="none",
@@ -258,7 +308,7 @@ class Qwen3Layer:
                 eps=c.eps,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 cache={"k": self.kv.k, "v": self.kv.v, "pos": pos, "page_table": self.kv.table(1)},
-                heads_per_core=kernels.attn_hpc(qkv.device(), c.heads, c.kv_heads, c.head_dim),
+                heads_per_core=kernels.attn_hpc(qkv.device(), lh, lkv, c.head_dim),
             )
             ttnn.deallocate(qkv)
             if cos_i is not cos:
@@ -270,14 +320,16 @@ class Qwen3Layer:
             o = self.attn_prep_k.gated_join(
                 a,
                 None,
-                heads=c.heads,
+                heads=lh,
                 head_dim=c.head_dim,
                 memory_config=ttnn.L1_MEMORY_CONFIG,
             )
             ttnn.deallocate(a)
             return self._rest(x, o)
         qkv = ttnn.reshape(qkv, (1, 1, users, qkv.shape[-1]), (1, 1, TILE, qkv.shape[-1]))
-        q, k, v = ops.split_qkv(qkv, c.heads, c.kv_heads, mcs["heads"])
+        lh = getattr(self, "local_heads", c.heads)
+        lkv = getattr(self, "local_kv_heads", c.kv_heads)
+        q, k, v = ops.split_qkv(qkv, lh, lkv, mcs["heads"])
         ttnn.deallocate(qkv)
         q, k = self._rotate_qk(q, k, cos, sin, True)
         if q_scale is not None:
@@ -288,7 +340,7 @@ class Qwen3Layer:
         a = self._decode_attention(q, k, v, pos, users)
         ttnn.deallocate(q)
         a = ttnn.to_memory_config(a, mcs["sdpa_out"])
-        o = ops.join_heads(a, c.heads)
+        o = ops.join_heads(a, lh)
         ttnn.deallocate(a)
         o = ops.rows(ttnn.to_memory_config(o, ttnn.DRAM_MEMORY_CONFIG), users)
         return self._rest(x, o)
@@ -447,7 +499,17 @@ def head_for(model, ex, device):
     w = ex.get(ex.head_name)
     if not kernels.enabled():
         return ops.matrix(device, w, ex.head_format, kernel=False), None
-    if chips(device) > 1:
+    n_chips = chips(device)
+    if n_chips > 1:
+        if (
+            os.environ.get("TENSIX_MESH_FAST_HEAD", "1") != "0"
+            and w.shape[0] % (n_chips * TILE) == 0
+            and w.shape[-1] % TILE == 0
+        ):
+            try:
+                return None, kernels.FastHead(device, w, None, fmt=ex.head_format)
+            except (ImportError, ValueError, RuntimeError):
+                pass
         return ops.matrix(device, w, ex.head_format), None
     tied = ex.head_name == ex.embed_name or torch.equal(w, ex.get(ex.embed_name))
     table = model.embedding if tied else None
@@ -560,10 +622,12 @@ class Qwen3:
                 use_height_and_width_as_shard_shape=True,
             )
 
+        first = next(iter(self.layers.values()), None) if getattr(self, "layers", None) else None
+        sdpa_heads = getattr(first, "local_heads", c.heads) if first is not None else c.heads
         heads = shard(TILE)
         self._mcs[users] = {
             "heads": heads,
-            "sdpa_out": shard(math.ceil(c.heads / TILE) * TILE),
+            "sdpa_out": shard(math.ceil(sdpa_heads / TILE) * TILE),
             "rope": heads,
             "users": users,
         }

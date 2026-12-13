@@ -365,8 +365,13 @@ class GptOssLayer:
     def _qkv(self, x):
         import ttnn
 
-        mc = ttnn.L1_MEMORY_CONFIG if x.shape[-2] == 1 else ttnn.DRAM_MEMORY_CONFIG
-        h = ops.rms_norm(x, self.attn_norm, self.model.cfg.eps)
+        is_dec = x.shape[-2] == 1
+        mc = ttnn.L1_MEMORY_CONFIG if is_dec else ttnn.DRAM_MEMORY_CONFIG
+        h = ops.rms_norm(x, self.attn_norm, self.model.cfg.eps, mc=mc)
+        if is_dec and isinstance(self.wqkv, kernels.Weight):
+            out = ops.linear(h, self.wqkv, mc=mc, residual=self.bqkv)
+            ttnn.deallocate(h)
+            return out
         proj = ops.linear(h, self.wqkv, mc=mc)
         ttnn.deallocate(h)
         out = ops.rows(ttnn.add(proj, self.bqkv, memory_config=mc), x.shape[-2])
@@ -432,12 +437,12 @@ class GptOssLayer:
                 cos_i = (
                     ops.rows(ttnn.sharded_to_interleaved(cos, l1), 1)
                     if cos.memory_config().is_sharded()
-                    else ops.rows(cos, 1)
+                    else (cos if cos.shape[-2] == 1 else ops.rows(cos, 1))
                 )
                 sin_i = (
                     ops.rows(ttnn.sharded_to_interleaved(sin, l1), 1)
                     if sin.memory_config().is_sharded()
-                    else ops.rows(sin, 1)
+                    else (sin if sin.shape[-2] == 1 else ops.rows(sin, 1))
                 )
                 q_list = attn_prep.attention_prep_grouped(
                     ops.rows(qkv, 1),
@@ -563,14 +568,23 @@ class GptOssLayer:
         import ttnn
 
         mc = ttnn.L1_MEMORY_CONFIG if decode else ttnn.DRAM_MEMORY_CONFIG
-        proj = ops.linear(o, self.wo, mc=mc)
-        if decode:
+        if decode and isinstance(self.wo, kernels.Weight):
+            y = ops.linear(o, self.wo, mc=mc, residual=self.bo)
             ttnn.deallocate(o)
-        y = ops.rows(ttnn.add(proj, self.bo, memory_config=mc), x.shape[-2])
-        ttnn.deallocate(proj)
+        else:
+            proj = ops.linear(o, self.wo, mc=mc)
+            if decode:
+                ttnn.deallocate(o)
+            y = ops.rows(ttnn.add(proj, self.bo, memory_config=mc), x.shape[-2])
+            ttnn.deallocate(proj)
         residual = ttnn.add(x, y, memory_config=mc)
         ttnn.deallocate(y)
-        h = ops.rms_norm(residual, self.mlp_norm, self.model.cfg.eps)
+        h = ops.rms_norm(residual, self.mlp_norm, self.model.cfg.eps, mc=mc)
+        if decode and self.experts.pack is not None:
+            out = self.experts(h, decode, residual=residual)
+            ttnn.deallocate(h)
+            ttnn.deallocate(residual)
+            return out
         exp = self.experts(h, decode)
         ttnn.deallocate(h)
         out = ttnn.add(residual, exp, memory_config=mc)
@@ -617,6 +631,21 @@ class GptOss(Qwen3):
         self.sdpa = ops.sdpa_config(device)
         self.sliding_sdpa = ops.sdpa_config(device, min(128, c.window & -c.window))
         self._load(export, device, max_seq, ids, head, trace, c, inv=c.inv_freq())
+
+    def _decode_layers(self, x, cur, idx, users=1):
+        import ttnn
+
+        mcs = self.decode_configs(users)
+        if users == 1 and kernels.enabled() and all(l.grouped_decode for l in self.layers.values()):
+            cos = ops.rows(ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)), 1)
+            sin = ops.rows(ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.sin_rows, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)), 1)
+        else:
+            cos, sin = self.rope.decode(idx, mcs["heads"])
+        for i in sorted(self.layers):
+            x = self.layers[i].decode(x, cos, sin, cur, mcs)
+        ttnn.deallocate(cos)
+        ttnn.deallocate(sin)
+        return x
 
     def _load_rope(self, inv):
         return super()._load_rope(inv, amplitude=self.cfg.gain)

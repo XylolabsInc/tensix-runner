@@ -964,7 +964,10 @@ def _pick_mega_grid(dram_banks: int, wt: int, lr_t: int, *, use_combine: bool):
             min_nj, max_nj = min(njs), max(njs)
             if min_nj < 1 or max_nj > 6 or (max_nj > 4 and min_nj < 4):
                 continue
-            score = (max_nj <= 4, b, -cpb)
+            want_cpb = os.environ.get("TENSIX_MHC_MEGA_CPB", "").strip()
+            if want_cpb and cpb != int(want_cpb):
+                continue
+            score = (max_nj <= 4, b, cpb)
             if best is None or score > best[0]:
                 best = (score, (b, cpb))
     return None if best is None else best[1]
@@ -1607,6 +1610,28 @@ class Qwen4GatedAttention(qwen35.GatedAttention):
         ttnn.deallocate(raw)
         a = self.kv.attend(q_dram, pos, 1.0 / math.sqrt(c.head_dim), ops.compute_config("hifi4"), 1)
         ttnn.deallocate(q_dram)
+        if (
+            getattr(self, "attn_prep_k", None) is not None
+            and os.environ.get("TENSIX_QWEN4_GATED_JOIN", "1") != "0"
+        ):
+            y = self.attn_prep_k.gated_join(
+                a,
+                gate_l1,
+                heads=c.heads,
+                head_dim=c.head_dim,
+                gate_mode="vector",
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(a)
+            ttnn.deallocate(gate_l1)
+            out_mc = (
+                ttnn.L1_MEMORY_CONFIG
+                if isinstance(self.wo, kernels.Weight)
+                else ttnn.DRAM_MEMORY_CONFIG
+            )
+            out = ops.linear(y, self.wo, ops.fidelity_for(self.o_fmt), out_mc)
+            ttnn.deallocate(y)
+            return out
         a = ttnn.to_memory_config(a, mcs["sdpa_out"])
         o = ttnn.experimental.nlp_concat_heads_decode(a, num_heads=c.heads)
         ttnn.deallocate(a)
@@ -1803,7 +1828,11 @@ class Qwen4SparseMLP:
             kw_dn = max(v for v in (4, 2, 1) if it % v == 0)
             g = x.device().compute_with_storage_grid_size()
             max_cpb = (g.x * g.y) // pack["banks"]
-            cpb = min(4, k_run, max_cpb) if (g.x * g.y >= 100 and k_run >= 4) else pack["cpb"]
+            cpb_env = os.environ.get("TENSIX_MOE_GU_CPB", "").strip()
+            if cpb_env:
+                cpb = min(int(cpb_env), k_run, max_cpb)
+            else:
+                cpb = min(8, k_run, max_cpb) if (g.x * g.y >= 100 and k_run >= 4) else pack["cpb"]
             split_last = cpb == 2 and (k_run % 2 == 1)
             fid = "hifi4"
             h = mf.gate_up_fast(

@@ -221,6 +221,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_qwen3_tts.py` | ours |  | 350 | 9 | Speech manifests, frame scheduling, sampling and WAV handling |
 | `tests/test_qwen3_vl.py` | ours |  | 552 | 17 | Qwen3-VL image input, tensor layouts and layer checks |
 | `tests/test_qwen4_moe.py` | ours |  | 402 | 7 | Qwen4 MoE host tests, parity references, and Blackhole ttsim 3-layer check |
+| `tests/test_wave5_host.py` | ours |  | 112 | 0 | Host unit tests for multi-chip head-sharded attention, FastHead mesh sharding, and decode helpers |
 | `tests/test_reference_file.py` | ours |  | 31 | 3 | The greedy reference file: written, read back, and refused for another export, prompt, step count or overrides |
 | `tests/test_review_fixes.py` | ours |  | 184 | 6 | Regression tests for the 2026-11-28 review fixes, mostly on the host with stand-ins for the device; the decode sharding and compute-config tests use ttnn (and ttsim) |
 | `tests/test_rldx.py` | ours |  | 177 | 4 | GR-1 policy layout, stage and command tests |

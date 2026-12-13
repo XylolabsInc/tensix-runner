@@ -648,6 +648,13 @@ class Gemma4Layer:
         fr = kernels.fast_rmsnorm_mod() if (n == 1 and kernels.enabled()) else None
         eps = self.model.cfg.eps
         if fr is not None:
+            l1_env = os.environ.get("TENSIX_GEMMA4_L1_RESIDUAL")
+            use_l1_res = (
+                (l1_env == "1")
+                if l1_env is not None
+                else (not (self.model.cfg.moe and self.o_fmt == "bfp8"))
+            )
+            res_mc = ttnn.L1_MEMORY_CONFIG if use_l1_res else ttnn.DRAM_MEMORY_CONFIG
             y = ops.rows(ops.linear(o, self.wo, self._fidelity(self.o_fmt), ttnn.L1_MEMORY_CONFIG), n)
             ttnn.deallocate(o)
             xw = widen(x)
@@ -655,7 +662,7 @@ class Gemma4Layer:
                 y,
                 self.norms["post_attention_layernorm"],
                 eps,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=res_mc,
                 residual=xw,
             )
             ttnn.deallocate(y)
@@ -685,7 +692,7 @@ class Gemma4Layer:
                     m,
                     self.norms["post_feedforward_layernorm"],
                     eps,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    memory_config=res_mc,
                     residual=s,
                     scalar=self.scalar,
                 )
@@ -696,19 +703,22 @@ class Gemma4Layer:
                 m,
                 self.norms["post_feedforward_layernorm"],
                 eps,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=res_mc,
                 residual=s,
             )
             ttnn.deallocate(m)
             ttnn.deallocate(s)
             s = s_next
+            s_nar = self.model._narrow(s)
             gate = ops.rows(
-                ops.linear(self.model._narrow(s), self.ple_gate, self._fidelity(self.ple_fmts[0])),
+                ops.linear(s_nar, self.ple_gate, self._fidelity(self.ple_fmts[0]), ttnn.L1_MEMORY_CONFIG),
                 n,
             )
-            a = ops.gelu_tanh(gate)
+            if s_nar is not s:
+                ttnn.deallocate(s_nar)
+            a = ops.gelu_tanh(gate, ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(gate)
-            a2 = ttnn.multiply(a, ple)
+            a2 = ttnn.multiply(a, ple, memory_config=ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(a)
             ttnn.deallocate(ple)
             y = ops.rows(
@@ -719,7 +729,7 @@ class Gemma4Layer:
                 y,
                 self.norms["post_per_layer_input_norm"],
                 eps,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=res_mc,
                 residual=s,
                 scalar=self.scalar,
             )
@@ -908,6 +918,11 @@ class Gemma4(Qwen3):
 
         if not getattr(self, "fp32_residual", False) or x.dtype != ttnn.float32:
             return x
+        mc_fn = getattr(x, "memory_config", None)
+        if callable(mc_fn):
+            mc = mc_fn()
+            if mc == ttnn.L1_MEMORY_CONFIG:
+                return ttnn.typecast(x, ttnn.bfloat16, memory_config=mc)
         return ttnn.typecast(x, ttnn.bfloat16)
 
     def _hidden_norm(self, x, weight, mc=None):
@@ -970,6 +985,10 @@ class Gemma4(Qwen3):
             table = self.embedding if self.compact else self.khead.head.rows_t
             blocks = [part for _, part in table_logits(h, table)]
             y = blocks[0] if len(blocks) == 1 else ttnn.concat(blocks, dim=-1)
+            if not self.compact and getattr(self.khead, "n_chips", 1) > 1:
+                y_g = ttnn.all_gather(y, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(y)
+                y = y_g
             if y.shape[-1] != self.cfg.vocab:
                 y = ttnn.slice(y, [0, 0, 0, 0], [1, 1, y.shape[-2], self.cfg.vocab])
         else:

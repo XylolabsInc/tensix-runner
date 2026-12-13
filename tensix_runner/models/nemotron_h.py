@@ -466,7 +466,25 @@ class MoE:
         import ttnn
 
         c = self.cfg = model.cfg
-        self.gate = w.matrix("gate", fmt="bf16")
+        gw = w.get("gate.weight")
+        kt_r, nt_r = c.dim // TILE, c.experts // TILE
+        ibw = next((d for d in (32, 28, 24, 22, 16, 14, 12, 8, 7, 6, 4, 2, 1) if kt_r % d == 0), 1)
+        if kernels.enabled() and nt_r >= 1 and nt_r <= 8 and os.environ.get("TENSIX_NEMOTRON_FAST_ROUTER", "1") != "0":
+            self.gate = ops.matrix(model.device, gw, "bf16", kernel=False)
+            self.gate_pc = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+                compute_with_storage_grid_size=ttnn.CoreCoord(nt_r, 1),
+                in0_block_w=ibw,
+                out_subblock_h=1,
+                out_subblock_w=1,
+                per_core_M=1,
+                per_core_N=1,
+                fuse_batch=True,
+                fused_activation=None,
+                mcast_in0=True,
+            )
+        else:
+            self.gate = w.matrix("gate", fmt="bf16")
+            self.gate_pc = None
         self.bias = _tile(
             model.device, w.get("gate.e_score_correction_bias").view(1, 1, 1, -1), ttnn.float32
         )
@@ -487,7 +505,8 @@ class MoE:
 
                 tiles = c.dim // TILE
                 banks = min(tiles, moe8.resolve_banks(model.device))
-                cpb = min(3, max(1, tiles // banks))
+                cpb_env = int(os.environ.get("TENSIX_MOE_PACK_CPB", "0") or 0)
+                cpb = min(cpb_env or 3, max(1, tiles // banks))
                 base = os.environ.get("TENSIX_MOE_CACHE_DIR") or os.environ.get("TENSIX_MOE_CACHE")
                 cdir = Path(base) / f"layer_{w.i:02d}" if base else None
                 if cdir is not None and (cdir / "meta.json").is_file():
@@ -556,7 +575,6 @@ class MoE:
                 c.picks,
                 kind="sigmoid",
                 bias=self.bias,
-                groups=(1, 1),
                 norm=True,
                 scale=c.scale,
             )
@@ -617,7 +635,17 @@ class MoE:
         dn_kw = self._best_kw(self.pack["I"] // TILE)
         if rows == 1:
             l1 = ttnn.L1_MEMORY_CONFIG
-            logits = _linear(h, self.gate, router=True, mc=l1)
+            if getattr(self, "gate_pc", None) is not None:
+                logits = ttnn.linear(
+                    h,
+                    self.gate,
+                    dtype=ttnn.float32,
+                    memory_config=l1,
+                    program_config=self.gate_pc,
+                    compute_kernel_config=ops.compute_config("hifi4"),
+                )
+            else:
+                logits = _linear(h, self.gate, router=True, mc=l1)
             shape = (1, 1, 1, c.picks)
             opts = {"layout": ttnn.TILE_LAYOUT, "device": h.device(), "memory_config": l1}
             ids = ttnn.empty(shape, dtype=ttnn.uint16, **opts)
@@ -629,35 +657,40 @@ class MoE:
                 c.picks,
                 kind="sigmoid",
                 bias=self.bias,
-                groups=(1, 1),
                 norm=True,
                 scale=c.scale,
             )
             ttnn.deallocate(logits)
+            up_cpb = int(os.environ.get("TENSIX_MOE_UP_CPB", "0") or 0) or min(6, c.picks)
             act = moe_relu2.up_relu2_fast(
                 h,
                 self.pack,
                 ids,
                 scores,
                 c.picks,
+                cpb=up_cpb,
                 kw=up_kw,
                 xrows=1,
                 fidelity="hifi3",
                 memory_config=l1,
             )
             ttnn.deallocate(scores)
-            dn_ring = 4 if dn_kw <= 2 else 2
+            dn_kw_eff = dn_kw
+            dn_ring = 2
+            use_res_in_dn = residual is not None and residual.dtype == ttnn.bfloat16 and residual.layout == ttnn.TILE_LAYOUT
             routed = moe_fast.down_fast(
                 act,
                 self.pack,
                 ids,
                 c.picks,
-                kw=dn_kw,
+                kw=dn_kw_eff,
                 ring=dn_ring,
+                share=0.50,
                 xrows=1,
                 compact=True,
                 fidelity="hifi3",
                 memory_config=l1,
+                residual=residual if use_res_in_dn else None,
             )
             ttnn.deallocate(act)
             ttnn.deallocate(ids)
@@ -667,7 +700,7 @@ class MoE:
                 sh_up = _linear(h, self.shared_up, mc=l1)
                 sh_act = self._activate(sh_up, mc=l1)
                 ttnn.deallocate(sh_up)
-            if residual is not None:
+            if residual is not None and not use_res_in_dn:
                 acc = ttnn.add(routed, residual, dtype=ttnn.bfloat16, memory_config=l1)
                 ttnn.deallocate(routed)
             else:
@@ -692,7 +725,6 @@ class MoE:
             c.picks,
             kind="sigmoid",
             bias=self.bias,
-            groups=(1, 1),
             norm=True,
             scale=c.scale,
         )

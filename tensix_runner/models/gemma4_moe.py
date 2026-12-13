@@ -620,7 +620,11 @@ class RoutedExperts:
                     kw_dn = max(v for v in (8, 4, 2, 1) if it % v == 0)
                     g = self.device.compute_with_storage_grid_size()
                     max_cpb = (g.x * g.y) // pack["banks"]
-                    cpb = min(4, c.top_k, max_cpb) if (g.x * g.y >= 100 and c.top_k >= 4) else pack["cpb"]
+                    cpb_env = os.environ.get("TENSIX_MOE_GU_CPB", "").strip()
+                    if cpb_env:
+                        cpb = min(int(cpb_env), c.top_k, max_cpb)
+                    else:
+                        cpb = min(8, c.top_k, max_cpb) if (g.x * g.y >= 100 and c.top_k >= 4) else pack["cpb"]
                     split_last = cpb == 2 and (c.top_k % 2 == 1)
                     ffid = fid
                     h = mf.gate_up_fast(

@@ -605,6 +605,19 @@ def rms_norm(x, w, eps, mc=None):
     return _blocked_rms_norm(x, w, eps, mc, l1, _block_columns(x, w is not None, l1))
 
 
+def _ccl_kwargs(ttnn):
+    kw = {}
+    links_s = os.environ.get("TENSIX_CCL_LINKS", "").strip()
+    if links_s:
+        kw["num_links"] = int(links_s)
+    topo_s = os.environ.get("TENSIX_CCL_TOPOLOGY", "").strip().lower()
+    if topo_s == "linear" and hasattr(ttnn, "Topology"):
+        kw["topology"] = ttnn.Topology.Linear
+    elif topo_s == "ring" and hasattr(ttnn, "Topology"):
+        kw["topology"] = ttnn.Topology.Ring
+    return kw
+
+
 def linear(x, w, fidelity="hifi4", mc=None, *, residual=None):
     import ttnn
 
@@ -613,10 +626,11 @@ def linear(x, w, fidelity="hifi4", mc=None, *, residual=None):
         if getattr(w, "mesh_split", False):
             loc_mc = ttnn.L1_MEMORY_CONFIG if x.shape[-2] <= TILE else ttnn.DRAM_MEMORY_CONFIG
             y_local = w(x, fidelity, loc_mc)
+            ccl_kw = _ccl_kwargs(ttnn)
             if getattr(w, "mesh_axis", "col") == "row":
-                y = ttnn.all_reduce(y_local, memory_config=out_mc)
+                y = ttnn.all_reduce(y_local, memory_config=out_mc, **ccl_kw)
             else:
-                y = ttnn.all_gather(y_local, dim=len(y_local.shape) - 1, memory_config=out_mc)
+                y = ttnn.all_gather(y_local, dim=len(y_local.shape) - 1, memory_config=out_mc, **ccl_kw)
             ttnn.deallocate(y_local)
             if residual is not None:
                 z = ttnn.add(residual, y, memory_config=out_mc)
@@ -873,11 +887,13 @@ class GeluTanhMLP(SwiGLU):
         return out
 
 
-def gelu_tanh(x):
+def gelu_tanh(x, mc=None):
     """0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3))), as torch's gelu(approximate="tanh")."""
     import ttnn
 
-    return ttnn.gelu(x, variant=ttnn.GeluVariant.Tanh)
+    if mc is None:
+        return ttnn.gelu(x, variant=ttnn.GeluVariant.Tanh)
+    return ttnn.gelu(x, variant=ttnn.GeluVariant.Tanh, memory_config=mc)
 
 
 def rows(t, n):

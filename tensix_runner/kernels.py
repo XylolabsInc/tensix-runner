@@ -172,9 +172,8 @@ def pack_moe(device, gate_up, down, **kwargs):
 
     tiles = down.shape[-1] // moe8.TILE
     banks = min(tiles, moe8.resolve_banks(device))
-    return moe8.pack(
-        device, gate_up, down, banks=banks, cores_per_bank=min(3, tiles // banks), **kwargs
-    )
+    cpb = kwargs.pop("cores_per_bank", min(3, max(1, tiles // banks)))
+    return moe8.pack(device, gate_up, down, banks=banks, cores_per_bank=cpb, **kwargs)
 
 
 class Weight:
@@ -475,6 +474,7 @@ class FastHead:
             dtype=scan_dtype,
             fidelity=scan_fid,
         )
+        self.n_chips = int(getattr(self.head, "n_chips", 1))
 
     def pick_device(self, h, rows=1):
         if rows != 1:
@@ -483,6 +483,8 @@ class FastHead:
         return self.head.picks[1]
 
     def read_pick(self, pick_t, rows=1):
+        if hasattr(self.head, "read_pick"):
+            return self.head.read_pick(pick_t, rows)
         from lm_head_topk import head_pick
 
         return [int(t) for t in head_pick.tokens(pick_t, rows)[0]]

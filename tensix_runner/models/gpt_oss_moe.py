@@ -136,7 +136,7 @@ def kernel_pack(ex, layer, c, device):
         banks = min(tiles, moe8.resolve_banks(device))
         try:
             kw_c = {
-                "cores_per_bank": min(3, tiles // banks),
+                "cores_per_bank": min((int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 3), tiles // banks),
                 "banks": banks,
                 "kblock": kblock,
                 "gu_bias": gu_bias,
@@ -155,7 +155,9 @@ def kernel_pack(ex, layer, c, device):
         gu[e, :, : c.intermediate] = w[:, 1::2]
         gu[e, :, c.intermediate :] = w[:, ::2]
         down[e] = down_slice[e]
-    kw = {"gu_bias": gu_bias, "kblock": kblock}
+    tiles = c.dim // TILE
+    banks = min(tiles, __import__("moe.moe8", fromlist=["resolve_banks"]).resolve_banks(device))
+    kw = {"gu_bias": gu_bias, "kblock": kblock, "cores_per_bank": min((int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 3), tiles // banks)}
     if fmt == "bfp8":
         kw["dtype"] = dtype
     if cache_ok and cdir is not None:
@@ -167,7 +169,10 @@ def kernel_pack(ex, layer, c, device):
 
 
 def _best_kw(tiles):
-    return next(v for v in (8, 9, 6, 5, 4, 3, 2, 1) if tiles % v == 0)
+    # Smaller K-chunks (3..6) keep TRID ring overlapped and beat kw=9/10 on Blackhole.
+    if tiles >= 60 and tiles % 3 == 0:
+        return 3
+    return next(v for v in (6, 5, 4, 3, 2, 1) if tiles % v == 0)
 
 
 def _scatter(logits, ids, scores, *, mc=None):
@@ -259,6 +264,24 @@ class Experts:
         self.router_bias = tile_tensor(
             device, ex.get(root + "mlp.router.bias")[None, :], ttnn.float32
         )
+        kt_r = c.dim // TILE
+        nt_r = c.experts // TILE
+        ibw = next((d for d in (30, 16, 15, 12, 10, 9, 8, 6, 5, 4, 3, 2, 1) if kt_r % d == 0), 1)
+        self.router_pc = (
+            ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+                compute_with_storage_grid_size=ttnn.CoreCoord(1, 1),
+                in0_block_w=ibw,
+                out_subblock_h=1,
+                out_subblock_w=min(nt_r, 4),
+                per_core_M=1,
+                per_core_N=nt_r,
+                fuse_batch=True,
+                fused_activation=None,
+                mcast_in0=False,
+            )
+            if (device is not None and nt_r >= 1 and nt_r <= 4 and os.environ.get("TENSIX_GPTOSS_FAST_ROUTER", "1") != "0")
+            else None
+        )
         self.pack = None
         bd = ex.get(root + EXPERT_DOWN + "_bias")
         if kernels.enabled() and fmt in ("bfp4", "bfp8") and ex.formats[layer, EXPERT_DOWN] == fmt:
@@ -290,10 +313,29 @@ class Experts:
         """Compute router logits and add their bias in fp32 before selecting experts."""
         import ttnn
 
+        is_dec = x.shape[-2] == 1
+        mc = ttnn.L1_MEMORY_CONFIG if is_dec else ttnn.DRAM_MEMORY_CONFIG
+        pc = getattr(self, "router_pc", None) if is_dec else None
+        if pc is not None:
+            return ttnn.linear(
+                x,
+                self.router,
+                bias=self.router_bias,
+                dtype=ttnn.float32,
+                memory_config=mc,
+                program_config=pc,
+                compute_kernel_config=ops.compute_config("hifi4"),
+            )
         y = ttnn.linear(
-            x, self.router, dtype=ttnn.float32, compute_kernel_config=ops.compute_config("hifi4")
+            x,
+            self.router,
+            dtype=ttnn.float32,
+            memory_config=mc,
+            compute_kernel_config=ops.compute_config("hifi4"),
         )
-        return ttnn.add(y, self.router_bias)
+        out = ttnn.add(y, self.router_bias, memory_config=mc) if (is_dec and self.router_pc is not None) else ttnn.add(y, self.router_bias)
+        ttnn.deallocate(y)
+        return out
 
     def _stock(self, x, logits):
         import ttnn
@@ -321,7 +363,7 @@ class Experts:
             del a, y, coef, term
         return ttnn.typecast(out, ttnn.bfloat16)
 
-    def _kernel(self, x, logits, decode):
+    def _kernel(self, x, logits, decode, *, residual=None):
         import ttnn
         from moe import moe8, moe_grouped
 
@@ -335,6 +377,7 @@ class Experts:
             gu_kw = _best_kw(self.pack["H"] // TILE)
             dn_kw = _best_kw(self.pack["I"] // TILE)
             h = y = None
+            fused_bias_res = False
             if os.environ.get("TENSIX_MOE_FAST", "1") != "0":
                 try:
                     from moe import moe_fast
@@ -349,12 +392,14 @@ class Experts:
                         PICKS,
                         cpb=gu_cpb,
                         kw=gu_kw,
+                        share=0.50,
                         xrows=1,
                         act="swiglu_oai",
                         fidelity=fid,
                         memory_config=l1,
                     )
-                    dn_ring = 4 if dn_kw <= 2 else 2
+                    dn_ring = 2
+                    fuse_db = os.environ.get("TENSIX_MOE_FUSED_DB", "1") != "0" and self.down_bias is not None
                     y = moe_fast.down_fast(
                         h,
                         self.pack,
@@ -362,14 +407,20 @@ class Experts:
                         PICKS,
                         kw=dn_kw,
                         ring=dn_ring,
+                        share=0.50,
                         xrows=1,
                         fidelity=fid,
                         memory_config=l1,
+                        residual=residual if fuse_db else None,
+                        down_bias=self.down_bias if fuse_db else None,
+                        scores=scores if fuse_db else None,
                     )
-                except (ImportError, ValueError):
+                    fused_bias_res = fuse_db
+                except (ImportError, ValueError, TypeError):
                     if h is not None:
                         ttnn.deallocate(h)
                     h = y = None
+                    fused_bias_res = False
             if y is None:
                 h = moe8.gate_up(
                     x,
@@ -385,6 +436,10 @@ class Experts:
                 )
                 y = moe8.down(h, self.pack, ids, PICKS, kw=dn_kw, fidelity="hifi3")
             ttnn.deallocate(h)
+            if fused_bias_res:
+                ttnn.deallocate(ids)
+                ttnn.deallocate(scores)
+                return y
             coeffs = _scatter(logits, ids, scores, mc=l1)
             ttnn.deallocate(ids)
             ttnn.deallocate(scores)
@@ -393,12 +448,16 @@ class Experts:
                 out = ops.linear(coeffs, db_w, mc=l1, residual=y)
                 ttnn.deallocate(coeffs)
                 ttnn.deallocate(y)
-                return out
-            bias_y = ops.linear(coeffs, self.down_bias, mc=l1)
-            ttnn.deallocate(coeffs)
-            out = ttnn.add(y, bias_y, memory_config=l1)
-            ttnn.deallocate(y)
-            ttnn.deallocate(bias_y)
+            else:
+                bias_y = ops.linear(coeffs, self.down_bias, mc=l1)
+                ttnn.deallocate(coeffs)
+                out = ttnn.add(y, bias_y, memory_config=l1)
+                ttnn.deallocate(y)
+                ttnn.deallocate(bias_y)
+            if residual is not None:
+                res_out = ttnn.add(residual, out, memory_config=l1)
+                ttnn.deallocate(out)
+                return res_out
             return out
 
         n = x.shape[-2]
@@ -423,10 +482,15 @@ class Experts:
         y = moe_grouped.add_down_bias(y, buffers, self.down_bias, PICKS)
         return y[:, :, :n, :] if n % TILE else y
 
-    def __call__(self, x, decode=False):
+    def __call__(self, x, decode=False, *, residual=None):
         """Bound the stock temporaries and apply each grouped call's own down-bias routes."""
         import ttnn
 
+        if decode and self.pack is not None and x.shape[-2] == 1:
+            logits = self.logits(x)
+            out = self._kernel(x, logits, True, residual=residual)
+            ttnn.deallocate(logits)
+            return out
         ys = []
         rows = x.shape[-2]
         for start in range(0, rows, ROWS_PER_CALL):

@@ -3,6 +3,7 @@
 """Chronos-3 singleton forecasts through stock TT-NN on one device."""
 
 import math
+import os
 from collections import defaultdict
 from collections.abc import Sequence
 
@@ -224,28 +225,41 @@ class Chronos3:
         self.compute = ops.compute_config(matmul=True, device=device)
         self.sdpa = ops.sdpa_config(device)
 
-    def project(self, x, name):
+    def project(self, x, name, *, activation=None):
         import ttnn
 
         w = self.weights[f"{name}.weight"]
         bias = self.weights.get(f"{name}.bias")
-        if bias is None:
+        if bias is None and activation is None:
             return ops.linear(x, w)
-        return ttnn.linear(
-            x,
-            w,
-            bias=bias,
-            compute_kernel_config=self.compute,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        kw = {
+            "compute_kernel_config": self.compute,
+            "memory_config": ttnn.DRAM_MEMORY_CONFIG,
+        }
+        if bias is not None:
+            kw["bias"] = bias
+        if activation is not None:
+            kw["activation"] = activation
+        return ttnn.linear(x, w, **kw)
 
     def residual(self, x, name):
         import ttnn
 
-        hidden = ttnn.silu(self.project(x, f"{name}.hidden_layer"))
-        return ttnn.add(
-            self.project(hidden, f"{name}.output_layer"), self.project(x, f"{name}.residual_layer")
-        )
+        fuse_env = os.environ.get("TENSIX_CHRONOS3_FUSE_SILU")
+        fuse_silu = (fuse_env == "1") if fuse_env is not None else (int(x.shape[0]) > 1)
+        if fuse_silu:
+            hidden = self.project(x, f"{name}.hidden_layer", activation="silu")
+        else:
+            pre = self.project(x, f"{name}.hidden_layer")
+            hidden = ttnn.silu(pre)
+            ttnn.deallocate(pre)
+        out_p = self.project(hidden, f"{name}.output_layer")
+        ttnn.deallocate(hidden)
+        res_p = self.project(x, f"{name}.residual_layer")
+        y = ttnn.add(out_p, res_p)
+        ttnn.deallocate(out_p)
+        ttnn.deallocate(res_p)
+        return y
 
     def _embedding(self, name, batch, position):
         import ttnn
@@ -380,12 +394,31 @@ class Chronos3:
             record("time", x)
         normed = self.norm(x, f"{p}.1.layer_norm")
         value = self.project(normed, f"{p}.1.self_attention.v")
-        x = ttnn.add(x, self.project(value, f"{p}.1.self_attention.o"))
+        ttnn.deallocate(normed)
+        grp = self.project(value, f"{p}.1.self_attention.o")
+        ttnn.deallocate(value)
+        x_next = ttnn.add(x, grp)
+        ttnn.deallocate(grp)
+        ttnn.deallocate(x)
+        x = x_next
         if record is not None:
             record("group", x)
         normed = self.norm(x, f"{p}.2.layer_norm")
-        hidden = ttnn.silu(self.project(normed, f"{p}.2.mlp.wi"))
-        x = ttnn.add(x, self.project(hidden, f"{p}.2.mlp.wo"))
+        fuse_env = os.environ.get("TENSIX_CHRONOS3_FUSE_SILU")
+        fuse_silu = (fuse_env == "1") if fuse_env is not None else (int(normed.shape[0]) > 1)
+        if fuse_silu:
+            hidden = self.project(normed, f"{p}.2.mlp.wi", activation="silu")
+        else:
+            pre = self.project(normed, f"{p}.2.mlp.wi")
+            hidden = ttnn.silu(pre)
+            ttnn.deallocate(pre)
+        ttnn.deallocate(normed)
+        mlp_out = self.project(hidden, f"{p}.2.mlp.wo")
+        ttnn.deallocate(hidden)
+        x_next = ttnn.add(x, mlp_out)
+        ttnn.deallocate(mlp_out)
+        ttnn.deallocate(x)
+        x = x_next
         if record is not None:
             record("mlp", x)
         return x

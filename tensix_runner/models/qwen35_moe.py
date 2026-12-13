@@ -618,7 +618,11 @@ class SparseMLP:
             kw_dn = max(v for v in (8, 4, 2, 1) if it % v == 0)
             g = x.device().compute_with_storage_grid_size()
             max_cpb = (g.x * g.y) // self.pack["banks"]
-            cpb = min(4, k_run, max_cpb) if (g.x * g.y >= 100 and k_run >= 4) else self.pack["cpb"]
+            cpb_env = os.environ.get("TENSIX_MOE_GU_CPB", "").strip()
+            if cpb_env:
+                cpb = min(int(cpb_env), k_run, max_cpb)
+            else:
+                cpb = min(8, k_run, max_cpb) if (g.x * g.y >= 100 and k_run >= 4) else self.pack["cpb"]
             split_last = cpb == 2 and (k_run % 2 == 1)
             fid = self.moe_fast_fid
             h = mf.gate_up_fast(
