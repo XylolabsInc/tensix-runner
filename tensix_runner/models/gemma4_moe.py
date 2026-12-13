@@ -789,7 +789,7 @@ class RoutedExperts:
                     it = pack["I"] // TILE
                     kw_gu = max(v for v in (8, 4, 2, 1) if kt % v == 0)
                     kw_dn_env = int(os.environ.get("TENSIX_GEMMA4_KW_DN", "0") or 0)
-                    kw_dn = kw_dn_env if (kw_dn_env > 0 and it % kw_dn_env == 0) else next(v for v in (11, 8, 6, 4, 3, 2, 1) if it % v == 0)
+                    kw_dn = min(kw_dn_env, it) if kw_dn_env > 0 else next(v for v in (11, 8, 6, 4, 3, 2, 1) if it % v == 0)
                     use_compact = os.environ.get("TENSIX_GEMMA4_MOE_COMPACT", "0") == "1"
                     g = self.device.compute_with_storage_grid_size()
                     max_cpb = (g.x * g.y) // pack["banks"]
@@ -809,7 +809,7 @@ class RoutedExperts:
                         cpb=cpb,
                         kw=kw_gu,
                         ring=1,
-                        xrows=1,
+                        xrows=2,
                         fidelity=ffid,
                         act="gelu_tanh",
                         split_last=split_last,
@@ -824,7 +824,7 @@ class RoutedExperts:
                         c.top_k,
                         kw=kw_dn,
                         ring=2,
-                        xrows=1,
+                        xrows=2,
                         fidelity=ffid,
                         compact=use_compact,
                         memory_config=ttnn.L1_MEMORY_CONFIG,

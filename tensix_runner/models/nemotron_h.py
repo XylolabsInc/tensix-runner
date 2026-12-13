@@ -1055,7 +1055,9 @@ class MoE:
         from moe import moe8, moe_fast, moe_relu2
 
         c, rows = self.cfg, h.shape[-2]
-        up_kw = 4 if ((self.pack["H"] // TILE) % 4 == 0 and int(os.environ.get("TENSIX_MOE_UP_CPB", "0") or 0) >= 12) else self._best_kw(self.pack["H"] // TILE)
+        kt_up = self.pack["H"] // TILE
+        up_kw_env = int(os.environ.get("TENSIX_MOE_UP_KW", "0") or 0)
+        up_kw = up_kw_env if (up_kw_env > 0 and kt_up % up_kw_env == 0) else self._best_kw(kt_up)
         it_dn = self.pack["I"] // TILE
         dn_kw = self._best_kw(it_dn)
         if rows == 1:
@@ -1109,7 +1111,11 @@ class MoE:
                 ttnn.deallocate(logits)
             g_grid = h.device().compute_with_storage_grid_size()
             max_up_cpb = (g_grid.x * g_grid.y) // self.pack["banks"]
-            up_cpb = int(os.environ.get("TENSIX_MOE_UP_CPB", "0") or 0) or min(8 if n_sh else 6, k_tot, max_up_cpb)
+            g_up, _ = moe_relu2.up_groups(it_dn, self.pack["banks"])
+            default_up_cpb = min(k_tot * g_up, max_up_cpb) if (g_up > 1 and g_grid.x * g_grid.y >= 100) else min(8 if n_sh else 6, k_tot, max_up_cpb)
+            up_cpb = int(os.environ.get("TENSIX_MOE_UP_CPB", "0") or 0) or default_up_cpb
+            if up_kw_env == 0 and kt_up % 3 == 0 and up_cpb >= 8 and up_kw >= 6:
+                up_kw = 3
             act = moe_relu2.up_relu2_fast(
                 h,
                 self.pack,
@@ -1118,13 +1124,17 @@ class MoE:
                 k_tot,
                 cpb=up_cpb,
                 kw=up_kw,
-                xrows=1,
+                xrows=2,
                 fidelity="hifi3",
                 memory_config=l1,
             )
             ttnn.deallocate(scores)
             dn_kw_env = int(os.environ.get("TENSIX_MOE_DN_KW", "0") or 0)
-            dn_kw_eff = dn_kw_env if (dn_kw_env > 0 and it_dn % dn_kw_env == 0) else dn_kw
+            dn_kw_eff = (
+                min(dn_kw_env, it_dn)
+                if dn_kw_env > 0
+                else (dn_kw if dn_kw >= 4 else min(4, it_dn))
+            )
             dn_ring = int(os.environ.get("TENSIX_MOE_DN_RING", "2") or 2)
             mesh_tp = getattr(self, "mesh_tp", False)
             use_dn_dense = bool(dense_out and ((mesh_tp and not reduce) or not mesh_tp))
@@ -1143,7 +1153,7 @@ class MoE:
                 kw=dn_kw_eff,
                 ring=dn_ring,
                 share=0.50,
-                xrows=1,
+                xrows=2,
                 compact=True,
                 fidelity="hifi3",
                 memory_config=l1,
@@ -1575,6 +1585,21 @@ class NemotronH(Qwen3):
             x = layer.decode(x, cur)
         return x
 
+    def _can_1c_dense(self):
+        return (
+            self.tp_chips == 1
+            and kernels.enabled()
+            and bool(self.layers)
+            and getattr(self, "final_norm", None) is not None
+            and os.environ.get("TENSIX_1C_DENSE_NORM", "1") != "0"
+            and all(
+                (l.kind != MOE or getattr(l.mixer, "shared_folded_n", 0) > 0)
+                and (l.kind != MLP or getattr(getattr(l.mixer, "down", None), "_fast", None) is not None)
+                and (l.kind not in (MAMBA, ATTENTION) or getattr(getattr(l.mixer, "out", None), "_fast", None) is not None)
+                for l in self.layers.values()
+            )
+        )
+
     def _decode_step(self, ids, cur):
         import ttnn
 
@@ -1624,19 +1649,7 @@ class NemotronH(Qwen3):
             top = self._head_top1(h)
             ttnn.deallocate(h)
             return top
-        if (
-            self.tp_chips == 1
-            and kernels.enabled()
-            and self.layers
-            and getattr(self, "final_norm", None) is not None
-            and os.environ.get("TENSIX_1C_DENSE_NORM", "1") != "0"
-            and all(
-                (l.kind != MOE or getattr(l.mixer, "shared_folded_n", 0) > 0)
-                and (l.kind != MLP or getattr(getattr(l.mixer, "down", None), "_fast", None) is not None)
-                and (l.kind not in (MAMBA, ATTENTION) or getattr(getattr(l.mixer, "out", None), "_fast", None) is not None)
-                for l in self.layers.values()
-            )
-        ):
+        if self._can_1c_dense():
             from dense_reader import fast_rmsnorm as _frn
 
             if hasattr(_frn, "dense_add_rmsnorm"):
@@ -1851,6 +1864,17 @@ class NemotronH(Qwen3):
         self.length = 0  # an interrupted step needs a new prefill
         if self.trace:
             result = self.decode_traced(token, pos)
+        elif self._can_1c_dense():
+            import ttnn
+
+            ids_t = self.ids([token])
+            cur_t = self._position(pos)
+            top = self._decode_step(ids_t, cur_t)
+            result = self._read_top1(top)
+            ttnn.deallocate(ids_t)
+            ttnn.deallocate(cur_t)
+            if getattr(self, "khead", None) is None:
+                ttnn.deallocate(top)
         else:
             x = self.decode_layers(self.embed(self.ids([token]), rows=1), pos)
             result = self.greedy(x, 1)[0]

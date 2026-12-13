@@ -586,7 +586,12 @@ class GptOssLayer:
             if sin_i is not sin:
                 ttnn.deallocate(sin_i)
             is_sliding = c.types[self.i] == "sliding_attention"
-            full_splits = int(os.environ.get("TENSIX_GPTOSS_SDPA_SPLITS", "") or 0) or 8
+            req_splits = int(os.environ.get("TENSIX_GPTOSS_SDPA_SPLITS", "") or 0) or 12
+            g_dev = q.device().compute_with_storage_grid_size()
+            if isinstance(getattr(g_dev, "x", None), int) and isinstance(getattr(g_dev, "y", None), int):
+                full_splits = min(req_splits, max(1, (g_dev.x * g_dev.y) // lkv))
+            else:
+                full_splits = req_splits
             o = sdpa_sink.paged_sdpa_sink_decode(
                 q,
                 self.kv.k,

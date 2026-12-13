@@ -570,7 +570,9 @@ class Gemma4Layer:
             lh = self.local_heads
             lkv = self.local_kv_heads if self.kv is not None else 0
             sdpa_mod = None
-            if os.environ.get("TENSIX_GEMMA4_SDPA_SINK", "0") == "1":
+            sdpa_mode = os.environ.get("TENSIX_GEMMA4_SDPA_SINK", "full").strip().lower()
+            win = int(self.window or 0)
+            if sdpa_mode in ("1", "all") or (sdpa_mode == "full" and win == 0):
                 try:
                     from attention import sdpa_sink as _ss
 
@@ -617,7 +619,7 @@ class Gemma4Layer:
                 if win > 0:
                     splits = min(int(os.environ.get("TENSIX_GEMMA4_SDPA_SLIDE_SPLITS", "") or 0) or 4, max_sp)
                 else:
-                    splits = min(int(os.environ.get("TENSIX_GEMMA4_SDPA_FULL_SPLITS", "") or 0) or 8, max_sp)
+                    splits = min(int(os.environ.get("TENSIX_GEMMA4_SDPA_FULL_SPLITS", "") or 0) or 16, max_sp)
                 o = sdpa_mod.paged_sdpa_sink_decode(
                     q_dram,
                     kv.k,

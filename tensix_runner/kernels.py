@@ -533,7 +533,7 @@ class FastHead:
             kw=kw,
             ring=2,
             share=0.50,
-            xrows=1,
+            xrows=2,
             dtype=scan_dtype,
             fidelity=scan_fid,
         )
