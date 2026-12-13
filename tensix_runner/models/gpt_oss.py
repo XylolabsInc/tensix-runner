@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
-"""GPT-OSS-20B uses four of 32 resident experts in every sliding or full sink-attention layer.
+"""GPT-OSS uses four of 32 or 128 resident experts in every sliding or full sink-attention layer.
 BFP4 groups 16 inputs per output. BFP8 groups 16 outputs per input after separating gate and up.
-Both fit Blackhole at short context. A 12 GiB Wormhole can check weights or run selected layers.
+The 20B fits Blackhole at short context. A 12 GiB Wormhole can check weights or run selected layers.
 
 Harmony uses the export's dated template. Generation stops on return (200002), endoftext (199999)
 or call (200012) and continues across the channel boundary end (200007).
@@ -85,11 +85,11 @@ class GptOssConfig(Config):
         )
         if tc.get("num_experts", self.experts) != self.experts:
             raise ExportError(f"layer {layer}: conflicting expert-count aliases")
+        _require(self.experts in (32, 128), layer, "num_local_experts", self.experts)
         for name, default, expected in (
             ("hidden_act", "silu", "silu"),
             ("swiglu_alpha", 1.702, 1.702),
             ("swiglu_limit", 7.0, 7.0),
-            ("num_local_experts", None, 32),
             ("scoring_func", "softmax", "softmax"),
         ):
             _require(tc.get(name, default) == expected, layer, name, tc.get(name, default))

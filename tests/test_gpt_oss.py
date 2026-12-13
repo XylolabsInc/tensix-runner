@@ -50,7 +50,7 @@ CONFIG = {
 }
 
 
-def write_gpt_export(path, fmt):
+def write_gpt_export(path, fmt, *, experts=32):
     """Write two shards with independent head weights and rectangular experts on the chosen axis."""
     gen = torch.Generator().manual_seed(705)
 
@@ -58,7 +58,7 @@ def write_gpt_export(path, fmt):
         return torch.randn(shape, generator=gen).bfloat16()
 
     def expert(k, n):
-        x = rand(32, k, n).float()
+        x = rand(experts, k, n).float()
         axis = torch.arange(n if fmt == "bfp4" else k) % 9 - 4
         scale = 2.0 ** (axis if fmt == "bfp4" else axis[:, None])
         x *= scale
@@ -83,19 +83,19 @@ def write_gpt_export(path, fmt):
         for proj in (EXPERT_GU, EXPERT_DOWN):
             projs[proj] = {"format": fmt, "online": False}
         if fmt == "bfp4":
-            projs["mlp.experts.routed_tokens"] = list(range(32))
+            projs["mlp.experts.routed_tokens"] = list(range(experts))
         projs["mlp.router"] = {"format": "bf16", "online": False}
         gu = torch.stack([expert(64, 96), expert(64, 96) * 0.0625], dim=-1).flatten(2)
         for name, w in (
             ("input_layernorm.weight", rand(64)),
             ("post_attention_layernorm.weight", rand(64)),
             ("self_attn.sinks", rand(4)),
-            ("mlp.router.weight", rand(32, 64)),
-            ("mlp.router.bias", rand(32)),
+            ("mlp.router.weight", rand(experts, 64)),
+            ("mlp.router.bias", rand(experts)),
             (EXPERT_GU, gu),
-            (EXPERT_GU + "_bias", rand(32, 192)),
+            (EXPERT_GU + "_bias", rand(experts, 192)),
             (EXPERT_DOWN, expert(96, 64)),
-            (EXPERT_DOWN + "_bias", rand(32, 64)),
+            (EXPERT_DOWN + "_bias", rand(experts, 64)),
         ):
             tensors[pre + name] = w.contiguous().bfloat16()
         layers[str(i)] = projs
@@ -103,7 +103,7 @@ def write_gpt_export(path, fmt):
         path,
         tensors,
         layers,
-        CONFIG,
+        dict(CONFIG, num_local_experts=experts),
         lm_head="bfp8",
         expert_blocks="inputs" if fmt == "bfp4" else "outputs",
     )
@@ -849,3 +849,29 @@ def test_sdpa_sink_decode_disables_qk_norm(monkeypatch):
     assert calls["prep"]["k_norm"] is False
     assert calls["sdpa"]["sliding_window"] == c.window
     assert calls["sdpa"]["splits"] == 1
+
+
+@pytest.mark.parametrize("fmt", ["bfp4", "bfp8"])
+def test_120b_expert_export(tmp_path, fmt, capsys):
+    """Both export layouts retain all 128 experts, including expert 127."""
+    checkpoint = write_gpt_export(tmp_path, fmt, experts=128)
+    ex = Export(checkpoint)
+    cfg = family.GptOssConfig(ex.text_config)
+    assert cfg.experts == 128
+    cfg.validate(ex, [0, 1], True)
+    assert ex.part(ex.name(0, EXPERT_GU)).get_shape() == [128, 64, 192]
+    assert ex.part(ex.name(0, EXPERT_DOWN)).get_shape() == [128, 96, 64]
+    expert = 127
+    for proj in (EXPERT_GU, EXPERT_DOWN):
+        raw = ex.part(ex.name(0, proj))[expert]
+        expected = (raw[:, ::2], raw[:, 1::2]) if proj == EXPERT_GU else (raw,)
+        for (_, w), stored in zip(moe.expert_matrices(ex, 0, expert, proj), expected, strict=True):
+            assert torch.equal(w if fmt == "bfp4" else w.T, stored)
+    assert cli.main(["check", str(checkpoint), "--host", "--layers", "0"]) == 0
+    assert "390 of 390 matrices exact" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("experts", [0, 16, 64, 129, 256])
+def test_reject_unsupported_expert_counts(experts):
+    with pytest.raises(NotImplementedError, match="num_local_experts"):
+        family.GptOssConfig(dict(CONFIG, num_local_experts=experts))
