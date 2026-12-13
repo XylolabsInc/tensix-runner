@@ -596,12 +596,19 @@ def test_dispatch_shapes_layouts_and_head(vl_export):
     } | {ex.embed_name, ex.prefix + "norm.weight"}
 
 
+@pytest.mark.device
 def test_host_ttnn_round_trip(vl_export):
     pytest.importorskip("ttnn")
-    result = dict(layout_checks(vl_export, [0]))
+    try:
+        result = dict(layout_checks(vl_export, [0]))
+    except RuntimeError as err:
+        if "No chips detected in the cluster" not in str(err):
+            raise
+        pytest.skip("the TT-NN host packer needs a chip or simulator for tile alignment")
     assert all(result.values()), [k for k, v in result.items() if not v]
 
 
+@pytest.mark.device
 @pytest.mark.parametrize("width", [1024, 1152])
 def test_wide_deepstack_affines_use_tiled_rows(width):
     """The streaming LayerNorm kernel needs a tiled scale and bias over each full group."""
@@ -615,20 +622,31 @@ def test_wide_deepstack_affines_use_tiled_rows(width):
     assert affines == [((4 * width,), "tiled_vector")] * 6
     value = torch.arange(4 * width).bfloat16()
     value[0] = -0.0
-    packed = pack_parameter(None, value, *affines[0])
+    try:
+        packed = pack_parameter(None, value, *affines[0])
+    except RuntimeError as err:
+        if "No chips detected in the cluster" not in str(err):
+            raise
+        pytest.skip("the TT-NN host packer needs a chip or simulator for tile alignment")
     assert packed.layout == ttnn.TILE_LAYOUT
     assert tuple(packed.padded_shape) == (1, 1, 32, 4 * width)
     full = ttnn.reshape(packed, packed.padded_shape, packed.padded_shape)
     assert ValueCheck().vision(ttnn.to_torch(full), value, "tiled_vector")
 
 
+@pytest.mark.device
 @pytest.mark.parametrize(
     "shape,kind", [((4304, 32), "matrix"), ((32, 4304), "matrix"), ((4304,), "tiled_vector")]
 )
 def test_8b_mlp_padding(shape, kind):
     ttnn = pytest.importorskip("ttnn")
     value = torch.randn(shape, dtype=torch.bfloat16)
-    packed = pack_parameter(None, value, shape, kind)
+    try:
+        packed = pack_parameter(None, value, shape, kind)
+    except RuntimeError as err:
+        if "No chips detected in the cluster" not in str(err):
+            raise
+        pytest.skip("the TT-NN host packer needs a chip or simulator for tile alignment")
     got = unpack_matrix(packed) if kind == "matrix" else ttnn.to_torch(packed)
     assert tuple(got.shape) == storage_shape(shape, kind) and 4320 in got.shape
     assert ValueCheck().vision(got, value, kind)

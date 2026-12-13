@@ -17,7 +17,14 @@ def apply_simulator_env(env):
         env.setdefault("TT_METAL_DISABLE_SFPLOADMACRO", "1")
 
 
+def apply_device_env(env):
+    """Map TENSIX_DEVICE_ID to TT_VISIBLE_DEVICES before ttnn initializes UMD HAL."""
+    if not env.get("TT_VISIBLE_DEVICES") and env.get("TENSIX_DEVICE_ID"):
+        env["TT_VISIBLE_DEVICES"] = env["TENSIX_DEVICE_ID"]
+
+
 apply_simulator_env(os.environ)  # at import, before any test opens a device
+apply_device_env(os.environ)
 
 
 def _ttnn_or_skip():
