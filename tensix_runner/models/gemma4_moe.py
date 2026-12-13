@@ -181,7 +181,7 @@ class ExpertBanks:
                 from moe import moe8
 
                 self.pack = moe8.pack_cached(
-                    device, cdir, cores_per_bank=min((int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 3), (c.dim // TILE) // (banks.x * banks.y)), kblock=False, verify=False, **kw_dt
+                    device, cdir, cores_per_bank=min((int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 3), ((c.dim // TILE) + banks.x * banks.y - 1) // (banks.x * banks.y)), kblock=False, verify=False, **kw_dt
                 )
             else:
                 self.pack = kernels.pack_moe(
@@ -539,6 +539,28 @@ class RoutedExperts:
         else:
             self.router_raw = None
             self.router_pc = None
+        self.router_sk = None
+        self.router_banks = None
+        if (
+            device is not None
+            and kernels.enabled()
+            and kernel_route(c)
+            and c.dim % TILE == 0
+            and os.environ.get("TENSIX_GEMMA4_FUSED_ROUTER", "1") != "0"
+        ):
+            try:
+                from moe import moe8, router_fused
+
+                if hasattr(router_fused, "pack_router_splitk") and hasattr(router_fused, "moe_router_fused"):
+                    rb = moe8.resolve_banks(device)
+                    if rb >= c.experts // TILE:
+                        self.router_sk = router_fused.pack_router_splitk(
+                            device, router_w, banks=rb, cores_per_bank=1
+                        )
+                        self.router_banks = rb
+            except (ImportError, ValueError, RuntimeError):
+                self.router_sk = None
+                self.router_banks = None
         scale_raw = ex.get(ex.name(layer, "router.scale"))
         self.scale = ttnn.as_tensor(
             scale_raw.reshape(1, 1, 1, c.dim),
@@ -637,11 +659,14 @@ class RoutedExperts:
         y = ttnn.multiply(ttnn.typecast(d, ttnn.float32), w)
         return ttnn.typecast(ttnn.sum(y, dim=1, keepdim=True), ttnn.bfloat16)
 
-    def _tile(self, z, logits):
+    def _tile(self, z, logits, *, ids_w=None):
         import ttnn
 
         c, rows, pack = self.cfg, z.shape[-2], self.banks.pack
-        ids, w = _kernel_route(logits, c) if kernel_route(c) else stock_route(logits, c.top_k)
+        if ids_w is not None:
+            ids, w = ids_w
+        else:
+            ids, w = _kernel_route(logits, c) if kernel_route(c) else stock_route(logits, c.top_k)
         if pack is not None:
             from moe import moe8
 
@@ -669,7 +694,9 @@ class RoutedExperts:
                     kt = pack["H"] // TILE
                     it = pack["I"] // TILE
                     kw_gu = max(v for v in (8, 4, 2, 1) if kt % v == 0)
-                    kw_dn = max(v for v in (8, 4, 2, 1) if it % v == 0)
+                    kw_dn_env = int(os.environ.get("TENSIX_GEMMA4_KW_DN", "0") or 0)
+                    kw_dn = kw_dn_env if (kw_dn_env > 0 and it % kw_dn_env == 0) else next(v for v in (11, 8, 4, 2, 1) if it % v == 0)
+                    use_compact = os.environ.get("TENSIX_GEMMA4_MOE_COMPACT", "0") == "1"
                     g = self.device.compute_with_storage_grid_size()
                     max_cpb = (g.x * g.y) // pack["banks"]
                     cpb_env = os.environ.get("TENSIX_MOE_GU_CPB", "").strip()
@@ -692,7 +719,7 @@ class RoutedExperts:
                         fidelity=ffid,
                         act="gelu_tanh",
                         split_last=split_last,
-                        compact=False,
+                        compact=use_compact,
                         memory_config=ttnn.L1_MEMORY_CONFIG,
                     )
                     out = mf.down_fast(
@@ -704,7 +731,7 @@ class RoutedExperts:
                         ring=2,
                         xrows=1,
                         fidelity=ffid,
-                        compact=False,
+                        compact=use_compact,
                         memory_config=ttnn.L1_MEMORY_CONFIG,
                     )
                     ttnn.deallocate(h)
@@ -747,8 +774,29 @@ class RoutedExperts:
     def __call__(self, residual, z, *, router_x=None):
         import ttnn
 
-        logits = self.logits(residual, router_x=router_x)
         rows, c, pack = z.shape[-2], self.cfg, self.banks.pack
+        if rows == 1 and router_x is not None and self.router_sk is not None:
+            from moe import router_fused
+
+            l1 = ttnn.L1_MEMORY_CONFIG
+            shape = ttnn.Shape([1, 1, 1, c.top_k])
+            ids = ttnn.allocate_tensor_on_device(shape, ttnn.uint16, ttnn.TILE_LAYOUT, self.device, l1)
+            w = ttnn.allocate_tensor_on_device(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, l1)
+            router_fused.moe_router_fused(
+                router_x,
+                self.router_sk,
+                ids,
+                w,
+                e=c.experts,
+                k=c.top_k,
+                banks=self.router_banks,
+                cores_per_bank=1,
+            )
+            out = self._tile(z, None, ids_w=(ids, w))
+            ttnn.deallocate(ids)
+            ttnn.deallocate(w)
+            return out
+        logits = self.logits(residual, router_x=router_x)
         if rows <= TILE:
             return self._tile(z, logits)
         if pack is not None and c.top_k <= 8:

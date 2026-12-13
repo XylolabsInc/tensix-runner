@@ -622,7 +622,7 @@ class SparseMLP:
             if cpb_env:
                 cpb = min(int(cpb_env), k_run, max_cpb)
             else:
-                cpb = min(8, k_run, max_cpb) if (g.x * g.y >= 100 and k_run >= 4) else self.pack["cpb"]
+                cpb = min(k_run, max_cpb) if (g.x * g.y >= 100 and k_run >= 4) else self.pack["cpb"]
             split_last = cpb == 2 and (k_run % 2 == 1)
             fid = self.moe_fast_fid
             h = mf.gate_up_fast(

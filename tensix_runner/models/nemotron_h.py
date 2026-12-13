@@ -538,6 +538,27 @@ class MoE:
         else:
             self.gate = w.matrix("gate", fmt="bf16")
             self.gate_pc = None
+        self.gate_sk = None
+        self.gate_banks = None
+        if (
+            kernels.enabled()
+            and c.experts % TILE == 0
+            and c.dim % TILE == 0
+            and os.environ.get("TENSIX_NEMOTRON_FUSED_ROUTER", "0") == "1"
+        ):
+            try:
+                from moe import moe8, router_fused
+
+                if hasattr(router_fused, "pack_router_splitk") and hasattr(router_fused, "moe_router_fused"):
+                    rb = moe8.resolve_banks(model.device)
+                    if rb >= c.experts // TILE:
+                        self.gate_sk = router_fused.pack_router_splitk(
+                            model.device, gw, banks=rb, cores_per_bank=1
+                        )
+                        self.gate_banks = rb
+            except (ImportError, ValueError, RuntimeError):
+                self.gate_sk = None
+                self.gate_banks = None
         self.bias = _tile(
             model.device, w.get("gate.e_score_correction_bias").view(1, 1, 1, -1), ttnn.float32
         )
@@ -559,7 +580,7 @@ class MoE:
                 tiles = c.dim // TILE
                 banks = min(tiles, moe8.resolve_banks(model.device))
                 cpb_env = int(os.environ.get("TENSIX_MOE_PACK_CPB", "0") or 0)
-                cpb = min(cpb_env or 5, max(1, tiles // banks))
+                cpb = min(cpb_env or 5, max(1, (tiles + banks - 1) // banks))
                 base = os.environ.get("TENSIX_MOE_CACHE_DIR") or os.environ.get("TENSIX_MOE_CACHE")
                 cdir = Path(base) / f"layer_{w.i:02d}" if base else None
                 if cdir is not None and (cdir / "meta.json").is_file():
@@ -688,32 +709,50 @@ class MoE:
         dn_kw = self._best_kw(self.pack["I"] // TILE)
         if rows == 1:
             l1 = ttnn.L1_MEMORY_CONFIG
-            if getattr(self, "gate_pc", None) is not None:
-                logits = ttnn.linear(
-                    h,
-                    self.gate,
-                    dtype=ttnn.float32,
-                    memory_config=l1,
-                    program_config=self.gate_pc,
-                    compute_kernel_config=ops.compute_config("hifi4"),
-                )
-            else:
-                logits = _linear(h, self.gate, router=True, mc=l1)
             shape = (1, 1, 1, c.picks)
             opts = {"layout": ttnn.TILE_LAYOUT, "device": h.device(), "memory_config": l1}
             ids = ttnn.empty(shape, dtype=ttnn.uint16, **opts)
             scores = ttnn.empty(shape, dtype=ttnn.bfloat16, **opts)
-            moe8.route(
-                logits,
-                ids,
-                scores,
-                c.picks,
-                kind="sigmoid",
-                bias=self.bias,
-                norm=True,
-                scale=c.scale,
-            )
-            ttnn.deallocate(logits)
+            if getattr(self, "gate_sk", None) is not None:
+                from moe import router_fused
+
+                router_fused.moe_router_fused(
+                    h,
+                    self.gate_sk,
+                    ids,
+                    scores,
+                    e=c.experts,
+                    k=c.picks,
+                    kind="sigmoid",
+                    score_bias=self.bias,
+                    norm=True,
+                    scale=c.scale,
+                    banks=self.gate_banks,
+                    cores_per_bank=1,
+                )
+            else:
+                if getattr(self, "gate_pc", None) is not None:
+                    logits = ttnn.linear(
+                        h,
+                        self.gate,
+                        dtype=ttnn.float32,
+                        memory_config=l1,
+                        program_config=self.gate_pc,
+                        compute_kernel_config=ops.compute_config("hifi4"),
+                    )
+                else:
+                    logits = _linear(h, self.gate, router=True, mc=l1)
+                moe8.route(
+                    logits,
+                    ids,
+                    scores,
+                    c.picks,
+                    kind="sigmoid",
+                    bias=self.bias,
+                    norm=True,
+                    scale=c.scale,
+                )
+                ttnn.deallocate(logits)
             g_grid = h.device().compute_with_storage_grid_size()
             max_up_cpb = (g_grid.x * g_grid.y) // self.pack["banks"]
             up_cpb = int(os.environ.get("TENSIX_MOE_UP_CPB", "0") or 0) or min(6, c.picks, max_up_cpb)

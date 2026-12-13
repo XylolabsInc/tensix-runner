@@ -136,7 +136,7 @@ def kernel_pack(ex, layer, c, device):
         banks = min(tiles, moe8.resolve_banks(device))
         try:
             kw_c = {
-                "cores_per_bank": min((int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 4), tiles // banks),
+                "cores_per_bank": min((int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 4), (tiles + banks - 1) // banks),
                 "banks": banks,
                 "kblock": kblock,
                 "gu_bias": gu_bias,
@@ -157,7 +157,7 @@ def kernel_pack(ex, layer, c, device):
         down[e] = down_slice[e]
     tiles = c.dim // TILE
     banks = min(tiles, __import__("moe.moe8", fromlist=["resolve_banks"]).resolve_banks(device))
-    kw = {"gu_bias": gu_bias, "kblock": kblock, "cores_per_bank": min((int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 4), tiles // banks)}
+    kw = {"gu_bias": gu_bias, "kblock": kblock, "cores_per_bank": min((int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 4), (tiles + banks - 1) // banks)}
     if fmt == "bfp8":
         kw["dtype"] = dtype
     if cache_ok and cdir is not None:

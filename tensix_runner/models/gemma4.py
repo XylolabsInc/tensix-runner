@@ -711,8 +711,13 @@ class Gemma4Layer:
                 and isinstance(self.experts.router, kernels.Weight)
                 and os.environ.get("TENSIX_GEMMA4_RMSNORM3", "1") != "0"
             ):
+                s_in = (
+                    ttnn.typecast(s, ttnn.bfloat16, memory_config=ttnn.L1_MEMORY_CONFIG)
+                    if (s.dtype == ttnn.float32 and os.environ.get("TENSIX_GEMMA4_FP32_NORM_TC", "1") != "0")
+                    else s
+                )
                 h, z, rx = fr.rms_norm_multi(
-                    s,
+                    s_in,
                     (
                         self.norms["pre_feedforward_layernorm"],
                         self.norms["pre_feedforward_layernorm_2"],
@@ -722,6 +727,8 @@ class Gemma4Layer:
                     scalars=(1.0, 1.0, self.model.cfg.dim**-0.5),
                     memory_config=ttnn.L1_MEMORY_CONFIG,
                 )
+                if s_in is not s:
+                    ttnn.deallocate(s_in)
                 m = ops.rows(self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG), n)
                 ttnn.deallocate(h)
                 dense = fr.rms_norm(
@@ -1008,6 +1015,11 @@ class Gemma4(Qwen3):
         if x.shape[-2] == 1 and kernels.enabled():
             fr = kernels.fast_rmsnorm_mod()
             if fr is not None and x.dtype in (ttnn.bfloat16, ttnn.float32):
+                if x.dtype == ttnn.float32 and os.environ.get("TENSIX_GEMMA4_FP32_NORM_TC", "1") != "0":
+                    xb = ttnn.typecast(x, ttnn.bfloat16, memory_config=ttnn.L1_MEMORY_CONFIG)
+                    out = fr.rms_norm(xb, weight, self.cfg.eps, memory_config=out_mc)
+                    ttnn.deallocate(xb)
+                    return out
                 return fr.rms_norm(x, weight, self.cfg.eps, memory_config=out_mc)
         x = self._narrow(x)
         if self.norm_shard is None:
