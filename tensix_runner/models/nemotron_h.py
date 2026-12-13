@@ -544,7 +544,7 @@ class MoE:
             kernels.enabled()
             and c.experts % TILE == 0
             and c.dim % TILE == 0
-            and os.environ.get("TENSIX_NEMOTRON_FUSED_ROUTER", "0") == "1"
+            and os.environ.get("TENSIX_NEMOTRON_FUSED_ROUTER", "1") != "0"
         ):
             try:
                 from moe import moe8, router_fused

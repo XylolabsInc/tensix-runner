@@ -117,6 +117,84 @@ def _cache_dir(layer):
     return Path(base) / f"layer_{layer:02d}"
 
 
+def _load_tp_host(cdir):
+    import json
+    import numpy as np
+
+    host = json.loads((cdir / "meta.json").read_text())
+    for k in ("gu_data", "dn_data", "table"):
+        host[k] = np.load(cdir / f"{k}.npy", mmap_mode="r")
+    return host
+
+
+def _save_tp_host(cdir, host):
+    import json
+    import numpy as np
+
+    cdir.mkdir(parents=True, exist_ok=True)
+    meta = {}
+    for k, v in host.items():
+        if k in ("gu_data", "dn_data", "table"):
+            continue
+        if k == "dtype":
+            meta[k] = "bfp8" if "BFLOAT8" in str(v) or str(v) == "bfp8" else "bfp4"
+        else:
+            meta[k] = v
+    for k in ("gu_data", "dn_data", "table"):
+        np.save(cdir / f"{k}.npy", np.ascontiguousarray(host[k]))
+    (cdir / "meta.json").write_text(json.dumps(meta))
+
+
+def kernel_pack_mesh(ex, layer, c, device, n_chips):
+    """Pack one TP-sharded layer (splitting intermediate across n_chips) via moe8.pack_upload_mesh."""
+    import ttnn
+    from moe import moe8
+
+    name = ex.name(layer, EXPERT_GU)
+    fmt = ex.formats[layer, EXPERT_GU]
+    kblock = ex.manifest.get("expert_blocks") == "inputs"
+    dtype = ttnn.bfloat8_b if fmt == "bfp8" else ttnn.bfloat4_b
+    tiles = c.dim // TILE
+    banks = min(tiles, moe8.resolve_banks(device))
+    cpb_want = min(
+        (int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 4),
+        (tiles + banks - 1) // banks,
+    )
+    cdir = _cache_dir(layer)
+    shard_dirs = [cdir / f"tp{n_chips}_s{r}" for r in range(n_chips)] if cdir is not None else None
+    if shard_dirs is not None and all((d / "meta.json").is_file() for d in shard_dirs):
+        hosts = [_load_tp_host(d) for d in shard_dirs]
+        return moe8.pack_upload_mesh(device, hosts)
+
+    b = ex.get(name + "_bias")
+    gu_bias = torch.cat((b[:, 1::2], b[:, ::2]), dim=-1)
+    gu = torch.empty((c.experts, c.dim, 2 * c.intermediate), dtype=torch.bfloat16)
+    down = torch.empty((c.experts, c.intermediate, c.dim), dtype=torch.bfloat16)
+    stored, down_slice = ex.part(name), ex.part(ex.name(layer, EXPERT_DOWN))
+    for e in range(c.experts):
+        w = stored[e]
+        gu[e, :, : c.intermediate] = w[:, 1::2]
+        gu[e, :, c.intermediate :] = w[:, ::2]
+        down[e] = down_slice[e]
+
+    i_full = c.intermediate
+    i_loc = i_full // n_chips
+    kw_dt = {"dtype": dtype} if fmt == "bfp8" else {}
+    hosts = []
+    for r in range(n_chips):
+        lo, hi = r * i_loc, (r + 1) * i_loc
+        gu_r = torch.cat([gu[:, :, lo:hi], gu[:, :, i_full + lo : i_full + hi]], dim=2).contiguous()
+        gb_r = torch.cat([gu_bias[:, lo:hi], gu_bias[:, i_full + lo : i_full + hi]], dim=1).contiguous()
+        dn_r = down[:, lo:hi, :].contiguous()
+        h_r = moe8.pack_host(
+            gu_r, dn_r, banks, cores_per_bank=cpb_want, gu_bias=gb_r, kblock=kblock, **kw_dt
+        )
+        if shard_dirs is not None:
+            _save_tp_host(shard_dirs[r], h_r)
+        hosts.append(h_r)
+    return moe8.pack_upload_mesh(device, hosts)
+
+
 def kernel_pack(ex, layer, c, device):
     """Pack just this layer, putting all up columns before all gates for moe8.pack."""
     import ttnn
@@ -263,12 +341,26 @@ class Experts:
 
         root = f"{ex.prefix}layers.{layer}."
         fmt = ex.formats[layer, EXPERT_GU]
-        self.router = ops.matrix(
-            device,
-            ex.get(root + "mlp.router.weight"),
-            ex.formats[layer, "mlp.router"],
-            kernel=False,
-        )
+        from ..device import chips as _chips
+
+        _n_chips = _chips(device) if device is not None else 1
+        _rw = ex.get(root + "mlp.router.weight")
+        if _n_chips > 1:
+            self.router = ttnn.as_tensor(
+                _rw.T.contiguous().reshape(1, 1, c.dim, c.experts),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(device),
+            )
+        else:
+            self.router = ops.matrix(
+                device,
+                _rw,
+                ex.formats[layer, "mlp.router"],
+                kernel=False,
+            )
         self.experts_count = c.experts
         self.router_bias = tile_tensor(
             device, ex.get(root + "mlp.router.bias")[None, :], ttnn.float32
@@ -290,17 +382,9 @@ class Experts:
                 from moe import router_fused as _rf
 
                 max_b = _m8.resolve_banks(device)
-                chosen = None
-                for b in range(min(max_b, kt_r), 0, -1):
-                    if kt_r % b:
-                        continue
-                    per_b = kt_r // b
-                    for rcpb in (3, 2, 1):
-                        if per_b % rcpb == 0 and b * rcpb >= nt_r:
-                            chosen = (b, rcpb)
-                            break
-                    if chosen is not None:
-                        break
+                rb = min(max_b, kt_r)
+                rcpb = max(1, (nt_r + rb - 1) // rb)
+                chosen = (rb, rcpb) if rb * rcpb >= nt_r else None
                 if chosen is not None:
                     rb, rcpb = chosen
                     self.router_sk = _rf.pack_router_splitk(
@@ -327,9 +411,39 @@ class Experts:
             if (device is not None and nt_r >= 1 and nt_r <= 4 and os.environ.get("TENSIX_GPTOSS_FAST_ROUTER", "1") != "0")
             else None
         )
+        from ..device import chips
+
+        n_chips = chips(device) if device is not None else 1
+        self.mesh_tp = False
         self.pack = None
         bd = ex.get(root + EXPERT_DOWN + "_bias")
         if kernels.enabled() and fmt in ("bfp4", "bfp8") and ex.formats[layer, EXPERT_DOWN] == fmt:
+            if (
+                n_chips > 1
+                and c.intermediate % (n_chips * TILE) == 0
+                and os.environ.get("TENSIX_MESH_MOE_TP", "1") != "0"
+            ):
+                from moe import moe8 as _m8
+
+                if hasattr(_m8, "pack_upload_mesh"):
+                    self.pack = kernel_pack_mesh(ex, layer, c, device, n_chips)
+                    self.mesh_tp = True
+                    bd4 = bd.reshape(1, 1, c.experts, c.dim)
+                    self.down_bias_rep = tile_tensor(device, bd4)
+                    bd_sh = torch.cat(
+                        [bd4, torch.zeros((n_chips - 1, 1, c.experts, c.dim), dtype=bd4.dtype)],
+                        dim=0,
+                    ).contiguous()
+                    self.down_bias = ttnn.as_tensor(
+                        bd_sh,
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=device,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        mesh_mapper=ttnn.ShardTensorToMesh(device, dim=0),
+                    )
+                    self.down_bias_w = None
+                    return
             self.pack = kernel_pack(ex, layer, c, device)
             self.down_bias = tile_tensor(device, bd.reshape(1, 1, c.experts, c.dim))
             self.down_bias_w = (
@@ -460,6 +574,7 @@ class Experts:
                     )
                     dn_ring = 2
                     fuse_db = os.environ.get("TENSIX_MOE_FUSED_DB", "1") != "0" and self.down_bias is not None
+                    mesh_tp = getattr(self, "mesh_tp", False)
                     y = moe_fast.down_fast(
                         h,
                         self.pack,
@@ -471,10 +586,18 @@ class Experts:
                         xrows=1,
                         fidelity=fid,
                         memory_config=l1,
-                        residual=residual if fuse_db else None,
+                        residual=(None if mesh_tp else (residual if fuse_db else None)),
                         down_bias=self.down_bias if fuse_db else None,
                         scores=scores if fuse_db else None,
                     )
+                    if mesh_tp:
+                        y_sum = ttnn.all_reduce(y, memory_config=l1, **ops._ccl_kwargs(ttnn))
+                        ttnn.deallocate(y)
+                        y = y_sum
+                        if fuse_db and residual is not None:
+                            y_res = ttnn.add(residual, y, memory_config=l1)
+                            ttnn.deallocate(y)
+                            y = y_res
                     fused_bias_res = fuse_db
                 except (ImportError, ValueError, TypeError):
                     if h is not None:
@@ -539,7 +662,13 @@ class Experts:
             fidelity="hifi4",
             rows_per_call=ROWS_PER_CALL,
         )
-        y = moe_grouped.add_down_bias(y, buffers, self.down_bias, PICKS)
+        if getattr(self, "mesh_tp", False):
+            y_sum = ttnn.all_reduce(y, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn))
+            ttnn.deallocate(y)
+            y = y_sum
+        y = moe_grouped.add_down_bias(
+            y, buffers, getattr(self, "down_bias_rep", self.down_bias), PICKS
+        )
         return y[:, :, :n, :] if n % TILE else y
 
     def __call__(self, x, decode=False, *, residual=None):

@@ -316,18 +316,11 @@ class GptOssLayer:
         def get(name):
             return ex.get(pre + name)
 
-        qkv = [get(f"self_attn.{n}_proj.weight") for n in "qkv"]
-        self.wqkv = ops.matrix(dev, torch.cat(qkv), ex.formats[i, "self_attn.q_proj"])
-        self.wo = ops.matrix(dev, get("self_attn.o_proj.weight"), ex.formats[i, "self_attn.o_proj"])
-        self.bqkv = tile_tensor(
-            dev, torch.cat([get(f"self_attn.{n}_proj.bias") for n in "qkv"])[None, :]
-        )
-        self.bo = tile_tensor(dev, get("self_attn.o_proj.bias")[None, :])
-        self.attn_norm = ops.norm_weight(dev, get("input_layernorm.weight"))
-        self.mlp_norm = ops.norm_weight(dev, get("post_attention_layernorm.weight"))
-        self.scale = 1 / math.sqrt(c.head_dim)
-        sinks = get("self_attn.sinks")
-        self.sink = ttnn.multiply(tile_tensor(dev, sinks.reshape(1, c.heads, 1, 1)), 1 / self.scale)
+        from ..device import chips
+
+        n_chips = chips(dev) if dev is not None else 1
+        self.q_fmt = ex.formats[i, "self_attn.q_proj"]
+        self.o_fmt = ex.formats[i, "self_attn.o_proj"]
         use_sdpa_sink = False
         if c.kv_heads > 1 and kernels.enabled() and os.environ.get("TENSIX_GPTOSS_SDPA_SINK", "1") != "0":
             try:
@@ -336,15 +329,70 @@ class GptOssLayer:
                 use_sdpa_sink = hasattr(sdpa_sink, "paged_sdpa_sink_decode")
             except ImportError:
                 use_sdpa_sink = False
+        self.head_sharded = bool(
+            n_chips > 1
+            and use_sdpa_sink
+            and kernels.fast_linear_mod() is not None
+            and c.heads % n_chips == 0
+            and c.kv_heads % n_chips == 0
+            and (c.heads * c.head_dim) % (TILE * n_chips) == 0
+            and (c.kv_heads * c.head_dim) % (TILE * n_chips) == 0
+            and os.environ.get("TENSIX_MESH_HEAD_SHARD", "1") != "0"
+        )
+        self.local_heads = c.heads // n_chips if self.head_sharded else c.heads
+        self.local_kv_heads = c.kv_heads // n_chips if self.head_sharded else c.kv_heads
+
+        qkv = [get(f"self_attn.{n}_proj.weight") for n in "qkv"]
+        bqkv_parts = [get(f"self_attn.{n}_proj.bias") for n in "qkv"]
+        if self.head_sharded:
+            pc_w = [b.chunk(n_chips, dim=0) for b in qkv]
+            w_cat = torch.cat([torch.cat([p[r] for p in pc_w], dim=0) for r in range(n_chips)], dim=0)
+            pc_b = [b.chunk(n_chips, dim=0) for b in bqkv_parts]
+            b_cat = torch.cat([torch.cat([p[r] for p in pc_b], dim=0) for r in range(n_chips)], dim=0)
+            self.wqkv = ops.matrix(dev, w_cat, self.q_fmt)
+            self.wo = kernels.Weight(dev, get("self_attn.o_proj.weight"), self.o_fmt, interleaved=False, mesh_axis="row")
+            self.bqkv = ttnn.as_tensor(
+                b_cat.reshape(1, 1, 1, -1).contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=3),
+            )
+        else:
+            self.wqkv = ops.matrix(dev, torch.cat(qkv), self.q_fmt)
+            self.wo = ops.matrix(dev, get("self_attn.o_proj.weight"), self.o_fmt)
+            self.bqkv = tile_tensor(dev, torch.cat(bqkv_parts)[None, :])
+        self.bo = tile_tensor(dev, get("self_attn.o_proj.bias")[None, :])
+        self.attn_norm = ops.norm_weight(dev, get("input_layernorm.weight"))
+        self.mlp_norm = ops.norm_weight(dev, get("post_attention_layernorm.weight"))
+        self.scale = 1 / math.sqrt(c.head_dim)
+        sinks = get("self_attn.sinks")
+        if self.head_sharded:
+            s_t = ttnn.as_tensor(
+                sinks.reshape(1, c.heads, 1, 1).contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=1),
+            )
+            self.sink = ttnn.multiply(s_t, 1 / self.scale)
+        else:
+            self.sink = ttnn.multiply(tile_tensor(dev, sinks.reshape(1, c.heads, 1, 1)), 1 / self.scale)
         self.use_sdpa_sink = use_sdpa_sink
         self.grouped_decode = (c.kv_heads > 1) and not use_sdpa_sink
         if self.use_sdpa_sink:
             from attention import sdpa_sink
 
-            self.sink_packed = sdpa_sink.pack_sinks(dev, sinks, c.kv_heads)
+            self.sink_packed = (
+                sdpa_sink.pack_sinks(dev, sinks, c.kv_heads, mesh_shard=True)
+                if self.head_sharded
+                else sdpa_sink.pack_sinks(dev, sinks, c.kv_heads)
+            )
             self.kvs = None
             self._kv_table = None
-            self.kv = PagedKV(dev, c.kv_heads, c.head_dim, model.max_seq)
+            self.kv = PagedKV(dev, self.local_kv_heads, c.head_dim, model.max_seq)
         elif self.grouped_decode:
             gqa = c.heads // c.kv_heads
             rows_t = math.ceil(gqa / TILE) * TILE
@@ -384,6 +432,12 @@ class GptOssLayer:
         is_dec = x.shape[-2] == 1
         mc = ttnn.L1_MEMORY_CONFIG if is_dec else ttnn.DRAM_MEMORY_CONFIG
         h = ops.rms_norm(x, self.attn_norm, self.model.cfg.eps, mc=mc)
+        if getattr(self, "head_sharded", False):
+            proj = self.wqkv(h, ops.fidelity_for(self.q_fmt), mc)
+            ttnn.deallocate(h)
+            out = ops.rows(ttnn.add(proj, self.bqkv, memory_config=mc), x.shape[-2])
+            ttnn.deallocate(proj)
+            return out
         if is_dec and isinstance(self.wqkv, kernels.Weight):
             out = ops.linear(h, self.wqkv, mc=mc, residual=self.bqkv)
             ttnn.deallocate(h)
@@ -401,8 +455,8 @@ class GptOssLayer:
         c = self.model.cfg
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             self._qkv(x),
-            num_heads=c.heads,
-            num_kv_heads=c.kv_heads,
+            num_heads=self.local_heads,
+            num_kv_heads=self.local_kv_heads,
             transpose_k_heads=False,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
@@ -451,17 +505,18 @@ class GptOssLayer:
                 if sin.memory_config().is_sharded()
                 else (sin if sin.shape[-2] == 1 else ops.rows(sin, 1))
             )
+            lh, lkv = self.local_heads, self.local_kv_heads
             q, _, _, _ = attn_prep.attention_prep(
                 ops.rows(qkv, 1),
                 cos_i,
                 sin_i,
                 None,
                 None,
-                heads=c.heads,
-                kv_heads=c.kv_heads,
+                heads=lh,
+                kv_heads=lkv,
                 head_dim=c.head_dim,
                 rotary_dim=c.head_dim,
-                heads_per_core=kernels.attn_hpc(self.model.device, c.heads, c.kv_heads, c.head_dim),
+                heads_per_core=kernels.attn_hpc(self.model.device, lh, lkv, c.head_dim),
                 cache=dict(k=self.kv.k, v=self.kv.v, pos=cur, page_table=self.kv.table()),
                 memory_config=l1,
             )
@@ -479,8 +534,8 @@ class GptOssLayer:
                 self.kv.v,
                 cur,
                 self.kv.table(),
-                heads=c.heads,
-                kv_heads=c.kv_heads,
+                heads=lh,
+                kv_heads=lkv,
                 head_dim=c.head_dim,
                 scale=self.scale,
                 sinks=self.sink_packed,
@@ -678,6 +733,9 @@ class GptOss(Qwen3):
         c.validate(export, ids, head)
         chip = info(device)
         fmts = [export.formats[i, EXPERT_GU] for i in ids]
+        from ..device import chips
+
+        n_chips = chips(device)
         budget, largest = dram_budget(
             c,
             fmts,
@@ -686,6 +744,9 @@ class GptOss(Qwen3):
             chip.dram_banks,
             kernels.enabled(),
         )
+        if n_chips > 1:
+            budget = math.ceil(budget / n_chips)
+            largest = math.ceil(largest / n_chips)
         memory = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
         if (
             budget > memory.total_bytes_free_per_bank

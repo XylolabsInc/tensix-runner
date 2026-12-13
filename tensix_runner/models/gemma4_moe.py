@@ -163,25 +163,98 @@ def kernel_pack(ex, layer, c, banks):
     )
 
 
+def _load_host_pack(cdir):
+    import json
+    import numpy as np
+
+    host = json.loads((cdir / "meta.json").read_text())
+    for k in ("gu_data", "dn_data", "table"):
+        host[k] = np.load(cdir / f"{k}.npy", mmap_mode="r")
+    return host
+
+
+def _save_host_pack(cdir, host):
+    import json
+    import numpy as np
+
+    cdir.mkdir(parents=True, exist_ok=True)
+    meta = {}
+    for k, v in host.items():
+        if k in ("gu_data", "dn_data", "table"):
+            continue
+        if k == "dtype":
+            meta[k] = "bfp8" if "BFLOAT8" in str(v) or str(v) == "bfp8" else "bfp4"
+        else:
+            meta[k] = v
+    for k in ("gu_data", "dn_data", "table"):
+        np.save(cdir / f"{k}.npy", np.ascontiguousarray(host[k]))
+    (cdir / "meta.json").write_text(json.dumps(meta))
+
+
 class ExpertBanks:
     """The layer's single resident representation, shared by every row and both attention phases."""
 
     def __init__(self, ex, layer, c, device):
         import ttnn
+        from ..device import chips
 
         self.pack = None
+        self.mesh_tp = False
+        n_chips = chips(device) if device is not None else 1
         banks = device.dram_grid_size()
-        if kernel_pack(ex, layer, c, banks.x * banks.y):
+        nb = banks.x * banks.y
+        if kernel_pack(ex, layer, c, nb):
             fmt = ex.formats[layer, GU]
             dt = ttnn.bfloat8_b if fmt == "bfp8" else ttnn.bfloat4_b
             mc_root = os.environ.get("TENSIX_MOE_CACHE") or os.environ.get("TENSIX_MOE_CACHE_DIR")
             cdir = Path(mc_root) / f"layer_{layer:02d}" if mc_root else None
             kw_dt = {"dtype": dt} if fmt == "bfp8" else {}
+            cpb_want = min(
+                (int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 3),
+                ((c.dim // TILE) + nb - 1) // nb,
+            )
+            if (
+                n_chips > 1
+                and c.expert_dim % (n_chips * TILE) == 0
+                and os.environ.get("TENSIX_MESH_MOE_TP", "1") != "0"
+            ):
+                from moe import moe8
+
+                if hasattr(moe8, "pack_upload_mesh"):
+                    shard_dirs = (
+                        [cdir / f"tp{n_chips}_s{r}" for r in range(n_chips)]
+                        if cdir is not None
+                        else None
+                    )
+                    if shard_dirs is not None and all((d / "meta.json").is_file() for d in shard_dirs):
+                        hosts = [_load_host_pack(d) for d in shard_dirs]
+                    else:
+                        gu_full = _bank(ex, layer, GU, c, up_first=True)
+                        dn_full = _bank(ex, layer, DOWN, c, up_first=False)
+                        i_full = c.expert_dim
+                        i_loc = i_full // n_chips
+                        hosts = []
+                        for r in range(n_chips):
+                            lo, hi = r * i_loc, (r + 1) * i_loc
+                            gu_r = torch.cat(
+                                [gu_full[:, :, lo:hi], gu_full[:, :, i_full + lo : i_full + hi]],
+                                dim=2,
+                            ).contiguous()
+                            dn_r = dn_full[:, lo:hi, :].contiguous()
+                            h_r = moe8.pack_host(
+                                gu_r, dn_r, nb, cores_per_bank=cpb_want, kblock=False, **kw_dt
+                            )
+                            if shard_dirs is not None:
+                                _save_host_pack(shard_dirs[r], h_r)
+                            hosts.append(h_r)
+                    self.pack = moe8.pack_upload_mesh(device, hosts)
+                    self.mesh_tp = True
+                    return
             if cdir is not None and (cdir / "meta.json").is_file():
                 from moe import moe8
 
                 self.pack = moe8.pack_cached(
-                    device, cdir, cores_per_bank=min((int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 3), ((c.dim // TILE) + banks.x * banks.y - 1) // (banks.x * banks.y)), kblock=False, verify=False, **kw_dt
+                    device, cdir, cores_per_bank=cpb_want, kblock=False, verify=False, **kw_dt
                 )
             else:
                 self.pack = kernels.pack_moe(
@@ -509,8 +582,21 @@ class RoutedExperts:
             ops.fidelity_for("bfp4", bfp4_lofi=True) if bfp4_lofi and self.all_bfp4 else "hifi4"
         )
         self.workspace = workspace if workspace is not None else GroupedWorkspace()
+        from ..device import chips
+
+        n_chips = chips(device) if device is not None else 1
         router_w = ex.get(ex.name(layer, "router.proj"))
-        self.router = ops.matrix(device, router_w, "bf16")
+        if n_chips > 1:
+            self.router = ttnn.as_tensor(
+                router_w.T.contiguous().reshape(1, 1, c.dim, c.experts),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(device),
+            )
+        else:
+            self.router = ops.matrix(device, router_w, "bf16")
         kt_r, nt_r = c.dim // TILE, c.experts // TILE
         if (
             device is not None
@@ -735,7 +821,14 @@ class RoutedExperts:
                         memory_config=ttnn.L1_MEMORY_CONFIG,
                     )
                     ttnn.deallocate(h)
-                    return ops.rows(out, 1)
+                    y = ops.rows(out, 1)
+                    if getattr(self.banks, "mesh_tp", False):
+                        y_sum = ttnn.all_reduce(
+                            y, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
+                        )
+                        ttnn.deallocate(y)
+                        return y_sum
+                    return y
                 h = moe8.gate_up(z, pack, ids, w, c.top_k, act="gelu_tanh", fidelity=fid, **extra)
                 out = _call_moe8_down(
                     moe8.down,
@@ -748,6 +841,12 @@ class RoutedExperts:
                     **extra,
                 )
                 ttnn.deallocate(h)
+                if getattr(self.banks, "mesh_tp", False):
+                    out_sum = ttnn.all_reduce(
+                        out, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
+                    )
+                    ttnn.deallocate(out)
+                    return out_sum
                 return out
             z = ttnn.fill_implicit_tile_padding(z, 0.0)
             h = moe8.gate_up_rows(
@@ -764,7 +863,14 @@ class RoutedExperts:
                 split_share=self.moe_down_split_share,
                 **extra,
             )
-            return _rows(out, 0, rows)
+            y = _rows(out, 0, rows)
+            if getattr(self.banks, "mesh_tp", False):
+                y_sum = ttnn.all_reduce(
+                    y, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
+                )
+                ttnn.deallocate(y)
+                return y_sum
+            return y
         ys = [
             self._sparse_row(_rows(z, r, r + 1), _rows(ids, r, r + 1), _rows(w, r, r + 1))
             for r in range(rows)
@@ -803,6 +909,12 @@ class RoutedExperts:
             fid = self.workspace.resolve_fidelity(bfp4_lofi=self.bfp4_lofi, all_bfp4=self.all_bfp4)
             y = self.workspace.run(z, logits, pack, c, self.device, fidelity=fid)
             if y is not None:
+                if getattr(self.banks, "mesh_tp", False):
+                    y_sum = ttnn.all_reduce(
+                        y, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
+                    )
+                    ttnn.deallocate(y)
+                    return y_sum
                 return y
         ys = []
         for start in range(0, rows, TILE):

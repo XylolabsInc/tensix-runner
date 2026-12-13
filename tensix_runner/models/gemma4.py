@@ -708,12 +708,12 @@ class Gemma4Layer:
                 and hasattr(fr, "rms_norm_multi")
                 and getattr(self.experts, "router_norm_w", None) is not None
                 and s.dtype in (ttnn.bfloat16, ttnn.float32)
-                and isinstance(self.experts.router, kernels.Weight)
+                and (isinstance(self.experts.router, kernels.Weight) or getattr(self.experts, "router_sk", None) is not None)
                 and os.environ.get("TENSIX_GEMMA4_RMSNORM3", "1") != "0"
             ):
                 s_in = (
                     ttnn.typecast(s, ttnn.bfloat16, memory_config=ttnn.L1_MEMORY_CONFIG)
-                    if (s.dtype == ttnn.float32 and os.environ.get("TENSIX_GEMMA4_FP32_NORM_TC", "1") != "0")
+                    if (s.dtype == ttnn.float32 and os.environ.get("TENSIX_GEMMA4_FP32_NORM_TC", "0") != "0")
                     else s
                 )
                 h, z, rx = fr.rms_norm_multi(
@@ -1015,7 +1015,7 @@ class Gemma4(Qwen3):
         if x.shape[-2] == 1 and kernels.enabled():
             fr = kernels.fast_rmsnorm_mod()
             if fr is not None and x.dtype in (ttnn.bfloat16, ttnn.float32):
-                if x.dtype == ttnn.float32 and os.environ.get("TENSIX_GEMMA4_FP32_NORM_TC", "1") != "0":
+                if x.dtype == ttnn.float32 and os.environ.get("TENSIX_GEMMA4_FP32_NORM_TC", "0") != "0":
                     xb = ttnn.typecast(x, ttnn.bfloat16, memory_config=ttnn.L1_MEMORY_CONFIG)
                     out = fr.rms_norm(xb, weight, self.cfg.eps, memory_config=out_mc)
                     ttnn.deallocate(xb)
