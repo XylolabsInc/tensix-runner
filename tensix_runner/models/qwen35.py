@@ -334,7 +334,7 @@ class GatedAttention:
             return out
         return self._gated(o, h)
 
-    def decode(self, h, cos, sin, pos, mcs):
+    def decode(self, h, cos, sin, pos, mcs, *, dense_branch=False):
         import ttnn
 
         c = self.model.cfg
@@ -389,9 +389,25 @@ class GatedAttention:
             ttnn.deallocate(a)
             ttnn.deallocate(gate_t)
             out_mc = ttnn.L1_MEMORY_CONFIG if isinstance(self.wo, kernels.Weight) else None
+            if (
+                dense_branch
+                and isinstance(self.wo, kernels.Weight)
+                and getattr(self.wo, "_fast", None) is not None
+            ):
+                tp_w = getattr(self, "tp", 1)
+                if tp_w in (2, 4) and getattr(self.wo, "mesh_axis", "col") == "row":
+                    y_loc = self.wo(y, ops.fidelity_for(self.o_fmt), out_mc, dense_out=True)
+                    ttnn.deallocate(y)
+                    y_all = ttnn.all_gather(y_loc, dim=3, memory_config=out_mc, **ops._ccl_kwargs(ttnn))
+                    ttnn.deallocate(y_loc)
+                    return y_all, tp_w
+                if tp_w == 1:
+                    y_d = self.wo(y, ops.fidelity_for(self.o_fmt), out_mc, dense_out=True)
+                    ttnn.deallocate(y)
+                    return y_d, 1
             out = ops.linear(y, self.wo, ops.fidelity_for(self.o_fmt), out_mc)
             ttnn.deallocate(y)
-            return out
+            return (out, 0) if dense_branch else out
         if self.wqkv_fused is not None:
             qd = c.heads * c.head_dim
             kvd = c.kv_heads * c.head_dim
@@ -435,8 +451,9 @@ class GatedAttention:
             ttnn.deallocate(o)
             out = ops.linear(y, self.wo, ops.fidelity_for(self.o_fmt))
             ttnn.deallocate(y)
-            return out
-        return self._gated(o, h)
+            return (out, 0) if dense_branch else out
+        res = self._gated(o, h)
+        return (res, 0) if dense_branch else res
 
 
 class GatedDeltaNet:
@@ -795,7 +812,7 @@ class GatedDeltaNet:
             out = term if out is None else ttnn.add(out, term)
         return ttnn.silu(out)
 
-    def _decode_fused_kernel(self, h):
+    def _decode_fused_kernel(self, h, *, dense_branch=False):
         import ttnn
 
         c = self.model.cfg
@@ -826,7 +843,21 @@ class GatedDeltaNet:
             b_t = a_t
             a_col, b_col = 0, getattr(self, "loc_v_heads", c.v_heads)
         conv_out = None
-        if getattr(self, "loc_v_heads", c.v_heads) > getattr(self, "loc_k_heads", c.k_heads) and getattr(self, "gdn_conv_k", None) is not None:
+        loc_kh = getattr(self, "loc_k_heads", c.k_heads)
+        loc_vh = getattr(self, "loc_v_heads", c.v_heads)
+        gv_mod = getattr(self.gdn_decode_k, "gdn_verify", None)
+        use_fold_conv = (
+            os.environ.get("TENSIX_GDN_FOLD_CONV", "1") != "0"
+            and (
+                loc_vh <= loc_kh
+                or (
+                    gv_mod is not None
+                    and hasattr(gv_mod, "fold_fits")
+                    and gv_mod.fold_fits(qkv.device(), loc_vh, loc_kh, loc_vh, c.k_dim // TILE, c.v_dim // TILE)
+                )
+            )
+        )
+        if not use_fold_conv and getattr(self, "gdn_conv_k", None) is not None:
             conv_out = self.gdn_conv_k.gated_conv_step(
                 qkv,
                 self.conv_state_k,
@@ -877,11 +908,27 @@ class GatedDeltaNet:
             ttnn.deallocate(b_t)
         y = ttnn.reshape(o, (1, 1, 1, self.vd))
         out_mc = ttnn.L1_MEMORY_CONFIG if isinstance(self.wout, kernels.Weight) else None
+        if (
+            dense_branch
+            and isinstance(self.wout, kernels.Weight)
+            and getattr(self.wout, "_fast", None) is not None
+        ):
+            tp_w = getattr(self, "tp", 1)
+            if tp_w in (2, 4) and getattr(self.wout, "mesh_axis", "col") == "row":
+                y_loc = self.wout(y, ops.fidelity_for(self.out_fmt), out_mc, dense_out=True)
+                ttnn.deallocate(o)
+                y_all = ttnn.all_gather(y_loc, dim=3, memory_config=out_mc, **ops._ccl_kwargs(ttnn))
+                ttnn.deallocate(y_loc)
+                return y_all, tp_w
+            if tp_w == 1:
+                y_d = self.wout(y, ops.fidelity_for(self.out_fmt), out_mc, dense_out=True)
+                ttnn.deallocate(o)
+                return y_d, 1
         out = ops.linear(y, self.wout, ops.fidelity_for(self.out_fmt), out_mc)
         ttnn.deallocate(o)
-        return out
+        return (out, 0) if dense_branch else out
 
-    def decode(self, h, cos, sin, pos, mcs):
+    def decode(self, h, cos, sin, pos, mcs, *, dense_branch=False):
         """h [1, 1, 1 (32), dim]: one step of the conv and of the recurrent state. More rows (a
         verify's T draft rows) go to _verify, which keeps every row's state until commit()."""
         import ttnn
@@ -889,7 +936,7 @@ class GatedDeltaNet:
         if mcs["users"] > 1:
             return self._verify(h, mcs["users"])
         if self.gdn_decode_k is not None:
-            return self._decode_fused_kernel(h)
+            return self._decode_fused_kernel(h, dense_branch=dense_branch)
         c = self.model.cfg
         qkv, z = GatedDeltaNet._proj_qkv_z(self, h)
         gdec, beta = self._gates(h, 1)
@@ -916,7 +963,8 @@ class GatedDeltaNet:
         ttnn.deallocate(st)
         o = ttnn.to_layout(ttnn.typecast(o, ttnn.bfloat16), ttnn.TILE_LAYOUT)  # [1, 1, HV, V]
         z = ttnn.reshape(z, (1, 1, c.v_heads, c.v_dim))
-        return self._out(o, z)
+        res = self._out(o, z)
+        return (res, 0) if dense_branch else res
 
     def _verify(self, h, T):
         """T rows at consecutive positions after the state: the conv over the history and the
@@ -949,7 +997,8 @@ class GatedDeltaNet:
         self._pending = (win, states)
         o = ttnn.to_layout(ttnn.typecast(o, ttnn.bfloat16), ttnn.TILE_LAYOUT)  # [1, T, HV, V]
         z = ttnn.reshape(z, (1, T, c.v_heads, c.v_dim))
-        return self._out(o, z)
+        res = self._out(o, z)
+        return (res, 0) if dense_branch else res
 
     def commit(self, a):
         """Keep the first a rows of the last verify: the state after row a - 1 and the conv's

@@ -1018,6 +1018,7 @@ class HyperConnection:
 
         # Optional tensix-kernels single-dispatch mhc.mega (preferred) or mhc.mhc4 decode path.
         self.mega_k = None
+        self.mega_supports_dense_branch = False
         self.mega_gamma = self.mega_w_down = self.mega_w_up = self.mega_router = None
         self.mega_banks = self.mega_cpb = None
         self.mhc_k = None
@@ -1089,6 +1090,7 @@ class HyperConnection:
                     self.mega_router = None
 
         self.mega_k = mega
+        self.mega_supports_dense_branch = "branch_ranks" in inspect.signature(mega.mhc_mega_op).parameters
         self.mega_banks, self.mega_cpb = b, cpb
 
     def decode_mega(
@@ -1100,6 +1102,7 @@ class HyperConnection:
         ids_out=None,
         w_out=None,
         next_is_mega=False,
+        branch_ranks=0,
     ):
         """Run single-dispatch mhc_mega_op ([inject+]pre + down_up [+ router])."""
         import ttnn
@@ -1113,6 +1116,7 @@ class HyperConnection:
             if live_out_env is not None
             else bool(self.use_combine and next_is_mega)
         )
+        extra = {"branch_ranks": branch_ranks} if branch_ranks else {}
         return self.mega_k.mhc_mega_op(
             hyper,
             self.mega_gamma,
@@ -1140,6 +1144,7 @@ class HyperConnection:
             live_face=True,
             local_const=True,
             live_out=live_out,
+            **extra,
         )
 
     def _init_mhc_kernels(self, mhc, dev, w_down_raw, w_up_raw, w_inj_raw):
@@ -1435,10 +1440,10 @@ class SigmoidGatedDeltaNet(qwen35.GatedDeltaNet):
             kwargs["cold_os"] = True
         return fn(x, gdec, beta, self.state, **kwargs)
 
-    def decode(self, h, cos, sin, pos, mcs):
+    def decode(self, h, cos, sin, pos, mcs, *, dense_branch=False):
         if mcs["users"] == 1 and self.gdn_decode_k is not None:
-            return self._decode_fused_kernel(h)
-        return super().decode(h, cos, sin, pos, mcs)
+            return self._decode_fused_kernel(h, dense_branch=dense_branch)
+        return super().decode(h, cos, sin, pos, mcs, dense_branch=dense_branch)
 
 
 # --- fused QKV + single-dispatch attention prep & BFP8 paged KV update --------------------------
@@ -1581,9 +1586,9 @@ class Qwen4GatedAttention(qwen35.GatedAttention):
         ttnn.deallocate(y)
         return out
 
-    def decode(self, h, cos, sin, pos, mcs):
+    def decode(self, h, cos, sin, pos, mcs, *, dense_branch=False):
         if self.prep_kv is None or mcs["users"] != 1:
-            return super().decode(h, cos, sin, pos, mcs)
+            return super().decode(h, cos, sin, pos, mcs, dense_branch=dense_branch)
         import ttnn
 
         c = self.model.cfg
@@ -1810,7 +1815,7 @@ class Qwen4SparseMLP:
                         self.shared_folded = True
         self.can_use_pre_routed = True
 
-    def _run_pack_decode(self, x, pack, ids, w, k_run: int, *, reduce: bool = True):
+    def _run_pack_decode(self, x, pack, ids, w, k_run: int, *, reduce: bool = True, dense_branch: bool = False):
         import ttnn
 
         moe8 = self.model.moe_kernels[1]
@@ -1853,12 +1858,36 @@ class Qwen4SparseMLP:
                 memory_config=ttnn.L1_MEMORY_CONFIG,
             )
             frn = kernels.fast_rmsnorm_mod()
+            tp_m = getattr(self.model, "tp_chips", 1)
+            is_tp = reduce and getattr(self.base_mlp, "mesh_tp", False)
+            if dense_branch and ((not is_tp and tp_m == 1) or (is_tp and tp_m in (2, 4))):
+                out = mf.down_fast(
+                    h,
+                    pack,
+                    ids,
+                    k_run,
+                    kw=kw_dn,
+                    ring=2,
+                    share=0.50,
+                    xrows=1,
+                    fidelity=fid,
+                    compact=True,
+                    dense_out=True,
+                    memory_config=ttnn.L1_MEMORY_CONFIG,
+                )
+                ttnn.deallocate(h)
+                if is_tp:
+                    y_all = ttnn.all_gather(
+                        out, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
+                    )
+                    ttnn.deallocate(out)
+                    return y_all, tp_m
+                return out, 1
             use_dccl = (
-                reduce
-                and getattr(self.base_mlp, "mesh_tp", False)
+                is_tp
                 and frn is not None
                 and hasattr(frn, "reduce2_unpack")
-                and getattr(self.model, "tp_chips", 1) == 2
+                and tp_m == 2
                 and os.environ.get("TENSIX_TP2_DENSE_CCL", "1") != "0"
             )
             out = mf.down_fast(
@@ -1885,27 +1914,30 @@ class Qwen4SparseMLP:
                     y_all, kt=pack["H"] // TILE, memory_config=ttnn.L1_MEMORY_CONFIG
                 )
                 ttnn.deallocate(y_all)
-                return y_sum
+                return (y_sum, 0) if dense_branch else y_sum
             y = ops.rows(out, 1)
-            if reduce and getattr(self.base_mlp, "mesh_tp", False):
+            if is_tp:
                 y_sum = ttnn.all_reduce(y, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn))
                 ttnn.deallocate(y)
-                return y_sum
-            return y
+                return (y_sum, 0) if dense_branch else y_sum
+            return (y, 0) if dense_branch else y
 
         kw = {"fidelity": "hifi4", "memory_config": ttnn.DRAM_MEMORY_CONFIG}
         h = moe8.gate_up(x, pack, ids, w, k_run, act="silu", **kw)
         out = moe8.down(h, pack, ids, k_run, **kw)
         ttnn.deallocate(h)
-        return ops.rows(out, 1)
+        res = ops.rows(out, 1)
+        return (res, 0) if dense_branch else res
 
-    def decode_routed(self, x, ids, w):
+    def decode_routed(self, x, ids, w, *, dense_branch: bool = False):
         """Run decode MoE given pre-routed `(ids, w)` tensors (k routed slots + shared gate slot)."""
         import ttnn
 
         m = self.cfg
         if self.shared_folded:
-            return self._run_pack_decode(x, self.folded_pack, ids, w, m.k + 1)
+            return self._run_pack_decode(
+                x, self.folded_pack, ids, w, m.k + 1, dense_branch=dense_branch
+            )
         if (
             self.base_mlp.shared_glu_fast is not None
             and isinstance(self.base_mlp.down, kernels.Weight)
@@ -1915,11 +1947,27 @@ class Qwen4SparseMLP:
             if getattr(self.base_mlp, "mesh_tp", False) and getattr(self.base_mlp.down, "mesh_split", False):
                 routed_p = self._run_pack_decode(x, self.base_mlp.pack, ids, w, m.k, reduce=False)
                 sh_h = self.base_mlp._shared_glu(x, scale_tensor=w, scale_col=m.k)
+                tp_m = getattr(self.model, "tp_chips", 1)
+                if dense_branch and tp_m in (2, 4):
+                    y_part = self.base_mlp.down(
+                        sh_h,
+                        ops.fidelity_for(self.base_mlp.shared_glu_fmt),
+                        l1,
+                        residual=routed_p,
+                        dense_out=True,
+                    )
+                    ttnn.deallocate(sh_h)
+                    ttnn.deallocate(routed_p)
+                    y_all = ttnn.all_gather(
+                        y_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn)
+                    )
+                    ttnn.deallocate(y_part)
+                    return y_all, tp_m
                 frn = kernels.fast_rmsnorm_mod()
                 use_dccl = (
                     frn is not None
                     and hasattr(frn, "reduce2_unpack")
-                    and getattr(self.model, "tp_chips", 1) == 2
+                    and tp_m == 2
                     and os.environ.get("TENSIX_TP2_DENSE_CCL", "1") != "0"
                 )
                 y_part = self.base_mlp.down(
@@ -1936,12 +1984,23 @@ class Qwen4SparseMLP:
                     ttnn.deallocate(y_part)
                     out = frn.reduce2_unpack(y_all, kt=self.base_mlp.down.n // TILE, memory_config=l1)
                     ttnn.deallocate(y_all)
-                    return out
+                    return (out, 0) if dense_branch else out
                 out = ttnn.all_reduce(y_part, memory_config=l1, **ops._ccl_kwargs(ttnn))
                 ttnn.deallocate(y_part)
-                return out
+                return (out, 0) if dense_branch else out
             routed = self._run_pack_decode(x, self.base_mlp.pack, ids, w, m.k)
             sh_h = self.base_mlp._shared_glu(x, scale_tensor=w, scale_col=m.k)
+            if dense_branch:
+                out = self.base_mlp.down(
+                    sh_h,
+                    ops.fidelity_for(self.base_mlp.shared_glu_fmt),
+                    l1,
+                    residual=routed,
+                    dense_out=True,
+                )
+                ttnn.deallocate(sh_h)
+                ttnn.deallocate(routed)
+                return out, 1
             out = ops.linear(
                 sh_h,
                 self.base_mlp.down,
@@ -1967,7 +2026,7 @@ class Qwen4SparseMLP:
         out = ttnn.add(routed, scaled, memory_config=ttnn.L1_MEMORY_CONFIG)
         ttnn.deallocate(routed)
         ttnn.deallocate(scaled)
-        return out
+        return (out, 0) if dense_branch else out
 
     def _decode_fused_router(self, x):
         import ttnn
@@ -2676,7 +2735,7 @@ class Qwen4Layer:
             if token is None and tok_t is None:
                 raise ValueError(f"layer {self.i}: PLE decode requires the current token id")
             if pending_inject is not None:
-                prev_hc, prev_y, prev_inj = pending_inject
+                prev_hc, prev_y, prev_inj = pending_inject[:3]
                 hyper = prev_hc.inject_decode(hyper, prev_y, prev_inj)
                 pending_inject = None
             if normed_a is not None:
@@ -2685,10 +2744,19 @@ class Qwen4Layer:
             hyper = self.ple.decode(hyper, token, tok_t=tok_t)
 
         if self.attn_hc.mega_k is not None and self.mlp_hc.mega_k is not None and normed_a is None:
+            use_db = (
+                getattr(self.mlp_hc, "mega_supports_dense_branch", False)
+                and os.environ.get("TENSIX_MHC_DENSE_BRANCH", "1") != "0"
+            )
             if pending_inject is not None:
-                _prev_hc, prev_y, prev_inj = pending_inject
+                _prev_hc, prev_y, prev_inj = pending_inject[:3]
+                prev_br = pending_inject[3] if len(pending_inject) > 3 else 0
                 mixed_a, inj_a, h_new = self.attn_hc.decode_mega(
-                    hyper, branch_out=prev_y, inject_col=prev_inj, next_is_mega=True
+                    hyper,
+                    branch_out=prev_y,
+                    inject_col=prev_inj,
+                    next_is_mega=True,
+                    branch_ranks=prev_br,
                 )
                 ttnn.deallocate(hyper)
                 ttnn.deallocate(prev_y)
@@ -2697,7 +2765,13 @@ class Qwen4Layer:
             else:
                 mixed_a, inj_a, _ = self.attn_hc.decode_mega(hyper, next_is_mega=True)
 
-            y_a = self.mix.decode(ops.rows(mixed_a, 1), cos, sin, pos, mcs)
+            if use_db:
+                y_a, br_a = self.mix.decode(
+                    ops.rows(mixed_a, 1), cos, sin, pos, mcs, dense_branch=True
+                )
+            else:
+                y_a = self.mix.decode(ops.rows(mixed_a, 1), cos, sin, pos, mcs)
+                br_a = 0
             ttnn.deallocate(mixed_a)
 
             if self.mlp_hc.mega_router is not None and self.mlp.can_use_pre_routed:
@@ -2718,40 +2792,49 @@ class Qwen4Layer:
                 )
                 mixed_m, inj_m, h_new = self.mlp_hc.decode_mega(
                     hyper,
-                    branch_out=ops.rows(y_a, 1),
+                    branch_out=y_a if br_a else ops.rows(y_a, 1),
                     inject_col=inj_a,
                     ids_out=ids_t,
                     w_out=w_t,
                     next_is_mega=bool(defer_inject),
+                    branch_ranks=br_a,
                 )
                 ttnn.deallocate(hyper)
                 ttnn.deallocate(y_a)
                 ttnn.deallocate(inj_a)
                 hyper = h_new
-                y_m = self.mlp.decode_routed(ops.rows(mixed_m, 1), ids_t, w_t)
+                if defer_inject and use_db:
+                    y_m, br_m = self.mlp.decode_routed(
+                        ops.rows(mixed_m, 1), ids_t, w_t, dense_branch=True
+                    )
+                else:
+                    y_m = self.mlp.decode_routed(ops.rows(mixed_m, 1), ids_t, w_t)
+                    br_m = 0
                 ttnn.deallocate(ids_t)
                 ttnn.deallocate(w_t)
                 ttnn.deallocate(mixed_m)
             else:
                 mixed_m, inj_m, h_new = self.mlp_hc.decode_mega(
                     hyper,
-                    branch_out=ops.rows(y_a, 1),
+                    branch_out=y_a if br_a else ops.rows(y_a, 1),
                     inject_col=inj_a,
                     next_is_mega=bool(defer_inject),
+                    branch_ranks=br_a,
                 )
                 ttnn.deallocate(hyper)
                 ttnn.deallocate(y_a)
                 ttnn.deallocate(inj_a)
                 hyper = h_new
                 y_m = self.mlp(ops.rows(mixed_m, 1), 1)
+                br_m = 0
                 ttnn.deallocate(mixed_m)
 
             if defer_inject:
-                return hyper, (self.mlp_hc, ops.rows(y_m, 1), inj_m)
+                return hyper, (self.mlp_hc, y_m if br_m else ops.rows(y_m, 1), inj_m, br_m)
             return self.mlp_hc.inject_decode(hyper, y_m, inj_m)
 
         if pending_inject is not None:
-            prev_hc, prev_y, prev_inj = pending_inject
+            prev_hc, prev_y, prev_inj = pending_inject[:3]
             hyper = prev_hc.inject_decode(hyper, prev_y, prev_inj)
 
         if normed_a is None:
@@ -3003,9 +3086,10 @@ class Qwen4Moe:
 
         if self.hc_mixer.mega_k is not None:
             if pending is not None:
-                _prev_hc, prev_y, prev_inj = pending
+                _prev_hc, prev_y, prev_inj = pending[:3]
+                prev_br = pending[3] if len(pending) > 3 else 0
                 mixed, _, h_new = self.hc_mixer.decode_mega(
-                    hyper, branch_out=prev_y, inject_col=prev_inj
+                    hyper, branch_out=prev_y, inject_col=prev_inj, branch_ranks=prev_br
                 )
                 ttnn.deallocate(hyper)
                 ttnn.deallocate(prev_y)
@@ -3016,7 +3100,7 @@ class Qwen4Moe:
                 ttnn.deallocate(hyper)
         else:
             if pending is not None:
-                prev_hc, prev_y, prev_inj = pending
+                prev_hc, prev_y, prev_inj = pending[:3]
                 hyper = prev_hc.inject_decode(hyper, prev_y, prev_inj)
             normed = self.hc_mixer.decode_pre(hyper)
             ttnn.deallocate(hyper)
