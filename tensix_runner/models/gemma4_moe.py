@@ -800,7 +800,7 @@ class RoutedExperts:
                         c.top_k,
                         cpb=cpb,
                         kw=kw_gu,
-                        ring=2,
+                        ring=1,
                         xrows=1,
                         fidelity=ffid,
                         act="gelu_tanh",

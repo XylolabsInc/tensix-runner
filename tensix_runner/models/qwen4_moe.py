@@ -1843,7 +1843,7 @@ class Qwen4SparseMLP:
                 k_run,
                 cpb=cpb,
                 kw=kw_gu,
-                ring=2,
+                ring=1,
                 share=0.50,
                 xrows=1,
                 fidelity=fid,

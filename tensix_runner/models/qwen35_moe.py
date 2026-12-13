@@ -633,7 +633,7 @@ class SparseMLP:
                 k_run,
                 cpb=cpb,
                 kw=kw_gu,
-                ring=2,
+                ring=1,
                 xrows=1,
                 fidelity=fid,
                 act="silu",

@@ -302,7 +302,7 @@ class SparseMLP:
                             c.k,
                             cpb=cpb_gu,
                             kw=kw_gu,
-                            ring=2,
+                            ring=1,
                             fidelity="hifi3",
                             act="silu",
                             compact=(g_cnt == 1),
