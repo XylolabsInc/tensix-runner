@@ -179,6 +179,29 @@ def attn_hpc(device, heads, kv_heads=0, head_dim=128, gate="none"):
     return 32
 
 
+def attn_col_split(device, heads, kv_heads=0, head_dim=128, *, rotary_dim=None, hpc=1, gate="none"):
+    """Largest power-of-two col_split <= 8 dividing head column units that fits attention_prep."""
+    import math
+
+    nt = max(1, head_dim // 32)
+    rt = nt if rotary_dim is None else max(0, rotary_dim // 32)
+    units = (rt // 2) + (nt - rt)
+    if units <= 1:
+        return 1
+    g = device.compute_with_storage_grid_size()
+    max_cores = g.x * g.y
+    ng = min(heads * nt, max(1, (heads * nt) // 8)) if gate != "none" else 0
+
+    def _groups(n):
+        return sum(math.ceil(min(32, n - r) / hpc) for r in range(0, n, 32))
+
+    base = _groups(heads) + (2 * _groups(kv_heads) if kv_heads else 0)
+    for cs in (8, 4, 2, 1):
+        if cs <= units and units % cs == 0 and nt % cs == 0 and base * cs + ng <= max_cores:
+            return cs
+    return 1
+
+
 def where():
     """The tensix-kernels checkout in use, or None."""
     return _STATE["path"]
@@ -494,7 +517,7 @@ class FastHead:
         dg = device.dram_grid_size()
         banks = max(1, dg.x * dg.y)
         cpb = min(6, max(2, (g.x * g.y) // banks))
-        kw = next(v for v in (8, 9, 6, 5, 4, 3, 2, 1) if (dim // 32) % v == 0)
+        kw = next(v for v in (2, 3, 4, 5, 6, 8, 9, 1) if (dim // 32) % v == 0)
         bfp4_scan = rescore and os.environ.get("TENSIX_FAST_HEAD_BFP4_SCAN", "1") != "0"
         scan_dtype = ttnn.bfloat4_b if (bfp4_scan or fmt == "bfp4") else ttnn.bfloat8_b
         scan_fid = "lofi" if scan_dtype == ttnn.bfloat4_b else "hifi4"
@@ -508,7 +531,9 @@ class FastHead:
             rescore=rescore,
             cpb=cpb,
             kw=kw,
+            ring=2,
             share=0.50,
+            xrows=1,
             dtype=scan_dtype,
             fidelity=scan_fid,
         )

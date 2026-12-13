@@ -1831,7 +1831,6 @@ class Qwen4SparseMLP:
         if use_fast:
             kt = pack["H"] // TILE
             it = pack["I"] // TILE
-            kw_gu = max(v for v in (8, 4, 2, 1) if kt % v == 0)
             kw_dn = max(v for v in (4, 2, 1) if it % v == 0)
             g = x.device().compute_with_storage_grid_size()
             max_cpb = (g.x * g.y) // pack["banks"]
@@ -1840,6 +1839,7 @@ class Qwen4SparseMLP:
                 cpb = min(int(cpb_env), k_run, max_cpb)
             else:
                 cpb = min(k_run, max_cpb) if (g.x * g.y >= 100 and k_run >= 4) else pack["cpb"]
+            kw_gu = 4 if (cpb >= 8 and kt % 4 == 0) else max(v for v in (8, 4, 2, 1) if kt % v == 0)
             split_last = cpb == 2 and (k_run % 2 == 1)
             fid = "hifi3" if int(pack.get("tb", 576)) == 576 else "hifi4"
             h = mf.gate_up_fast(

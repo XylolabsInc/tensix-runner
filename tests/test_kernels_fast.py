@@ -41,3 +41,13 @@ def test_fast_rmsnorm_mod_returns_module(tmp_path, monkeypatch):
     monkeypatch.setitem(kernels._STATE, "path", tmp_path)
     monkeypatch.delenv("TENSIX_FAST_RMSNORM", raising=False)
     assert kernels.fast_rmsnorm_mod() is fake_mod
+
+
+def test_attn_col_split():
+    bh = _FakeDev(11, 10)  # 110 cores
+    assert kernels.attn_col_split(bh, heads=16, kv_heads=2, head_dim=256, rotary_dim=256, hpc=1) == 4
+    assert kernels.attn_col_split(bh, heads=8, kv_heads=1, head_dim=512, rotary_dim=512, hpc=1) == 8
+    assert kernels.attn_col_split(bh, heads=16, kv_heads=2, head_dim=512, rotary_dim=512, hpc=1) == 4
+    assert kernels.attn_col_split(bh, heads=16, kv_heads=8, head_dim=256, rotary_dim=256, hpc=1) == 2
+    assert kernels.attn_col_split(bh, heads=32, kv_heads=4, head_dim=64, rotary_dim=64, hpc=1) == 1
+    assert kernels.attn_col_split(bh, heads=16, kv_heads=1, head_dim=128, rotary_dim=0, hpc=1) == 4

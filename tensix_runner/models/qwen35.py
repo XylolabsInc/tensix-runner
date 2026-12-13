@@ -374,6 +374,11 @@ class GatedAttention:
                 skip_gate = "gate_out" in inspect.signature(self.attn_prep_k.attention_prep).parameters
                 self._attn_prep_gate_out = skip_gate
             prep_kw = {"gate_out": False} if skip_gate else {}
+            gate_plan = "none" if skip_gate else "blocked"
+            hpc = kernels.attn_hpc(raw.device(), self.loc_heads, self.loc_kv_heads, c.head_dim, gate=gate_plan)
+            cs = kernels.attn_col_split(
+                raw.device(), self.loc_heads, self.loc_kv_heads, c.head_dim, rotary_dim=c.head_dim, hpc=hpc, gate=gate_plan
+            )
             q_dram, _, _, gate_t = self.attn_prep_k.attention_prep(
                 raw1,
                 cos_i,
@@ -388,9 +393,8 @@ class GatedAttention:
                 eps=c.eps,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 cache={"k": self.kv.k, "v": self.kv.v, "pos": pos, "page_table": self.kv.table(1)},
-                heads_per_core=kernels.attn_hpc(
-                    raw.device(), self.loc_heads, self.loc_kv_heads, c.head_dim, gate="none" if skip_gate else "blocked"
-                ),
+                heads_per_core=hpc,
+                col_split=cs,
                 **prep_kw,
             )
             if not skip_gate:

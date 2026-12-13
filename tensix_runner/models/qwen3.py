@@ -322,6 +322,8 @@ class Qwen3Layer:
                 if sin.memory_config().is_sharded()
                 else sin
             )
+            hpc = kernels.attn_hpc(qkv.device(), lh, lkv, c.head_dim)
+            cs = kernels.attn_col_split(qkv.device(), lh, lkv, c.head_dim, rotary_dim=c.head_dim, hpc=hpc)
             q_out, _, _, _ = self.attn_prep_k.attention_prep(
                 ops.rows(qkv, 1),
                 cos_i,
@@ -338,7 +340,8 @@ class Qwen3Layer:
                 eps=c.eps,
                 memory_config=q_mc,
                 cache={"k": self.kv.k, "v": self.kv.v, "pos": pos, "page_table": self.kv.table(1)},
-                heads_per_core=kernels.attn_hpc(qkv.device(), lh, lkv, c.head_dim),
+                heads_per_core=hpc,
+                col_split=cs,
             )
             ttnn.deallocate(qkv)
             if cos_i is not cos:

@@ -223,7 +223,7 @@ class Mamba:
                 and c.kernel_scan(True)
                 and self.xd_dim % TILE == 0
                 and li % TILE == 0
-                and os.environ.get("TENSIX_NEMOTRON_FUSE_INPROJ", "0") == "1"
+                and os.environ.get("TENSIX_NEMOTRON_FUSE_INPROJ", "1") != "0"
             ):
                 z_parts = [z_raw[r * li : (r + 1) * li] for r in range(tp)]
                 fused_tp = torch.cat(
@@ -242,7 +242,7 @@ class Mamba:
             and c.kernel_scan(True)
             and xd_dim % TILE == 0
             and c.inner % TILE == 0
-            and os.environ.get("TENSIX_NEMOTRON_FUSE_INPROJ", "0") == "1"
+            and os.environ.get("TENSIX_NEMOTRON_FUSE_INPROJ", "1") != "0"
         ):
             self.win_fused = w.matrix("in_proj", torch.cat([win[c.inner :], win[: c.inner]], dim=0))
             self.z = None
@@ -681,6 +681,8 @@ class Attention:
                         sdpa_mod = _ss
                 except ImportError:
                     sdpa_mod = None
+            hpc = kernels.attn_hpc(qkv.device(), lh, lkv, c.head_dim)
+            cs = kernels.attn_col_split(qkv.device(), lh, lkv, c.head_dim, rotary_dim=0, hpc=hpc)
             q, _, _, _ = attention_prep(
                 qkv,
                 heads=lh,
@@ -692,7 +694,8 @@ class Attention:
                 k_norm=False,
                 memory_config=l1 if sdpa_mod is not None else ttnn.DRAM_MEMORY_CONFIG,
                 cache={"k": self.kv.k, "v": self.kv.v, "pos": pos, "page_table": self.kv.table()},
-                heads_per_core=kernels.attn_hpc(qkv.device(), lh, lkv, c.head_dim),
+                heads_per_core=hpc,
+                col_split=cs,
             )
             ttnn.deallocate(qkv)
             if sdpa_mod is not None:
@@ -1490,11 +1493,22 @@ class NemotronH(Qwen3):
         layer = self.layers[i]
         mix, c = layer.mixer, self.cfg
         if layer.kind == MAMBA:
-            return (
-                (equal(mix.z) and equal(mix.xd, c.inner))
-                if proj == "mixer.in_proj"
-                else equal(mix.out)
-            )
+            if proj != "mixer.in_proj":
+                return equal(mix.out)
+            if getattr(mix, "win_fused", None) is not None:
+                expected = torch.cat([part[c.inner :], part[: c.inner]], dim=0).float()
+                mat = mix.win_fused
+                if isinstance(mat, kernels.Weight):
+                    if mat._fast is not None:
+                        from dense_reader import fast_linear
+
+                        values = fast_linear.unpack_weight(mat._fast)
+                    else:
+                        values = weights.unpack(mat.t).reshape(-1, mat.t.shape[-1]).T[: mat.n]
+                else:
+                    values = weights.unpack(mat).reshape(-1, mat.shape[-1]).T
+                return torch.equal(values, expected)
+            return equal(mix.z) and equal(mix.xd, c.inner)
         if layer.kind == ATTENTION:
             if proj == "mixer.o_proj":
                 return equal(mix.out)

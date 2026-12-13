@@ -579,6 +579,8 @@ class Gemma4Layer:
                 except ImportError:
                     sdpa_mod = None
             q_mc = ttnn.L1_MEMORY_CONFIG if sdpa_mod is not None else ttnn.DRAM_MEMORY_CONFIG
+            hpc = kernels.attn_hpc(qkv.device(), lh, lkv, self.hd)
+            cs = kernels.attn_col_split(qkv.device(), lh, lkv, self.hd, rotary_dim=self.hd, hpc=hpc)
             q_dram, _, _, _ = self.attn_prep_k.attention_prep(
                 ops.rows(qkv, 1),
                 cos_i,
@@ -597,7 +599,8 @@ class Gemma4Layer:
                 eps=c.eps,
                 memory_config=q_mc,
                 cache=cache,
-                heads_per_core=kernels.attn_hpc(qkv.device(), lh, lkv, self.hd),
+                heads_per_core=hpc,
+                col_split=cs,
             )
             ttnn.deallocate(qkv)
             if cos_i is not cos:

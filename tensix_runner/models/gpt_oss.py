@@ -558,6 +558,10 @@ class GptOssLayer:
                 else (sin if sin.shape[-2] == 1 else ops.rows(sin, 1))
             )
             lh, lkv = self.local_heads, self.local_kv_heads
+            hpc = kernels.attn_hpc(self.model.device, lh, lkv, c.head_dim)
+            cs = kernels.attn_col_split(
+                self.model.device, lh, lkv, c.head_dim, rotary_dim=c.head_dim, hpc=hpc
+            )
             q, _, _, _ = attn_prep.attention_prep(
                 ops.rows(qkv, 1),
                 cos_i,
@@ -570,7 +574,8 @@ class GptOssLayer:
                 rotary_dim=c.head_dim,
                 q_norm=False,
                 k_norm=False,
-                heads_per_core=kernels.attn_hpc(self.model.device, lh, lkv, c.head_dim),
+                heads_per_core=hpc,
+                col_split=cs,
                 cache=dict(k=self.kv.k, v=self.kv.v, pos=cur, page_table=self.kv.table()),
                 memory_config=l1,
             )
