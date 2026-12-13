@@ -274,7 +274,7 @@ def kernel_modules():
     return linear, moe8, moe_grouped, glu_matmul
 
 
-def prompt_capacity(ex, c, layers, head, max_seq, info, view, grouped):
+def prompt_capacity(ex, c, layers, head, max_seq, info, view, grouped, *, n_chips: int = 1):
     """Budget each bank's padded weights, caches and prompt workspace before loading the model.
 
     Sizes below are bytes per bank. Sharded matrices reserve the widest shard on every bank.
@@ -295,7 +295,7 @@ def prompt_capacity(ex, c, layers, head, max_seq, info, view, grouped):
 
     pages(max_seq * c.head_dim // 1024, 2048, 2)
     pages(max_seq, 2 * c.head_dim, 2)
-    it, ht = m.width // TILE, h // TILE
+    it, ht = ceil(m.width / (TILE * max(1, n_chips))), h // TILE
     pack_banks = min(banks, ht)
     whole, extra = divmod(it, pack_banks)
     cycles, rest = divmod(m.experts, pack_banks)
@@ -419,7 +419,7 @@ class SparseMLP:
         self.router_banks = self.router_cpb = 0
         self.shared_folded = False
         self.moe_fast = None
-        self.moe_fast_fid = "hifi4"
+        self.moe_fast_fid = "hifi3"
         try:
             from moe import moe_fast as _mf
 
@@ -474,20 +474,30 @@ class SparseMLP:
                     self.fused_router = rf
                     self.router_banks, self.router_cpb = rb, rcpb
 
-        tp = getattr(model, "tp_chips", 1)
-        self.mesh_tp = tp > 1
+        from ..device import chips
+
+        n_chips = chips(dev)
+        self.mesh_tp = False
         moe_cache_root = os.environ.get("TENSIX_MOE_CACHE") or os.environ.get("TENSIX_MOE_CACHE_DIR")
         cached_dir = Path(moe_cache_root) / f"layer_{i:02d}" if moe_cache_root else None
-        if self.mesh_tp:
+        use_mesh_tp = (
+            n_chips > 1
+            and self.cfg.width % TILE == 0
+            and hasattr(self.moe8, "pack_upload_mesh")
+            and os.environ.get("TENSIX_MESH_MOE_TP", "1") != "0"
+        )
+        if use_mesh_tp:
             import json as _json
             import numpy as _np
 
+            fold_now = bool(can_fold and self.fused_router is not None)
             i_full = self.cfg.width
-            i_loc = i_full // tp
-            cpb_want = min(int(os.environ.get("TENSIX_MOE_PACK_CPB", "0") or 0) or 4, max(1, tiles // banks))
-            shard_dirs = [cached_dir / f"tp{tp}_s{r}" for r in range(tp)] if cached_dir is not None else None
+            i_pad = ((i_full + n_chips * TILE - 1) // (n_chips * TILE)) * (n_chips * TILE)
+            i_loc = i_pad // n_chips
+            cpb_want = min(int(os.environ.get("TENSIX_MOE_PACK_CPB", "0") or 0) or min(3, max(1, tiles // banks)), max(1, tiles // banks))
+            shard_dirs = [cached_dir / f"tp{n_chips}_s{r}" for r in range(n_chips)] if cached_dir is not None else None
             hosts = None
-            e_want = self.cfg.experts + (1 if (can_fold and self.fused_router is not None) else 0)
+            e_want = self.cfg.experts + (1 if fold_now else 0)
             if shard_dirs is not None and all((d / "meta.json").is_file() for d in shard_dirs):
                 try:
                     cand = []
@@ -499,34 +509,55 @@ class SparseMLP:
                             hp[_k] = _np.load(d / f"{_k}.npy", mmap_mode="r")
                         cand.append(hp)
                     hosts = cand
+                    self.shared_folded = int(hosts[0]["E"]) > self.cfg.experts
                 except Exception:
                     hosts = None
             if hosts is None:
                 gu_exp, down_exp = expert_matrices(ex, i)
-                s_gate = ex.get(ex.name(i, gate)).T if (can_fold and self.fused_router is not None) else None
-                s_up = ex.get(ex.name(i, up)).T if (can_fold and self.fused_router is not None) else None
-                s_down = ex.get(ex.name(i, down)).T if (can_fold and self.fused_router is not None) else None
+                if i_pad > i_full:
+                    pad = i_pad - i_full
+                    up_p = torch.nn.functional.pad(gu_exp[:, :, :i_full], (0, pad))
+                    gt_p = torch.nn.functional.pad(gu_exp[:, :, i_full:], (0, pad))
+                    gu_exp = torch.cat([up_p, gt_p], dim=2).contiguous()
+                    down_exp = torch.nn.functional.pad(down_exp, (0, 0, 0, pad)).contiguous()
+                    i_full = i_pad
+                if fold_now:
+                    s_gate = ex.get(ex.name(i, gate)).T
+                    s_up = ex.get(ex.name(i, up)).T
+                    s_down = ex.get(ex.name(i, down)).T.contiguous()
+                    if i_pad > self.cfg.shared:
+                        pad = i_pad - self.cfg.shared
+                        s_gate = torch.nn.functional.pad(s_gate, (0, pad))
+                        s_up = torch.nn.functional.pad(s_up, (0, pad))
+                        s_down = torch.nn.functional.pad(s_down, (0, 0, 0, pad))
                 hosts = []
-                for r in range(tp):
+                for r in range(n_chips):
                     lo, hi = r * i_loc, (r + 1) * i_loc
-                    gu_r = torch.cat([gu_exp[:, :, lo:hi], gu_exp[:, :, i_full + lo : i_full + hi]], dim=2).contiguous()
+                    gu_r = torch.cat(
+                        [gu_exp[:, :, lo:hi], gu_exp[:, :, i_full + lo : i_full + hi]], dim=2
+                    ).contiguous()
                     dn_r = down_exp[:, lo:hi, :].contiguous()
-                    h_r = self.moe8.pack_host(gu_r, dn_r, banks, cores_per_bank=cpb_want, kblock=False)
-                    if can_fold and self.fused_router is not None:
+                    hp = self.moe8.pack_host(
+                        gu_r, dn_r, banks, cores_per_bank=cpb_want, kblock=False
+                    )
+                    if fold_now:
                         s_gu_r = torch.cat([s_up[:, lo:hi], s_gate[:, lo:hi]], dim=1).contiguous()
                         s_dn_r = s_down[lo:hi, :].contiguous()
-                        h_r = append_shared(h_r, s_gu_r, s_dn_r)
+                        hp = append_shared(hp, s_gu_r, s_dn_r)
                     if shard_dirs is not None:
-                        sd = shard_dirs[r]
-                        sd.mkdir(parents=True, exist_ok=True)
-                        meta = {k: ("bfp8" if "BFLOAT8" in str(v) else "bfp4") if k == "dtype" else v for k, v in h_r.items() if k not in ("gu_data", "dn_data", "table")}
+                        shard_dirs[r].mkdir(parents=True, exist_ok=True)
+                        meta = {
+                            k: ("bfp8" if "BFLOAT8" in str(v) else "bfp4") if k == "dtype" else v
+                            for k, v in hp.items()
+                            if k not in ("gu_data", "dn_data", "table")
+                        }
                         for _k in ("gu_data", "dn_data", "table"):
-                            _np.save(sd / f"{_k}.npy", _np.ascontiguousarray(h_r[_k]))
-                        (sd / "meta.json").write_text(_json.dumps(meta))
-                    hosts.append(h_r)
+                            _np.save(shard_dirs[r] / f"{_k}.npy", _np.ascontiguousarray(hp[_k]))
+                        (shard_dirs[r] / "meta.json").write_text(_json.dumps(meta))
+                    hosts.append(hp)
+                self.shared_folded = fold_now
             self.pack = self.moe8.pack_upload_mesh(dev, hosts)
-            if can_fold and self.fused_router is not None:
-                self.shared_folded = True
+            self.mesh_tp = True
         elif can_fold and self.fused_router is not None and cached_dir is not None and (cached_dir / "meta.json").is_file():
             import json as _json
             import numpy as _np
@@ -598,10 +629,20 @@ class SparseMLP:
                 dev, ex.get(ex.name(i, gate)), ex.get(ex.name(i, up)), self.shared_glu_fmt
             )
         down_w = ex.get(ex.name(i, down))
+        self.down_fast = None
         if self.shared_glu_fast is not None and down_w.ndim == 2 and down_w.shape[1] % TILE == 0:
-            self.down = kernels.Weight(
-                dev, down_w, ex.formats[i, down], mesh_axis="row" if self.mesh_tp else "col"
-            )
+            if (
+                getattr(self.shared_glu_fast, "mesh_split", False)
+                and n_chips > 1
+                and down_w.shape[1] % (TILE * n_chips) == 0
+            ):
+                self.down = kernels.Weight(
+                    dev, down_w, ex.formats[i, down], interleaved=False, mesh_axis="row"
+                )
+                self.down_fast = self.down
+            else:
+                self.down = kernels.Weight(dev, down_w, ex.formats[i, down])
+                self.down_fast = self.down
         else:
             self.down = ShardedWeight(dev, down_w, ex.formats[i, down])
 
@@ -716,22 +757,18 @@ class SparseMLP:
                 memory_config=mc or ttnn.DRAM_MEMORY_CONFIG,
             )
             ttnn.deallocate(h)
-            y = ops.rows(out, 1)
+            out1 = ops.rows(out, 1)
             if reduce and getattr(self, "mesh_tp", False):
-                y_sum = ttnn.all_reduce(y, memory_config=mc or ttnn.DRAM_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn))
-                ttnn.deallocate(y)
-                return y_sum
-            return y
+                return ops.all_reduce_fast(out1, mc=mc or ttnn.L1_MEMORY_CONFIG)
+            return out1
         kw = {"fidelity": "hifi4", "memory_config": ttnn.DRAM_MEMORY_CONFIG}
         h = self.moe8.gate_up(x, self.pack, ids, coeff, k_run, act="silu", **kw)
         out = self.moe8.down(h, self.pack, ids, k_run, **kw)
         ttnn.deallocate(h)
-        y = ops.rows(out, 1)
+        out1 = ops.rows(out, 1)
         if reduce and getattr(self, "mesh_tp", False):
-            y_sum = ttnn.all_reduce(y, memory_config=mc or ttnn.DRAM_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn))
-            ttnn.deallocate(y)
-            return y_sum
-        return y
+            return ops.all_reduce_fast(out1, mc=mc or ttnn.DRAM_MEMORY_CONFIG)
+        return out1
 
     def _short(self, x, logits):
         """Route real rows and apply each coefficient once, before its expert's down matrix."""
@@ -755,9 +792,7 @@ class SparseMLP:
         ttnn.deallocate(coeff)
         y = _rows(routed, 0, n)
         if getattr(self, "mesh_tp", False):
-            y_sum = ttnn.all_reduce(y, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn))
-            ttnn.deallocate(y)
-            y = y_sum
+            y = ops.all_reduce_fast(y, mc=ttnn.DRAM_MEMORY_CONFIG)
         return y, shared
 
     def _chunk(self, x):
@@ -815,9 +850,7 @@ class SparseMLP:
                     out = frn.reduce2_unpack(y_all, kt=self.down.n // TILE, memory_config=l1)
                     ttnn.deallocate(y_all)
                     return out
-                out = ttnn.all_reduce(y_part, memory_config=l1, **ops._ccl_kwargs(ttnn))
-                ttnn.deallocate(y_part)
-                return out
+                return ops.all_reduce_fast(y_part, mc=l1)
             routed = self._run_decode_pack(x, ids, coeff, self.cfg.k, mc=l1)
             ttnn.deallocate(ids)
             sh_mid = self._shared_glu(x, scale_tensor=coeff, scale_col=self.cfg.k)
@@ -844,14 +877,17 @@ class SparseMLP:
                 rows_per_call=self.chunk,
                 route_kw=dict(self.route_kw, shared=True),
             )
+            if getattr(self, "mesh_tp", False):
+                routed = ops.all_reduce_fast(routed, mc=ttnn.DRAM_MEMORY_CONFIG)
             shared_buf = buffers["shared"]
             gate = _rows(shared_buf, 0, n)
-            if getattr(self, "mesh_tp", False):
-                r_sum = ttnn.all_reduce(routed, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn))
-                ttnn.deallocate(routed)
-                routed = r_sum
         ttnn.deallocate(logits)
-        shared = ops.linear(self._shared_glu(x), self.down)
+        down_w_use = (
+            self.down_fast
+            if (n == 1 and getattr(self, "down_fast", None) is not None)
+            else self.down
+        )
+        shared = ops.linear(self._shared_glu(x), down_w_use)
         scaled = ttnn.multiply(shared, gate)
         ttnn.deallocate(shared)
         if gate is not shared_buf:

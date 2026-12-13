@@ -561,16 +561,7 @@ class BlackholeQwen38GDN:
             dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev,
             memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=-1),
         )
-        self.a_neg_rm = ttnn.as_tensor(
-            torch.stack(a_neg_pad, dim=0).reshape(1, 1, self.chips, pad_v).contiguous(),
-            dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=2),
-        )
-        self.dt_bias_rm = ttnn.as_tensor(
-            torch.stack(dt_bias_pad, dim=0).reshape(1, 1, self.chips, pad_v).contiguous(),
-            dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=2),
-        )
+
 
         # Row-parallel out_proj [vd_loc, H] per chip -> 1 single reduce_sum_mesh!
         self.w_out = tp4.sharded_row_matrix(dev, g(p + "out_proj.weight"), self.out_fmt, self.chips)
@@ -858,6 +849,7 @@ class BlackholeQwen38GatedAttnTP4:
         ttnn.deallocate(self.kv.k); ttnn.deallocate(self.kv.v)
         self.kv.k = ttnn.zeros(k_shape, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         self.kv.v = ttnn.zeros(k_shape, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        self._kv_table_1 = self.kv.table(1)
         self.prep_kv = model.opt_kernels.attn_prep_kv
         self.attn_prep_mod = None
         if os.environ.get("STRATA_WAVE4_KERNELS", "0") == "1":
@@ -922,7 +914,7 @@ class BlackholeQwen38GatedAttnTP4:
         raw = tp4.local_linear(h, self.wqkv_fused, ops.fidelity_for(self.qkv_fmt), ttnn.L1_MEMORY_CONFIG)
         q_dram, gate_l1 = self.prep_kv.attn_prep_kv(
             raw, self.q_norm_tile, self.k_norm_tile, cos, sin,
-            self.kv.k, self.kv.v, pos, self.kv.table(1),
+            self.kv.k, self.kv.v, pos, self._kv_table_1,
             kv_src=None, eps=c.eps, heads=self.heads_loc, kv_heads=self.kv_heads_loc,
             head_dim=c.head_dim, rotary_dim=c.head_dim, q_then_gate=True, batch4=True,
         )
@@ -1214,10 +1206,11 @@ class StrataBFP4MoELayer:
         if real_n >= 4 and real_n <= 512 and os.environ.get("STRATA_BATCHED_PREFILL", "1") == "1":
             from strata import strata_moe_prefill as smp
             ids_rm, w_rm = self._route_batch(x, real_n)
+            gu_ecpb = 5 if int(os.environ.get("STRATA_GU_PS", "1")) >= 3 else 10
             if self.chips > 1 and self.megatron_shared:
                 yr_loc = smp.moe_prefill_bfp4_ep(
                     x, self.P, ids_rm, w_rm, T=real_n, k=self.k, h128=self.model.h128,
-                    gu_exp_cpb=10, reduce=False,
+                    gu_exp_cpb=gu_ecpb, reduce=False,
                 )
                 ttnn.deallocate(ids_rm); ttnn.deallocate(w_rm)
                 sh_loc = self.shared_mlp.forward_partial(x, rows=t)
@@ -1628,8 +1621,10 @@ class Qwen38StageHost:
                     mixed, _, h_new = _decode_mega_l1(self.hc_mixer, hyper, branch_out=ops.rows(prev_y, 1), inject_col=prev_inj, next_is_mega=False)
                     ttnn.deallocate(hyper); ttnn.deallocate(prev_y); ttnn.deallocate(prev_inj); ttnn.deallocate(h_new)
                 else:
-                    mixed, _, _ = _decode_mega_l1(self.hc_mixer, hyper, next_is_mega=False)
+                    mixed, _, h_new = _decode_mega_l1(self.hc_mixer, hyper, next_is_mega=False)
                     ttnn.deallocate(hyper)
+                    if h_new is not None:
+                        ttnn.deallocate(h_new)
             else:
                 if pending is not None:
                     prev_hc, prev_y, prev_inj = pending
@@ -1684,28 +1679,32 @@ class Qwen38StageHost:
 
         if self.use_trace and not self._trace_failed:
             if self._trace is None:
+                # 1st step eager (compiles decode kernels & advances state at pos exactly once)
+                self._trace_in = list(self._decode_inputs(token, pos, hyper_host_bf16, device=True))
                 try:
-                    self._trace_in = list(self._decode_inputs(token, pos, hyper_host_bf16, device=True))
-                    # 1st step eager (compiles any remaining decode kernels & executes step at pos)
                     out_eager = self._decode_body(*self._trace_in)
                     res = self._decode_read_out(out_eager)
                     ttnn.deallocate(out_eager)
-                    # Capture trace (records commands without advancing device state)
+                except Exception:
+                    self.release_trace()
+                    raise
+                # Capture trace in a separate try block so capture failure never double-mutates state.
+                try:
                     tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                    self._trace = tid
                     try:
                         self._trace_out = self._decode_body(*self._trace_in)
                     finally:
                         ttnn.end_trace_capture(self.device, tid, cq_id=0)
-                    self._trace = tid
                     print(f"  [TRACE CAPTURED] L{self.layer_ids[0]}..{self.layer_ids[-1]} chips={self.chips}", flush=True)
                     return res
                 except Exception as e:
                     print(f"  [TRACE FALLBACK -> EAGER] L{self.layer_ids[0]}..{self.layer_ids[-1]}: {e}", flush=True)
                     self.release_trace()
                     self._trace_failed = True
-                    # Note: if out_eager already executed above, caller shouldn't re-run; only capture failed!
-                    if "res" in locals():
-                        return res
+                    if getattr(self, "strict_trace", False):
+                        raise
+                    return res
             else:
                 host_in = self._decode_inputs(token, pos, hyper_host_bf16, device=False)
                 for h, d in zip(host_in, self._trace_in):
@@ -1877,6 +1876,7 @@ def run_4chip(args):
             chips=4, has_embed=True, has_head=True, is_int4_ple=True,
             max_seq=args.max_seq, use_trace=args.trace, fast_kernels=args.fast_kernels,
         )
+        direct_stage.strict_trace = bool(args.bench and args.trace)
         stage_dram["stage_0"] = dram_usage_summary(direct_dev)
         load_s = time.perf_counter() - t_load0
         print(f"[QWEN38 4-CHIP TP4+EP4 READY in {load_s:.1f}s] dram={stage_dram['stage_0']} | power_w={read_board_power_w()}", flush=True)
@@ -2049,7 +2049,9 @@ def run_4chip(args):
                 "mode": args.mode,
                 "fabric": args.fabric,
                 "split_stage0_layers": args.split,
-                "trace": args.trace,
+                "trace": bool(args.trace and (direct_stage is None or (direct_stage._trace is not None and not direct_stage._trace_failed))),
+                "trace_requested": bool(args.trace),
+                "trace_failed": bool(direct_stage is not None and direct_stage._trace_failed),
                 "fast_kernels": args.fast_kernels,
                 "max_seq": args.max_seq,
                 "load_s": round(load_s, 2),

@@ -5,6 +5,7 @@ device itself: the architecture, the worker grid, the DRAM banks and the L1 per 
 assumes a particular card (n150, n300's first chip, p100, p150, or ttsim's simulated chips)."""
 
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -38,13 +39,34 @@ def open_device(device_id=0, l1_small_size=24576, trace_region_size=0, chips=1):
             )
         _read_first_copy()
         import os
-        f_name = os.environ.get("TENSIX_FABRIC_CONFIG", "FABRIC_1D").strip().upper()
+        from . import kernels as _kernels
+
+        ttnn_file = getattr(ttnn, "__file__", None)
+        if chips == 4 and ttnn_file and not os.environ.get("TT_MESH_GRAPH_DESC_PATH"):
+            cand = (
+                Path(ttnn_file).resolve().parent
+                / "tt_metal"
+                / "fabric"
+                / "mesh_graph_descriptors"
+                / "p300_x2_1x4_mesh_graph_descriptor.textproto"
+            )
+            if cand.is_file():
+                os.environ["TT_MESH_GRAPH_DESC_PATH"] = str(cand)
+        ring_default = chips == 4 and _kernels.enabled()
+        default_fab = "FABRIC_1D_RING" if ring_default else "FABRIC_1D"
+        f_name = os.environ.get("TENSIX_FABRIC_CONFIG", default_fab).strip().upper()
         f_cfg = getattr(ttnn.FabricConfig, f_name, ttnn.FabricConfig.FABRIC_1D)
-        pkt_s = os.environ.get("TENSIX_FABRIC_PACKET_BYTES", "8192" if chips == 2 else "").strip()
-        if pkt_s and pkt_s != "0" and hasattr(ttnn, "FabricRouterConfig"):
-            rc = ttnn.FabricRouterConfig()
-            rc.max_packet_payload_size_bytes = int(pkt_s)
-            ttnn.set_fabric_config(f_cfg, router_config=rc)
+        default_pkt = "8192" if (ring_default or chips == 2) else "0"
+        pkt_s = (
+            os.environ.get("TENSIX_FABRIC_PKT")
+            or os.environ.get("TENSIX_FABRIC_PACKET_BYTES")
+            or default_pkt
+        ).strip()
+        pkt_sz = int(pkt_s or "0")
+        if pkt_sz > 0 and hasattr(ttnn, "FabricRouterConfig"):
+            rcfg = ttnn.FabricRouterConfig()
+            rcfg.max_packet_payload_size_bytes = pkt_sz
+            ttnn.set_fabric_config(f_cfg, router_config=rcfg)
         else:
             ttnn.set_fabric_config(f_cfg)
         return ttnn.open_mesh_device(

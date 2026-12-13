@@ -143,6 +143,24 @@ def fast_rmsnorm_mod():
         return None
     from dense_reader import fast_rmsnorm
 
+
+_BH_FAST_AUX = None
+
+
+def bh_fast_aux_mod():
+    """Return strata.bh_fast_aux when kernels are enabled and available, else None."""
+    global _BH_FAST_AUX
+    if not enabled():
+        return None
+    if _BH_FAST_AUX is None:
+        try:
+            from strata import bh_fast_aux as _mod
+
+            _BH_FAST_AUX = _mod if hasattr(_mod, "reduce4") else False
+        except ImportError:
+            _BH_FAST_AUX = False
+    return _BH_FAST_AUX or None
+
     return fast_rmsnorm
 
 

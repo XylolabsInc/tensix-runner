@@ -215,7 +215,7 @@ class ExpertBanks:
             )
             if (
                 n_chips > 1
-                and c.expert_dim % (n_chips * TILE) == 0
+                and c.expert_dim % TILE == 0
                 and os.environ.get("TENSIX_MESH_MOE_TP", "1") != "0"
             ):
                 from moe import moe8
@@ -232,6 +232,14 @@ class ExpertBanks:
                         gu_full = _bank(ex, layer, GU, c, up_first=True)
                         dn_full = _bank(ex, layer, DOWN, c, up_first=False)
                         i_full = c.expert_dim
+                        i_pad = ((i_full + n_chips * TILE - 1) // (n_chips * TILE)) * (n_chips * TILE)
+                        if i_pad > i_full:
+                            pad = i_pad - i_full
+                            up_p = torch.nn.functional.pad(gu_full[:, :, :i_full], (0, pad))
+                            gt_p = torch.nn.functional.pad(gu_full[:, :, i_full:], (0, pad))
+                            gu_full = torch.cat([up_p, gt_p], dim=2).contiguous()
+                            dn_full = torch.nn.functional.pad(dn_full, (0, 0, 0, pad)).contiguous()
+                            i_full = i_pad
                         i_loc = i_full // n_chips
                         hosts = []
                         for r in range(n_chips):
@@ -781,7 +789,7 @@ class RoutedExperts:
                     it = pack["I"] // TILE
                     kw_gu = max(v for v in (8, 4, 2, 1) if kt % v == 0)
                     kw_dn_env = int(os.environ.get("TENSIX_GEMMA4_KW_DN", "0") or 0)
-                    kw_dn = kw_dn_env if (kw_dn_env > 0 and it % kw_dn_env == 0) else next(v for v in (11, 8, 4, 2, 1) if it % v == 0)
+                    kw_dn = kw_dn_env if (kw_dn_env > 0 and it % kw_dn_env == 0) else next(v for v in (11, 8, 6, 4, 3, 2, 1) if it % v == 0)
                     use_compact = os.environ.get("TENSIX_GEMMA4_MOE_COMPACT", "0") == "1"
                     g = self.device.compute_with_storage_grid_size()
                     max_cpb = (g.x * g.y) // pack["banks"]
@@ -791,7 +799,7 @@ class RoutedExperts:
                     else:
                         cpb = min(8, c.top_k, max_cpb) if (g.x * g.y >= 100 and c.top_k >= 4) else pack["cpb"]
                     split_last = cpb == 2 and (c.top_k % 2 == 1)
-                    ffid = fid
+                    ffid = "hifi3" if (fid == "hifi4" and int(pack.get("tb", 576)) == 576) else fid
                     h = mf.gate_up_fast(
                         z,
                         pack,
@@ -827,11 +835,7 @@ class RoutedExperts:
                         return out
                     y = ops.rows(out, 1)
                     if reduce and getattr(self.banks, "mesh_tp", False):
-                        y_sum = ttnn.all_reduce(
-                            y, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
-                        )
-                        ttnn.deallocate(y)
-                        return y_sum
+                        return ops.all_reduce_fast(y, mc=ttnn.L1_MEMORY_CONFIG)
                     return y
                 h = moe8.gate_up(z, pack, ids, w, c.top_k, act="gelu_tanh", fidelity=fid, **extra)
                 out = _call_moe8_down(
@@ -846,11 +850,7 @@ class RoutedExperts:
                 )
                 ttnn.deallocate(h)
                 if getattr(self.banks, "mesh_tp", False):
-                    out_sum = ttnn.all_reduce(
-                        out, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
-                    )
-                    ttnn.deallocate(out)
-                    return out_sum
+                    return ops.all_reduce_fast(out, mc=ttnn.DRAM_MEMORY_CONFIG)
                 return out
             z = ttnn.fill_implicit_tile_padding(z, 0.0)
             h = moe8.gate_up_rows(
@@ -869,11 +869,7 @@ class RoutedExperts:
             )
             y = _rows(out, 0, rows)
             if getattr(self.banks, "mesh_tp", False):
-                y_sum = ttnn.all_reduce(
-                    y, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
-                )
-                ttnn.deallocate(y)
-                return y_sum
+                return ops.all_reduce_fast(y, mc=ttnn.DRAM_MEMORY_CONFIG)
             return y
         ys = [
             self._sparse_row(_rows(z, r, r + 1), _rows(ids, r, r + 1), _rows(w, r, r + 1))
@@ -914,11 +910,7 @@ class RoutedExperts:
             y = self.workspace.run(z, logits, pack, c, self.device, fidelity=fid)
             if y is not None:
                 if getattr(self.banks, "mesh_tp", False):
-                    y_sum = ttnn.all_reduce(
-                        y, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
-                    )
-                    ttnn.deallocate(y)
-                    return y_sum
+                    return ops.all_reduce_fast(y, mc=ttnn.DRAM_MEMORY_CONFIG)
                 return y
         ys = []
         for start in range(0, rows, TILE):

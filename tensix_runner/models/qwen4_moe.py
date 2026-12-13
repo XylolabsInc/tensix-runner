@@ -821,7 +821,7 @@ def probe_optional_kernels() -> OptionalKernels:
 # --- DRAM planning ------------------------------------------------------------------------------
 
 
-def check_dram_budget(ex, c: Config, layers, head, max_seq, dev_info, view, *, use_int2_ple: bool):
+def check_dram_budget(ex, c: Config, layers, head, max_seq, dev_info, view, *, use_int2_ple: bool, n_chips: int = 1):
     """Estimate DRAM bytes per bank and fail cleanly before uploading weights if tight."""
     banks = dev_info.dram_banks
     h, hc = c.dim, c.hc_count * c.dim
@@ -844,8 +844,10 @@ def check_dram_budget(ex, c: Config, layers, head, max_seq, dev_info, view, *, u
                 e, out_d, in_d = shape
                 add_mat(out_d, in_d, fmt)
                 # Multiply by expert count
-                total_per_bank += (e - 1) * ceil(
-                    ceil(out_d / TILE) * ceil(in_d / TILE) * TILE_BYTES[fmt] / banks
+                total_per_bank += ceil(
+                    (e - 1)
+                    * ceil(ceil(out_d / TILE) * ceil(in_d / TILE) * TILE_BYTES[fmt] / banks)
+                    / max(1, n_chips)
                 )
             else:
                 add_mat(shape[0], shape[1], fmt)
@@ -1426,8 +1428,8 @@ class SigmoidGatedDeltaNet(qwen35.GatedDeltaNet):
         if c.k_dim != c.v_dim:
             return None
         kwargs = {
-            "num_heads": c.k_heads,
-            "num_v_heads": c.v_heads,
+            "num_heads": self.lk,
+            "num_v_heads": self.lv,
             "head_k_dim": c.k_dim,
             "head_v_dim": c.v_dim,
             "cols": (0, self.kd // TILE, (2 * self.kd) // TILE),
@@ -1839,7 +1841,7 @@ class Qwen4SparseMLP:
             else:
                 cpb = min(k_run, max_cpb) if (g.x * g.y >= 100 and k_run >= 4) else pack["cpb"]
             split_last = cpb == 2 and (k_run % 2 == 1)
-            fid = "hifi4"
+            fid = "hifi3" if int(pack.get("tb", 576)) == 576 else "hifi4"
             h = mf.gate_up_fast(
                 x,
                 pack,
@@ -1915,18 +1917,21 @@ class Qwen4SparseMLP:
                 )
                 ttnn.deallocate(y_all)
                 return (y_sum, 0) if dense_branch else y_sum
-            y = ops.rows(out, 1)
+            out1 = ops.rows(out, 1)
             if is_tp:
-                y_sum = ttnn.all_reduce(y, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn))
-                ttnn.deallocate(y)
+                y_sum = ops.all_reduce_fast(out1, mc=ttnn.L1_MEMORY_CONFIG)
                 return (y_sum, 0) if dense_branch else y_sum
-            return (y, 0) if dense_branch else y
+            return (out1, 0) if dense_branch else out1
 
         kw = {"fidelity": "hifi4", "memory_config": ttnn.DRAM_MEMORY_CONFIG}
         h = moe8.gate_up(x, pack, ids, w, k_run, act="silu", **kw)
         out = moe8.down(h, pack, ids, k_run, **kw)
         ttnn.deallocate(h)
-        res = ops.rows(out, 1)
+        out1 = ops.rows(out, 1)
+        if reduce and getattr(self.base_mlp, "mesh_tp", False):
+            res = ops.all_reduce_fast(out1, mc=ttnn.DRAM_MEMORY_CONFIG)
+        else:
+            res = out1
         return (res, 0) if dense_branch else res
 
     def decode_routed(self, x, ids, w, *, dense_branch: bool = False):
@@ -1938,13 +1943,24 @@ class Qwen4SparseMLP:
             return self._run_pack_decode(
                 x, self.folded_pack, ids, w, m.k + 1, dense_branch=dense_branch
             )
+        down_dec = getattr(self.base_mlp, "down_fast", None) or (
+            self.base_mlp.down if isinstance(self.base_mlp.down, kernels.Weight) else None
+        )
+        from ..device import chips as _q4_chips
+
+        _n_ch = _q4_chips(self.device)
+        _default_fss = "0" if _n_ch >= 4 else "1"
         if (
             self.base_mlp.shared_glu_fast is not None
-            and isinstance(self.base_mlp.down, kernels.Weight)
-            and os.environ.get("TENSIX_FUSED_SHARED_SCALE", "1") != "0"
+            and isinstance(down_dec, kernels.Weight)
+            and os.environ.get("TENSIX_FUSED_SHARED_SCALE", _default_fss) != "0"
         ):
             l1 = ttnn.L1_MEMORY_CONFIG
-            if getattr(self.base_mlp, "mesh_tp", False) and getattr(self.base_mlp.down, "mesh_split", False):
+            if (
+                getattr(self.base_mlp, "mesh_tp", False)
+                and getattr(down_dec, "mesh_split", False)
+                and getattr(down_dec, "mesh_axis", "col") == "row"
+            ):
                 routed_p = self._run_pack_decode(x, self.base_mlp.pack, ids, w, m.k, reduce=False)
                 sh_h = self.base_mlp._shared_glu(x, scale_tensor=w, scale_col=m.k)
                 tp_m = getattr(self.model, "tp_chips", 1)
@@ -1970,7 +1986,7 @@ class Qwen4SparseMLP:
                     and tp_m == 2
                     and os.environ.get("TENSIX_TP2_DENSE_CCL", "1") != "0"
                 )
-                y_part = self.base_mlp.down(
+                y_part = down_dec(
                     sh_h,
                     ops.fidelity_for(self.base_mlp.shared_glu_fmt),
                     l1,
@@ -1982,11 +1998,10 @@ class Qwen4SparseMLP:
                 if use_dccl:
                     y_all = ttnn.all_gather(y_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
                     ttnn.deallocate(y_part)
-                    out = frn.reduce2_unpack(y_all, kt=self.base_mlp.down.n // TILE, memory_config=l1)
+                    out = frn.reduce2_unpack(y_all, kt=down_dec.n // TILE, memory_config=l1)
                     ttnn.deallocate(y_all)
                     return (out, 0) if dense_branch else out
-                out = ttnn.all_reduce(y_part, memory_config=l1, **ops._ccl_kwargs(ttnn))
-                ttnn.deallocate(y_part)
+                out = ops.all_reduce_fast(y_part, mc=l1)
                 return (out, 0) if dense_branch else out
             routed = self._run_pack_decode(x, self.base_mlp.pack, ids, w, m.k)
             sh_h = self.base_mlp._shared_glu(x, scale_tensor=w, scale_col=m.k)
@@ -2003,7 +2018,7 @@ class Qwen4SparseMLP:
                 return out, 1
             out = ops.linear(
                 sh_h,
-                self.base_mlp.down,
+                down_dec,
                 ops.fidelity_for(self.base_mlp.shared_glu_fmt),
                 l1,
                 residual=routed,
@@ -2016,14 +2031,15 @@ class Qwen4SparseMLP:
         gate = ttnn.to_layout(gate_rm, ttnn.TILE_LAYOUT)
         ttnn.deallocate(gate_rm)
         ttnn.deallocate(w_rm)
+        l1 = ttnn.L1_MEMORY_CONFIG
         routed = self._run_pack_decode(x, self.base_mlp.pack, ids, w, m.k)
         sh_h = self.base_mlp._shared_glu(x)
-        shared = ops.linear(sh_h, self.base_mlp.down, ops.fidelity_for(self.base_mlp.shared_glu_fmt), ttnn.L1_MEMORY_CONFIG)
+        shared = ops.linear(sh_h, self.base_mlp.down, ops.fidelity_for(self.base_mlp.shared_glu_fmt), l1)
         ttnn.deallocate(sh_h)
-        scaled = ttnn.multiply(shared, gate, memory_config=ttnn.L1_MEMORY_CONFIG)
+        scaled = ttnn.multiply(shared, gate, memory_config=l1)
         ttnn.deallocate(shared)
         ttnn.deallocate(gate)
-        out = ttnn.add(routed, scaled, memory_config=ttnn.L1_MEMORY_CONFIG)
+        out = ttnn.add(routed, scaled, memory_config=l1)
         ttnn.deallocate(routed)
         ttnn.deallocate(scaled)
         return (out, 0) if dense_branch else out
@@ -2907,7 +2923,7 @@ class Qwen4Moe:
             and c.k_heads % n_chips == 0
             and c.v_heads % n_chips == 0
             and c.heads % n_chips == 0
-            and c.kv_heads % n_chips == 0
+            and ops.tp_head_plan(c.heads, c.kv_heads, c.head_dim, n_chips) is not None
             and (c.moe.width // TILE) % n_chips == 0
         )
         self.tp_chips = n_chips if tp_ok else 1
@@ -2915,17 +2931,24 @@ class Qwen4Moe:
         self.moe_kernels = qwen35_moe.kernel_modules() if kernels.enabled() else None
         validate_weights(export, c, ids, head, require_bfp4_experts=kernels.enabled())
 
-        if n_chips == 1:
-            dram_view = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
-            has_sidecar = any(
-                ple_table_info(export, i, c)["mode"] == "int2_sidecar" for i in ids if i in c.ple_layers
-            )
-            use_int2_ple = has_sidecar or (
-                self.opt_kernels.ple_gather is not None and c.ple_head_dim == PLE_ROW_DIM
-            )
-            check_dram_budget(
-                export, c, ids, head, max_seq, self.device_info, dram_view, use_int2_ple=use_int2_ple
-            )
+        dram_view = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
+        has_sidecar = any(
+            ple_table_info(export, i, c)["mode"] == "int2_sidecar" for i in ids if i in c.ple_layers
+        )
+        use_int2_ple = has_sidecar or (
+            self.opt_kernels.ple_gather is not None and c.ple_head_dim == PLE_ROW_DIM
+        )
+        check_dram_budget(
+            export,
+            c,
+            ids,
+            head,
+            max_seq,
+            self.device_info,
+            dram_view,
+            use_int2_ple=use_int2_ple,
+            n_chips=n_chips,
+        )
 
         self.matrix = ops.matrix
         self.moe_rows = min(1024, max_seq)

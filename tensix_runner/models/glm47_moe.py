@@ -80,10 +80,25 @@ def load_glu(model, specs, prefix):
         g_raw, u_raw = model.export.get(projs[0].name), model.export.get(projs[1].name)
         projs[0].packed(g_raw)
         projs[1].packed(u_raw)
+        from ..device import chips
+
+        n_chips = chips(model.device)
         glu_w = kernels.Weight.glu_fused(
             model.device, projs[0].order(g_raw), projs[1].order(u_raw), fmts[0]
         )
-        down_w = projs[2].matrix(model.export, model.device)
+        if (
+            n_chips > 1
+            and getattr(glu_w, "mesh_split", False)
+            and projs[2].shape[1] % (TILE * n_chips) == 0
+            and os.environ.get("TENSIX_MESH_ROW_DOWN", "1") != "0"
+        ):
+            d_raw = model.export.get(projs[2].name)
+            projs[2].packed(d_raw)
+            down_w = kernels.Weight(
+                model.device, projs[2].order(d_raw), fmts[2], interleaved=False, mesh_axis="row"
+            )
+        else:
+            down_w = projs[2].matrix(model.export, model.device)
         return PromptGLU(None, None, down_w, fmts, glu_weight=glu_w)
     return PromptGLU(*(s.matrix(model.export, model.device) for s in projs), fmts)
 
@@ -151,16 +166,76 @@ def verify_stripes(host, gu, down, specs):
 
 
 def pack_experts(model, specs, layer=None):
-    """Verify moe8's host half of pack before uploading its single resident expert pack."""
+    """Verify moe8's host half of pack before uploading its resident expert pack (1 or N chips)."""
     from common.device import dram_banks
     from moe import moe8
+    from ..device import chips
 
     dev = model.device
+    n_chips = chips(dev)
     banks = dram_banks(dev)
     grid = dev.compute_with_storage_grid_size()
     cpb = min(3, max(1, grid.x * grid.y // banks))
-    base = os.environ.get("TENSIX_MOE_CACHE_DIR")
+    base = os.environ.get("TENSIX_MOE_CACHE_DIR") or os.environ.get("TENSIX_MOE_CACHE")
     cdir = Path(base) / f"layer_{layer:02d}" if (base and layer is not None) else None
+    if (
+        n_chips > 1
+        and model.cfg.expert % TILE == 0
+        and hasattr(moe8, "pack_upload_mesh")
+        and os.environ.get("TENSIX_MESH_MOE_TP", "1") != "0"
+    ):
+        shard_dirs = [cdir / f"tp{n_chips}_s{r}" for r in range(n_chips)] if cdir is not None else None
+        if shard_dirs is not None and all((d / "meta.json").is_file() for d in shard_dirs):
+            import json as _json
+            import numpy as _np
+
+            hosts = []
+            for d in shard_dirs:
+                hp = _json.loads((d / "meta.json").read_text())
+                for _k in ("gu_data", "dn_data", "table"):
+                    hp[_k] = _np.load(d / f"{_k}.npy", mmap_mode="r")
+                hosts.append(hp)
+            pack = moe8.pack_upload_mesh(dev, hosts)
+            if not isinstance(pack, dict):
+                return pack
+            pack["mesh_tp"] = True
+            return pack
+        gu, down = expert_values(model.export, specs, model.cfg)
+        i_full = model.cfg.expert
+        i_pad = ((i_full + n_chips * TILE - 1) // (n_chips * TILE)) * (n_chips * TILE)
+        if i_pad > i_full:
+            pad = i_pad - i_full
+            up_p = torch.nn.functional.pad(gu[:, :, :i_full], (0, pad))
+            gt_p = torch.nn.functional.pad(gu[:, :, i_full:], (0, pad))
+            gu = torch.cat([up_p, gt_p], dim=2).contiguous()
+            down = torch.nn.functional.pad(down, (0, 0, 0, pad)).contiguous()
+            i_full = i_pad
+        i_loc = i_full // n_chips
+        hosts = []
+        for r in range(n_chips):
+            lo, hi = r * i_loc, (r + 1) * i_loc
+            gu_r = torch.cat([gu[:, :, lo:hi], gu[:, :, i_full + lo : i_full + hi]], dim=2).contiguous()
+            dn_r = down[:, lo:hi, :].contiguous()
+            sdir = (cdir / f"tp{n_chips}_s{r}") if cdir is not None else None
+            kw_s = {"cache": sdir} if sdir is not None else {}
+            if sdir is not None:
+                sdir.mkdir(parents=True, exist_ok=True)
+            hp = moe8.pack_host(gu_r, dn_r, banks, cores_per_bank=cpb, kblock=False)
+            if sdir is not None:
+                import json as _json
+                import numpy as _np
+
+                sdir.mkdir(parents=True, exist_ok=True)
+                meta = {k: v for k, v in hp.items() if k not in ("gu_data", "dn_data", "table")}
+                if "dtype" in meta:
+                    meta["dtype"] = "bfp8" if "BFLOAT8" in str(meta["dtype"]) else "bfp4"
+                for _k in ("gu_data", "dn_data", "table"):
+                    _np.save(sdir / f"{_k}.npy", _np.ascontiguousarray(hp[_k]))
+                (sdir / "meta.json").write_text(_json.dumps(meta))
+            hosts.append(hp)
+        pack = moe8.pack_upload_mesh(dev, hosts)
+        pack["mesh_tp"] = True
+        return pack
     if cdir is not None and (cdir / "meta.json").is_file():
         try:
             return moe8.pack_cached(dev, cdir, cores_per_bank=cpb, banks=banks, kblock=False, verify=True)
@@ -193,7 +268,7 @@ def stock_route(logits, bias, c):
 class SparseMLP:
     """One shared expert and four selected experts. Both branches receive the same normed rows."""
 
-    def __init__(self, model, specs):
+    def __init__(self, model, specs, layer=None):
         import ttnn
 
         self.cfg = c = model.cfg
@@ -208,7 +283,7 @@ class SparseMLP:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         self.shared = load_glu(model, specs, "mlp.shared_experts")
-        self.pack = pack_experts(model, specs) if kernels.enabled() else None
+        self.pack = pack_experts(model, specs, layer=layer) if kernels.enabled() else None
         if self.pack is None:
             self.experts = [load_glu(model, specs, f"mlp.experts.{e}") for e in range(c.experts)]
 
@@ -270,7 +345,7 @@ class SparseMLP:
         )
         return ids, w
 
-    def routed(self, x, rows, decode):
+    def routed(self, x, rows, decode, *, return_local=False):
         import ttnn
 
         c = self.cfg
@@ -329,6 +404,7 @@ class SparseMLP:
                             fidelity="hifi4",
                             memory_config=ttnn.L1_MEMORY_CONFIG,
                         )
+                    mesh_tp = bool(isinstance(self.pack, dict) and self.pack.get("mesh_tp", False))
                     out = mf.down_fast(
                         h,
                         self.pack,
@@ -336,16 +412,24 @@ class SparseMLP:
                         c.k,
                         kw=kw_dn,
                         ring=2,
-                        fidelity="hifi4",
+                        fidelity="hifi3",
                         compact=True,
-                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        memory_config=(ttnn.L1_MEMORY_CONFIG if mesh_tp else ttnn.DRAM_MEMORY_CONFIG),
                     )
-                    ttnn.deallocate(h)
-                    return out
+                    if hasattr(ttnn, "deallocate"): ttnn.deallocate(h)
+                    if mesh_tp and return_local:
+                        return ops.rows(out, 1)
+                    return ops.all_reduce_fast(ops.rows(out, 1), mc=ttnn.DRAM_MEMORY_CONFIG) if mesh_tp else out
+                mesh_tp = bool(isinstance(self.pack, dict) and self.pack.get("mesh_tp", False))
                 h = moe8.gate_up(x, self.pack, ids, w, c.k, act="silu", **options)
-                return moe8.down(h, self.pack, ids, c.k, **options)
+                out = moe8.down(h, self.pack, ids, c.k, **options)
+                if hasattr(ttnn, "deallocate"): ttnn.deallocate(h)
+                return ops.all_reduce_fast(ops.rows(out, 1), mc=ttnn.DRAM_MEMORY_CONFIG) if mesh_tp else out
+            mesh_tp = bool(isinstance(self.pack, dict) and self.pack.get("mesh_tp", False))
             h = moe8.gate_up_rows(x, self.pack, ids, w, c.k, rows, act="silu", **options)
-            return moe8.down_rows(h, self.pack, ids, c.k, rows, **options)
+            out = moe8.down_rows(h, self.pack, ids, c.k, rows, **options)
+            if hasattr(ttnn, "deallocate"): ttnn.deallocate(h)
+            return ops.all_reduce_fast(out, mc=ttnn.DRAM_MEMORY_CONFIG) if mesh_tp else out
 
         ids, w = stock_route(logits, self.bias, c)
         ids = ttnn.typecast(ids, ttnn.float32)
@@ -358,9 +442,25 @@ class SparseMLP:
             acc = ttnn.add(acc, ttnn.multiply(y, coeff))
         return ttnn.typecast(acc, ttnn.bfloat16)
 
-    def __call__(self, x, valid, decode):
+    def __call__(self, x, valid, decode, *, residual=None):
         """Run route and experts a tile at a time. Only valid rows of the tail enter moe8."""
         import ttnn
+
+        if (
+            decode
+            and valid == 1
+            and x.shape[-2] == 1
+            and isinstance(self.pack, dict)
+            and self.pack.get("mesh_tp", False)
+            and hasattr(self.shared, "can_call_local_row")
+            and self.shared.can_call_local_row()
+        ):
+            sh_loc = ops.rows(self.shared.call_local(x, mc=ttnn.L1_MEMORY_CONFIG), 1)
+            rt_loc = self.routed(x, 1, True, return_local=True)
+            y_loc = ttnn.add(sh_loc, rt_loc, memory_config=ttnn.L1_MEMORY_CONFIG)
+            ttnn.deallocate(sh_loc)
+            ttnn.deallocate(rt_loc)
+            return ops.all_reduce_fast(y_loc, residual=residual, mc=ttnn.DRAM_MEMORY_CONFIG)
 
         shared = ops.rows(self.shared(x, valid, decode), x.shape[-2])
         blocks = []
@@ -370,4 +470,9 @@ class SparseMLP:
             y = self.routed(block, rows, decode)
             blocks.append(ops.rows(y, min(TILE, x.shape[-2] - start)))
         routed = blocks[0] if len(blocks) == 1 else ttnn.concat(blocks, dim=2)
-        return ttnn.add(shared, routed)
+        out = ttnn.add(shared, routed)
+        if residual is not None:
+            z = ttnn.add(residual, out)
+            ttnn.deallocate(out)
+            return z
+        return out

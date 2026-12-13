@@ -334,18 +334,21 @@ class Gemma4Layer:
             except ImportError:
                 _aprep = None
 
-        self.head_sharded = bool(
-            n_chips > 1
-            and _aprep is not None
-            and kernels.fast_linear_mod() is not None
-            and c.heads % n_chips == 0
-            and self.kv_heads % n_chips == 0
-            and (c.heads * self.hd) % (TILE * n_chips) == 0
-            and (self.kv_heads * self.hd) % (TILE * n_chips) == 0
-            and os.environ.get("TENSIX_MESH_HEAD_SHARD", "1") != "0"
+        plan = (
+            ops.tp_head_plan(c.heads, self.kv_heads, self.hd, n_chips)
+            if (
+                n_chips > 1
+                and _aprep is not None
+                and kernels.fast_linear_mod() is not None
+                and os.environ.get("TENSIX_MESH_HEAD_SHARD", "1") != "0"
+            )
+            else None
         )
-        self.local_heads = c.heads // n_chips if self.head_sharded else c.heads
-        self.local_kv_heads = self.kv_heads // n_chips if self.head_sharded else self.kv_heads
+        self.head_sharded = plan is not None
+        if self.head_sharded:
+            self.local_heads, self.local_kv_heads, self._kv_slices = plan
+        else:
+            self.local_heads, self.local_kv_heads, self._kv_slices = c.heads, self.kv_heads, None
 
         if self.src == i:
             use_k_for_v = c.k_eq_v and self.type == FULL
@@ -358,9 +361,17 @@ class Gemma4Layer:
             if use_k_for_v and not model.compact:
                 blocks.append(blocks[-1])
             if self.head_sharded:
-                per_chip = [b.chunk(n_chips, dim=0) for b in blocks]
+                q_chunks = blocks[0].chunk(n_chips, dim=0)
+                kv_chunks = [
+                    [b[s0 * self.hd : s1 * self.hd] for s0, s1 in self._kv_slices]
+                    for b in blocks[1:]
+                ]
                 w = torch.cat(
-                    [torch.cat([pc[r] for pc in per_chip], dim=0) for r in range(n_chips)], dim=0
+                    [
+                        torch.cat([q_chunks[r], *(kc[r] for kc in kv_chunks)], dim=0)
+                        for r in range(n_chips)
+                    ],
+                    dim=0,
                 )
             else:
                 w = torch.cat(blocks, dim=0)

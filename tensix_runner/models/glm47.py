@@ -134,7 +134,21 @@ class Layer:
             norm("self_attn.q_a_layernorm"),
             norm("self_attn.kv_a_layernorm"),
         )
+        import os
         import ttnn
+        from ..device import chips
+
+        n_chips = chips(dev)
+        self.head_sharded = bool(
+            n_chips > 1
+            and self.cfg.heads % n_chips == 0
+            and (self.cfg.heads // n_chips) * self.cfg.head_dim % TILE == 0
+            and (self.cfg.heads // n_chips) * (self.cfg.content + self.cfg.value) % TILE == 0
+            and kernels.enabled()
+            and kernels.fast_linear_mod() is not None
+            and os.environ.get("TENSIX_MESH_HEAD_SHARD", "1") != "0"
+        )
+        self.local_heads = self.cfg.heads // n_chips if self.head_sharded else self.cfg.heads
 
         self.q_a, self.q_b = matrix("self_attn.q_a_proj"), matrix(Q_B)
         self.kv_a, self.kv_b = matrix(KV_A), matrix("self_attn.kv_b_proj")
@@ -142,12 +156,14 @@ class Layer:
         kv_b_3d = kv_b_raw.reshape(self.cfg.heads, self.cfg.content + self.cfg.value, self.cfg.kv_rank)
         w_uk = kv_b_3d[:, : self.cfg.content, :].unsqueeze(0).contiguous()
         w_uv = kv_b_3d[:, self.cfg.content :, :].transpose(1, 2).unsqueeze(0).contiguous()
+        mm_kw = {"mesh_mapper": ttnn.ShardTensorToMesh(dev, dim=1)} if self.head_sharded else {}
         self.w_uk = ttnn.as_tensor(
             w_uk,
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             device=dev,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            **mm_kw,
         )
         self.w_uv = ttnn.as_tensor(
             w_uv,
@@ -155,9 +171,18 @@ class Layer:
             layout=ttnn.TILE_LAYOUT,
             device=dev,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            **mm_kw,
         )
-        self.o_proj = matrix("self_attn.o_proj")
-        self.mlp = SparseMLP(model, specs) if i else load_glu(model, specs, "mlp")
+        if self.head_sharded:
+            ospec = specs["self_attn.o_proj.weight"]
+            o_raw = ex.get(ospec.name)
+            ospec.packed(o_raw)
+            self.o_proj = kernels.Weight(
+                dev, ospec.order(o_raw), ospec.fmt, interleaved=False, mesh_axis="row"
+            )
+        else:
+            self.o_proj = matrix("self_attn.o_proj")
+        self.mlp = SparseMLP(model, specs, layer=i) if i else load_glu(model, specs, "mlp")
         self.cache = LatentCache(model)
 
     def project(self, x, cos, sin, decode):
@@ -168,7 +193,11 @@ class Layer:
         n = x.shape[-2]
         h = ops.rows(ops.rms_norm(x, self.attn_norm, c.eps), n)
         q_latent = ops.rows(ops.rms_norm(ops.linear(h, self.q_a), self.q_norm, 1e-6), n)
-        q = heads(ops.rows(ops.linear(q_latent, self.q_b), n), c.heads, c.head_dim, decode)
+        if getattr(self, "head_sharded", False) and isinstance(self.q_b, kernels.Weight):
+            q_flat = ops.rows(self.q_b(q_latent, "hifi4", ttnn.DRAM_MEMORY_CONFIG), n)
+        else:
+            q_flat = ops.rows(ops.linear(q_latent, self.q_b), n)
+        q = heads(q_flat, getattr(self, "local_heads", c.heads), c.head_dim, decode)
         kv = ops.rows(ops.linear(h, self.kv_a), n)
         latent = ops.rows(ops.rms_norm(columns(kv, 0, c.kv_rank), self.kv_norm, 1e-6), n)
 
@@ -187,8 +216,13 @@ class Layer:
         import ttnn
 
         c = self.cfg
-        kv = heads(ops.linear(latent, self.kv_b), c.heads, c.content + c.value)
-        shared = ttnn.repeat(rotary_key, ttnn.Shape([1, c.heads, 1, 1]))
+        lh = getattr(self, "local_heads", c.heads)
+        if getattr(self, "head_sharded", False) and isinstance(self.kv_b, kernels.Weight):
+            kv_flat = self.kv_b(latent, "hifi4", ttnn.DRAM_MEMORY_CONFIG)
+        else:
+            kv_flat = ops.linear(latent, self.kv_b)
+        kv = heads(kv_flat, lh, c.content + c.value)
+        shared = ttnn.repeat(rotary_key, ttnn.Shape([1, lh, 1, 1]))
         k = ttnn.concat([columns(kv, 0, c.content), shared], dim=3)
         return k, columns(kv, c.content, c.content + c.value)
 
@@ -263,8 +297,9 @@ class Layer:
             )
             if dealloc is not None:
                 dealloc(q_mla)
-            if a.shape[-2] != c.heads:
-                a_s = ttnn.slice(a, [0, 0, 0, 0], [1, 1, c.heads, c.kv_rank])
+            lh = getattr(self, "local_heads", c.heads)
+            if a.shape[-2] != lh:
+                a_s = ttnn.slice(a, [0, 0, 0, 0], [1, 1, lh, c.kv_rank])
                 if dealloc is not None:
                     dealloc(a)
                 a = a_s
@@ -280,11 +315,12 @@ class Layer:
             rm = ttnn.to_layout(o_h, ttnn.ROW_MAJOR_LAYOUT)
             if dealloc is not None:
                 dealloc(o_h)
-            o = ttnn.to_layout(ttnn.reshape(rm, (1, 1, 1, c.heads * c.value)), ttnn.TILE_LAYOUT)
+            o = ttnn.to_layout(ttnn.reshape(rm, (1, 1, 1, lh * c.value)), ttnn.TILE_LAYOUT)
             if dealloc is not None:
                 dealloc(rm)
             return self.finish(x, o, 1, True)
 
+        lh = getattr(self, "local_heads", c.heads)
         rows = self.cache.update(row, pos, absolute)
         k, v = self.expand(columns(rows, 0, c.kv_rank), columns(rows, c.kv_rank, c.cache_dim))
         a = ttnn.transformer.scaled_dot_product_attention_decode(
@@ -299,7 +335,7 @@ class Layer:
             program_config=self.model.sdpa,
         )
         rm = ttnn.to_layout(a, ttnn.ROW_MAJOR_LAYOUT)
-        o = ttnn.to_layout(ttnn.reshape(rm, (1, 1, 1, c.heads * c.value)), ttnn.TILE_LAYOUT)
+        o = ttnn.to_layout(ttnn.reshape(rm, (1, 1, 1, lh * c.value)), ttnn.TILE_LAYOUT)
         del q, k, v, a, rm, rows
         return self.finish(x, o, 1, True)
 
@@ -308,11 +344,27 @@ class Layer:
         import ttnn
 
         n = x.shape[-2]
+        if (
+            decode
+            and n == 1
+            and isinstance(self.o_proj, kernels.Weight)
+            and getattr(self.o_proj, "mesh_axis", "none") == "row"
+            and ops.can_reduce_add_rmsnorm_fast(x, x, self.mlp_norm)
+        ):
+            y_loc = ops.rows(self.o_proj(o, "hifi4", ttnn.L1_MEMORY_CONFIG), 1)
+            residual, h = ops.reduce_add_rmsnorm_fast(
+                y_loc, x, self.mlp_norm, self.cfg.eps, mc=ttnn.L1_MEMORY_CONFIG
+            )
+            if isinstance(self.mlp, SparseMLP):
+                return self.mlp(h, valid, decode, residual=residual)
+            return ttnn.add(residual, ops.rows(self.mlp(h, valid, decode), n))
         if decode and n == 1 and isinstance(self.o_proj, kernels.Weight):
             residual = ops.linear(o, self.o_proj, residual=x)
         else:
             residual = ttnn.add(x, ops.rows(ops.linear(o, self.o_proj), n))
         h = ops.rows(ops.rms_norm(residual, self.mlp_norm, self.cfg.eps), n)
+        if isinstance(self.mlp, SparseMLP):
+            return self.mlp(h, valid, decode, residual=residual)
         return ttnn.add(residual, ops.rows(self.mlp(h, valid, decode), n))
 
 

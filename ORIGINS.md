@@ -184,6 +184,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_flung.py` | ours |  | 156 | 10 | FLUNG-8B RoPE, SwiGLU, manifest, and sampling host tests |
 | `tests/test_forecast_worker.py` | ours |  | 218 | 6 | Chronos-3 forecast requests in the worker, on the host |
 | `tests/test_four_chip_cli.py` | ours |  | 32 | 3 | Four-chip CLI and 1 x 4 mesh creation unit tests |
+| `tests/test_tp4_all_host.py` | ours |  | 138 | 0 | host unit tests for 4-chip TP4 CCL/head-sharding and Strata runner invariants |
 | `tests/test_gemma4.py` | ours |  | 182 | 15 | Gemma 4 on the host: which layer's KV cache each layer reads, the RoPE frequencies of both layer types (against transformers where it is installed), and gemma-4-12B's KV heads, keys as values and loading without per-layer inputs |
 | `tests/test_gemma4_moe.py` | ours |  | 475 | 14 | Gemma 4 expert packing, routing and memory layout tests |
 | `tests/test_generate.py` | ours |  | 101 | 3 | The chat template, the stop tokens and the greedy loop's bookkeeping, on the host |
@@ -231,6 +232,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_wave2_host.py` | ours |  | 89 | 4 | host unit tests for absorbed MLA, 2-tier top-p, and Wave 2 fast paths |
 | `tests/test_wave3_host.py` | ours |  | 202 | 5 | host unit tests for Wave 3 GptOss, Qwen3-TTS, MiniCPM5, Whisper, and Flung fast paths |
 | `tests/test_wave4_host.py` | ours |  | 120 | 9 | host-only unit tests for multi-chip fast_linear, BFP8 MoE, and grouped relu2 paths |
+| `tests/test_wave18_auto_advance.py` | ours |  | 89 | 0 | host unit tests for single-chip and mesh traced device auto-advance |
 | `tests/test_whisper.py` | ours |  | 263 | 4 | Whisper audio features, export checks and layer comparisons |
 | `tests/test_zimage_bundle.py` | ours |  | 423 | 14 | Bundle, native tile and denoise scheduling tests |
 | `tests/test_zimage_device.py` | ours |  | 260 | 8 | DiT device parity against the step-1 oracles and 256x256 fixtures |

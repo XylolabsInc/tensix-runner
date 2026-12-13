@@ -331,7 +331,7 @@ class GptOssLayer:
                 use_sdpa_sink = False
         self.head_sharded = bool(
             n_chips > 1
-            and use_sdpa_sink
+            and (use_sdpa_sink or c.kv_heads > 1)
             and kernels.fast_linear_mod() is not None
             and c.heads % n_chips == 0
             and c.kv_heads % n_chips == 0
@@ -367,7 +367,9 @@ class GptOssLayer:
         self.bo = tile_tensor(dev, bo_raw[None, :])
         if self.head_sharded:
             bo4 = bo_raw.reshape(1, 1, 1, -1)
-            bo_sh = torch.cat([bo4, torch.zeros((n_chips - 1, 1, 1, c.dim), dtype=bo4.dtype)], dim=0).contiguous()
+            bo_sh = torch.cat(
+                [bo4, torch.zeros((n_chips - 1, 1, 1, c.dim), dtype=bo4.dtype)], dim=0
+            ).contiguous()
             self.bo_sh = ttnn.as_tensor(
                 bo_sh,
                 dtype=ttnn.bfloat16,
@@ -421,11 +423,27 @@ class GptOssLayer:
             gqa = c.heads // c.kv_heads
             rows_t = math.ceil(gqa / TILE) * TILE
             self.decode_sinks = []
-            for g in range(c.kv_heads):
-                cols = torch.zeros(rows_t, TILE, dtype=torch.bfloat16)
-                cols[:gqa, 0] = sinks[g * gqa : (g + 1) * gqa]
-                self.decode_sinks.append(ttnn.multiply(tile_tensor(dev, cols), 1 / self.scale))
-            self.kvs = [PagedKV(dev, 1, c.head_dim, model.max_seq) for _ in range(c.kv_heads)]
+            if self.head_sharded:
+                for g in range(self.local_kv_heads):
+                    cols_all = torch.zeros((n_chips * rows_t, TILE), dtype=torch.bfloat16)
+                    for r in range(n_chips):
+                        gg = r * self.local_kv_heads + g
+                        cols_all[r * rows_t : r * rows_t + gqa, 0] = sinks[gg * gqa : (gg + 1) * gqa]
+                    st = ttnn.as_tensor(
+                        cols_all.contiguous(),
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=dev,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=0),
+                    )
+                    self.decode_sinks.append(ttnn.multiply(st, 1 / self.scale))
+            else:
+                for g in range(c.kv_heads):
+                    cols = torch.zeros(rows_t, TILE, dtype=torch.bfloat16)
+                    cols[:gqa, 0] = sinks[g * gqa : (g + 1) * gqa]
+                    self.decode_sinks.append(ttnn.multiply(tile_tensor(dev, cols), 1 / self.scale))
+            self.kvs = [PagedKV(dev, 1, c.head_dim, model.max_seq) for _ in range(self.local_kv_heads)]
             self._kv_table = self.kvs[0].table()
             self.kv = self.kvs[0]
         else:
@@ -450,13 +468,14 @@ class GptOssLayer:
             "memory_config": ttnn.DRAM_MEMORY_CONFIG,
         }
 
-    def _qkv(self, x, *, h_in=None):
+    def _qkv(self, x, *, h_in=None, h_pre=None):
         import ttnn
 
         rows_n = 1 if h_in is not None else x.shape[-2]
         is_dec = rows_n == 1
         mc = ttnn.L1_MEMORY_CONFIG if is_dec else ttnn.DRAM_MEMORY_CONFIG
-        h = h_in if h_in is not None else ops.rms_norm(x, self.attn_norm, self.model.cfg.eps, mc=mc)
+        h_given = h_in if h_in is not None else h_pre
+        h = h_given if h_given is not None else ops.rms_norm(x, self.attn_norm, self.model.cfg.eps, mc=mc)
         if getattr(self, "head_sharded", False):
             if is_dec and isinstance(self.wqkv, kernels.Weight):
                 out = self.wqkv(h, ops.fidelity_for(self.q_fmt), mc, residual=self.bqkv)
@@ -506,13 +525,13 @@ class GptOssLayer:
         o = ttnn.experimental.nlp_concat_heads(a, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         return self._rest(x, o, False)
 
-    def decode(self, x, cos, sin, cur, mcs=None, *, h_in=None, next_norm=None):
+    def decode(self, x, cos, sin, cur, mcs=None, *, h_in=None, h_pre=None, next_norm=None):
         """Write the real token's K and V before attending with exact per-head sinks (trace-safe)."""
         import ttnn
 
         c = self.model.cfg
         mcs = self.model.mcs if mcs is None else mcs
-        qkv = self._qkv(x, h_in=h_in)
+        qkv = self._qkv(x, h_in=h_in) if h_pre is None else self._qkv(x, h_pre=h_pre)
         if qkv.memory_config().buffer_type != ttnn.BufferType.L1:
             qkv_l1 = ttnn.to_memory_config(qkv, ttnn.L1_MEMORY_CONFIG)
             if qkv is not x:
@@ -600,8 +619,8 @@ class GptOssLayer:
                     ops.rows(qkv, 1),
                     cos_i,
                     sin_i,
-                    heads=c.heads,
-                    kv_heads=c.kv_heads,
+                    heads=self.local_heads,
+                    kv_heads=self.local_kv_heads,
                     head_dim=c.head_dim,
                     rotary_dim=c.head_dim,
                     caches=[(kv.k, kv.v) for kv in self.kvs],
@@ -629,12 +648,12 @@ class GptOssLayer:
                     ttnn.deallocate(q_list[g])
                     ags.append(ag)
                 o = attn_prep.gated_join_grouped(
-                    ags, heads=c.heads, head_dim=c.head_dim, memory_config=l1
+                    ags, heads=self.local_heads, head_dim=c.head_dim, memory_config=l1
                 )
                 for ag in ags:
                     ttnn.deallocate(ag)
             else:
-                q_tot, kv_tot = c.heads * c.head_dim, c.kv_heads * c.head_dim
+                q_tot, kv_tot = self.local_heads * c.head_dim, self.local_kv_heads * c.head_dim
                 q_grp, hd = gqa * c.head_dim, c.head_dim
                 g_out_mc = mcs.get("group_sdpa_out", mcs["heads"])
                 outs = []
@@ -722,8 +741,9 @@ class GptOssLayer:
         mc = ttnn.L1_MEMORY_CONFIG if decode else ttnn.DRAM_MEMORY_CONFIG
         h = None
         if decode and getattr(self, "head_sharded", False) and getattr(self, "bo_sh", None) is not None and isinstance(self.wo, kernels.Weight):
+            n_ch = getattr(self.model, "n_chips", 1)
             use_r2n = (
-                getattr(self.model, "n_chips", 1) == 2
+                n_ch == 2
                 and x.memory_config().buffer_type == ttnn.BufferType.L1
                 and os.environ.get("TENSIX_TP2_FUSE_R2N", "1") != "0"
             )
@@ -747,11 +767,12 @@ class GptOssLayer:
                     dense_x_out=(use_dccl and next_norm is not None),
                 )
                 ttnn.deallocate(y_all)
+            elif n_ch == 4:
+                residual, h = ops.reduce_add_rmsnorm_fast(
+                    y_part, x, self.mlp_norm, self.model.cfg.eps, mc=mc
+                )
             else:
-                y = ttnn.all_reduce(y_part, memory_config=mc, **ops._ccl_kwargs(ttnn))
-                ttnn.deallocate(y_part)
-                residual = ttnn.add(x, y, memory_config=mc)
-                ttnn.deallocate(y)
+                residual = ops.all_reduce_fast(y_part, residual=x, mc=mc)
         elif decode and isinstance(self.wo, kernels.Weight):
             from dense_reader import fast_rmsnorm as _frn
 
@@ -864,8 +885,35 @@ class GptOss(Qwen3):
         else:
             cos, sin, *scale = self.rope.decode(idx, mcs["heads"])
             assert not scale
-        for i in sorted(self.layers):
-            x = self.layers[i].decode(x, cos, sin, cur, mcs)
+        from ..device import chips
+
+        order = sorted(self.layers)
+        use_rar_chain = (
+            users == 1
+            and chips(self.device) == 4
+            and order
+            and os.environ.get("TENSIX_CCL_RAR_V2", "1") != "0"
+            and all(
+                self.layers[i].experts.pack is not None
+                and getattr(self.layers[i].experts, "mesh_tp", False)
+                for i in order
+            )
+        )
+        if use_rar_chain:
+            h_pre = None
+            for idx_k, i in enumerate(order):
+                nxt = self.layers[order[idx_k + 1]].attn_norm if idx_k + 1 < len(order) else None
+                res = self.layers[i].decode(x, cos, sin, cur, mcs, h_pre=h_pre, next_norm=nxt)
+                if nxt is not None:
+                    if isinstance(res, tuple):
+                        x, h_pre = res
+                    else:
+                        x, h_pre = res, None
+                else:
+                    x = res
+        else:
+            for i in order:
+                x = self.layers[i].decode(x, cos, sin, cur, mcs)
         ttnn.deallocate(cos)
         ttnn.deallocate(sin)
         return x

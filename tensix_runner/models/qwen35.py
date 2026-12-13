@@ -165,9 +165,18 @@ class GatedAttention:
             self.qkv_fmts = tuple(fmts)
         d, perm = c.head_dim, model.perm
         tp_cand = getattr(model, "tp_chips", 1)
-        tp = self.tp = tp_cand if (tp_cand > 1 and c.heads % tp_cand == 0 and c.kv_heads % tp_cand == 0) else 1
-        self.loc_heads = c.heads // tp
-        self.loc_kv_heads = c.kv_heads // tp
+        plan = (
+            ops.tp_head_plan(c.heads, c.kv_heads, d, tp_cand)
+            if (tp_cand > 1 and os.environ.get("TENSIX_MESH_HEAD_SHARD", "1") != "0")
+            else None
+        )
+        tp = self.tp = tp_cand if plan is not None else 1
+        if plan is not None:
+            self.loc_heads, self.loc_kv_heads, self._kv_slices = plan
+        else:
+            self.loc_heads, self.loc_kv_heads, self._kv_slices = c.heads, c.kv_heads, None
+        self.local_heads, self.local_kv_heads = self.loc_heads, self.loc_kv_heads
+        self.head_sharded = tp > 1
         qg = ex.get(p + "q_proj.weight").reshape(c.heads, 2, d, -1)
         q = permute_heads(qg[:, 0].reshape(c.heads * d, -1), d, perm)
         gate = qg[:, 1].reshape(c.heads * d, -1).contiguous()
@@ -194,15 +203,17 @@ class GatedAttention:
             import ttnn
 
             if tp > 1:
-                lq, lkv = self.loc_heads * d, self.loc_kv_heads * d
+                lq = self.loc_heads * d
+                k_ch = [k[s0 * d : s1 * d] for s0, s1 in self._kv_slices]
+                v_ch = [v[s0 * d : s1 * d] for s0, s1 in self._kv_slices]
                 fused_w = torch.cat(
                     [
                         torch.cat(
                             [
                                 q[r * lq : (r + 1) * lq],
                                 gate[r * lq : (r + 1) * lq],
-                                k[r * lkv : (r + 1) * lkv],
-                                v[r * lkv : (r + 1) * lkv],
+                                k_ch[r],
+                                v_ch[r],
                             ],
                             dim=0,
                         )
@@ -334,7 +345,7 @@ class GatedAttention:
             return out
         return self._gated(o, h)
 
-    def decode(self, h, cos, sin, pos, mcs, *, dense_branch=False):
+    def decode(self, h, cos, sin, pos, mcs, *, dense_branch=False, local_out=False):
         import ttnn
 
         c = self.model.cfg
@@ -405,7 +416,10 @@ class GatedAttention:
                     y_d = self.wo(y, ops.fidelity_for(self.o_fmt), out_mc, dense_out=True)
                     ttnn.deallocate(y)
                     return y_d, 1
-            out = ops.linear(y, self.wo, ops.fidelity_for(self.o_fmt), out_mc)
+            if local_out and getattr(self.wo, "mesh_split", False) and getattr(self.wo, "mesh_axis", "col") == "row":
+                out = self.wo(y, ops.fidelity_for(self.o_fmt), ttnn.L1_MEMORY_CONFIG)
+            else:
+                out = ops.linear(y, self.wo, ops.fidelity_for(self.o_fmt), out_mc)
             ttnn.deallocate(y)
             return (out, 0) if dense_branch else out
         if self.wqkv_fused is not None:
@@ -482,6 +496,8 @@ class GatedDeltaNet:
         )
         self.loc_k_heads = c.k_heads // tp
         self.loc_v_heads = c.v_heads // tp
+        self.lk, self.lv = self.loc_k_heads, self.loc_v_heads
+        self.head_sharded = tp > 1
         self.kd, self.vd = getattr(self, "loc_k_heads", c.k_heads) * c.k_dim, getattr(self, "loc_v_heads", c.v_heads) * c.v_dim
         self.conv_dim = 2 * self.kd + self.vd
         full_kd, full_vd = c.k_heads * c.k_dim, c.v_heads * c.v_dim
@@ -812,7 +828,7 @@ class GatedDeltaNet:
             out = term if out is None else ttnn.add(out, term)
         return ttnn.silu(out)
 
-    def _decode_fused_kernel(self, h, *, dense_branch=False):
+    def _decode_fused_kernel(self, h, *, dense_branch=False, local_out=False):
         import ttnn
 
         c = self.model.cfg
@@ -924,11 +940,14 @@ class GatedDeltaNet:
                 y_d = self.wout(y, ops.fidelity_for(self.out_fmt), out_mc, dense_out=True)
                 ttnn.deallocate(o)
                 return y_d, 1
-        out = ops.linear(y, self.wout, ops.fidelity_for(self.out_fmt), out_mc)
+        if local_out and getattr(self.wout, "mesh_split", False) and getattr(self.wout, "mesh_axis", "col") == "row":
+            out = self.wout(y, ops.fidelity_for(self.out_fmt), ttnn.L1_MEMORY_CONFIG)
+        else:
+            out = ops.linear(y, self.wout, ops.fidelity_for(self.out_fmt), out_mc)
         ttnn.deallocate(o)
         return (out, 0) if dense_branch else out
 
-    def decode(self, h, cos, sin, pos, mcs, *, dense_branch=False):
+    def decode(self, h, cos, sin, pos, mcs, *, dense_branch=False, local_out=False):
         """h [1, 1, 1 (32), dim]: one step of the conv and of the recurrent state. More rows (a
         verify's T draft rows) go to _verify, which keeps every row's state until commit()."""
         import ttnn
@@ -936,7 +955,7 @@ class GatedDeltaNet:
         if mcs["users"] > 1:
             return self._verify(h, mcs["users"])
         if self.gdn_decode_k is not None:
-            return self._decode_fused_kernel(h, dense_branch=dense_branch)
+            return self._decode_fused_kernel(h, dense_branch=dense_branch, local_out=local_out)
         c = self.model.cfg
         qkv, z = GatedDeltaNet._proj_qkv_z(self, h)
         gdec, beta = self._gates(h, 1)
@@ -1091,13 +1110,50 @@ class Qwen35Layer:
         ttnn.deallocate(h)
         return self._rest(x, y, n)
 
-    def decode(self, x, cos, sin, pos, mcs):
-        import ttnn
+    _supports_rar_v2 = True
 
-        h = ops.rows(ops.rms_norm(x, self.attn_norm, self.model.cfg.eps), mcs["users"])
+    def decode(self, x, cos, sin, pos, mcs, *, h_in=None, h_pre=None, next_norm=None):
+        import ttnn
+        from ..device import chips
+
+        c = self.model.cfg
+        users = mcs["users"]
+        if (
+            users == 1
+            and not c.moe
+            and chips(x.device()) == 4
+            and getattr(self.mix, "tp", 1) == 4
+            and getattr(self.mlp, "can_call_local_row", lambda: False)()
+        ):
+            l1 = ttnn.L1_MEMORY_CONFIG
+            if h_in is not None:
+                h = h_in
+            elif h_pre is not None:
+                h = h_pre
+            else:
+                h = ops.rows(ops.rms_norm(x, self.attn_norm, c.eps, l1), 1)
+            y_att = self.mix.decode(h, cos, sin, pos, mcs, local_out=True)
+            if h_in is None:
+                ttnn.deallocate(h)
+            s, hm = ops.reduce_add_rmsnorm_fast(y_att, x, self.mlp_norm, c.eps, mc=l1)
+            ttnn.deallocate(x)
+            y_mlp = self.mlp.call_local(hm, mc=l1)
+            ttnn.deallocate(hm)
+            if next_norm is not None:
+                x_next, h_next = ops.reduce_add_rmsnorm_fast(y_mlp, s, next_norm, c.eps, mc=l1)
+                ttnn.deallocate(s)
+                return x_next, h_next
+            out = ops.all_reduce_fast(y_mlp, residual=s, mc=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(s)
+            return out
+
+        h_given = h_in if h_in is not None else h_pre
+        h = h_given if h_given is not None else ops.rows(ops.rms_norm(x, self.attn_norm, c.eps), users)
         y = self.mix.decode(h, cos, sin, pos, mcs)
-        ttnn.deallocate(h)
-        return self._rest(x, y, mcs["users"])
+        if h_in is None:
+            ttnn.deallocate(h)
+        out = self._rest(x, y, users)
+        return (out, None) if next_norm is not None else out
 
 
 class Qwen35:
@@ -1112,9 +1168,17 @@ class Qwen35:
             raise NotImplementedError(
                 "Qwen3.5 needs ttnn's Gated Delta Rule ops, which run on Blackhole only for now"
             )
+        from ..device import chips
+
         self.export, self.device, self.max_seq = export, device, max_seq
+        self.n_chips = chips(device)
         self.trace, self._trace = trace, None
         self.cfg = c = Config(export.text_config, moe=export.is_qwen35_moe)
+        self.tp_chips = (
+            self.n_chips
+            if (self.n_chips > 1 and kernels.enabled() and os.environ.get("TENSIX_MESH_HEAD_SHARD", "1") != "0")
+            else 1
+        )
         assert max_seq % TILE == 0
         ids = range(c.layers) if layers is None else layers
         self.matrix = ops.matrix
@@ -1123,6 +1187,7 @@ class Qwen35:
             self.moe_kernels = kernel_modules()
             validate_weights(export, c, ids, head)
             self.device_info = info(device)
+            pc_kw = {"n_chips": self.n_chips} if self.n_chips > 1 else {}
             self.moe_rows = prompt_capacity(
                 export,
                 c,
@@ -1132,6 +1197,7 @@ class Qwen35:
                 self.device_info,
                 ttnn.get_memory_view(device, ttnn.BufferType.DRAM),
                 self.moe_kernels[2],
+                **pc_kw,
             )
             self.matrix = ShardedWeight
         self.perm = head_perm(c.head_dim, c.rotary)

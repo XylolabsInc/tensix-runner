@@ -605,21 +605,197 @@ def rms_norm(x, w, eps, mc=None):
     return _blocked_rms_norm(x, w, eps, mc, l1, _block_columns(x, w is not None, l1))
 
 
-def _ccl_kwargs(ttnn):
+def tp_head_plan(heads: int, kv_heads: int, head_dim: int, n_chips: int):
+    """Return (local_heads, local_kv_heads, kv_slices) for TP attention head sharding, or None.
+
+    When kv_heads divides evenly across n_chips, each chip owns distinct KV heads.
+    When kv_heads < n_chips and n_chips % kv_heads == 0, each chip owns the 1 KV head
+    matching its GQA Q-head group so attention runs locally with zero pre-attention CCL.
+    """
+    if n_chips <= 1 or heads % n_chips != 0:
+        return None
+    lh = heads // n_chips
+    if (lh * head_dim) % TILE != 0:
+        return None
+    if kv_heads % n_chips == 0:
+        lkv = kv_heads // n_chips
+        if lkv >= 1 and (lkv * head_dim) % TILE == 0:
+            return lh, lkv, [(r * lkv, (r + 1) * lkv) for r in range(n_chips)]
+    if kv_heads >= 1 and n_chips % kv_heads == 0:
+        rep = n_chips // kv_heads
+        lkv = 1
+        if (lkv * head_dim) % TILE == 0:
+            return lh, lkv, [(r // rep, r // rep + 1) for r in range(n_chips)]
+    return None
+
+
+def _is_blackhole(device) -> bool:
+    if device is None:
+        return False
+    try:
+        arch = device.arch()
+        return "blackhole" in str(arch).lower()
+    except Exception:
+        return False
+
+
+def _ccl_kwargs(ttnn, *, op="all_gather", n_chips=1, device=None):
     kw = {}
     links_s = os.environ.get("TENSIX_CCL_LINKS", "").strip()
     if links_s:
         kw["num_links"] = int(links_s)
+    elif n_chips == 4 and (device is None or _is_blackhole(device)):
+        kw["num_links"] = 2
     topo_s = os.environ.get("TENSIX_CCL_TOPOLOGY", "").strip().lower()
     if topo_s == "linear" and hasattr(ttnn, "Topology"):
         kw["topology"] = ttnn.Topology.Linear
     elif topo_s == "ring" and hasattr(ttnn, "Topology"):
         kw["topology"] = ttnn.Topology.Ring
+    elif n_chips == 4 and hasattr(ttnn, "Topology"):
+        # Ring gives 2-hop bidirectional all_gather on FABRIC_1D_RING; keep Linear for all_reduce
+        # (multi-row prefill reduce_scatter_minimal_direct requires Linear).
+        kw["topology"] = ttnn.Topology.Ring if op == "all_gather" else ttnn.Topology.Linear
+    if op == "all_reduce" and hasattr(ttnn, "Topology") and kw.get("topology") == ttnn.Topology.Ring:
+        kw["topology"] = ttnn.Topology.Linear
     return kw
+
+
+def all_reduce_fast(y_local, *, residual=None, residual2=None, mc=None):
+    """Sum-reduce a row-parallel partial tensor across mesh chips (deallocates y_local).
+
+    On 4-chip single-row BF16 TILE decode, uses L1 all_gather + 0-sem FPU reduce4 (optionally
+    fusing a BF16 residual add) instead of stock all_reduce.
+    """
+    import ttnn
+    from .device import chips
+
+    dev = y_local.device() if hasattr(y_local, "device") else None
+    n_chips = chips(dev) if dev is not None else 2
+    out_mc = mc or ttnn.DRAM_MEMORY_CONFIG
+    if n_chips <= 1:
+        y = y_local if y_local.memory_config() == out_mc else ttnn.to_memory_config(y_local, out_mc)
+        if y is not y_local:
+            ttnn.deallocate(y_local)
+        if residual is not None:
+            z = ttnn.add(residual, y, memory_config=out_mc)
+            ttnn.deallocate(y)
+            y = z
+        if residual2 is not None:
+            z = ttnn.add(residual2, y, memory_config=out_mc)
+            ttnn.deallocate(y)
+            return z
+        return y
+
+    fa = kernels.bh_fast_aux_mod() if os.environ.get("TENSIX_CCL_FAST_R4", "1") != "0" else None
+    is_1row = (
+        n_chips == 4
+        and fa is not None
+        and y_local.dtype == ttnn.bfloat16
+        and y_local.layout == ttnn.TILE_LAYOUT
+        and math.prod(tuple(y_local.shape)[:-1]) == 1
+        and int(y_local.shape[-1]) % TILE == 0
+    )
+    if is_1row:
+        y_all = ttnn.all_gather(
+            y_local,
+            dim=len(y_local.shape) - 1,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+            **_ccl_kwargs(ttnn, op="all_gather", n_chips=n_chips, device=dev),
+        )
+        ttnn.deallocate(y_local)
+        h_dim = int(y_all.shape[-1]) // 4
+        nc = 24 if h_dim >= 3840 else 16
+        res_fused = (
+            residual is not None
+            and residual.dtype == ttnn.bfloat16
+            and residual.layout == ttnn.TILE_LAYOUT
+            and int(residual.shape[-1]) == h_dim
+            and math.prod(tuple(residual.shape)[:-1]) == 1
+        )
+        y = fa.reduce4(y_all, x_res=(residual if res_fused else None), cores=nc, memory_config=out_mc)
+        ttnn.deallocate(y_all)
+        if residual is not None and not res_fused:
+            z = ttnn.add(residual, y, memory_config=out_mc)
+            ttnn.deallocate(y)
+            y = z
+        if residual2 is not None:
+            z = ttnn.add(residual2, y, memory_config=out_mc)
+            ttnn.deallocate(y)
+            return z
+        return y
+
+    ccl_kw = _ccl_kwargs(ttnn, op="all_reduce", n_chips=n_chips, device=dev)
+    y = ttnn.all_reduce(y_local, memory_config=out_mc, **ccl_kw)
+    ttnn.deallocate(y_local)
+    if residual is not None:
+        z = ttnn.add(residual, y, memory_config=out_mc)
+        ttnn.deallocate(y)
+        y = z
+    if residual2 is not None:
+        z = ttnn.add(residual2, y, memory_config=out_mc)
+        ttnn.deallocate(y)
+        return z
+    return y
+
+
+def can_reduce_add_rmsnorm_fast(y_local, x_res, w_norm) -> bool:
+    """Whether y_local + x_res + rms_norm(w_norm) can run via fused 4-chip all_gather + bh_rar_v2."""
+    import ttnn
+    from .device import chips
+
+    if os.environ.get("TENSIX_CCL_RAR_V2", "1") == "0":
+        return False
+    dev = y_local.device() if hasattr(y_local, "device") else None
+    if dev is None or chips(dev) != 4:
+        return False
+    fa = kernels.bh_fast_aux_mod()
+    if fa is None or not hasattr(fa, "reduce_add_rmsnorm_v2"):
+        return False
+    if w_norm is None or isinstance(w_norm, _PartialNormWeight):
+        return False
+    return (
+        y_local.dtype == ttnn.bfloat16
+        and y_local.layout == ttnn.TILE_LAYOUT
+        and math.prod(tuple(y_local.shape)[:-1]) == 1
+        and int(y_local.shape[-1]) % TILE == 0
+        and x_res.dtype == ttnn.bfloat16
+        and x_res.layout == ttnn.TILE_LAYOUT
+        and int(x_res.shape[-1]) == int(y_local.shape[-1])
+        and math.prod(tuple(x_res.shape)[:-1]) == 1
+        and w_norm.dtype == ttnn.bfloat16
+        and w_norm.layout == ttnn.ROW_MAJOR_LAYOUT
+    )
+
+
+def reduce_add_rmsnorm_fast(y_local, x_res, w_norm, eps: float, *, mc=None):
+    """Fused 4-chip all_gather + reduce4 + residual add + RMSNorm -> (x_new, h_norm). Deallocates y_local."""
+    import ttnn
+
+    out_mc = mc or ttnn.L1_MEMORY_CONFIG
+    if can_reduce_add_rmsnorm_fast(y_local, x_res, w_norm):
+        fa = kernels.bh_fast_aux_mod()
+        l1 = ttnn.L1_MEMORY_CONFIG
+        x_l1 = x_res if x_res.memory_config().buffer_type == ttnn.BufferType.L1 else ttnn.to_memory_config(x_res, l1)
+        y_all = ttnn.all_gather(
+            y_local,
+            dim=len(y_local.shape) - 1,
+            memory_config=l1,
+            **_ccl_kwargs(ttnn, op="all_gather", n_chips=4, device=(y_local.device() if hasattr(y_local, "device") else None)),
+        )
+        ttnn.deallocate(y_local)
+        x_new, h_norm = fa.reduce_add_rmsnorm_v2(y_all, x_l1, w_norm, eps, memory_config=out_mc)
+        ttnn.deallocate(y_all)
+        if x_l1 is not x_res:
+            ttnn.deallocate(x_l1)
+        return x_new, h_norm
+    s = all_reduce_fast(y_local, residual=x_res, mc=out_mc)
+    h = rms_norm(s, w_norm, eps, out_mc)
+    return s, h
 
 
 def linear(x, w, fidelity="hifi4", mc=None, *, residual=None, residual2=None, reduce=True, dense_out=False):
     import ttnn
+    from .device import chips
 
     if isinstance(w, kernels.Weight):
         out_mc = mc or ttnn.DRAM_MEMORY_CONFIG
@@ -651,11 +827,12 @@ def linear(x, w, fidelity="hifi4", mc=None, *, residual=None, residual2=None, re
             y_local = w(x, fidelity, loc_mc, dense_out=dense_out)
             if not reduce and is_row:
                 return y_local
-            ccl_kw = _ccl_kwargs(ttnn)
             if is_row:
-                y = ttnn.all_reduce(y_local, memory_config=out_mc, **ccl_kw)
-            else:
-                y = ttnn.all_gather(y_local, dim=len(y_local.shape) - 1, memory_config=out_mc, **ccl_kw)
+                return all_reduce_fast(y_local, residual=residual, residual2=residual2, mc=out_mc)
+            dev_x = x.device() if hasattr(x, "device") else None
+            n_chips = chips(dev_x) if dev_x is not None else 2
+            ccl_kw = _ccl_kwargs(ttnn, op="all_gather", n_chips=n_chips, device=dev_x)
+            y = ttnn.all_gather(y_local, dim=len(y_local.shape) - 1, memory_config=out_mc, **ccl_kw)
             ttnn.deallocate(y_local)
             if residual is not None:
                 z = ttnn.add(residual, y, memory_config=out_mc)
@@ -696,7 +873,13 @@ def linear(x, w, fidelity="hifi4", mc=None, *, residual=None, residual2=None, re
         **({"program_config": program} if program is not None else {}),
     )
     if split:
-        y = ttnn.all_gather(y, dim=3, memory_config=mc or ttnn.DRAM_MEMORY_CONFIG, **_ccl_kwargs(ttnn))
+        dev_y = y.device() if hasattr(y, "device") else None
+        y = ttnn.all_gather(
+            y,
+            dim=3,
+            memory_config=mc or ttnn.DRAM_MEMORY_CONFIG,
+            **_ccl_kwargs(ttnn, op="all_gather", n_chips=(chips(dev_y) if dev_y is not None else 2), device=dev_y),
+        )
     if residual is not None:
         z = ttnn.add(residual, y, memory_config=mc or ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(y)
@@ -820,6 +1003,26 @@ class SwiGLU:
         self._glu_weight = None
         layout = {"interleaved": True} if interleaved else {}
         n_chips = chips(device)
+        pad_tp = (
+            n_chips > 1
+            and not interleaved
+            and kernels.enabled()
+            and kernels.fast_linear_mod() is not None
+            and fmts[0] == fmts[1]
+            and gate.shape == up.shape
+            and gate.shape[0] == down.shape[1]
+            and gate.shape[0] % TILE == 0
+            and gate.shape[1] % TILE == 0
+            and gate.shape[0] % (TILE * n_chips) != 0
+            and os.environ.get("TENSIX_MESH_FAST_LINEAR", "1") != "0"
+            and os.environ.get("TENSIX_MESH_ROW_DOWN", "1") != "0"
+        )
+        if pad_tp:
+            rem = gate.shape[0] % (TILE * n_chips)
+            pad = (TILE * n_chips) - rem
+            gate = torch.nn.functional.pad(gate, (0, 0, 0, pad))
+            up = torch.nn.functional.pad(up, (0, 0, 0, pad))
+            down = torch.nn.functional.pad(down, (0, pad, 0, 0))
         mesh_ok = n_chips == 1 or (
             gate.shape[0] % (TILE * n_chips) == 0
             and os.environ.get("TENSIX_MESH_FAST_LINEAR", "1") != "0"
@@ -852,6 +1055,25 @@ class SwiGLU:
     def _fidelity(self, fmt):
         return fidelity_for(fmt, bfp4_lofi=True) if self.bfp4_lofi else fidelity_for(fmt)
 
+    def can_call_local_row(self) -> bool:
+        return (
+            self._glu_weight is not None
+            and getattr(self._glu_weight, "mesh_split", False)
+            and isinstance(self.down, kernels.Weight)
+            and getattr(self.down, "mesh_split", False)
+            and getattr(self.down, "mesh_axis", "col") == "row"
+        )
+
+    def call_local(self, x, *, mc=None):
+        """Run sharded GLU + local row-parallel down_proj (before all-reduce)."""
+        import ttnn
+
+        out_mc = mc or (ttnn.L1_MEMORY_CONFIG if x.shape[-2] <= TILE else ttnn.DRAM_MEMORY_CONFIG)
+        a = self._glu_weight.call_glu(x, self._fidelity(self.fmts[0]), self._glu_act, out_mc)
+        y_local = self.down(a, self._fidelity(self.fmts[2]), out_mc)
+        ttnn.deallocate(a)
+        return y_local
+
     def __call__(self, x, *, residual=None, mc=None, reduce=True, dense_out=False):
         import ttnn
 
@@ -866,7 +1088,13 @@ class SwiGLU:
                     a_local = self._glu_weight.call_glu(
                         x, self._fidelity(self.fmts[0]), self._glu_act, out_mc
                     )
-                    a = ttnn.all_gather(a_local, dim=3, memory_config=out_mc, **_ccl_kwargs(ttnn))
+                    dev_a = a_local.device() if hasattr(a_local, "device") else None
+                    a = ttnn.all_gather(
+                        a_local,
+                        dim=3,
+                        memory_config=out_mc,
+                        **_ccl_kwargs(ttnn, op="all_gather", n_chips=(chips(dev_a) if dev_a is not None else 2), device=dev_a),
+                    )
                     ttnn.deallocate(a_local)
             else:
                 a = self._glu_weight.call_glu(

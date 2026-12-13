@@ -160,7 +160,7 @@ class Ling32StrataMoELayer:
             and os.environ.get("STRATA_FAST_ROUTER", "0") == "1"
             and n_sh >= 1
             and (self.k + n_sh) <= 16
-            and (sh_limit is None or abs(float(sh_limit) - self.exp_limit) < 1e-6)
+            and abs((0.0 if sh_limit is None else float(sh_limit)) - self.exp_limit) < 1e-6
         )
         self.k_decode = self.k + n_sh if self.fuse_shared else self.k
         extra_exps = None
@@ -247,8 +247,8 @@ class Ling32StrataMoELayer:
             if not reduce:
                 return y_loc
             return sm.reduce_sum_mesh(y_loc, self.chips)
-        yr = self._run_routed_row(x1, reduce=True)
-        ys = self.shared_mlp(x1, rows=1)
+        yr = self._run_routed_row(x1, reduce=reduce)
+        ys = self.shared_mlp(x1, rows=1, reduce=reduce)
         out = ttnn.add(yr, ys)
         ttnn.deallocate(yr); ttnn.deallocate(ys)
         return out
@@ -304,8 +304,12 @@ class Ling32DecoderLayer:
         self.in_norm = ops.norm_weight(dev, st.get(p + "input_layernorm.weight"), offset=0.0)
         self.post_norm = ops.norm_weight(dev, st.get(p + "post_attention_layernorm.weight"), offset=0.0)
 
-        grp = int(c.get("layer_group_size", 6))
-        self.is_mla = ((layer_id + 1) % grp == 0)
+        ltypes = c.get("layer_types")
+        if isinstance(ltypes, list) and layer_id < len(ltypes):
+            self.is_mla = (str(ltypes[layer_id]).lower() in ("full_attention", "mla", "attention"))
+        else:
+            grp = int(c.get("layer_group_size", 6))
+            self.is_mla = ((layer_id + 1) % grp == 0)
         ap = p + "attention."
         if self.is_mla:
             self.attn = BlackholeAbsorbedMLA(
@@ -502,6 +506,8 @@ class Ling32StageHost:
         if self.chips > 1:
             ef = ttnn.all_gather(e4, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(e4); e4 = ef
+        if rows == 1:
+            e4 = ttnn.fill_implicit_tile_padding(e4, 0.0)
         return ops.rows(e4, rows)
 
     def release_trace(self):
@@ -519,12 +525,25 @@ class Ling32StageHost:
             except Exception: pass
             self._trace_out = None
 
+    def reset_states(self):
+        import ttnn
+        for lay in self.layers.values():
+            if not lay.is_mla:
+                zs = ttnn.zeros_like(lay.attn.state); ttnn.copy(zs, lay.attn.state); ttnn.deallocate(zs)
+                for s in getattr(lay.attn, "conv_ring", ()):
+                    zr = ttnn.zeros_like(s); ttnn.copy(zr, s); ttnn.deallocate(zr)
+                if getattr(lay.attn, "conv_state_3d", None) is not None:
+                    zc = ttnn.zeros_like(lay.attn.conv_state_3d); ttnn.copy(zc, lay.attn.conv_state_3d); ttnn.deallocate(zc)
+
     def prefill_stage(self, tokens: list[int], x_host_bf16: torch.Tensor | None, dump_layers: set[int] | None = None, return_logits: bool = False):
         import ttnn
         from tensix_runner import ops
 
-        self.release_trace()
         n = len(tokens)
+        if n <= 0 or n > self.max_seq:
+            raise ValueError(f"prefill length {n} out of bounds [1, {self.max_seq}]")
+        self.release_trace()
+        self.reset_states()
         t_pad = ((n + TILE - 1) // TILE) * TILE
         dumps: dict[str, torch.Tensor] = {}
         if self.has_embed:
@@ -630,25 +649,32 @@ class Ling32StageHost:
 
     def decode_stage(self, token: int, pos: int, x_host_bf16: torch.Tensor | None):
         import ttnn
+        if pos < 0 or pos >= self.max_seq:
+            raise ValueError(f"decode pos {pos} out of bounds [0, {self.max_seq})")
         if self.use_trace and not self._trace_failed:
             if self._trace is None:
+                self._trace_in = list(self._decode_inputs(token, pos, x_host_bf16, device=True))
                 try:
-                    self._trace_in = list(self._decode_inputs(token, pos, x_host_bf16, device=True))
                     oe = self._decode_body(*self._trace_in)
                     res = self._read_out(oe); ttnn.deallocate(oe)
+                except Exception:
+                    self.release_trace()
+                    raise
+                try:
                     tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                    self._trace = tid
                     try:
                         self._trace_out = self._decode_body(*self._trace_in)
                     finally:
                         ttnn.end_trace_capture(self.device, tid, cq_id=0)
-                    self._trace = tid
                     return res
                 except Exception as e:
                     print(f"  [LING32 TRACE FALLBACK -> EAGER] L{self.layer_ids[0]}..{self.layer_ids[-1]}: {e}", flush=True)
                     self.release_trace()
                     self._trace_failed = True
-                    if "res" in locals():
-                        return res
+                    if getattr(self, "strict_trace", False):
+                        raise
+                    return res
             else:
                 for h, d in zip(self._decode_inputs(token, pos, x_host_bf16, device=False), self._trace_in):
                     ttnn.copy_host_to_device_tensor(h, d)
@@ -787,6 +813,7 @@ def main():
             Ling32Store(str(store)), direct_dev, sp["layers"],
             chips=4, has_embed=True, has_head=True, max_seq=args.max_seq, use_trace=args.trace,
         )
+        direct_stage.strict_trace = bool(args.bench and args.trace)
         stage_dram["stage_0"] = dram_usage_summary(direct_dev)
         load_s = time.perf_counter() - t_load0
         print(f"[LING32 4-CHIP TP4+EP4 READY in {load_s:.1f}s] dram={stage_dram['stage_0']}", flush=True)
@@ -896,7 +923,11 @@ def main():
 
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out_json).write_text(json.dumps({
-            "model": "inclusionAI/Ling-3.2-air", "mode": args.mode, "trace": args.trace, "load_s": round(load_s, 2),
+            "model": "inclusionAI/Ling-3.2-air", "mode": args.mode,
+            "trace": bool(args.trace and (direct_stage is None or (direct_stage._trace is not None and not direct_stage._trace_failed))),
+            "trace_requested": bool(args.trace),
+            "trace_failed": bool(direct_stage is not None and direct_stage._trace_failed),
+            "load_s": round(load_s, 2),
             "stage_dram": stage_dram, "prompt_tokens": len(prompt_ids), "generated_ids": gen, "generated_text": text,
             "prefill_ms": round(dt_pf * 1000.0, 2), "decode_median_ms": round(statistics.median(steady), 2),
             "decode_steady_tok_s": round(1000.0 / (sum(steady) / len(steady)), 2), "power_gen": pwr_gen, "bench": bench,

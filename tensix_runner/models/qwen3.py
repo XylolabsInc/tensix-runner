@@ -51,19 +51,22 @@ class Qwen3Layer:
         from ..device import chips
 
         n_chips = chips(dev)
-        self.head_sharded = (
-            n_chips > 1
-            and type(self) is Qwen3Layer
-            and not self._norm_after_rope
-            and self.window is None
-            and c.heads % n_chips == 0
-            and c.kv_heads % n_chips == 0
-            and (c.heads // n_chips) * c.head_dim % TILE == 0
-            and (c.kv_heads // n_chips) * c.head_dim % TILE == 0
-            and os.environ.get("TENSIX_MESH_HEAD_SHARD", "1") != "0"
+        plan = (
+            ops.tp_head_plan(c.heads, c.kv_heads, c.head_dim, n_chips)
+            if (
+                n_chips > 1
+                and type(self) is Qwen3Layer
+                and not self._norm_after_rope
+                and self.window is None
+                and os.environ.get("TENSIX_MESH_HEAD_SHARD", "1") != "0"
+            )
+            else None
         )
-        self.local_heads = c.heads // n_chips if self.head_sharded else c.heads
-        self.local_kv_heads = c.kv_heads // n_chips if self.head_sharded else c.kv_heads
+        self.head_sharded = plan is not None
+        if self.head_sharded:
+            self.local_heads, self.local_kv_heads, self._kv_slices = plan
+        else:
+            self.local_heads, self.local_kv_heads, self._kv_slices = c.heads, c.kv_heads, None
         self.wqkv = self._load_qkv(p, fmt)
         self.o_fmt = fmt("self_attn.o_proj")
         g = ex.get
@@ -152,9 +155,10 @@ class Qwen3Layer:
         q_w, k_w, v_w = [self._projection_weight(prefix, f"self_attn.{n}_proj") for n in "qkv"]
         if getattr(self, "head_sharded", False):
             n_chips = chips(self.model.device)
+            hd = self.model.cfg.head_dim
             qs = q_w.chunk(n_chips, dim=0)
-            ks = k_w.chunk(n_chips, dim=0)
-            vs = v_w.chunk(n_chips, dim=0)
+            ks = [k_w[s0 * hd : s1 * hd] for s0, s1 in self._kv_slices]
+            vs = [v_w[s0 * hd : s1 * hd] for s0, s1 in self._kv_slices]
             wqkv = torch.cat([torch.cat((qs[r], ks[r], vs[r]), dim=0) for r in range(n_chips)], dim=0)
         else:
             wqkv = torch.cat([q_w, k_w, v_w])
@@ -267,7 +271,7 @@ class Qwen3Layer:
         ttnn.deallocate(a)
         return self._rest(x, o)
 
-    def decode(self, x, cos, sin, pos, mcs, q_scale=None, *, h_in=None, next_norm=None):
+    def decode(self, x, cos, sin, pos, mcs, q_scale=None, *, h_in=None, h_pre=None, next_norm=None):
         """x [1, 1, 32, dim] (row 0 the token) at the position in pos (int32 [1] on the device)."""
         import ttnn
 
@@ -275,6 +279,9 @@ class Qwen3Layer:
         users = mcs["users"]  # one decode row, or a verify's T rows as T users
         if h_in is not None:
             qkv = self._project_qkv(h_in, decode=True)
+        elif h_pre is not None:
+            qkv = self._project_qkv(h_pre, decode=True)
+            ttnn.deallocate(h_pre)
         else:
             if users == 1 and isinstance(self.wqkv, kernels.Weight) and type(self) is Qwen3Layer:
                 h = ops.rows(ops.rms_norm(x, self.attn_norm, c.eps, ttnn.L1_MEMORY_CONFIG), 1)
@@ -434,11 +441,12 @@ class Qwen3Layer:
         o = ops.join_heads(a, lh)
         ttnn.deallocate(a)
         o = ops.rows(ttnn.to_memory_config(o, ttnn.DRAM_MEMORY_CONFIG), users)
-        return self._rest(x, o)
+        return self._rest(x, o, next_norm=next_norm)
 
     def _rest(self, x, o, *, next_norm=None):
         """The output projection, the residual adds and the MLP."""
         import ttnn
+        from ..device import chips
 
         c = self.model.cfg
         n = x.shape[-2]  # both sides of each add at x's rows
@@ -507,15 +515,44 @@ class Qwen3Layer:
                 ttnn.deallocate(s)
                 return x_new, h_next
         if fuse_res:
+            if (
+                n == 1
+                and chips(x.device()) == 4
+                and getattr(self.wo, "mesh_split", False)
+                and getattr(self.wo, "mesh_axis", "col") == "row"
+            ):
+                l1 = ttnn.L1_MEMORY_CONFIG
+                y_att = self.wo(o, ops.fidelity_for(self.o_fmt), l1)
+                ttnn.deallocate(o)
+                s, h = ops.reduce_add_rmsnorm_fast(y_att, x, self.mlp_norm, c.eps, mc=l1)
+                ttnn.deallocate(x)
+                if next_norm is not None and self.mlp.can_call_local_row():
+                    y_mlp = self.mlp.call_local(h, mc=l1)
+                    ttnn.deallocate(h)
+                    x_next, h_next = ops.reduce_add_rmsnorm_fast(y_mlp, s, next_norm, c.eps, mc=l1)
+                    ttnn.deallocate(s)
+                    return x_next, h_next
+                out_mc = l1 if next_norm is not None else ttnn.DRAM_MEMORY_CONFIG
+                out = self.mlp(h, residual=s, mc=out_mc)
+                ttnn.deallocate(h)
+                ttnn.deallocate(s)
+                return (out, None) if next_norm is not None else out
             res_mc = ttnn.L1_MEMORY_CONFIG if (n == 1 and x.memory_config().buffer_type == ttnn.BufferType.L1) else None
             s = ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt), res_mc, residual=x)
             ttnn.deallocate(o)
             ttnn.deallocate(x)
             h = ops.rms_norm(s, self.mlp_norm, c.eps, ttnn.L1_MEMORY_CONFIG)
+            if next_norm is not None and n == 1 and chips(s.device()) == 4 and self.mlp.can_call_local_row():
+                l1 = ttnn.L1_MEMORY_CONFIG
+                y_mlp = self.mlp.call_local(h, mc=l1)
+                ttnn.deallocate(h)
+                x_next, h_next = ops.reduce_add_rmsnorm_fast(y_mlp, s, next_norm, c.eps, mc=l1)
+                ttnn.deallocate(s)
+                return x_next, h_next
             out = self.mlp(h, residual=s, mc=res_mc)
             ttnn.deallocate(h)
             ttnn.deallocate(s)
-            return out
+            return (out, None) if next_norm is not None else out
         y = ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt))
         y = ops.rows(ops.scale(y, c.residual_multiplier), n)
         ttnn.deallocate(o)
@@ -532,7 +569,7 @@ class Qwen3Layer:
         out = ttnn.add(s, m)
         ttnn.deallocate(m)
         ttnn.deallocate(s)
-        return out
+        return (out, None) if next_norm is not None else out
 
 
 def _check_llama_decoder(tc, family="the Llama family"):
@@ -864,7 +901,31 @@ class Qwen3:
             scale = ()
         else:
             cos, sin, *scale = self._decode_position(idx, mcs["rope"])
-        for i in sorted(self.layers):
+        from ..device import chips
+
+        order = sorted(self.layers)
+        if (
+            users == 1
+            and chips(self.device) == 4
+            and not scale
+            and order
+            and all(
+                type(self.layers[i]) is Qwen3Layer
+                or getattr(self.layers[i], "_supports_rar_v2", False)
+                for i in order
+            )
+            and os.environ.get("TENSIX_CCL_RAR_V2", "1") != "0"
+        ):
+            h_pre = None
+            for idx_k, i in enumerate(order):
+                nxt = self.layers[order[idx_k + 1]].attn_norm if idx_k + 1 < len(order) else None
+                res = self.layers[i].decode(x, cos, sin, cur, mcs, h_pre=h_pre, next_norm=nxt)
+                if nxt is not None:
+                    x, h_pre = res
+                else:
+                    x, h_pre = res, None
+            return x
+        for i in order:
             x = self.layers[i].decode(x, cos, sin, cur, mcs, *scale)
         return x
 

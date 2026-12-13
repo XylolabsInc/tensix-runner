@@ -533,13 +533,12 @@ class BlackholeSigmoidGroupRouter:
             # Threshold at the topk_group-th largest group score: mask groups < threshold!
             g_row = ttnn.reshape(g_sum, (1, 1, 1, self.n_group))
             g_topv, _ = ttnn.topk(g_row, k=self.topk_group, dim=-1, largest=True, sorted=True, stable=True)
-            ttnn.deallocate(g_sum)
             g_topv_rm = ttnn.to_layout(g_topv, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(g_topv)
             thr_rm = ttnn.slice(g_topv_rm, [0, 0, 0, self.topk_group - 1], [1, 1, 1, self.topk_group])
             ttnn.deallocate(g_topv_rm)
             thr = ttnn.to_layout(thr_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(thr_rm)
             g_col = ttnn.reshape(g_row, (1, 1, self.n_group, 1))
-            keep_g = ttnn.ge(g_col, thr); ttnn.deallocate(thr); ttnn.deallocate(g_col)
+            keep_g = ttnn.ge(g_col, thr); ttnn.deallocate(thr); ttnn.deallocate(g_col); ttnn.deallocate(g_sum)
             # Broadcast [1, 1, n_group, 1] -> [1, 1, n_group, g_sz], mask rejected groups to -1e9
             c_g2 = ttnn.to_layout(c_g_rm, ttnn.TILE_LAYOUT); ttnn.deallocate(c_g_rm)
             neg_inf = ttnn.full_like(c_g2, -1e9)
@@ -818,25 +817,26 @@ class BlackholeKDA:
         out = ttnn.multiply(x_1_h_1_d, inv); ttnn.deallocate(inv)
         return out
 
-    def _proj_all_local(self, x):
+    def _proj_all_local(self, x, *, is_prefill: bool = False):
         """Project (qkv, f_eff, g, b) locally on each chip (0 CCLs when head_parallel!)."""
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
 
         fid = ops.fidelity_for(self.fmt)
+        fid_qkv = ops.fidelity_for(getattr(self, "kda_qkv_fmt", self.fmt))
         R = int(x.shape[-2])
         if self.head_parallel:
             ql = self.qkv_loc
             if self.w_qkvfgb is not None:
-                all6 = tp4.local_linear(x, self.w_qkvfgb, fid)
+                all6 = tp4.local_linear(x, self.w_qkvfgb, fid_qkv)
                 qkv = ttnn.slice(all6, [0, 0, 0, 0], [1, 1, R, 3 * ql])
                 f_raw = ttnn.slice(all6, [0, 0, 0, 3 * ql], [1, 1, R, 4 * ql])
                 g = ttnn.slice(all6, [0, 0, 0, 4 * ql], [1, 1, R, 5 * ql])
                 b = ttnn.slice(all6, [0, 0, 0, 5 * ql], [1, 1, R, 5 * ql + TILE])
                 ttnn.deallocate(all6)
                 import os as _os
-                if R == 1 and _os.environ.get("STRATA_FAST_AUX", "0") == "1":
+                if R == 1 and not is_prefill and _os.environ.get("STRATA_FAST_AUX", "0") == "1":
                     return qkv, f_raw, g, b
                 f_f32 = ttnn.typecast(f_raw, ttnn.float32); ttnn.deallocate(f_raw)
                 f_add = ttnn.add(f_f32, self.dt_bias_loc); ttnn.deallocate(f_f32)
@@ -858,7 +858,7 @@ class BlackholeKDA:
                 f_raw = tp4.local_linear(fa, self.w_fb, fid); ttnn.deallocate(fa)
                 g = tp4.local_linear(ga, self.w_gb, fid); ttnn.deallocate(ga)
             import os as _os
-            if R == 1 and _os.environ.get("STRATA_FAST_AUX", "0") == "1":
+            if R == 1 and not is_prefill and _os.environ.get("STRATA_FAST_AUX", "0") == "1":
                 b = tp4.local_linear(x, self.w_b, "hifi4")
                 return qkv, f_raw, g, b
             # Pre-scale f_raw in FP32 -> BF16 so gdn_verify uses uniform a=1.0, dt_bias=0 across all chips!
@@ -1104,7 +1104,7 @@ class BlackholeKDA:
 
         t = int(x.shape[-2])
         x_in = x if self.use_fused_kda else ops.rows(x, real_n)
-        qkv_all, f_all, g_all, b_all = self._proj_all_local(x_in)
+        qkv_all, f_all, g_all, b_all = self._proj_all_local(x_in, is_prefill=True)
 
         if self.use_fused_kda:
             # Chunked R=28 native multicore KDA prefill (19 launches for pp512 instead of 512!)

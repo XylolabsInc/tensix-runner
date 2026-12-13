@@ -180,6 +180,17 @@ def kernel_pack_mesh(ex, layer, c, device, n_chips):
         down[e] = down_slice[e]
 
     i_full = c.intermediate
+    i_pad = ((i_full + n_chips * TILE - 1) // (n_chips * TILE)) * (n_chips * TILE)
+    if i_pad > i_full:
+        pad = i_pad - i_full
+        up_p = torch.nn.functional.pad(gu[:, :, :i_full], (0, pad))
+        gt_p = torch.nn.functional.pad(gu[:, :, i_full:], (0, pad))
+        gu = torch.cat([up_p, gt_p], dim=2).contiguous()
+        down = torch.nn.functional.pad(down, (0, 0, 0, pad)).contiguous()
+        ub_p = torch.nn.functional.pad(gu_bias[:, :i_full], (0, pad))
+        gb_p = torch.nn.functional.pad(gu_bias[:, i_full:], (0, pad))
+        gu_bias = torch.cat([ub_p, gb_p], dim=1).contiguous()
+        i_full = i_pad
     i_loc = i_full // n_chips
     kw_dt = {"dtype": dtype} if fmt == "bfp8" else {}
     hosts = []
@@ -423,7 +434,7 @@ class Experts:
         if kernels.enabled() and fmt in ("bfp4", "bfp8") and ex.formats[layer, EXPERT_DOWN] == fmt:
             if (
                 n_chips > 1
-                and c.intermediate % (n_chips * TILE) == 0
+                and c.intermediate % TILE == 0
                 and os.environ.get("TENSIX_MESH_MOE_TP", "1") != "0"
             ):
                 from moe import moe8 as _m8
@@ -652,13 +663,19 @@ class Experts:
                             ttnn.deallocate(ids)
                             ttnn.deallocate(scores)
                             return x_new, h_next
-                        y_sum = ttnn.all_reduce(y, memory_config=l1, **ops._ccl_kwargs(ttnn))
-                        ttnn.deallocate(y)
-                        y = y_sum
-                        if fuse_db and residual is not None:
-                            y_res = ttnn.add(residual, y, memory_config=l1)
-                            ttnn.deallocate(y)
-                            y = y_res
+                        if fuse_db and residual is not None and next_norm is not None and next_eps is not None and getattr(self, "mesh_chips", 0) == 4:
+                            x_new, h_next = ops.reduce_add_rmsnorm_fast(
+                                y, residual, next_norm, next_eps, mc=l1
+                            )
+                            ttnn.deallocate(h)
+                            ttnn.deallocate(ids)
+                            ttnn.deallocate(scores)
+                            return x_new, h_next
+                        y = ops.all_reduce_fast(
+                            y,
+                            residual=(residual if fuse_db else None),
+                            mc=l1,
+                        )
                     fused_bias_res = fuse_db
                 except (ImportError, ValueError, TypeError):
                     if h is not None:
@@ -679,11 +696,15 @@ class Experts:
                     memory_config=l1,
                 )
                 y = moe8.down(h, self.pack, ids, PICKS, kw=dn_kw, fidelity="hifi3")
+                if getattr(self, "mesh_tp", False):
+                    y = ops.all_reduce_fast(y, mc=l1)
             ttnn.deallocate(h)
             if fused_bias_res:
                 ttnn.deallocate(ids)
                 ttnn.deallocate(scores)
                 return y
+            if logits is None:
+                logits = self.logits(x)
             coeffs = _scatter(logits, ids, scores, mc=l1)
             ttnn.deallocate(ids)
             ttnn.deallocate(scores)
@@ -693,7 +714,8 @@ class Experts:
                 ttnn.deallocate(coeffs)
                 ttnn.deallocate(y)
             else:
-                bias_y = ops.linear(coeffs, self.down_bias, mc=l1)
+                db_t = getattr(self, "down_bias_rep", self.down_bias) if getattr(self, "mesh_tp", False) else self.down_bias
+                bias_y = ops.linear(coeffs, db_t, mc=l1)
                 ttnn.deallocate(coeffs)
                 out = ttnn.add(y, bias_y, memory_config=l1)
                 ttnn.deallocate(y)
@@ -724,9 +746,7 @@ class Experts:
             rows_per_call=ROWS_PER_CALL,
         )
         if getattr(self, "mesh_tp", False):
-            y_sum = ttnn.all_reduce(y, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn))
-            ttnn.deallocate(y)
-            y = y_sum
+            y = ops.all_reduce_fast(y, mc=ttnn.DRAM_MEMORY_CONFIG)
         y = moe_grouped.add_down_bias(
             y, buffers, getattr(self, "down_bias_rep", self.down_bias), PICKS
         )

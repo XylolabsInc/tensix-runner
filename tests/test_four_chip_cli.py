@@ -37,8 +37,7 @@ class FourChipTests(unittest.TestCase):
     def test_reject_bad_combinations(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             cli.main(["bench", "unused", "--chips", "3"])
-        with self.assertRaisesRegex(SystemExit, "--kernels"):
-            cli._mesh(SimpleNamespace(chips=4, kernels="/unused"))
+        self.assertEqual(cli._mesh(SimpleNamespace(chips=4, kernels="/unused")), {"chips": 4})
         with (
             patch.dict(sys.modules, ttnn=MagicMock()),
             self.assertRaisesRegex(ValueError, "--device-id"),

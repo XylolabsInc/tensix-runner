@@ -162,8 +162,8 @@ class Glm53StrataMoELayer:
             if not reduce:
                 return y_loc
             return sm.reduce_sum_mesh(y_loc, self.chips)
-        yr = self._run_routed_row(x1, reduce=True)
-        ys = self.shared_mlp(x1, rows=1)
+        yr = self._run_routed_row(x1, reduce=reduce)
+        ys = self.shared_mlp(x1, rows=1, reduce=reduce)
         out = ttnn.add(yr, ys)
         ttnn.deallocate(yr); ttnn.deallocate(ys)
         return out
@@ -435,7 +435,6 @@ class Glm53StageHost:
 
     def reset_states(self):
         import ttnn
-        self.release_trace()
         for lay in self.layers.values():
             if not lay.is_mla:
                 zs = ttnn.zeros_like(lay.attn.state); ttnn.copy(zs, lay.attn.state); ttnn.deallocate(zs)
@@ -448,8 +447,11 @@ class Glm53StageHost:
         import ttnn
         from tensix_runner import ops
 
-        self.release_trace()
         n = len(tokens)
+        if n <= 0 or n > self.max_seq:
+            raise ValueError(f"prefill length {n} out of bounds [1, {self.max_seq}]")
+        self.release_trace()
+        self.reset_states()
         t_pad = ((n + TILE - 1) // TILE) * TILE
         dumps: dict[str, torch.Tensor] = {}
         if self.has_embed:
@@ -564,6 +566,8 @@ class Glm53StageHost:
 
     def step(self, token: int, pos: int, hyper_host_bf16: torch.Tensor | None, *, dump_layers: set[int] | None = None, ret_logits: bool = False):
         import ttnn
+        if pos < 0 or pos >= self.max_seq:
+            raise ValueError(f"decode pos {pos} out of bounds [0, {self.max_seq})")
         if dump_layers or ret_logits:
             dumps = {}
             ins = self._decode_inputs(token, pos, hyper_host_bf16, device=True)
@@ -574,19 +578,25 @@ class Glm53StageHost:
 
         if self.use_trace and not self._trace_failed:
             if self._trace is None:
+                self._trace_in = list(self._decode_inputs(token, pos, hyper_host_bf16, device=True))
                 try:
-                    self._trace_in = list(self._decode_inputs(token, pos, hyper_host_bf16, device=True))
                     oe = self._decode_body(*self._trace_in)
                     res = self._read_out(oe); ttnn.deallocate(oe)
+                except Exception:
+                    self.release_trace()
+                    raise
+                try:
                     tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                    self._trace = tid
                     try: self._trace_out = self._decode_body(*self._trace_in)
                     finally: ttnn.end_trace_capture(self.device, tid, cq_id=0)
-                    self._trace = tid
                     return res, {}
                 except Exception as e:
                     print(f"  [GLM53 TRACE FALLBACK -> EAGER] L{self.layer_ids[0]}..{self.layer_ids[-1]}: {e}", flush=True)
                     self.release_trace(); self._trace_failed = True
-                    if "res" in locals(): return res, {}
+                    if getattr(self, "strict_trace", False):
+                        raise
+                    return res, {}
             else:
                 for h, d in zip(self._decode_inputs(token, pos, hyper_host_bf16, device=False), self._trace_in):
                     ttnn.copy_host_to_device_tensor(h, d)
@@ -726,6 +736,7 @@ def main():
             Glm53Store(str(store)), direct_dev, sp["layers"],
             chips=4, has_embed=True, has_head=True, max_seq=args.max_seq, use_trace=args.trace,
         )
+        direct_stage.strict_trace = bool(args.bench and args.trace)
         stage_dram["stage_0"] = dram_usage_summary(direct_dev)
         load_s = time.perf_counter() - t_load0
         print(f"[GLM53 4-CHIP TP4+EP4 READY in {load_s:.1f}s] dram={stage_dram['stage_0']}", flush=True)
@@ -903,7 +914,11 @@ def main():
 
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out_json).write_text(json.dumps({
-            "model": "zai-org/GLM-5.3-Flash", "mode": args.mode, "trace": args.trace, "load_s": round(load_s, 2),
+            "model": "zai-org/GLM-5.3-Flash", "mode": args.mode,
+            "trace": bool(args.trace and (direct_stage is None or (direct_stage._trace is not None and not direct_stage._trace_failed))),
+            "trace_requested": bool(args.trace),
+            "trace_failed": bool(direct_stage is not None and direct_stage._trace_failed),
+            "load_s": round(load_s, 2),
             "stage_dram": stage_dram, "prompt_tokens": len(prompt_ids), "generated_ids": gen, "generated_text": text,
             "prefill_ms": round(dt_pf * 1000.0, 2), "decode_median_ms": round(statistics.median(steady), 2),
             "decode_steady_tok_s": round(1000.0 / (sum(steady) / len(steady)), 2), "power_gen": pwr_gen, "bench": bench,

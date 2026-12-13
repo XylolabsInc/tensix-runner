@@ -167,6 +167,26 @@ def _pow2(power):
     return ((power + 127).to(torch.int32) << 23).view(torch.float32)
 
 
+_LUTS = {}
+
+
+def _lut(fmt):
+    lut = _LUTS.get(fmt)
+    if lut is None:
+        k = BITS[fmt]
+        n_codes = 1 << (k + 1)
+        exps = torch.arange(256, dtype=torch.int32).unsqueeze(1)
+        codes = torch.arange(n_codes, dtype=torch.int32).unsqueeze(0)
+        mag = (codes & ((1 << k) - 1)).float()
+        power = exps - (127 + k - 1)
+        low = power.clamp(min=-126)
+        vals = mag * _pow2(low) * _pow2(power - low)
+        vals = torch.where(((codes >> k) == 1) & (mag != 0), -vals, vals)
+        lut = vals.to(torch.bfloat16).reshape(-1).contiguous()
+        _LUTS[fmt] = lut
+    return lut
+
+
 def _matrix(tiles, fmt, shape):
     """Packed tiles [n_tiles, tile_bytes] of a [r, c] block, row-major tile order, to bf16 [r, c]."""
     r, c = shape
@@ -176,14 +196,10 @@ def _matrix(tiles, fmt, shape):
     body = tiles[:, 64:]
     if fmt == "bfp4":
         body = torch.stack((body & 15, body >> 4), dim=-1)
-    codes = body.reshape(count, 4, FACE, FACE)
-    magnitude = (codes & ((1 << k) - 1)).float()
-    power = exponents - (127 + k - 1)
-    low = power.clamp(min=-126)
-    values = magnitude * _pow2(low) * _pow2(power - low)
-    values = torch.where(((codes >> k) == 1) & (magnitude != 0), -values, values)
-    faces = values.reshape(r // TILE, c // TILE, 2, 2, FACE, FACE)
-    return faces.permute(0, 2, 4, 1, 3, 5).reshape(r, c).to(torch.bfloat16)
+    codes = body.reshape(count, 4, FACE, FACE).to(torch.int32)
+    idx = ((exponents << (k + 1)) | codes).reshape(-1)
+    faces = _lut(fmt).index_select(0, idx).reshape(r // TILE, c // TILE, 2, 2, FACE, FACE)
+    return faces.permute(0, 2, 4, 1, 3, 5).reshape(r, c)
 
 
 def _bytes(tensor):

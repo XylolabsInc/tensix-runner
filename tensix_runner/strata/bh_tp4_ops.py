@@ -640,8 +640,11 @@ class MegatronSwiGLU:
         else:
             self.w_down = sharded_row_matrix(dev, w_down, fmt, self.chips)
 
-    def forward_partial(self, x, rows: int | None = None, *, out_mc=None, residual=None):
-        """Return local per-chip partial sum [1, 1, R, H] (+ optional fused residual) WITHOUT reducing across chips."""
+    def forward_partial(self, x, rows: int | None = None, *, out_mc=None, partial_addend=None, residual=None):
+        """Return local per-chip partial sum [1, 1, R, H] (+ optional non-replicated per-chip partial_addend) WITHOUT reducing across chips."""
+        if partial_addend is not None and residual is not None:
+            raise ValueError("pass either partial_addend or residual, not both")
+        addend = partial_addend if partial_addend is not None else residual
         import ttnn
         from tensix_runner import ops
         fid = ops.fidelity_for(self.fmt)
@@ -650,7 +653,7 @@ class MegatronSwiGLU:
             h = local_linear(x, self.w_glu, fid, mc=mc if (rows == 1) else None, glu_act=0)
             if rows is not None:
                 h = ops.rows(h, rows)
-            y_loc = local_linear(h, self.w_down, fid, mc=mc, residual=residual)
+            y_loc = local_linear(h, self.w_down, fid, mc=mc, residual=addend)
             ttnn.deallocate(h)
             return ops.rows(y_loc, rows) if rows is not None else y_loc
         r = rows if rows is not None else int(x.shape[-2])
@@ -671,7 +674,7 @@ class MegatronSwiGLU:
             h = ttnn.multiply(gs, u, memory_config=imc); ttnn.deallocate(gs); ttnn.deallocate(u)
         if rows is not None:
             h = ops.rows(h, rows)
-        y_loc = local_linear(h, self.w_down, fid, mc=mc, residual=residual)
+        y_loc = local_linear(h, self.w_down, fid, mc=mc, residual=addend)
         ttnn.deallocate(h)
         return ops.rows(y_loc, rows) if rows is not None else y_loc
 

@@ -1496,8 +1496,6 @@ def _mesh(a):
     """open_device's keyword for --chips N (N visible chips as one tensor-parallel mesh); none for
     one chip."""
     n = getattr(a, "chips", 1) or 1
-    if n > 1 and getattr(a, "kernels", None):
-        raise SystemExit("--kernels runs on one chip: drop it with --chips")
     return {"chips": n} if n > 1 else {}
 
 

@@ -6,6 +6,7 @@ The manifest groups the routed experts by projection. The index lists individual
 A TensorSpec identifies one of those matrices in both its stored and device row orders.
 """
 
+import math
 from dataclasses import dataclass
 from math import ceil, prod
 
@@ -392,11 +393,15 @@ def require_capacity(device, layout, layers, head, max_seq):
     """Refuse before uploading weights when DRAM or its largest free block cannot hold the load."""
     import ttnn
 
-    from ..device import info
+    from ..device import chips, info
 
     banks = info(device).dram_banks
+    n_chips = max(1, chips(device))
     view = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
     need, block = dram_budget(layout, layers, head, max_seq, banks, kernels.enabled())
+    if n_chips > 1:
+        need = int(math.ceil(need / n_chips * 1.25))
+        block = int(math.ceil(block / n_chips * 1.25))
     free = view.total_bytes_free_per_bank
     largest = view.largest_contiguous_bytes_free_per_bank
     if need > free or block > largest:
