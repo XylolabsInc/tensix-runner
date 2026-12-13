@@ -11,6 +11,7 @@ or call (200012) and continues across the channel boundary end (200007).
 import json
 import math
 import os
+import warnings
 
 import torch
 
@@ -834,8 +835,12 @@ class GptOss(Qwen3):
             for use_rescore in ((True, False) if want_rescore else (False,)):
                 try:
                     return None, kernels.FastHead(self.device, w, None, fmt=fmt, rescore=use_rescore)
-                except (ImportError, ValueError, RuntimeError, TypeError, MemoryError):
-                    pass
+                except (ImportError, ValueError, RuntimeError, TypeError, MemoryError) as exc:
+                    warnings.warn(
+                        f"gpt_oss: FastHead(rescore={use_rescore}) failed ({exc}); falling back",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
         from lm_head_topk.lmhead import DeviceHead
 
         return None, DeviceHead(

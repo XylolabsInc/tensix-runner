@@ -39,6 +39,47 @@ def test_moe_pack_uses_nonempty_down_shards(monkeypatch, tiles, banks, cores_per
     )
 
 
+@pytest.mark.parametrize(
+    "fmt, env_scan, rescore, want_dtype, want_fid",
+    [
+        ("bf16", "0", True, "BFP8", "hifi4"),
+        ("bfp8", "0", True, "BFP8", "hifi4"),
+        ("bfp4", "0", True, "BFP4", "lofi"),
+        ("bf16", "1", True, "BFP4", "lofi"),
+        ("bf16", "1", False, "BFP8", "hifi4"),
+    ],
+)
+def test_fast_head_scan_dtype_honors_bf16_and_env_override(
+    monkeypatch, fmt, env_scan, rescore, want_dtype, want_fid
+):
+    captured = {}
+
+    class StubFastDeviceHead:
+        n_chips = 1
+
+        def __init__(self, device, w, **kw):
+            captured.update(kw)
+
+    monkeypatch.setenv("TENSIX_FAST_HEAD_BFP4_SCAN", env_scan)
+    monkeypatch.setitem(
+        sys.modules,
+        "ttnn",
+        SimpleNamespace(bfloat4_b="BFP4", bfloat8_b="BFP8"),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "lm_head_topk.fast_head",
+        SimpleNamespace(FastDeviceHead=StubFastDeviceHead),
+    )
+    dev = SimpleNamespace(
+        compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10),
+        dram_grid_size=lambda: SimpleNamespace(x=8, y=1),
+    )
+    kernels.FastHead(dev, torch.zeros((64, 64), dtype=torch.bfloat16), fmt=fmt, rescore=rescore)
+    assert captured["dtype"] == want_dtype
+    assert captured["fidelity"] == want_fid
+
+
 @pytest.mark.device
 @pytest.mark.parametrize("fmt, out_dim", [("bfp4", 1024), ("bfp8", 1024), ("bf16", 96)])
 @pytest.mark.parametrize("rows", [1, 32])

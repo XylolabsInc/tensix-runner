@@ -764,3 +764,23 @@ def test_fused_attention_axes_and_biases(checkpoint, monkeypatch):
     assert torch.equal(layer.sink.flatten(), 8 * sinks)
     assert torch.equal(layer.decode_sink[: c.heads, 0], 8 * sinks)
     assert not layer.decode_sink[:, 1:].any()
+
+
+def test_load_head_warns_on_fast_head_rescore_fallback(checkpoint, monkeypatch):
+    ex = Export(checkpoint)
+    c = family.GptOssConfig(ex.text_config)
+    model = object.__new__(family.GptOss)
+    model.export, model.cfg, model.device = ex, c, object()
+    monkeypatch.setattr(kernels, "enabled", lambda: True)
+    calls = []
+
+    def fake_fast_head(dev, w, table, *, fmt, rescore):
+        calls.append(rescore)
+        if rescore:
+            raise MemoryError("insufficient DRAM for rescore table")
+        return SimpleNamespace(rescore=False)
+
+    monkeypatch.setattr(kernels, "FastHead", fake_fast_head)
+    with pytest.warns(RuntimeWarning, match=r"FastHead\(rescore=True\) failed"):
+        head, khead = model._load_head()
+    assert head is None and khead.rescore is False and calls == [True, False]
