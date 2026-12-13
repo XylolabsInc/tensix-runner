@@ -245,13 +245,21 @@ class Weight:
         )
         return weight
 
-    def __call__(self, x, fidelity, mc, *, out32=False):
+    def __call__(self, x, fidelity, mc, *, out32=False, residual=None, residual2=None):
         import ttnn
 
         fast = getattr(self, "_fast", None)
         if fast is not None:
             fl = fast_linear_mod()
-            return fl.matmul(x, fast, fidelity=fidelity, memory_config=mc, out32=out32)
+            return fl.matmul(
+                x,
+                fast,
+                residual=residual,
+                residual2=residual2,
+                fidelity=fidelity,
+                memory_config=mc,
+                out32=out32,
+            )
         options = {"out32": True} if out32 else {}
         y = _STATE["dr"].matmul(x, self.t, None, fidelity=fidelity, memory_config=mc, **options)
         if y.shape[-1] != self.n:  # padding columns of a bank count that does not divide out

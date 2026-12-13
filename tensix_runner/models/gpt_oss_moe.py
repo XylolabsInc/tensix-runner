@@ -164,7 +164,9 @@ def kernel_pack_mesh(ex, layer, c, device, n_chips):
     shard_dirs = [cdir / f"tp{n_chips}_s{r}" for r in range(n_chips)] if cdir is not None else None
     if shard_dirs is not None and all((d / "meta.json").is_file() for d in shard_dirs):
         hosts = [_load_tp_host(d) for d in shard_dirs]
-        return moe8.pack_upload_mesh(device, hosts)
+        dt_want = "bfp8" if fmt == "bfp8" else "bfp4"
+        if all(str(h.get("dtype", "bfp4")).lower() in (dt_want, str(dtype).lower()) for h in hosts):
+            return moe8.pack_upload_mesh(device, hosts)
 
     b = ex.get(name + "_bias")
     gu_bias = torch.cat((b[:, 1::2], b[:, ::2]), dim=-1)

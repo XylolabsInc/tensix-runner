@@ -363,7 +363,21 @@ class GptOssLayer:
             self.wqkv = ops.matrix(dev, torch.cat(qkv), self.q_fmt)
             self.wo = ops.matrix(dev, get("self_attn.o_proj.weight"), self.o_fmt)
             self.bqkv = tile_tensor(dev, torch.cat(bqkv_parts)[None, :])
-        self.bo = tile_tensor(dev, get("self_attn.o_proj.bias")[None, :])
+        bo_raw = get("self_attn.o_proj.bias")
+        self.bo = tile_tensor(dev, bo_raw[None, :])
+        if self.head_sharded:
+            bo4 = bo_raw.reshape(1, 1, 1, -1)
+            bo_sh = torch.cat([bo4, torch.zeros((n_chips - 1, 1, 1, c.dim), dtype=bo4.dtype)], dim=0).contiguous()
+            self.bo_sh = ttnn.as_tensor(
+                bo_sh,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=0),
+            )
+        else:
+            self.bo_sh = None
         self.attn_norm = ops.norm_weight(dev, get("input_layernorm.weight"))
         self.mlp_norm = ops.norm_weight(dev, get("post_attention_layernorm.weight"))
         self.scale = 1 / math.sqrt(c.head_dim)
@@ -433,6 +447,10 @@ class GptOssLayer:
         mc = ttnn.L1_MEMORY_CONFIG if is_dec else ttnn.DRAM_MEMORY_CONFIG
         h = ops.rms_norm(x, self.attn_norm, self.model.cfg.eps, mc=mc)
         if getattr(self, "head_sharded", False):
+            if is_dec and isinstance(self.wqkv, kernels.Weight):
+                out = self.wqkv(h, ops.fidelity_for(self.q_fmt), mc, residual=self.bqkv)
+                ttnn.deallocate(h)
+                return out
             proj = self.wqkv(h, ops.fidelity_for(self.q_fmt), mc)
             ttnn.deallocate(h)
             out = ops.rows(ttnn.add(proj, self.bqkv, memory_config=mc), x.shape[-2])
@@ -693,7 +711,14 @@ class GptOssLayer:
         import ttnn
 
         mc = ttnn.L1_MEMORY_CONFIG if decode else ttnn.DRAM_MEMORY_CONFIG
-        if decode and isinstance(self.wo, kernels.Weight):
+        if decode and getattr(self, "head_sharded", False) and getattr(self, "bo_sh", None) is not None and isinstance(self.wo, kernels.Weight):
+            y_part = self.wo(o, ops.fidelity_for(self.o_fmt), mc, residual=self.bo_sh)
+            ttnn.deallocate(o)
+            y = ttnn.all_reduce(y_part, memory_config=mc, **ops._ccl_kwargs(ttnn))
+            ttnn.deallocate(y_part)
+            residual = ttnn.add(x, y, memory_config=mc)
+            ttnn.deallocate(y)
+        elif decode and isinstance(self.wo, kernels.Weight):
             residual = ops.linear(o, self.wo, mc=mc, residual=self.bo, residual2=x)
             ttnn.deallocate(o)
         else:
