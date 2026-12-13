@@ -7,10 +7,7 @@
 
 # tensix-runner
 
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.12-3776AB)](pyproject.toml)
-[![ttnn](https://img.shields.io/badge/ttnn-0.83.0-5B2C83)](https://github.com/tenstorrent/tt-metal/releases/tag/v0.83.0)
-[![Hugging Face](https://img.shields.io/badge/Hugging%20Face-models-FFD21E)](https://huggingface.co/Xylolabs)
+[License](LICENSE) · [Python 3.12](pyproject.toml) · [ttnn 0.83.0](https://github.com/tenstorrent/tt-metal/releases/tag/v0.83.0) · [Hugging Face](https://huggingface.co/Xylolabs)
 
 </div>
 
@@ -172,7 +169,7 @@ tensix-runner bench exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --pp 512 --tg 128 -
 
 `run` and `chat` render the checkpoint's chat template (`--think` turns on thinking where the template has it) and
 decode greedily. `run --raw` skips the chat template but prepends a BOS token when the template uses one; an export
-without a template gets one when its tokenizer adds BOS. `--max-seq` must be a multiple of 32.
+without a template gets one when its tokenizer adds BOS tokens. `--max-seq` must be a multiple of 32.
 
 `bench` times prefill (`pp`) and decode (`tg`) in llama-bench's terms. Each `--pp` and each `--depth` must not exceed
 its prompt's tokens, and `--pp`, and `--depth` (at least 1) plus `--tg`, must fit `--max-seq`.
@@ -231,11 +228,11 @@ Qwen4 MoE also picks up the optional `mhc`, `ple`, `moe.router_fused` and sigmoi
 Decode rows against matrices that narrow the row (attention output, MLP down) or widen it moderately run as a 1D
 multicast over 32 to 48 cores instead of TT-NN's one core per output tile. `TENSIX_DECODE_PROGRAM` picks how:
 
-| Value | K blocks | Output | Qwen3-4B tg128 on a Blackhole p300c chip (`bfp4-packed` / `bfp8-packed`) |
+| Value | K blocks | Output | Qwen3-4B tg128 on a Blackhole p300c chip (tokens/s, `bfp4-packed` / `bfp8-packed`) |
 |---|---|---|---|
-| `exact` (default on Blackhole) | 2 tiles, as TT-NN's own program | bit for bit TT-NN's | 44.8 / 42.2 tok/s |
-| `fast` | up to 8 tiles | a different rounding order (see the changelog) | 56.2 / 49.2 tok/s |
-| `off` (default elsewhere) | TT-NN's program | TT-NN's | 38.8 / 38.4 tok/s |
+| `exact` (default on Blackhole) | 2 tiles, as TT-NN's own program | bit for bit TT-NN's | 44.8 / 42.2 |
+| `fast` | up to 8 tiles | a different rounding order (see the changelog) | 56.2 / 49.2 |
+| `off` (default elsewhere) | TT-NN's program | TT-NN's | 38.8 / 38.4 |
 
 ## Two chips
 
