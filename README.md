@@ -352,9 +352,9 @@ using the `strata` kernels in [tensix-kernels](https://github.com/XylolabsInc/te
 | `python -m tensix_runner.strata.glm53_runner` | GLM-5.3-Flash (45 layers, 320B) | `tp4ep4`, `tp2pp2`, `pp4` |
 
 Set `TENSIX_KERNELS` to your `tensix-kernels` checkout and pass `--store DIR`, `--cache-dir DIR`, `--mgd FILE`,
-and `--out-json FILE` (or `TENSIX_STRATA_STORE`, `TENSIX_STRATA_CACHE`, `TENSIX_1X4_MGD`, `TENSIX_STRATA_RESULTS`).
-Weight packers live alongside the runners (`pack_qwen38_full`, `transcode_ling32_strata`, `pack_glm53_mckp`,
-`prepack_bfp4_bh_ep4`, `prepack_glm53_bh_ep4`).
+`--fabric FABRIC_1D_RING`, and `--out-json FILE` (or `TENSIX_STRATA_STORE`, `TENSIX_STRATA_CACHE`,
+`TENSIX_1X4_MGD`, `TENSIX_STRATA_RESULTS`). Weight packers live alongside the runners (`pack_qwen38_full`,
+`transcode_ling32_strata`, `pack_glm53_mckp`, `prepack_bfp4_bh_ep4` with optional `--gu-ps`, `prepack_glm53_bh_ep4`).
 
 ## Tests
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
-"""Shared Blackhole TT-NN + exact PyTorch reference building blocks for
+"""shared Blackhole TT-NN + exact PyTorch reference building blocks for
 100B-320B Strata MoE models:
   - Target #2: inclusionAI/Ling-3.2-air (bailing_moe_v3_vl: KDA + Absorbed MLA + Group Sigmoid Router)
   - Target #3: zai-org/GLM-5.3-Flash    (glm5_next:         KDA + Absorbed NoPE MLA + Sinkhorn mHC + Sigmoid Router)
@@ -16,6 +16,7 @@ so TT-NN trace capture works cleanly on decode!
 from __future__ import annotations
 
 import math
+import os
 import torch
 import torch.nn.functional as F
 
@@ -394,10 +395,14 @@ class BlackholeSwiGLUClamped:
             self.w_up = ops.matrix(dev, w_up, fmt, kernel=False)
             self.w_down = ops.matrix(dev, w_down, fmt, kernel=False)
 
-    def forward_partial(self, x, rows: int | None = None, *, out_mc=None):
+    def forward_partial(self, x, rows: int | None = None, *, out_mc=None, residual=None):
         if self.megatron:
-            return self.impl.forward_partial(x, rows=rows, out_mc=out_mc)
-        return self._fallback_call(x, rows=rows)
+            return self.impl.forward_partial(x, rows=rows, out_mc=out_mc, residual=residual)
+        out = self._fallback_call(x, rows=rows)
+        if residual is not None:
+            import ttnn
+            out2 = ttnn.add(out, residual); ttnn.deallocate(out); out = out2
+        return out
 
     def _fallback_call(self, x, rows: int | None = None):
         import ttnn
@@ -436,6 +441,8 @@ class BlackholeSigmoidGroupRouter:
         n_group: int = 1,
         topk_group: int = 1,
         routed_scaling_factor: float = 2.5,
+        extra_cnt: int = 0,
+        extra_id0: int = 0,
     ):
         import ttnn
         self.dev = dev
@@ -445,9 +452,18 @@ class BlackholeSigmoidGroupRouter:
         self.n_group = int(n_group)
         self.topk_group = int(topk_group)
         self.scale = float(routed_scaling_factor)
+        self.extra_cnt = int(extra_cnt)
+        self.extra_id0 = int(extra_id0)
         from . import bh_tp4_ops as tp4
         kw = _rep_kw(dev, chips)
+        import os as _os
         self.w_gate = tp4.replicated_matrix(dev, w_gate.float(), "bf16", chips)
+        self.w_gate_fl = None
+        self.bias_dense = None
+        if _os.environ.get("STRATA_FAST_ROUTER", "0") == "1" and self.E <= 512 and self.E % 32 == 0 and self.top_k <= 32:
+            from strata.bh_group_router import pack_dense_bias_f32
+            self.w_gate_fl = tp4.replicated_fl_router_matrix(dev, w_gate, chips, fmt="bf16")
+            self.bias_dense = pack_dense_bias_f32(dev, bias, chips)
         self.bias = ttnn.as_tensor(
             bias.float().reshape(1, 1, 1, self.E).contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
             device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw,
@@ -481,6 +497,16 @@ class BlackholeSigmoidGroupRouter:
         from tensix_runner import ops
 
         from . import bh_tp4_ops as tp4
+        if self.w_gate_fl is not None and self.bias_dense is not None:
+            from strata.bh_group_router import sigmoid_group_router_from_logits
+            logits = tp4.local_linear(x_row, self.w_gate_fl, "hifi4", mc=ttnn.L1_MEMORY_CONFIG, out32=True)
+            ids_l1, w_l1 = sigmoid_group_router_from_logits(
+                logits, self.bias_dense, E=self.E, top_k=self.top_k,
+                n_group=self.n_group, topk_group=self.topk_group, routed_scaling_factor=self.scale,
+                extra_cnt=self.extra_cnt, extra_id0=self.extra_id0,
+            )
+            ttnn.deallocate(logits)
+            return ids_l1, w_l1
         logits = tp4.local_linear(x_row, self.w_gate, "hifi4", out32=True)
         scores = ttnn.sigmoid(logits); ttnn.deallocate(logits)
         choice = ttnn.add(scores, self.bias)
@@ -602,6 +628,7 @@ class BlackholeKDA:
         self.H_loc = self.H // self.chips if self.head_parallel else self.H
         self.qkv_loc = self.H_loc * self.D
 
+        self.w_qkvfgb = None
         self.w_qkvfg = None
         self.w_faga = None
         self.f_rank = self.g_rank = 0
@@ -618,18 +645,43 @@ class BlackholeKDA:
         vc = v_conv_w.float().reshape(self.qkv_dim, conv_k)
 
         if self.head_parallel:
+            import os as _os
             # Megatron Head-Parallel TP2/TP4: 0 CCLs before o_proj, 1 single reduce_sum_mesh at o_proj!
-            if w_f is not None and w_g is not None:
-                self.w_qkvfg, _ = tp4.sharded_col_fused_matrix(dev, [w_q, w_k, w_v, w_f, w_g], fmt, self.chips)
+            if _os.environ.get("STRATA_KDA_FUSE_ALL", "0") == "1":
+                wf_full = w_f if (w_f is not None) else (w_fb.float() @ w_fa.float()).to(torch.bfloat16)
+                wg_full = w_g if (w_g is not None) else (w_gb.float() @ w_ga.float()).to(torch.bfloat16)
+                wb_full = w_b.float()
+                h_loc = self.H_loc
+                ql = self.qkv_loc
+                in_dim = int(w_q.shape[1])
+                ranks = []
+                for r in range(self.chips):
+                    a0, a1 = r * ql, (r + 1) * ql
+                    b0, b1 = r * h_loc, (r + 1) * h_loc
+                    wb_pad = torch.zeros((TILE, in_dim), dtype=torch.bfloat16)
+                    wb_pad[:h_loc] = wb_full[b0:b1].to(torch.bfloat16)
+                    ranks.append(torch.cat([
+                        w_q[a0:a1].to(torch.bfloat16), w_k[a0:a1].to(torch.bfloat16), w_v[a0:a1].to(torch.bfloat16),
+                        wf_full[a0:a1].to(torch.bfloat16), wg_full[a0:a1].to(torch.bfloat16), wb_pad,
+                    ], dim=0).contiguous())
+                kda_fmt = os.environ.get("STRATA_KDA_FMT", "").strip().lower() or fmt
+                self.kda_qkv_fmt = kda_fmt
+                use_fl_qkv = (kda_fmt == "bfp4" and in_dim >= 4096)
+                self.w_qkvfgb = tp4.sharded_col_ranks(dev, ranks, kda_fmt, self.chips, force_stock=(not use_fl_qkv))
+                self.w_b = None
             else:
-                self.wqkv, _ = tp4.sharded_col_fused_matrix(dev, [w_q, w_k, w_v], fmt, self.chips)
-                self.f_rank = int(w_fa.shape[0])
-                self.g_rank = int(w_ga.shape[0])
-                self.w_faga = tp4.replicated_matrix(dev, torch.cat([w_fa, w_ga], dim=0).contiguous(), fmt, self.chips)
-                self.w_fb = tp4.sharded_col_matrix(dev, w_fb, fmt, self.chips)
-                self.w_gb = tp4.sharded_col_matrix(dev, w_gb, fmt, self.chips)
-            self.w_b = tp4.sharded_col_padded_matrix(dev, w_b, "bf16", self.chips)
-            self.w_o = tp4.sharded_row_matrix(dev, w_o, fmt, self.chips)
+                if w_f is not None and w_g is not None:
+                    self.w_qkvfg, _ = tp4.sharded_col_fused_matrix(dev, [w_q, w_k, w_v, w_f, w_g], fmt, self.chips)
+                else:
+                    self.wqkv, _ = tp4.sharded_col_fused_matrix(dev, [w_q, w_k, w_v], fmt, self.chips)
+                    self.f_rank = int(w_fa.shape[0])
+                    self.g_rank = int(w_ga.shape[0])
+                    self.w_faga = tp4.replicated_matrix(dev, torch.cat([w_fa, w_ga], dim=0).contiguous(), fmt, self.chips)
+                    self.w_fb = tp4.sharded_col_matrix(dev, w_fb, fmt, self.chips)
+                    self.w_gb = tp4.sharded_col_matrix(dev, w_gb, fmt, self.chips)
+                self.w_b = tp4.sharded_col_padded_matrix(dev, w_b, "bf16", self.chips)
+            self.kda_o_fmt = os.environ.get("STRATA_KDA_O_FMT", "").strip().lower() or os.environ.get("STRATA_KDA_FMT", "").strip().lower() or fmt
+            self.w_o = tp4.sharded_row_matrix(dev, w_o, self.kda_o_fmt, self.chips)
 
             # Per-rank conv taps [3 * qkv_loc, 4] + registered sharded gdn_conv._PACKED entry!
             cw_ranks = []
@@ -679,6 +731,11 @@ class BlackholeKDA:
             )
             self.dt_bias_cpu_f32 = torch.zeros(self.H_loc * self.D, dtype=torch.float32)
             self.exp_a_list = [1.0] * self.H_loc
+            self.kda_taps_tile = self.kda_dt_tile = self.kda_ea_tile = None
+            if _os.environ.get("STRATA_KDA_FAST_STEP", "0") == "1" and self.w_qkvfgb is not None and self.lower_bound is not None:
+                from strata import bh_kda_fast as kf
+                self.kda_taps_tile = kf.pack_conv_taps_tiles(dev, cw_ranks, self.chips)
+                self.kda_dt_tile, self.kda_ea_tile = kf.pack_dt_ea_tiles(dev, dt_bias, torch.exp(a_log.float()).reshape(self.H), self.chips)
             self.state = ttnn.from_torch(
                 torch.zeros((1, self.H_loc, self.D, self.D), dtype=torch.float32),
                 dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
@@ -771,6 +828,21 @@ class BlackholeKDA:
         R = int(x.shape[-2])
         if self.head_parallel:
             ql = self.qkv_loc
+            if self.w_qkvfgb is not None:
+                all6 = tp4.local_linear(x, self.w_qkvfgb, fid)
+                qkv = ttnn.slice(all6, [0, 0, 0, 0], [1, 1, R, 3 * ql])
+                f_raw = ttnn.slice(all6, [0, 0, 0, 3 * ql], [1, 1, R, 4 * ql])
+                g = ttnn.slice(all6, [0, 0, 0, 4 * ql], [1, 1, R, 5 * ql])
+                b = ttnn.slice(all6, [0, 0, 0, 5 * ql], [1, 1, R, 5 * ql + TILE])
+                ttnn.deallocate(all6)
+                import os as _os
+                if R == 1 and _os.environ.get("STRATA_FAST_AUX", "0") == "1":
+                    return qkv, f_raw, g, b
+                f_f32 = ttnn.typecast(f_raw, ttnn.float32); ttnn.deallocate(f_raw)
+                f_add = ttnn.add(f_f32, self.dt_bias_loc); ttnn.deallocate(f_f32)
+                f_sc = ttnn.multiply(f_add, self.exp_a_loc); ttnn.deallocate(f_add)
+                f = ttnn.typecast(f_sc, ttnn.bfloat16); ttnn.deallocate(f_sc)
+                return qkv, f, g, b
             if self.w_qkvfg is not None:
                 all5 = tp4.local_linear(x, self.w_qkvfg, fid)
                 qkv = ttnn.slice(all5, [0, 0, 0, 0], [1, 1, R, 3 * ql])
@@ -952,11 +1024,69 @@ class BlackholeKDA:
         b = ops.linear(x, self.w_b, "hifi4")
         return f, g, b
 
-    def decode(self, x_row):
+    def decode(self, x_row, *, reduce: bool = True):
+        import os as _os, sys as _sys
         import ttnn
         from tensix_runner import ops
+        from . import bh_tp4_ops as tp4
         x1 = ops.rows(x_row, 1)
+        if self.head_parallel and self.w_qkvfgb is not None and self.use_fused_kda and _os.environ.get("STRATA_FAST_AUX", "0") == "1":
+            # ZERO-SLICE 1-linear KDA decode path!
+            fid = ops.fidelity_for(self.fmt)
+            fid_qkv = ops.fidelity_for(getattr(self, "kda_qkv_fmt", self.fmt))
+            fid_o = ops.fidelity_for(getattr(self, "kda_o_fmt", self.fmt))
+            ql = self.qkv_loc
+            hl = self.H_loc
+            all6 = tp4.local_linear(x1, self.w_qkvfgb, fid_qkv, mc=ttnn.L1_MEMORY_CONFIG)
+            if getattr(self, "kda_taps_tile", None) is not None and _os.environ.get("STRATA_KDA_FAST_STEP", "0") == "1":
+                from strata import bh_kda_fast as kf
+                from strata import strata_moe as _sm
+                y_flat = kf.kda_step_fused(
+                    all6, self.conv_state_3d, self.kda_taps_tile, self.kda_dt_tile, self.kda_ea_tile,
+                    self.state, self.o_norm_w_3d, h_loc=hl, eps=self.eps, lower_bound=self.lower_bound,
+                    out_mc=ttnn.L1_MEMORY_CONFIG,
+                )
+                ttnn.deallocate(all6)
+                y_part = tp4.local_linear(y_flat, self.w_o, fid_o, mc=_sm.ccl_mem_cfg())
+                ttnn.deallocate(y_flat)
+                if not reduce:
+                    return ops.rows(y_part, 1)
+                return ops.rows(tp4.reduce_sum_mesh(y_part, self.chips), 1)
+            all6_3d = ttnn.reshape(all6, (1, 1, 5 * ql + TILE))
+            from . import paths as _paths
+            _paths.ensure_kernels_on_path("gated_delta")
+            import gdn_conv, gdn_verify
+            from strata import bh_fast_aux
+            conv_3d = gdn_conv.gated_conv_step(all6_3d, self.conv_state_3d, self.conv_taps_3d, None, channels=3 * ql)
+            x_kda = bh_fast_aux.kda_fscale_concat(conv_3d, all6, self.dt_bias_rm, self.exp_a_rm, ql=ql, f_tile_off=(3 * ql) // TILE)
+            ttnn.deallocate(conv_3d)
+            o_3d = gdn_verify.gated_delta_verify(
+                x_kda, all6_3d, all6_3d, self.state, [],
+                num_heads=hl, num_v_heads=hl,
+                head_k_dim=self.D, head_v_dim=self.D,
+                cols=(0, ql // TILE, (2 * ql) // TILE),
+                a_col=(5 * ql) // TILE, b_col=(5 * ql) // TILE,
+                raw_gates=([0.0] * hl, [0.0] * hl),
+                gate=all6_3d, gate_col=(4 * ql) // TILE,
+                norm_weight=self.o_norm_w_3d, norm_eps=self.eps,
+                out_dtype=ttnn.bfloat16,
+                kda={"f_col": 3 * ql, "dt_bias": self.dt_bias_cpu_f32, "a": self.exp_a_list},
+            )
+            ttnn.deallocate(x_kda); ttnn.deallocate(all6)
+            from strata import strata_moe as _sm
+            y_part = tp4.local_linear(ttnn.reshape(o_3d, (1, 1, 1, ql)), self.w_o, fid, mc=_sm.ccl_mem_cfg())
+            ttnn.deallocate(o_3d)
+            if not reduce:
+                return ops.rows(y_part, 1)
+            return ops.rows(tp4.reduce_sum_mesh(y_part, self.chips), 1)
         qkv, f, g, b = self._proj_all_local(x1)
+        if not reduce and self.head_parallel and self.use_fused_kda:
+            o_3d = self._run_fused_kda_chunk(ops.rows(qkv, 1), ops.rows(f, 1), ops.rows(g, 1), ops.rows(b, 1), 1, is_prefill=False)
+            ttnn.deallocate(qkv); ttnn.deallocate(f); ttnn.deallocate(g); ttnn.deallocate(b)
+            from strata import strata_moe as _sm
+            y_part = tp4.local_linear(ttnn.reshape(o_3d, (1, 1, 1, self.qkv_loc)), self.w_o, ops.fidelity_for(self.fmt), mc=_sm.ccl_mem_cfg())
+            ttnn.deallocate(o_3d)
+            return ops.rows(y_part, 1)
         out = self._step_from_qkv_fg_b(ops.rows(qkv, 1), ops.rows(f, 1), ops.rows(g, 1), ops.rows(b, 1))
         ttnn.deallocate(qkv); ttnn.deallocate(f); ttnn.deallocate(g); ttnn.deallocate(b)
         return out
@@ -1125,6 +1255,59 @@ class BlackholeAbsorbedMLA:
 
         import os as _os
         self.use_flash_mla = (_os.environ.get("STRATA_FLASH_MLA", "1") == "1")
+        self.mla_alg_mode = None
+        self.w_mla_in = self.w_ov = self.w_qakva = self.w_q_abs = None
+        if (
+            self.use_flash_mla
+            and self.head_parallel
+            and _os.environ.get("STRATA_MLA_ALGEBRAIC_FUSE", "0") == "1"
+            and self.kv_lora == 512
+            and self.h_loc <= 16
+        ):
+            H_in = int(w_kv_a.shape[1])
+            H_out = int(w_o.shape[0])
+            w_o_h = w_o.float().reshape(H_out, self.n_heads, self.v_dim)
+            w_uv_h = kv_b[:, self.qk_nope :, :].transpose(-1, -2)  # [H, L, V]
+            w_uk_h = kv_b[:, : self.qk_nope, :]                     # [H, D_nope, L]
+            ov_ranks = []
+            for r in range(self.chips):
+                h0, h1 = r * self.h_loc, (r + 1) * self.h_loc
+                ov_r = torch.einsum("ohv,hlv->ohl", w_o_h[:, h0:h1, :], w_uv_h[h0:h1]).reshape(H_out, self.h_loc * self.kv_lora).to(torch.bfloat16).contiguous()
+                ov_ranks.append(ov_r)
+            if w_q is not None and self.qk_rope == 64:
+                # Ling-3.2 6-op Algebraic Fused MLA!
+                wq_h = w_q.float().reshape(self.n_heads, self.qk_dim, H_in)
+                wq_nope = wq_h[:, : self.qk_nope, :]
+                wq_rope = wq_h[:, self.qk_nope :, :]
+                wq_abs = torch.einsum("hdl,hdH->hlH", w_uk_h, wq_nope)  # [H, L, H_in]
+                wq_cat = torch.cat([wq_abs, wq_rope], dim=1)            # [H, L+R, H_in]
+                in_ranks = []
+                wkva_bf = w_kv_a.to(torch.bfloat16)
+                for r in range(self.chips):
+                    h0, h1 = r * self.h_loc, (r + 1) * self.h_loc
+                    parts = [wq_cat[h0:h1].reshape(self.h_loc * (self.kv_lora + self.qk_rope), H_in).to(torch.bfloat16), wkva_bf]
+                    if w_g_head is not None:
+                        wg_pad = torch.zeros((TILE, H_in), dtype=torch.bfloat16)
+                        wg_pad[: self.h_loc] = w_g_head[h0:h1].to(torch.bfloat16)
+                        parts.append(wg_pad)
+                    in_ranks.append(torch.cat(parts, dim=0).contiguous())
+                self.w_mla_in = tp4.sharded_col_ranks(dev, in_ranks, fmt, self.chips, force_stock=True)
+                self.w_ov = tp4.sharded_row_ranks(dev, ov_ranks, fmt, self.chips, force_stock=True)
+                self.mla_alg_mode = "ling32"
+            elif w_qa is not None and w_qb is not None and self.qk_rope == 0:
+                # GLM-5.3 pure-NoPE 7-op Algebraic Fused MLA!
+                q_lora = int(w_qa.shape[0])
+                self.q_lora = q_lora
+                wqb_h = w_qb.float().reshape(self.n_heads, self.qk_nope, q_lora)
+                wq_abs = torch.einsum("hdl,hdQ->hlQ", w_uk_h, wqb_h)  # [H, L, q_lora]
+                qabs_ranks = []
+                for r in range(self.chips):
+                    h0, h1 = r * self.h_loc, (r + 1) * self.h_loc
+                    qabs_ranks.append(wq_abs[h0:h1].reshape(self.h_loc * self.kv_lora, q_lora).to(torch.bfloat16).contiguous())
+                self.w_qakva = tp4.replicated_matrix(dev, torch.cat([w_qa.to(torch.bfloat16), w_kv_a.to(torch.bfloat16)], dim=0).contiguous(), fmt, self.chips)
+                self.w_q_abs = tp4.sharded_col_ranks(dev, qabs_ranks, fmt, self.chips, force_stock=False)
+                self.w_ov = tp4.sharded_row_ranks(dev, ov_ranks, fmt, self.chips, force_stock=False)
+                self.mla_alg_mode = "glm53" 
         self.k_cache_dim = self.kv_lora + self.qk_rope
         if self.use_flash_mla:
             self.kv_cache = ttnn.zeros(
@@ -1227,8 +1410,9 @@ class BlackholeAbsorbedMLA:
         qb = lin(qn, self.w_qb, fid); ttnn.deallocate(qn)
         return qb
 
-    def decode(self, x_row, cur_pos, idx_pos, mask_row_tile):
+    def decode(self, x_row, cur_pos, idx_pos, mask_row_tile, *, cos_row=None, sin_row=None, reduce: bool = True):
         """1-token trace-safe Absorbed MLA decode using in-place kv_cache update (1 CCL when head_parallel!)."""
+        import os as _os, sys as _sys
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
@@ -1236,6 +1420,83 @@ class BlackholeAbsorbedMLA:
         hl = self.h_loc
         lin = tp4.local_linear if self.head_parallel else ops.linear
         x1 = ops.rows(x_row, 1)
+
+        if self.mla_alg_mode == "ling32":
+            from strata import bh_fast_aux as fa
+            from . import paths as _paths
+            _paths.ensure_kernels_on_path()
+            from attention import prep as att_prep
+            fid = ops.fidelity_for(self.fmt)
+            all_in = tp4.local_linear(x1, self.w_mla_in, fid, mc=ttnn.L1_MEMORY_CONFIG)
+            own_cs = (cos_row is None or sin_row is None)
+            if own_cs:
+                cos_r = ttnn.unsqueeze_to_4D(ttnn.embedding(idx_pos, self.cos_tab, layout=ttnn.TILE_LAYOUT))
+                sin_r = ttnn.unsqueeze_to_4D(ttnn.embedding(idx_pos, self.sin_tab, layout=ttnn.TILE_LAYOUT))
+            else:
+                cos_r, sin_r = cos_row, sin_row
+            q_in, kv_sh = fa.mla_prep_pack(
+                all_in, cos_r, sin_r, self.kv_a_norm_w, self.eps, self.kv_shard,
+                h_loc=hl, kv_lora=self.kv_lora, qk_rope=self.qk_rope,
+            )
+            if own_cs:
+                ttnn.deallocate(cos_r); ttnn.deallocate(sin_r)
+            ttnn.experimental.paged_update_cache(self.kv_cache, kv_sh, update_idxs_tensor=cur_pos)
+            ttnn.deallocate(kv_sh)
+            ck = ops.compute_config(_os.environ.get("STRATA_MLA_FID", "hifi2"), matmul=True, device=self.dev)
+            ctx = ttnn.transformer.flash_multi_latent_attention_decode(
+                q_in, self.kv_cache, head_dim_v=self.kv_lora, cur_pos_tensor=cur_pos,
+                is_causal=True, scale=self.scaling,
+                program_config=self._flash_sdpa_cfg, compute_kernel_config=ck,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(q_in)
+            if self.w_g_head is not None:
+                flat = att_prep.gated_join(
+                    ctx, all_in, heads=hl, head_dim=self.kv_lora,
+                    gate_mode="scalar", gate_offset=(hl * self.k_cache_dim + self.k_cache_dim) // TILE,
+                    memory_config=ttnn.L1_MEMORY_CONFIG,
+                )
+            else:
+                flat = att_prep.gated_join(ctx, None, heads=hl, head_dim=self.kv_lora, memory_config=ttnn.L1_MEMORY_CONFIG)
+            ttnn.deallocate(ctx); ttnn.deallocate(all_in)
+            from strata import strata_moe as _sm
+            y_part = tp4.local_linear(flat, self.w_ov, fid, mc=_sm.ccl_mem_cfg())
+            ttnn.deallocate(flat)
+            if not reduce:
+                return ops.rows(y_part, 1)
+            return ops.rows(tp4.reduce_sum_mesh(y_part, self.chips), 1)
+
+        if self.mla_alg_mode == "glm53":
+            from strata import bh_fast_aux as fa
+            from . import paths as _paths
+            _paths.ensure_kernels_on_path()
+            from attention import prep as att_prep
+            fid = ops.fidelity_for(self.fmt)
+            qa_kva = tp4.local_linear(x1, self.w_qakva, fid, mc=ttnn.L1_MEMORY_CONFIG)
+            qa_n, kv_sh = fa.glm53_mla_norms(qa_kva, self.qa_norm_w, self.kv_a_norm_w, self.eps, self.kv_shard, qa_dim=self.q_lora, kv_lora=self.kv_lora)
+            ttnn.deallocate(qa_kva)
+            ttnn.experimental.paged_update_cache(self.kv_cache, kv_sh, update_idxs_tensor=cur_pos)
+            ttnn.deallocate(kv_sh)
+            q_abs_flat = tp4.local_linear(qa_n, self.w_q_abs, fid, mc=ttnn.L1_MEMORY_CONFIG)
+            ttnn.deallocate(qa_n)
+            q_in = fa.pack_rows_mla(q_abs_flat, h_loc=hl, head_dim=self.kv_lora)
+            ttnn.deallocate(q_abs_flat)
+            ck = ops.compute_config(_os.environ.get("STRATA_MLA_FID", "hifi2"), matmul=True, device=self.dev)
+            ctx = ttnn.transformer.flash_multi_latent_attention_decode(
+                q_in, self.kv_cache, head_dim_v=self.kv_lora, cur_pos_tensor=cur_pos,
+                is_causal=True, scale=self.scaling,
+                program_config=self._flash_sdpa_cfg, compute_kernel_config=ck,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(q_in)
+            flat = att_prep.gated_join(ctx, None, heads=hl, head_dim=self.kv_lora, memory_config=ttnn.L1_MEMORY_CONFIG)
+            ttnn.deallocate(ctx)
+            from strata import strata_moe as _sm
+            y_part = tp4.local_linear(flat, self.w_ov, fid, mc=_sm.ccl_mem_cfg())
+            ttnn.deallocate(flat)
+            if not reduce:
+                return ops.rows(y_part, 1)
+            return ops.rows(tp4.reduce_sum_mesh(y_part, self.chips), 1)
         q_flat = ops.rows(self._q_proj(x1), 1)
         q_rm = ttnn.to_layout(q_flat, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(q_flat)
         q_h_rm = ttnn.reshape(q_rm, (1, hl, 1, self.qk_dim))
@@ -1497,7 +1758,7 @@ class BlackholeSinkhornMHC:
         if getattr(self, "use_fast_aux", False) and self.fn_t is not None and self.params_rm is not None:
             from strata import bh_fast_aux
             pre_row, post_bf, comb_t = bh_fast_aux.mhc_proj_sinkhorn(
-                hyper_4xh, self.fn_t, self.params_rm, iters=self.iters, rms_eps=self.rms_eps, hc=self.hc,
+                hyper_4xh, self.fn_t, self.params_rm, iters=self.iters, rms_eps=self.rms_eps, hc_eps=self.hc_eps, hc=self.hc,
             )
             collapsed = bh_fast_aux.mhc_collapse(pre_row, hyper_4xh, memory_config=ttnn.L1_MEMORY_CONFIG); ttnn.deallocate(pre_row)
             return post_bf, comb_t, ops.rows(collapsed, 1)
@@ -1574,8 +1835,10 @@ class BlackholeSinkhornMHC:
             ttnn.deallocate(hyper_4xh); ttnn.deallocate(branch_1xh); ttnn.deallocate(post_4x1)
             return out
         if getattr(self, "use_fast_aux", False):
+            import os as _os
             from strata import bh_fast_aux
-            out = bh_fast_aux.mhc_inject(hyper_4xh, ops.rows(branch_1xh, 1), post_4x1, comb_t_4x4)
+            imc = ttnn.L1_MEMORY_CONFIG if _os.environ.get("STRATA_MHC_L1", "0") == "1" else None
+            out = bh_fast_aux.mhc_inject(hyper_4xh, ops.rows(branch_1xh, 1), post_4x1, comb_t_4x4, memory_config=imc)
             ttnn.deallocate(hyper_4xh); ttnn.deallocate(branch_1xh); ttnn.deallocate(post_4x1); ttnn.deallocate(comb_t_4x4)
             return out
         ck = ops.compute_config("hifi4", matmul=True, device=self.dev)
@@ -1584,6 +1847,15 @@ class BlackholeSinkhornMHC:
         out = ttnn.add(mixed_res, delta)
         ttnn.deallocate(mixed_res); ttnn.deallocate(delta)
         ttnn.deallocate(hyper_4xh); ttnn.deallocate(branch_1xh); ttnn.deallocate(post_4x1); ttnn.deallocate(comb_t_4x4)
+        return out
+
+    def inject_reduce4(self, hyper_4xh, y_all_1x4h, post_4x1, comb_t_4x4):
+        import os as _os, ttnn
+        from strata import bh_fast_aux
+        imc = ttnn.L1_MEMORY_CONFIG if _os.environ.get("STRATA_MHC_L1", "0") == "1" else None
+        nc = int(_os.environ.get("STRATA_MHC_MIX_CORES", "64"))
+        out = bh_fast_aux.mhc_inject_reduce4(hyper_4xh, y_all_1x4h, post_4x1, comb_t_4x4, cores=nc, memory_config=imc)
+        ttnn.deallocate(hyper_4xh); ttnn.deallocate(y_all_1x4h); ttnn.deallocate(post_4x1); ttnn.deallocate(comb_t_4x4)
         return out
 
     def collapse_batch(self, streams: tuple):

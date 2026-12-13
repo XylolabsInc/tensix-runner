@@ -25,7 +25,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 |---|---|---|---|---|---|
 | `.gitignore` | ours |  | 2 | 0 | ignore patterns |
 | `AGENTS.md` | ours |  | 45 | 0 | instructions for coding agents |
-| `CHANGELOG.md` | ours |  | 266 | 0 | release notes |
+| `CHANGELOG.md` | ours |  | 268 | 0 | release notes |
 | `CLAUDE.md` | ours |  | 0 | 0 | symbolic link to AGENTS.md |
 | `README.md` | ours |  | 236 | 0 | documentation |
 | `docs/ming-image-export.md` | ours |  | 111 | 0 | Ming-Image-0.2-Design bundle schema, pipeline and checks |
@@ -151,16 +151,16 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tensix_runner/speech_pcc.py` | ours |  | 138 | 1 | Speech layer comparison against the offline reference |
 | `tensix_runner/speech_reference.py` | ours |  | 129 | 5 | Reference layer rows recorded with the qwen-tts package |
 | `tensix_runner/strata/__init__.py` | ours |  | 3 | 1 | four-chip Blackhole Strata runners package marker |
-| `tensix_runner/strata/bh_kda_mla.py` | ours |  | 922 | 18 | Blackhole KDA, absorbed MLA, clamped SwiGLU and mHC blocks |
-| `tensix_runner/strata/bh_tp4_ops.py` | ours |  | 293 | 13 | Megatron TP4+EP4 tensor-parallel linear, norm and mesh ops |
-| `tensix_runner/strata/glm53_runner.py` | ours |  | 435 | 10 | four-chip Strata runner for GLM-5.3-Flash (45 layers) |
-| `tensix_runner/strata/ling32_runner.py` | ours |  | 394 | 11 | four-chip Strata runner for Ling-3.2-air (42 layers) |
+| `tensix_runner/strata/bh_kda_mla.py` | ours |  | 1088 | 21 | Blackhole KDA, absorbed MLA, clamped SwiGLU and mHC blocks |
+| `tensix_runner/strata/bh_tp4_ops.py` | ours |  | 365 | 14 | Megatron TP4+EP4 tensor-parallel linear, norm and mesh ops |
+| `tensix_runner/strata/glm53_runner.py` | ours |  | 465 | 10 | four-chip Strata runner for GLM-5.3-Flash (45 layers) |
+| `tensix_runner/strata/ling32_runner.py` | ours |  | 449 | 11 | four-chip Strata runner for Ling-3.2-air (42 layers) |
 | `tensix_runner/strata/pack_glm53_mckp.py` | ours |  | 183 | 11 | GLM-5.3-Flash mixed-precision Strata (MCKP) store packer |
 | `tensix_runner/strata/pack_qwen38_full.py` | ours |  | 190 | 8 | Qwen3.8-Flash-Next Strata store packer |
 | `tensix_runner/strata/paths.py` | ours |  | 34 | 2 | configurable path resolution for Strata stores, caches, kernels and descriptors |
-| `tensix_runner/strata/prepack_bfp4_bh_ep4.py` | ours |  | 89 | 4 | EP4 BFP4_R expert weight prepacker |
+| `tensix_runner/strata/prepack_bfp4_bh_ep4.py` | ours |  | 96 | 4 | EP4 BFP4_R expert weight prepacker |
 | `tensix_runner/strata/prepack_glm53_bh_ep4.py` | ours |  | 110 | 4 | GLM-5.3-Flash EP4 mixed-precision expert prepacker |
-| `tensix_runner/strata/qwen38_runner.py` | ours |  | 999 | 15 | four-chip Strata runner for Qwen3.8-Flash-Next (48 layers) |
+| `tensix_runner/strata/qwen38_runner.py` | ours |  | 1080 | 15 | four-chip Strata runner for Qwen3.8-Flash-Next (48 layers) |
 | `tensix_runner/strata/transcode_ling32_strata.py` | ours |  | 230 | 9 | Ling-3.2-air Strata store transcoder |
 | `tensix_runner/weights.py` | ours |  | 17 | 2 | Weights packed for TT-NN exactly as the export stores them |
 | `tensix_runner/whisper_audio.py` | ours |  | 167 | 2 | Audio windows and log-mel features on the device |
@@ -226,7 +226,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_review_fixes.py` | ours |  | 184 | 6 | Regression tests for the 2026-11-28 review fixes, mostly on the host with stand-ins for the device; the decode sharding and compute-config tests use ttnn (and ttsim) |
 | `tests/test_rldx.py` | ours |  | 177 | 4 | GR-1 policy layout, stage and command tests |
 | `tests/test_speech_worker.py` | ours |  | 262 | 7 | Whisper and Qwen3-TTS worker requests on the host |
-| `tests/test_strata_runner.py` | ours |  | 34 | 1 | host tests for tensix_runner.strata paths and stage specs |
+| `tests/test_strata_runner.py` | ours |  | 43 | 1 | host tests for tensix_runner.strata paths and stage specs |
 | `tests/test_tensor_parallel.py` | ours |  | 42 | 5 | Two-chip tensor parallel: column split, gather, per-chip DRAM plan and a one-row product on a 1 x 2 mesh |
 | `tests/test_wave2_host.py` | ours |  | 89 | 4 | host unit tests for absorbed MLA, 2-tier top-p, and Wave 2 fast paths |
 | `tests/test_wave3_host.py` | ours |  | 202 | 5 | host unit tests for Wave 3 GptOss, Qwen3-TTS, MiniCPM5, Whisper, and Flung fast paths |
@@ -246,7 +246,6 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tools/zimage/reduce_bundle.py` | ours |  | 76 | 9 | Smaller Z-Image bundles with a few DiT blocks for smoke tests |
 | `tools/zimage/reference.py` | ours |  | 170 | 14 | CPU Diffusers boundary tracing |
 | `tools/zimage/vae_stages.py` | ours |  | 161 | 15 | The device VAE decoder stage by stage against a float32 PyTorch reference |
-
 ## Method
 
 All counts are from a run on 2026-11-25 over the files of this tree (on `40f9086` with this change), against the version

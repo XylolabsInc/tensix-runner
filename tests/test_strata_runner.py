@@ -74,3 +74,16 @@ def test_strata_modules_have_no_hardcoded_tmp_paths():
     for mod in mods:
         txt = Path(mod.__file__).read_text(encoding="utf-8")
         assert '"/tmp/' not in txt and "'/tmp/" not in txt, mod.__name__
+        for placeholder in ("STRATA_ROOT", "STRATA_VENDOR_DIR", "STRATA_KERNELS_DIR", "TENSIX_ROOT"):
+            assert placeholder not in txt, (mod.__name__, placeholder)
+
+
+def test_strata_round6_exports_and_prepack_signature():
+    import inspect
+
+    for sym in ("reduce_add_mesh", "all_gather_mesh", "reduce_add_rmsnorm_mesh", "decode_local_max16_host"):
+        assert callable(getattr(bh_tp4_ops, sym)), sym
+    assert hasattr(bh_kda_mla.BlackholeSinkhornMHC, "inject_reduce4")
+    sig = inspect.signature(prepack_bfp4_bh_ep4.prepack_one)
+    assert "gu_ps" in sig.parameters
+    assert sig.parameters["gu_ps"].default == 1

@@ -29,6 +29,9 @@ import time
 import torch
 from safetensors import safe_open
 
+from . import paths as _paths
+
+_paths.ensure_kernels_on_path()
 
 from .bh_kda_mla import (
     BlackholeAbsorbedMLA,
@@ -41,9 +44,6 @@ from .bh_kda_mla import (
     _rep_kw,
 )
 
-from . import paths as _paths
-
-_paths.ensure_kernels_on_path()
 MD_DIR = _paths.mesh_graph_descriptor_dir()
 
 
@@ -148,6 +148,33 @@ class Ling32StrataMoELayer:
         sh_limit = float(sh_limits[layer_id]) if layer_id < len(sh_limits) and sh_limits[layer_id] else None
 
         p = f"model.layers.{layer_id}.mlp."
+        E_base = int(c["num_experts"])
+        I_exp = int(c["moe_intermediate_size"])
+        w_sh_g = st.get(p + "shared_experts.gate_proj.weight")
+        w_sh_u = st.get(p + "shared_experts.up_proj.weight")
+        w_sh_d = st.get(p + "shared_experts.down_proj.weight")
+        sh_w = int(w_sh_g.shape[0])
+        n_sh = sh_w // I_exp if (sh_w % I_exp == 0) else 0
+        self.fuse_shared = (
+            os.environ.get("STRATA_FUSED_SHARED", "0") == "1"
+            and os.environ.get("STRATA_FAST_ROUTER", "0") == "1"
+            and n_sh >= 1
+            and (self.k + n_sh) <= 16
+            and (sh_limit is None or abs(float(sh_limit) - self.exp_limit) < 1e-6)
+        )
+        self.k_decode = self.k + n_sh if self.fuse_shared else self.k
+        extra_exps = None
+        if self.fuse_shared:
+            c_cnt = max(self.chips, 1)
+            extra_exps = [
+                (
+                    w_sh_g[si * I_exp : (si + 1) * I_exp],
+                    w_sh_u[si * I_exp : (si + 1) * I_exp],
+                    w_sh_d[:, si * I_exp : (si + 1) * I_exp],
+                    (n_sh * layer_id + si) % c_cnt,
+                )
+                for si in range(n_sh)
+            ]
         self.router = BlackholeSigmoidGroupRouter(
             dev,
             self.chips,
@@ -157,19 +184,22 @@ class Ling32StrataMoELayer:
             n_group=int(c.get("n_group", 8)),
             topk_group=int(c.get("topk_group", 4)),
             routed_scaling_factor=float(c.get("routed_scaling_factor", 2.5)),
+            extra_cnt=(n_sh if self.fuse_shared else 0),
+            extra_id0=(E_base if self.fuse_shared else 0),
         )
         self.shared_mlp = BlackholeSwiGLUClamped(
             dev,
-            st.get(p + "shared_experts.gate_proj.weight"),
-            st.get(p + "shared_experts.up_proj.weight"),
-            st.get(p + "shared_experts.down_proj.weight"),
+            w_sh_g,
+            w_sh_u,
+            w_sh_d,
             fmt="bfp8",
             swiglu_limit=sh_limit,
         )
         self.P = sm.pack_layer_from_bfp4_store(
             dev, st.expert_path(layer_id),
-            H=self.dim, I=int(c["moe_intermediate_size"]), E=int(c["num_experts"]),
+            H=self.dim, I=I_exp, E=E_base,
             chips=self.chips, dn_cpb=10,
+            extra_bfp4_experts=extra_exps,
         )
 
     def _run_routed_row(self, x_row, *, reduce: bool = True, out_mc=None):
@@ -179,28 +209,43 @@ class Ling32StrataMoELayer:
         ids_l1, w_l1 = self.router.route_row(x_row)
         _x_own_l1 = (x_row.memory_config().buffer_type != ttnn.BufferType.L1)
         x_l1 = ttnn.to_memory_config(x_row, ttnn.L1_MEMORY_CONFIG) if _x_own_l1 else x_row
-        kw = {"gu_exp_cpb": 8, "memory_config": out_mc or ttnn.DRAM_MEMORY_CONFIG}
+        gu_ecpb = 5 if int(self.P.get("gu_ps", 1)) >= 3 else 8
+        kw = {"gu_exp_cpb": gu_ecpb, "memory_config": out_mc or ttnn.DRAM_MEMORY_CONFIG}
         if self.exp_limit > 0.0:
             kw["swiglu_limit"] = self.exp_limit
+        k_use = self.k_decode
         if self.chips > 1:
-            y = sm.moe_layer_ep(x_l1, self.P, ids_l1, w_l1, self.k, self.host.h128, reduce=reduce, **kw)
+            y = sm.moe_layer_ep(x_l1, self.P, ids_l1, w_l1, k_use, self.host.h128, reduce=reduce, **kw)
         else:
-            y = sm.moe_layer(x_l1, self.P, ids_l1, w_l1, self.k, self.host.h128, **kw)
+            y = sm.moe_layer(x_l1, self.P, ids_l1, w_l1, k_use, self.host.h128, **kw)
         if _x_own_l1: ttnn.deallocate(x_l1)
         ttnn.deallocate(ids_l1); ttnn.deallocate(w_l1)
         return y
 
-    def decode(self, x_row):
+    def decode(self, x_row, *, reduce: bool = True):
         import ttnn
         from tensix_runner import ops
         from strata import strata_moe as sm
         x1 = ops.rows(x_row, 1)
+        if self.fuse_shared:
+            ccl_mc = sm.ccl_mem_cfg()
+            y_loc = self._run_routed_row(x1, reduce=(reduce if self.chips <= 1 else False), out_mc=ccl_mc)
+            if self.chips <= 1 or not reduce:
+                return y_loc
+            return sm.reduce_sum_mesh(y_loc, self.chips)
         if self.chips > 1 and self.shared_mlp.megatron:
             # Fuse local EP4 MoE partial + local Megatron shared MLP partial BEFORE 1 single CCL!
+            ccl_mc = ttnn.L1_MEMORY_CONFIG if os.environ.get("STRATA_CCL_L1", "0") == "1" else ttnn.DRAM_MEMORY_CONFIG
             yr_loc = self._run_routed_row(x1, reduce=False, out_mc=ttnn.L1_MEMORY_CONFIG)
-            ys_loc = self.shared_mlp.forward_partial(x1, rows=1, out_mc=ttnn.L1_MEMORY_CONFIG)
-            y_loc = ttnn.add(yr_loc, ys_loc, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            ttnn.deallocate(yr_loc); ttnn.deallocate(ys_loc)
+            if os.environ.get("STRATA_SHARED_FL_DOWN", "0") == "1":
+                y_loc = self.shared_mlp.forward_partial(x1, rows=1, out_mc=ccl_mc, residual=yr_loc)
+                ttnn.deallocate(yr_loc)
+            else:
+                ys_loc = self.shared_mlp.forward_partial(x1, rows=1, out_mc=ttnn.L1_MEMORY_CONFIG)
+                y_loc = ttnn.add(yr_loc, ys_loc, memory_config=ccl_mc)
+                ttnn.deallocate(yr_loc); ttnn.deallocate(ys_loc)
+            if not reduce:
+                return y_loc
             return sm.reduce_sum_mesh(y_loc, self.chips)
         yr = self._run_routed_row(x1, reduce=True)
         ys = self.shared_mlp(x1, rows=1)
@@ -237,12 +282,9 @@ class Ling32StrataMoELayer:
         rows = []
         for r in range(real_n):
             xr = ttnn.slice(x, [0, 0, r, 0], [1, 1, r + 1, self.dim])
-            rows.append(self._run_routed_row(xr))
+            rows.append(self.decode(xr, reduce=True))
             ttnn.deallocate(xr)
-        yr = _concat_chunked(rows, dim=2, chunk=16)
-        ys = self.shared_mlp(ops.rows(x, real_n), rows=real_n)
-        out = ttnn.add(yr, ys)
-        ttnn.deallocate(yr); ttnn.deallocate(ys)
+        out = _concat_chunked(rows, dim=2, chunk=16)
         if real_n < t:
             rm = ttnn.to_layout(out, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(out)
             rm = ttnn.pad(rm, [(0, 0), (0, 0), (0, t - real_n), (0, 0)], 0.0)
@@ -256,6 +298,7 @@ class Ling32DecoderLayer:
 
         st, dev, c = host.store, host.device, host.cfg
         self.layer_id = layer_id
+        self.chips = int(host.chips)
         self.eps = float(c["rms_norm_eps"])
         p = f"model.layers.{layer_id}."
         self.in_norm = ops.norm_weight(dev, st.get(p + "input_layernorm.weight"), offset=0.0)
@@ -334,18 +377,53 @@ class Ling32DecoderLayer:
         out = ttnn.add(x2, ym); ttnn.deallocate(x2); ttnn.deallocate(ym)
         return out
 
-    def decode(self, x, cur_pos, idx_pos, mask_row):
+    def decode(self, x, cur_pos, idx_pos, mask_row, *, cos_row=None, sin_row=None, h_in=None, next_norm=None, next_eps=None):
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
-        h = tp4.fast_rms_norm(x, self.in_norm, self.eps)
-        ya = self.attn.decode(h, cur_pos, idx_pos, mask_row) if self.is_mla else self.attn.decode(h)
+        fuse_ra = (self.chips == 4 and os.environ.get("STRATA_CCL_MODE", "").strip().lower() == "ag_r4")
+        fuse_rar = (fuse_ra and os.environ.get("STRATA_FUSED_RAR", "0") == "1")
+        h = h_in if h_in is not None else tp4.fast_rms_norm(x, self.in_norm, self.eps)
+        if fuse_rar:
+            ya_loc = self.attn.decode(h, cur_pos, idx_pos, mask_row, cos_row=cos_row, sin_row=sin_row, reduce=False) if self.is_mla else self.attn.decode(h, reduce=False)
+            ttnn.deallocate(h)
+            x2, h2 = tp4.reduce_add_rmsnorm_mesh(ya_loc, x, self.post_norm, self.eps, self.chips, memory_config=ttnn.L1_MEMORY_CONFIG)
+            ttnn.deallocate(x)
+            if self.is_moe:
+                ym_loc = self.mlp.decode(h2, reduce=False)
+            else:
+                ccl_mc = ttnn.L1_MEMORY_CONFIG if os.environ.get("STRATA_CCL_L1", "0") == "1" else ttnn.DRAM_MEMORY_CONFIG
+                ym_loc = self.mlp.forward_partial(h2, rows=1, out_mc=ccl_mc)
+            ttnn.deallocate(h2)
+            if next_norm is not None:
+                out, h_next = tp4.reduce_add_rmsnorm_mesh(ym_loc, x2, next_norm, float(next_eps or self.eps), self.chips, memory_config=ttnn.L1_MEMORY_CONFIG)
+                ttnn.deallocate(x2)
+                return out, h_next
+            out = tp4.reduce_add_mesh(ym_loc, x2, self.chips, memory_config=ttnn.L1_MEMORY_CONFIG)
+            ttnn.deallocate(x2)
+            return out, None
+        if fuse_ra:
+            ya_loc = self.attn.decode(h, cur_pos, idx_pos, mask_row, cos_row=cos_row, sin_row=sin_row, reduce=False) if self.is_mla else self.attn.decode(h, reduce=False)
+            ttnn.deallocate(h)
+            x2 = tp4.reduce_add_mesh(ya_loc, x, self.chips, memory_config=ttnn.L1_MEMORY_CONFIG)
+            ttnn.deallocate(x)
+            h2 = tp4.fast_rms_norm(x2, self.post_norm, self.eps)
+            if self.is_moe:
+                ym_loc = self.mlp.decode(h2, reduce=False)
+            else:
+                ccl_mc = ttnn.L1_MEMORY_CONFIG if os.environ.get("STRATA_CCL_L1", "0") == "1" else ttnn.DRAM_MEMORY_CONFIG
+                ym_loc = self.mlp.forward_partial(h2, rows=1, out_mc=ccl_mc)
+            ttnn.deallocate(h2)
+            out = tp4.reduce_add_mesh(ym_loc, x2, self.chips, memory_config=ttnn.L1_MEMORY_CONFIG)
+            ttnn.deallocate(x2)
+            return out
+        ya = self.attn.decode(h, cur_pos, idx_pos, mask_row, cos_row=cos_row, sin_row=sin_row) if self.is_mla else self.attn.decode(h)
         ttnn.deallocate(h)
-        x2 = ttnn.add(x, ya); ttnn.deallocate(x); ttnn.deallocate(ya)
+        x2 = ttnn.add(x, ya, memory_config=ttnn.L1_MEMORY_CONFIG); ttnn.deallocate(x); ttnn.deallocate(ya)
         h2 = tp4.fast_rms_norm(x2, self.post_norm, self.eps)
         ym = self.mlp.decode(h2) if self.is_moe else self.mlp(h2, rows=1)
         ttnn.deallocate(h2)
-        out = ttnn.add(x2, ym); ttnn.deallocate(x2); ttnn.deallocate(ym)
+        out = ttnn.add(x2, ym, memory_config=ttnn.L1_MEMORY_CONFIG); ttnn.deallocate(x2); ttnn.deallocate(ym)
         return out
 
 
@@ -481,13 +559,45 @@ class Ling32StageHost:
         import ttnn
         from tensix_runner import ops
         x = self._embed(primary, 1) if self.has_embed else ttnn.clone(primary)
-        mrow = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.mask_tab, layout=ttnn.TILE_LAYOUT))
-        for lid in self.layer_ids:
-            x = self.layers[lid].decode(x, cur, idx, mrow)
-        ttnn.deallocate(mrow)
+        # Hoist MLA RoPE cos/sin ONCE per token across all 12 MLA layers!
+        cos_row = sin_row = None
+        if not hasattr(self, "_mla_rope_layer"):
+            self._mla_rope_layer = next((self.layers[lid].attn for lid in self.layer_ids if self.layers[lid].is_mla and getattr(self.layers[lid].attn, "cos_tab", None) is not None), None)
+        if self._mla_rope_layer is not None:
+            cos_row = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self._mla_rope_layer.cos_tab, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG))
+            sin_row = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self._mla_rope_layer.sin_tab, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG))
+        mrow = None if os.environ.get("STRATA_FLASH_MLA", "1") == "1" else ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.mask_tab, layout=ttnn.TILE_LAYOUT))
+        fuse_rar = (self.chips == 4 and os.environ.get("STRATA_CCL_MODE", "").strip().lower() == "ag_r4" and os.environ.get("STRATA_FUSED_RAR", "0") == "1")
+        h_carry = None
+        n_lids = len(self.layer_ids)
+        for idx_l, lid in enumerate(self.layer_ids):
+            if fuse_rar:
+                if idx_l + 1 < n_lids:
+                    nxt_lay = self.layers[self.layer_ids[idx_l + 1]]
+                    nn_w, nn_e = nxt_lay.in_norm, nxt_lay.eps
+                elif self.has_head:
+                    nn_w, nn_e = self.final_norm, self.eps
+                else:
+                    nn_w, nn_e = None, None
+                x, h_carry = self.layers[lid].decode(x, cur, idx, mrow, cos_row=cos_row, sin_row=sin_row, h_in=h_carry, next_norm=nn_w, next_eps=nn_e)
+            else:
+                x = self.layers[lid].decode(x, cur, idx, mrow, cos_row=cos_row, sin_row=sin_row)
+        if mrow is not None: ttnn.deallocate(mrow)
+        if cos_row is not None: ttnn.deallocate(cos_row); ttnn.deallocate(sin_row)
         if self.has_head:
             from . import bh_tp4_ops as tp4
-            h = tp4.fast_rms_norm(ops.rows(x, 1), self.final_norm, self.eps); ttnn.deallocate(x)
+            if h_carry is not None:
+                ttnn.deallocate(x)
+                h = ops.rows(h_carry, 1)
+            else:
+                h = tp4.fast_rms_norm(ops.rows(x, 1), self.final_norm, self.eps); ttnn.deallocate(x)
+            if os.environ.get("STRATA_FAST_HEAD", "0") == "1":
+                m16, v_loc = tp4.lm_head_fast_top1(h, self.lm_head, self.chips, "hifi2")
+                if m16 is not None:
+                    ttnn.deallocate(h)
+                    self._fast_head_vloc = v_loc
+                    return m16
+            self._fast_head_vloc = 0
             logits = tp4.lm_head_linear(h, self.lm_head, self.chips, "hifi2"); ttnn.deallocate(h)
             rm = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(logits)
             top = ttnn.argmax(rm, dim=3); ttnn.deallocate(rm)
@@ -512,6 +622,9 @@ class Ling32StageHost:
     def _read_out(self, out_dev):
         import ttnn
         if self.has_head:
+            if getattr(self, "_fast_head_vloc", 0) > 0:
+                from . import bh_tp4_ops as tp4
+                return tp4.decode_local_max16_host(out_dev, self._fast_head_vloc, self.chips)
             return int(ttnn.to_torch(out_dev).reshape(-1)[0].item())
         return ttnn.to_torch(out_dev).reshape(1, self.dim).to(torch.bfloat16).contiguous()
 
@@ -599,7 +712,13 @@ def _stage_worker(sid: int, spec: dict, store_dir: str, max_seq: int, use_trace:
         ops._COLUMN_SPLIT.clear()
 
 
-def build_stage_specs(mode: str, split_a: int = 21, *, cache_dir: str | None = None, mgd_override: str | None = None) -> list[dict]:
+def build_stage_specs(
+    mode: str,
+    split_a: int = 21,
+    *,
+    cache_dir: str | None = None,
+    mgd_override: str | None = None,
+) -> list[dict]:
     md_dir = MD_DIR or _paths.mesh_graph_descriptor_dir()
     if mode == "tp4ep4":
         return [{
@@ -626,8 +745,8 @@ def build_stage_specs(mode: str, split_a: int = 21, *, cache_dir: str | None = N
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--store", default=_paths.default_store_dir("ling32_store"))
-    ap.add_argument("--cache-dir", default="", help="Override TT-NN compile cache directory")
-    ap.add_argument("--mgd", default="", help="Override mesh graph descriptor path")
+    ap.add_argument("--cache-dir", default="", help="TT-NN compile cache root (or set TENSIX_STRATA_CACHE)")
+    ap.add_argument("--mgd", default="", help="Override mesh graph descriptor path (or set TENSIX_1X4_MGD)")
     ap.add_argument("--mode", choices=["tp4ep4", "tp2pp2", "pp4"], default="tp4ep4")
     ap.add_argument("--fabric", default="FABRIC_1D")
     ap.add_argument("--split", type=int, default=21)
@@ -644,7 +763,7 @@ def main():
     store = Path(args.store)
     tok = Tokenizer.from_file(str(store / "tokenizer.json"))
     prompt_ids = tok.encode(args.prompt).ids
-    specs = build_stage_specs(args.mode, split_a=args.split, cache_dir=args.cache_dir or None, mgd_override=args.mgd or None)
+    specs = build_stage_specs(args.mode, split_a=args.split, cache_dir=getattr(args, "cache_dir", None) or None, mgd_override=getattr(args, "mgd", None) or None)
 
     t_load0 = time.perf_counter()
     stage_dram = {}

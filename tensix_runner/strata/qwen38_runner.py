@@ -31,12 +31,11 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-
-TILE = 32
-PREFIX = "model.language_model."
 from . import paths as _paths
 
 _paths.ensure_kernels_on_path()
+TILE = 32
+PREFIX = "model.language_model."
 MD_DIR = _paths.mesh_graph_descriptor_dir()
 
 
@@ -166,7 +165,7 @@ def dram_usage_summary(dev) -> dict:
 
 
 class Qwen38Store:
-    """Export interface over a Strata Qwen3.8 store compatible with qwen4_moe.py."""
+    """Export interface over a packed Qwen3.8 store directory compatible with qwen4_moe.py."""
 
     def __init__(self, store_dir: str | Path, fmt: str = "bfp8", head_fmt: str = "bfp8"):
         self.root = Path(store_dir)
@@ -178,8 +177,17 @@ class Qwen38Store:
         self.head_format = head_fmt
         self._handles: dict[str, object] = {}
 
+        _mhc_fmt = os.environ.get("STRATA_MHC_FMT", "").strip().lower()
+        _dense_fmt = os.environ.get("STRATA_DENSE_FMT", "").strip().lower()
         class _DefaultFormats(dict):
             def __missing__(self_d, key):
+                nm = key[1] if isinstance(key, tuple) and len(key) > 1 else str(key)
+                if _mhc_fmt and ("input_mix_weight_down" in nm or "input_mix_weight_up" in nm):
+                    return _mhc_fmt
+                if _dense_fmt and (
+                    nm.startswith("linear_attn.") or nm in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj")
+                ):
+                    return _dense_fmt
                 return fmt
 
         self.formats = _DefaultFormats()
@@ -207,6 +215,7 @@ class Qwen38Store:
 
 
 def make_qwen38_config(ex: Qwen38Store):
+    _maybe_override_mega_cpb()
     from tensix_runner.models import qwen4_moe
 
     tc = dict(ex.text_config)
@@ -497,10 +506,7 @@ class BlackholeQwen38GDN:
         w_k = wqkv_raw[kd_full : 2 * kd_full]
         w_v = wqkv_raw[2 * kd_full :]
         w_z = g(p + "in_proj_z.weight")  # [vd_full, H]
-        # Chip r holds [q_r | k_r | v_r | z_r] -> 1 single local linear (2560 -> 4096 on TP4), 0 CCLs!
-        self.w_qkvz, _ = tp4.sharded_col_fused_matrix(dev, [w_q, w_k, w_v, w_z], self.qkv_fmt, self.chips)
-
-        # Per-chip padded [a_r_32 | b_r_32] -> 1 tiny local linear (2560 -> 64 on TP4), 0 CCLs!
+        # Per-chip padded [a_r_32 | b_r_32]
         wa_full = g(p + "in_proj_a.weight")  # [v_heads, H]
         wb_full = g(p + "in_proj_b.weight")  # [v_heads, H]
         pad_v = ((self.vh_loc + TILE - 1) // TILE) * TILE
@@ -521,16 +527,30 @@ class BlackholeQwen38GDN:
             dt_bias_pad.append(dbp)
         from tensix_runner import weights as tr_weights
         ab_ranks_nk = [x.T.contiguous() for x in ab_chunks]
-        fl_ab = tp4._pack_fl_ranks(dev, ab_ranks_nk, self.ab_fmt, self.chips, replicated=False, sharded_col=True)
-        if fl_ab is not None:
-            self.w_ab = fl_ab
+        self.fuse_ab = (os.environ.get("STRATA_GDN_FUSE_AB", "0") == "1" and self.pad_v == 32 and self.qkv_fmt == self.ab_fmt)
+        if self.fuse_ab:
+            self.ab_tile_off = (self.conv_loc + self.vd_loc) // TILE
+            w_ranks_all = []
+            for r in range(self.chips):
+                k0, k1 = r * self.kd_loc, (r + 1) * self.kd_loc
+                v0, v1 = r * self.vd_loc, (r + 1) * self.vd_loc
+                w_ranks_all.append(torch.cat([w_q[k0:k1], w_k[k0:k1], w_v[v0:v1], w_z[v0:v1], ab_ranks_nk[r]], dim=0).contiguous())
+            self.w_qkvz = tp4.sharded_col_ranks(dev, w_ranks_all, self.qkv_fmt, self.chips, force_stock=True)
+            self.w_ab = None
         else:
-            self.w_ab = ttnn.as_tensor(
-                torch.cat(ab_chunks, dim=-1).contiguous(),
-                dtype=tr_weights.dtype(self.ab_fmt), layout=ttnn.TILE_LAYOUT,
-                device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=-1),
-            )
+            self.ab_tile_off = 0
+            # Chip r holds [q_r | k_r | v_r | z_r] -> 1 single local linear (2560 -> 4096 on TP4), 0 CCLs!
+            self.w_qkvz, _ = tp4.sharded_col_fused_matrix(dev, [w_q, w_k, w_v, w_z], self.qkv_fmt, self.chips)
+            fl_ab = tp4._pack_fl_ranks(dev, ab_ranks_nk, self.ab_fmt, self.chips, replicated=False, sharded_col=True)
+            if fl_ab is not None:
+                self.w_ab = fl_ab
+            else:
+                self.w_ab = ttnn.as_tensor(
+                    torch.cat(ab_chunks, dim=-1).contiguous(),
+                    dtype=tr_weights.dtype(self.ab_fmt), layout=ttnn.TILE_LAYOUT,
+                    device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=-1),
+                )
         self.a_neg_loc = ttnn.as_tensor(
             torch.cat(a_neg_pad, dim=0).reshape(1, 1, 1, self.chips * pad_v).contiguous(),
             dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev,
@@ -618,7 +638,7 @@ class BlackholeQwen38GDN:
         import gdn_verify
 
         c = self.model.cfg
-        qkvz_3d = ttnn.reshape(qkvz_c, (1, R, self.conv_loc + self.vd_loc))
+        qkvz_3d = ttnn.reshape(qkvz_c, (1, R, int(qkvz_c.shape[-1])))
         extra_kw = {}
         if (not is_prefill) and R == 1 and os.environ.get("STRATA_GDN_FAST", "0") == "1":
             extra_kw = {"fast": True, "state_ring": 2}
@@ -641,13 +661,21 @@ class BlackholeQwen38GDN:
         import ttnn
         from tensix_runner import ops
         from . import bh_tp4_ops as tp4
+        from strata import strata_moe as sm
 
         h1 = ops.rows(h, 1)
-        qkvz = ops.rows(tp4.local_linear(h1, self.w_qkvz, ops.fidelity_for(self.qkv_fmt)), 1)
-        gdec, beta = self._gates_local(h1, 1)
+        if self.fuse_ab:
+            from strata import bh_fast_aux
+            qkvz = ops.rows(tp4.local_linear(h1, self.w_qkvz, ops.fidelity_for(self.qkv_fmt), mc=ttnn.L1_MEMORY_CONFIG), 1)
+            gdec0, beta0 = bh_fast_aux.gdn_gates_fused_sfpu(qkvz, self.dt_bias_loc, self.a_neg_loc, ab_tile_off=self.ab_tile_off)
+            gdec = ttnn.reshape(gdec0, (1, 1, 32))
+            beta = ttnn.reshape(beta0, (1, 1, 32))
+        else:
+            qkvz = ops.rows(tp4.local_linear(h1, self.w_qkvz, ops.fidelity_for(self.qkv_fmt)), 1)
+            gdec, beta = self._gates_local(h1, 1)
         o_3d = self._run_verify_chunk(qkvz, gdec, beta, 1, is_prefill=False)
         ttnn.deallocate(qkvz); ttnn.deallocate(gdec); ttnn.deallocate(beta)
-        y_part = tp4.local_linear(ttnn.reshape(o_3d, (1, 1, 1, self.vd_loc)), self.w_out, ops.fidelity_for(self.out_fmt))
+        y_part = tp4.local_linear(ttnn.reshape(o_3d, (1, 1, 1, self.vd_loc)), self.w_out, ops.fidelity_for(self.out_fmt), mc=sm.ccl_mem_cfg())
         ttnn.deallocate(o_3d)
         return ops.rows(tp4.reduce_sum_mesh(y_part, self.chips), 1)
 
@@ -660,8 +688,20 @@ class BlackholeQwen38GDN:
         z_cs = ttnn.zeros_like(self.conv_state_3d); ttnn.copy(z_cs, self.conv_state_3d); ttnn.deallocate(z_cs)
 
         t_pad = int(h.shape[-2])
-        qkvz_all = tp4.local_linear(h, self.w_qkvz, ops.fidelity_for(self.qkv_fmt))
-        gdec_all, beta_all = self._gates_local(h, t_pad)
+        if self.fuse_ab:
+            w_qkvz_tot = self.conv_loc + self.vd_loc
+            qkvzab = tp4.local_linear(h, self.w_qkvz, ops.fidelity_for(self.qkv_fmt))
+            qkvz_all = ttnn.slice(qkvzab, [0, 0, 0, 0], [1, 1, t_pad, w_qkvz_tot])
+            a = ttnn.slice(qkvzab, [0, 0, 0, w_qkvz_tot], [1, 1, t_pad, w_qkvz_tot + self.pad_v])
+            b = ttnn.slice(qkvzab, [0, 0, 0, w_qkvz_tot + self.pad_v], [1, 1, t_pad, w_qkvz_tot + 2 * self.pad_v])
+            ttnn.deallocate(qkvzab)
+            af = ttnn.typecast(a, ttnn.float32); ttnn.deallocate(a)
+            sp = ttnn.softplus(ttnn.add(af, self.dt_bias_loc)); ttnn.deallocate(af)
+            gdec_all = ttnn.reshape(ttnn.multiply(sp, self.a_neg_loc), (1, t_pad, self.pad_v)); ttnn.deallocate(sp)
+            beta_all = ttnn.reshape(ttnn.sigmoid(ttnn.typecast(b, ttnn.float32)), (1, t_pad, self.pad_v)); ttnn.deallocate(b)
+        else:
+            qkvz_all = tp4.local_linear(h, self.w_qkvz, ops.fidelity_for(self.qkv_fmt))
+            gdec_all, beta_all = self._gates_local(h, t_pad)
 
         w_tot = self.conv_loc + self.vd_loc
         qkvz_rm = ttnn.to_layout(qkvz_all, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(qkvz_all)
@@ -690,6 +730,20 @@ class BlackholeQwen38GDN:
         y_part = tp4.local_linear(o_tile, self.w_out, ops.fidelity_for(self.out_fmt)); ttnn.deallocate(o_tile)
         return ops.rows(tp4.reduce_sum_mesh(y_part, self.chips), t_pad)
 
+
+
+def _maybe_override_mega_cpb():
+    ov = os.environ.get("STRATA_MEGA_CPB", "").strip()
+    if not ov:
+        return
+    cpb_ov = int(ov)
+    from tensix_runner.models import qwen4_moe as _qm
+    _orig_pick = _qm._pick_mega_grid
+    def _patched_pick(dram_banks, wt, lr_t, *, use_combine=True):
+        if dram_banks >= 8 and wt == 80 and cpb_ov in (2, 3, 4):
+            return (8, cpb_ov)
+        return _orig_pick(dram_banks, wt, lr_t, use_combine=use_combine)
+    _qm._pick_mega_grid = _patched_pick
 
 
 def _decode_mega_l1(hc, hyper, *, branch_out=None, inject_col=None, next_is_mega: bool = False):
@@ -889,7 +943,7 @@ class BlackholeQwen38GatedAttnTP4:
             gate = ttnn.to_memory_config(gate_l1, ttnn.DRAM_MEMORY_CONFIG); ttnn.deallocate(gate_l1)
             y = ttnn.multiply(gate, o, input_tensor_a_activations=[ttnn.UnaryOpType.SIGMOID])
             ttnn.deallocate(gate); ttnn.deallocate(o)
-        out_loc = tp4.local_linear(y, self.wo, ops.fidelity_for(self.o_fmt))
+        out_loc = tp4.local_linear(y, self.wo, ops.fidelity_for(self.o_fmt), mc=sm.ccl_mem_cfg())
         ttnn.deallocate(y)
         return ops.rows(sm.reduce_sum_mesh(out_loc, self.chips), 1)
 
@@ -910,26 +964,37 @@ class StrataBFP4MoELayer:
         p = f"{ex.prefix}layers.{layer_id}.mlp."
 
         rw_eh = ex.get(p + "gate.weight")
+        sg_w = ex.get(p + "shared_expert_gate.weight")
         rw = rw_eh.T.contiguous()
         is_mesh = self.chips > 1
-        from . import bh_tp4_ops as _tp4_r
-        self.router_fl = _tp4_r.replicated_matrix(dev, rw_eh.float(), "bf16", self.chips) if os.environ.get("STRATA_FAST_AUX", "0") == "1" else None
-        self.router = None if self.router_fl is not None else ttnn.as_tensor(
-            rw, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            **({"mesh_mapper": ttnn.ReplicateTensorToMesh(dev)} if is_mesh else {}),
-        )
+        from . import bh_tp4_ops as tp4
+        self.router_sg_fl = None
+        self.router_fl = None
+        self.router = None
         self.router_fused_k = None
         self.router_sk = None
-        rf = model.opt_kernels.router_fused
-        if rf is not None:
-            try:
-                self.router_sk = rf.pack_router_splitk(dev, rw_eh, shared_gate=None, cores_per_bank=2)
-                self.router_fused_k = rf
-            except (ValueError, RuntimeError):
-                self.router_sk = None
-                self.router_fused_k = None
-        from . import bh_tp4_ops as tp4
-        self.shared_gate = tp4.replicated_matrix(dev, ex.get(p + "shared_expert_gate.weight"), "bf16", self.chips)
+        if os.environ.get("STRATA_FAST_ROUTER", "0") == "1" and os.environ.get("STRATA_FAST_AUX", "0") == "1":
+            sg_pad = torch.zeros((TILE, int(rw_eh.shape[1])), dtype=torch.float32)
+            sg_pad[0] = sg_w.float().reshape(-1)
+            w_rsg = torch.cat([rw_eh.float(), sg_pad], dim=0).contiguous()
+            self.router_sg_fl = tp4.replicated_fl_router_matrix(dev, w_rsg, self.chips, fmt="bf16")
+            self.sg_tile_off = int(rw_eh.shape[0]) // TILE
+        else:
+            self.sg_tile_off = 0
+            self.router_fl = tp4.replicated_matrix(dev, rw_eh.float(), "bf16", self.chips) if os.environ.get("STRATA_FAST_AUX", "0") == "1" else None
+            self.router = None if self.router_fl is not None else ttnn.as_tensor(
+                rw, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                **({"mesh_mapper": ttnn.ReplicateTensorToMesh(dev)} if is_mesh else {}),
+            )
+            rf = model.opt_kernels.router_fused
+            if rf is not None:
+                try:
+                    self.router_sk = rf.pack_router_splitk(dev, rw_eh, shared_gate=None, cores_per_bank=2)
+                    self.router_fused_k = rf
+                except (ValueError, RuntimeError):
+                    self.router_sk = None
+                    self.router_fused_k = None
+        self.shared_gate = tp4.replicated_matrix(dev, sg_w, "bf16", self.chips)
         w_sh_g = ex.get(p + "shared_expert.gate_proj.weight")
         w_sh_u = ex.get(p + "shared_expert.up_proj.weight")
         w_sh_d = ex.get(p + "shared_expert.down_proj.weight")
@@ -942,8 +1007,17 @@ class StrataBFP4MoELayer:
             self.shared_mlp = ops.SwiGLU(
                 dev, w_sh_g, w_sh_u, w_sh_d, ["bfp8", "bfp8", "bfp8"],
             )
+        self.fuse_shared = (
+            os.environ.get("STRATA_FUSED_SHARED", "0") == "1"
+            and self.router_sg_fl is not None
+            and int(w_sh_g.shape[0]) == c.moe.width
+            and (self.k + 1) <= 16
+        )
+        extra_exps = [(w_sh_g, w_sh_u, w_sh_d, layer_id % max(self.chips, 1))] if self.fuse_shared else None
         self.P = sm.pack_layer_from_bfp4_store(
-            dev, ex.expert_path(layer_id), H=c.dim, I=c.moe.width, E=c.moe.experts, chips=self.chips, dn_cpb=int(os.environ.get("STRATA_DN_CPB", "10"))
+            dev, ex.expert_path(layer_id), H=c.dim, I=c.moe.width, E=c.moe.experts,
+            chips=self.chips, dn_cpb=int(os.environ.get("STRATA_DN_CPB", "10")),
+            extra_bfp4_experts=extra_exps,
         )
 
     def _route_row(self, x_row):
@@ -962,6 +1036,13 @@ class StrataBFP4MoELayer:
             self.router_fused_k.moe_router_fused(
                 x_row, self.router_sk, ids_l1, w_l1, e=self.model.cfg.moe.experts, k=self.k, slot_id=None, cores_per_bank=2
             )
+            return ids_l1, w_l1
+        if getattr(self, "router_sg_fl", None) is not None and os.environ.get("STRATA_FAST_AUX", "0") == "1":
+            from . import bh_tp4_ops as tp4
+            from strata import bh_fast_aux
+            logits_sg = tp4.local_linear(x_row, self.router_sg_fl, "hifi4", mc=ttnn.L1_MEMORY_CONFIG, out32=True)
+            ids_l1, w_l1 = bh_fast_aux.softmax_topk_router(logits_sg, E=self.model.cfg.moe.experts, top_k=self.k, real_n=1)
+            ttnn.deallocate(logits_sg)
             return ids_l1, w_l1
         if getattr(self, "router_fl", None) is not None and os.environ.get("STRATA_FAST_AUX", "0") == "1":
             from . import bh_tp4_ops as tp4
@@ -1001,18 +1082,20 @@ class StrataBFP4MoELayer:
         ttnn.deallocate(ids_pad); ttnn.deallocate(w_pad)
         return ids_l1, w_l1
 
-    def _run_routed_row(self, x_row, *, reduce: bool = True, out_mc=None):
+    def _run_routed_row(self, x_row, *, reduce: bool = True, out_mc=None, ids_w=None, k_override: int | None = None):
         import ttnn
         from strata import strata_moe as sm
 
-        ids_l1, w_l1 = self._route_row(x_row)
+        ids_l1, w_l1 = ids_w if ids_w is not None else self._route_row(x_row)
         _x_own_l1 = (x_row.memory_config().buffer_type != ttnn.BufferType.L1)
         x_l1 = ttnn.to_memory_config(x_row, ttnn.L1_MEMORY_CONFIG) if _x_own_l1 else x_row
         mc = out_mc or ttnn.DRAM_MEMORY_CONFIG
+        gu_ecpb = 5 if int(os.environ.get("STRATA_GU_PS", "1")) >= 3 else 10
+        k_use = int(k_override) if k_override is not None else self.k
         if self.chips > 1:
-            y = sm.moe_layer_ep(x_l1, self.P, ids_l1, w_l1, self.k, self.model.h128, gu_exp_cpb=10, reduce=reduce, memory_config=mc)
+            y = sm.moe_layer_ep(x_l1, self.P, ids_l1, w_l1, k_use, self.model.h128, gu_exp_cpb=gu_ecpb, reduce=reduce, memory_config=mc)
         else:
-            y = sm.moe_layer(x_l1, self.P, ids_l1, w_l1, self.k, self.model.h128, gu_exp_cpb=10, memory_config=mc)
+            y = sm.moe_layer(x_l1, self.P, ids_l1, w_l1, k_use, self.model.h128, gu_exp_cpb=gu_ecpb, memory_config=mc)
         if _x_own_l1: ttnn.deallocate(x_l1)
         ttnn.deallocate(ids_l1); ttnn.deallocate(w_l1)
         return y
@@ -1024,15 +1107,39 @@ class StrataBFP4MoELayer:
         from strata import strata_moe as sm
 
         x1 = ops.rows(x_row, 1)
+        if self.fuse_shared:
+            from strata import bh_fast_aux
+            E_base = self.model.cfg.moe.experts
+            logits_sg = tp4.local_linear(x1, self.router_sg_fl, "hifi4", mc=ttnn.L1_MEMORY_CONFIG, out32=True)
+            ids_l1, w_l1 = bh_fast_aux.softmax_topk_router(
+                logits_sg, E=E_base, top_k=self.k, sg_slot_id=E_base, real_n=1
+            )
+            ttnn.deallocate(logits_sg)
+            y_loc = self._run_routed_row(
+                x1, reduce=(self.chips <= 1), out_mc=sm.ccl_mem_cfg(),
+                ids_w=(ids_l1, w_l1), k_override=self.k + 1,
+            )
+            if self.chips <= 1:
+                return y_loc
+            return sm.reduce_sum_mesh(y_loc, self.chips)
         if self.chips > 1 and self.megatron_shared:
             # Fuse local EP4 MoE partial + local sigmoid-gated Megatron shared MLP partial BEFORE 1 single CCL!
             l1 = ttnn.L1_MEMORY_CONFIG if os.environ.get("STRATA_MHC_L1", "1") == "1" else ttnn.DRAM_MEMORY_CONFIG
+            if self.router_sg_fl is not None:
+                from strata import bh_fast_aux
+                logits_sg = tp4.local_linear(x1, self.router_sg_fl, "hifi4", mc=ttnn.L1_MEMORY_CONFIG, out32=True)
+                ids_l1, w_l1 = bh_fast_aux.softmax_topk_router(logits_sg, E=self.model.cfg.moe.experts, top_k=self.k, real_n=1)
+                yr_loc = self._run_routed_row(x1, reduce=False, out_mc=l1, ids_w=(ids_l1, w_l1))
+                sh_loc = self.shared_mlp.forward_partial(x1, rows=1, out_mc=l1)
+                y_loc = bh_fast_aux.gated_add(yr_loc, sh_loc, logits_sg, sg_tile_off=self.sg_tile_off, memory_config=sm.ccl_mem_cfg())
+                ttnn.deallocate(logits_sg); ttnn.deallocate(yr_loc); ttnn.deallocate(sh_loc)
+                return sm.reduce_sum_mesh(y_loc, self.chips)
             yr_loc = self._run_routed_row(x1, reduce=False, out_mc=l1)
             sh_loc = self.shared_mlp.forward_partial(x1, rows=1, out_mc=l1)
             sg_raw = tp4.local_linear(x1, self.shared_gate, "hifi4", mc=l1)
             sg = ttnn.sigmoid(ops.rows(sg_raw, 1), memory_config=l1); ttnn.deallocate(sg_raw)
             ys_loc = ttnn.multiply(sh_loc, sg, memory_config=l1); ttnn.deallocate(sh_loc); ttnn.deallocate(sg)
-            y_loc = ttnn.add(yr_loc, ys_loc, memory_config=ttnn.DRAM_MEMORY_CONFIG); ttnn.deallocate(yr_loc); ttnn.deallocate(ys_loc)
+            y_loc = ttnn.add(yr_loc, ys_loc, memory_config=sm.ccl_mem_cfg()); ttnn.deallocate(yr_loc); ttnn.deallocate(ys_loc)
             return sm.reduce_sum_mesh(y_loc, self.chips)
         y_routed = self._run_routed_row(x1, reduce=True)
         sh = self.shared_mlp(x1)
@@ -1050,6 +1157,15 @@ class StrataBFP4MoELayer:
 
         dev = self.model.device
         x_real = ops.rows(x_tile, real_n)
+        if getattr(self, "router_sg_fl", None) is not None:
+            from . import bh_tp4_ops as tp4
+            from strata import bh_fast_aux
+            lsg = tp4.local_linear(x_real, self.router_sg_fl, "hifi4", out32=True)
+            logits = ttnn.slice(lsg, [0, 0, 0, 0], [1, 1, real_n, self.model.cfg.moe.experts])
+            ttnn.deallocate(lsg)
+            ids_rm, w_rm = bh_fast_aux.softmax_topk_router(logits, E=self.model.cfg.moe.experts, top_k=self.k, real_n=real_n)
+            ttnn.deallocate(logits)
+            return ids_rm, w_rm
         if getattr(self, "router_fl", None) is not None:
             from . import bh_tp4_ops as tp4
             from strata import bh_fast_aux
@@ -1521,6 +1637,13 @@ class Qwen38StageHost:
                 normed = self.hc_mixer.decode_pre(hyper); ttnn.deallocate(hyper)
                 mixed = self.hc_mixer.decode_mix(normed); ttnn.deallocate(normed)
             from . import bh_tp4_ops as tp4
+            if os.environ.get("STRATA_FAST_HEAD", "0") == "1" and self.chips > 1:
+                top_m16, v_loc = tp4.lm_head_fast_top1(ops.rows(mixed, 1), self.lm_head, self.chips, ops.fidelity_for(self.export.head_format))
+                if top_m16 is not None:
+                    ttnn.deallocate(mixed)
+                    self._fast_head_vloc = v_loc
+                    return top_m16
+            self._fast_head_vloc = 0
             logits = tp4.lm_head_linear(ops.rows(mixed, 1), self.lm_head, self.chips, ops.fidelity_for(self.export.head_format))
             ttnn.deallocate(mixed)
             rm = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT); ttnn.deallocate(logits)
@@ -1532,6 +1655,9 @@ class Qwen38StageHost:
     def _decode_read_out(self, out_dev):
         import ttnn
         if self.has_head:
+            if getattr(self, "_fast_head_vloc", 0) > 0:
+                from . import bh_tp4_ops as tp4
+                return tp4.decode_local_max16_host(out_dev, self._fast_head_vloc, self.chips)
             return int(ttnn.to_torch(out_dev).reshape(-1)[0].item())
         return ttnn.to_torch(out_dev).reshape(self.cfg.hc_count, self.cfg.dim).to(torch.bfloat16).contiguous()
 
@@ -1648,7 +1774,13 @@ def _stage_worker(stage_id: int, spec: dict, store_dir: str, max_seq: int, use_t
             ttnn.close_device(dev)
 
 
-def build_stage_specs(mode: str, split_a: int = 15, *, cache_dir: str | None = None, mgd_override: str | None = None) -> list[dict]:
+def build_stage_specs(
+    mode: str,
+    split_a: int = 15,
+    *,
+    cache_dir: str | None = None,
+    mgd_override: str | None = None,
+) -> list[dict]:
     md_dir = MD_DIR or _paths.mesh_graph_descriptor_dir()
     if mode == "tp4ep4":
         return [{
@@ -1720,7 +1852,7 @@ def run_4chip(args):
     prompt_ids = tok.encode(args.prompt).ids
     print(f"[4-CHIP {args.mode.upper()} trace={args.trace} max_seq={args.max_seq}] prompt={args.prompt!r} -> {len(prompt_ids)} tokens: {prompt_ids[:16]}", flush=True)
 
-    specs = build_stage_specs(args.mode, split_a=args.split, cache_dir=getattr(args, "cache_dir", None), mgd_override=getattr(args, "mgd", None))
+    specs = build_stage_specs(args.mode, split_a=args.split, cache_dir=getattr(args, "cache_dir", None) or None, mgd_override=getattr(args, "mgd", None) or None)
     t_load0 = time.perf_counter()
     stage_dram = {}
     procs = []
@@ -1953,8 +2085,8 @@ def run_4chip(args):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--store", default=_paths.default_store_dir("qwen38_store"))
-    ap.add_argument("--cache-dir", default="", help="Override TT-NN compile cache directory")
-    ap.add_argument("--mgd", default="", help="Override mesh graph descriptor path")
+    ap.add_argument("--cache-dir", default="", help="TT-NN compile cache root (or set TENSIX_STRATA_CACHE)")
+    ap.add_argument("--mgd", default="", help="Override mesh graph descriptor path (or set TENSIX_1X4_MGD)")
     ap.add_argument("--mode", choices=["tp4ep4", "tp2pp2", "pp4"], default="tp4ep4")
     ap.add_argument("--fabric", default="FABRIC_1D")
     ap.add_argument("--split", type=int, default=15, help="Stage 0 layer count for tp2pp2 (default 15 -> [15, 33])")
