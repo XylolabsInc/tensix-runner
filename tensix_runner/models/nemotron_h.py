@@ -223,6 +223,30 @@ class Mamba:
             from gdn_verify import gated_delta_verify
 
             c = self.cfg
+            if (
+                x_col == 0
+                and xd.shape[-2] <= TILE - c.taps + 1
+                and os.environ.get("TENSIX_NEMOTRON_FOLD_CONV", "1") != "0"
+            ):
+                return gated_delta_verify(
+                    xd,
+                    xd,
+                    xd,
+                    self.state,
+                    None,
+                    num_heads=c.groups,
+                    num_v_heads=c.ssm_heads,
+                    head_k_dim=c.state,
+                    head_v_dim=c.channels,
+                    cols=((c.inner + c.group_state) // TILE, c.inner // TILE, 0),
+                    a_col=c.conv,
+                    b_col=c.conv,
+                    raw_gates=self.gates,
+                    ssm_d=self.d,
+                    ssm_floor=None,
+                    conv=(self.history, self.taps, self.bias, None),
+                    memory_config=mc,
+                )
             conv = gated_conv_step(
                 xd, self.history, self.taps, self.bias, channels=c.conv, x_col=x_col, memory_config=mc
             )
@@ -413,6 +437,16 @@ class Attention:
             from attention.prep import attention_prep, gated_join
 
             qkv = _linear(x, self.qkv, mc=l1)
+            use_sink = os.environ.get("TENSIX_NEMOTRON_SDPA_SINK", "0") == "1"
+            sdpa_mod = None
+            if use_sink:
+                try:
+                    from attention import sdpa_sink as _ss
+
+                    if hasattr(_ss, "paged_sdpa_sink_decode"):
+                        sdpa_mod = _ss
+                except ImportError:
+                    sdpa_mod = None
             q, _, _, _ = attention_prep(
                 qkv,
                 heads=c.heads,
@@ -422,15 +456,34 @@ class Attention:
                 gate="none",
                 q_norm=False,
                 k_norm=False,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=l1 if sdpa_mod is not None else ttnn.DRAM_MEMORY_CONFIG,
                 cache={"k": self.kv.k, "v": self.kv.v, "pos": pos, "page_table": self.kv.table()},
                 heads_per_core=kernels.attn_hpc(qkv.device(), c.heads, c.kv_heads, c.head_dim),
             )
             ttnn.deallocate(qkv)
-            a = self.kv.attend(q, pos, self.scale, cfg)
-            ttnn.deallocate(q)
-            joined = gated_join(a, None, heads=c.heads, head_dim=c.head_dim, memory_config=l1)
-            ttnn.deallocate(a)
+            if sdpa_mod is not None:
+                splits = int(os.environ.get("TENSIX_NEMOTRON_SDPA_SPLITS", "") or 0) or 8
+                joined = sdpa_mod.paged_sdpa_sink_decode(
+                    q,
+                    self.kv.k,
+                    self.kv.v,
+                    pos,
+                    self.kv.table(),
+                    heads=c.heads,
+                    kv_heads=c.kv_heads,
+                    head_dim=c.head_dim,
+                    scale=self.scale,
+                    sinks=None,
+                    sliding_window=0,
+                    splits=splits,
+                    memory_config=l1,
+                )
+                ttnn.deallocate(q)
+            else:
+                a = self.kv.attend(q, pos, self.scale, cfg)
+                ttnn.deallocate(q)
+                joined = gated_join(a, None, heads=c.heads, head_dim=c.head_dim, memory_config=l1)
+                ttnn.deallocate(a)
             out = _linear(joined, self.out, mc=l1, residual=residual)
             ttnn.deallocate(joined)
             return out
@@ -506,7 +559,7 @@ class MoE:
                 tiles = c.dim // TILE
                 banks = min(tiles, moe8.resolve_banks(model.device))
                 cpb_env = int(os.environ.get("TENSIX_MOE_PACK_CPB", "0") or 0)
-                cpb = min(cpb_env or 3, max(1, tiles // banks))
+                cpb = min(cpb_env or 5, max(1, tiles // banks))
                 base = os.environ.get("TENSIX_MOE_CACHE_DIR") or os.environ.get("TENSIX_MOE_CACHE")
                 cdir = Path(base) / f"layer_{w.i:02d}" if base else None
                 if cdir is not None and (cdir / "meta.json").is_file():
@@ -631,7 +684,7 @@ class MoE:
         from moe import moe8, moe_fast, moe_relu2
 
         c, rows = self.cfg, h.shape[-2]
-        up_kw = self._best_kw(self.pack["H"] // TILE)
+        up_kw = 4 if ((self.pack["H"] // TILE) % 4 == 0 and int(os.environ.get("TENSIX_MOE_UP_CPB", "0") or 0) >= 12) else self._best_kw(self.pack["H"] // TILE)
         dn_kw = self._best_kw(self.pack["I"] // TILE)
         if rows == 1:
             l1 = ttnn.L1_MEMORY_CONFIG
@@ -661,7 +714,9 @@ class MoE:
                 scale=c.scale,
             )
             ttnn.deallocate(logits)
-            up_cpb = int(os.environ.get("TENSIX_MOE_UP_CPB", "0") or 0) or min(6, c.picks)
+            g_grid = h.device().compute_with_storage_grid_size()
+            max_up_cpb = (g_grid.x * g_grid.y) // self.pack["banks"]
+            up_cpb = int(os.environ.get("TENSIX_MOE_UP_CPB", "0") or 0) or min(6, c.picks, max_up_cpb)
             act = moe_relu2.up_relu2_fast(
                 h,
                 self.pack,

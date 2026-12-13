@@ -181,7 +181,7 @@ class ExpertBanks:
                 from moe import moe8
 
                 self.pack = moe8.pack_cached(
-                    device, cdir, cores_per_bank=min(3, (c.dim // TILE) // (banks.x * banks.y)), kblock=False, verify=False, **kw_dt
+                    device, cdir, cores_per_bank=min((int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 3), (c.dim // TILE) // (banks.x * banks.y)), kblock=False, verify=False, **kw_dt
                 )
             else:
                 self.pack = kernels.pack_moe(
@@ -509,7 +509,36 @@ class RoutedExperts:
             ops.fidelity_for("bfp4", bfp4_lofi=True) if bfp4_lofi and self.all_bfp4 else "hifi4"
         )
         self.workspace = workspace if workspace is not None else GroupedWorkspace()
-        self.router = ops.matrix(device, ex.get(ex.name(layer, "router.proj")), "bf16")
+        router_w = ex.get(ex.name(layer, "router.proj"))
+        self.router = ops.matrix(device, router_w, "bf16")
+        kt_r, nt_r = c.dim // TILE, c.experts // TILE
+        if (
+            device is not None
+            and nt_r in (4, 8)
+            and os.environ.get("TENSIX_GEMMA4_FAST_ROUTER", "0") == "1"
+        ):
+            self.router_raw = ttnn.as_tensor(
+                router_w.T.contiguous().reshape(1, 1, c.dim, c.experts),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ibw = next((d for d in (22, 16, 11, 8, 4, 2, 1) if kt_r % d == 0), 1)
+            self.router_pc = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+                compute_with_storage_grid_size=ttnn.CoreCoord(nt_r, 1),
+                in0_block_w=ibw,
+                out_subblock_h=1,
+                out_subblock_w=1,
+                per_core_M=1,
+                per_core_N=1,
+                fuse_batch=True,
+                fused_activation=None,
+                mcast_in0=True,
+            )
+        else:
+            self.router_raw = None
+            self.router_pc = None
         scale_raw = ex.get(ex.name(layer, "router.scale"))
         self.scale = ttnn.as_tensor(
             scale_raw.reshape(1, 1, 1, c.dim),
@@ -530,10 +559,23 @@ class RoutedExperts:
             )
             self.programs = [sparse_program(device, width) for width in (2 * c.expert_dim, c.dim)]
 
-    def logits(self, residual):
+    def logits(self, residual, *, router_x=None):
         """Normalize and scale the residual before producing a tile of unrounded router scores."""
         import ttnn
 
+        if router_x is not None:
+            if self.router_pc is not None:
+                out = ttnn.linear(
+                    router_x,
+                    self.router_raw,
+                    dtype=ttnn.float32,
+                    memory_config=ttnn.L1_MEMORY_CONFIG,
+                    program_config=self.router_pc,
+                    compute_kernel_config=ops.compute_config("hifi4"),
+                )
+            else:
+                out = self.router(router_x, "hifi4", ttnn.L1_MEMORY_CONFIG, out32=True)
+            return ops.rows(out, 1)
         fr = kernels.fast_rmsnorm_mod() if residual.shape[-2] == 1 else None
         if (
             fr is not None
@@ -548,7 +590,17 @@ class RoutedExperts:
                 memory_config=ttnn.L1_MEMORY_CONFIG,
                 scalar=self.cfg.dim**-0.5,
             )
-            out = self.router(x, "hifi4", ttnn.L1_MEMORY_CONFIG, out32=True)
+            if self.router_pc is not None:
+                out = ttnn.linear(
+                    x,
+                    self.router_raw,
+                    dtype=ttnn.float32,
+                    memory_config=ttnn.L1_MEMORY_CONFIG,
+                    program_config=self.router_pc,
+                    compute_kernel_config=ops.compute_config("hifi4"),
+                )
+            else:
+                out = self.router(x, "hifi4", ttnn.L1_MEMORY_CONFIG, out32=True)
             ttnn.deallocate(x)
             return ops.rows(out, 1)
         x = ops.rms_norm(ttnn.typecast(residual, ttnn.float32), None, self.cfg.eps)
@@ -692,10 +744,10 @@ class RoutedExperts:
         ]
         return ys[0] if rows == 1 else ttnn.concat(ys, dim=2)
 
-    def __call__(self, residual, z):
+    def __call__(self, residual, z, *, router_x=None):
         import ttnn
 
-        logits = self.logits(residual)
+        logits = self.logits(residual, router_x=router_x)
         rows, c, pack = z.shape[-2], self.cfg, self.banks.pack
         if rows <= TILE:
             return self._tile(z, logits)

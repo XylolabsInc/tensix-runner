@@ -618,7 +618,7 @@ def _ccl_kwargs(ttnn):
     return kw
 
 
-def linear(x, w, fidelity="hifi4", mc=None, *, residual=None):
+def linear(x, w, fidelity="hifi4", mc=None, *, residual=None, residual2=None):
     import ttnn
 
     if isinstance(w, kernels.Weight):
@@ -635,13 +635,28 @@ def linear(x, w, fidelity="hifi4", mc=None, *, residual=None):
             if residual is not None:
                 z = ttnn.add(residual, y, memory_config=out_mc)
                 ttnn.deallocate(y)
+                y = z
+            if residual2 is not None:
+                z = ttnn.add(residual2, y, memory_config=out_mc)
+                ttnn.deallocate(y)
                 return z
             return y
+        if residual is not None and residual2 is not None and w.can_residual2(x, residual, residual2):
+            return w.residual(x, residual, fidelity, out_mc, residual2=residual2)
         if residual is not None and w.can_residual(x, residual):
-            return w.residual(x, residual, fidelity, out_mc)
+            y = w.residual(x, residual, fidelity, out_mc)
+            if residual2 is not None:
+                z = ttnn.add(residual2, y, memory_config=out_mc)
+                ttnn.deallocate(y)
+                return z
+            return y
         y = w(x, fidelity, out_mc)
         if residual is not None:
             z = ttnn.add(residual, y, memory_config=out_mc)
+            ttnn.deallocate(y)
+            y = z
+        if residual2 is not None:
+            z = ttnn.add(residual2, y, memory_config=out_mc)
             ttnn.deallocate(y)
             return z
         return y

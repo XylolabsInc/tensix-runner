@@ -315,11 +315,22 @@ class Weight:
             and tuple(res.shape)[-2:] == (x.shape[-2], self.n)
         )
 
-    def residual(self, x, res, fidelity, mc):
+    def can_residual2(self, x, res, res2):
+        fast = getattr(self, "_fast", None)
+        return (
+            fast is not None
+            and x.shape[-2] == 1
+            and fast.get("sbw", 8) <= 7
+            and self.can_residual(x, res)
+            and self.can_residual(x, res2)
+        )
+
+    def residual(self, x, res, fidelity, mc, *, residual2=None):
         fast = getattr(self, "_fast", None)
         if fast is not None:
             fl = fast_linear_mod()
-            return fl.matmul(x, fast, fidelity=fidelity, residual=res, memory_config=mc)
+            kw = {"residual2": residual2} if residual2 is not None else {}
+            return fl.matmul(x, fast, fidelity=fidelity, residual=res, memory_config=mc, **kw)
         return _STATE["dr"].matmul(
             x,
             self.t,

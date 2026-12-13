@@ -328,8 +328,24 @@ class GptOssLayer:
         self.scale = 1 / math.sqrt(c.head_dim)
         sinks = get("self_attn.sinks")
         self.sink = ttnn.multiply(tile_tensor(dev, sinks.reshape(1, c.heads, 1, 1)), 1 / self.scale)
-        self.grouped_decode = c.kv_heads > 1
-        if self.grouped_decode:
+        use_sdpa_sink = False
+        if c.kv_heads > 1 and kernels.enabled() and os.environ.get("TENSIX_GPTOSS_SDPA_SINK", "1") != "0":
+            try:
+                from attention import sdpa_sink
+
+                use_sdpa_sink = hasattr(sdpa_sink, "paged_sdpa_sink_decode")
+            except ImportError:
+                use_sdpa_sink = False
+        self.use_sdpa_sink = use_sdpa_sink
+        self.grouped_decode = (c.kv_heads > 1) and not use_sdpa_sink
+        if self.use_sdpa_sink:
+            from attention import sdpa_sink
+
+            self.sink_packed = sdpa_sink.pack_sinks(dev, sinks, c.kv_heads)
+            self.kvs = None
+            self._kv_table = None
+            self.kv = PagedKV(dev, c.kv_heads, c.head_dim, model.max_seq)
+        elif self.grouped_decode:
             gqa = c.heads // c.kv_heads
             rows_t = math.ceil(gqa / TILE) * TILE
             self.decode_sinks = []
@@ -420,6 +436,60 @@ class GptOssLayer:
             opts["program_config"] = self.kv._sdpa
         elif getattr(self.model, "sliding_sdpa", None) is not None:
             opts["program_config"] = self.model.sliding_sdpa
+        if getattr(self, "use_sdpa_sink", False):
+            from attention import prep as attn_prep
+            from attention import sdpa_sink
+
+            l1 = ttnn.L1_MEMORY_CONFIG
+            cos_i = (
+                ops.rows(ttnn.sharded_to_interleaved(cos, l1), 1)
+                if cos.memory_config().is_sharded()
+                else (cos if cos.shape[-2] == 1 else ops.rows(cos, 1))
+            )
+            sin_i = (
+                ops.rows(ttnn.sharded_to_interleaved(sin, l1), 1)
+                if sin.memory_config().is_sharded()
+                else (sin if sin.shape[-2] == 1 else ops.rows(sin, 1))
+            )
+            q, _, _, _ = attn_prep.attention_prep(
+                ops.rows(qkv, 1),
+                cos_i,
+                sin_i,
+                None,
+                None,
+                heads=c.heads,
+                kv_heads=c.kv_heads,
+                head_dim=c.head_dim,
+                rotary_dim=c.head_dim,
+                heads_per_core=kernels.attn_hpc(self.model.device, c.heads, c.kv_heads, c.head_dim),
+                cache=dict(k=self.kv.k, v=self.kv.v, pos=cur, page_table=self.kv.table()),
+                memory_config=l1,
+            )
+            if qkv is not x:
+                ttnn.deallocate(qkv)
+            if cos_i is not cos:
+                ttnn.deallocate(cos_i)
+            if sin_i is not sin:
+                ttnn.deallocate(sin_i)
+            is_sliding = c.types[self.i] == "sliding_attention"
+            full_splits = int(os.environ.get("TENSIX_GPTOSS_SDPA_SPLITS", "") or 0) or 8
+            o = sdpa_sink.paged_sdpa_sink_decode(
+                q,
+                self.kv.k,
+                self.kv.v,
+                cur,
+                self.kv.table(),
+                heads=c.heads,
+                kv_heads=c.kv_heads,
+                head_dim=c.head_dim,
+                scale=self.scale,
+                sinks=self.sink_packed,
+                sliding_window=c.window if is_sliding else 0,
+                splits=1 if is_sliding else full_splits,
+                memory_config=l1,
+            )
+            ttnn.deallocate(q)
+            return self._rest(x, o, True)
         if self.grouped_decode:
             l1 = ttnn.L1_MEMORY_CONFIG
             gqa = c.heads // c.kv_heads
@@ -569,7 +639,7 @@ class GptOssLayer:
 
         mc = ttnn.L1_MEMORY_CONFIG if decode else ttnn.DRAM_MEMORY_CONFIG
         if decode and isinstance(self.wo, kernels.Weight):
-            y = ops.linear(o, self.wo, mc=mc, residual=self.bo)
+            residual = ops.linear(o, self.wo, mc=mc, residual=self.bo, residual2=x)
             ttnn.deallocate(o)
         else:
             proj = ops.linear(o, self.wo, mc=mc)
@@ -577,8 +647,8 @@ class GptOssLayer:
                 ttnn.deallocate(o)
             y = ops.rows(ttnn.add(proj, self.bo, memory_config=mc), x.shape[-2])
             ttnn.deallocate(proj)
-        residual = ttnn.add(x, y, memory_config=mc)
-        ttnn.deallocate(y)
+            residual = ttnn.add(x, y, memory_config=mc)
+            ttnn.deallocate(y)
         h = ops.rms_norm(residual, self.mlp_norm, self.model.cfg.eps, mc=mc)
         if decode and self.experts.pack is not None:
             out = self.experts(h, decode, residual=residual)
@@ -636,7 +706,7 @@ class GptOss(Qwen3):
         import ttnn
 
         mcs = self.decode_configs(users)
-        if users == 1 and kernels.enabled() and all(l.grouped_decode for l in self.layers.values()):
+        if users == 1 and kernels.enabled() and all(l.grouped_decode or getattr(l, "use_sdpa_sink", False) for l in self.layers.values()):
             cos = ops.rows(ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)), 1)
             sin = ops.rows(ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.sin_rows, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)), 1)
         else:

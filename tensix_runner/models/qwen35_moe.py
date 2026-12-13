@@ -598,7 +598,7 @@ class SparseMLP:
         )
         return ttnn.multiply(g, u, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
 
-    def _run_decode_pack(self, x, ids, coeff, k_run):
+    def _run_decode_pack(self, x, ids, coeff, k_run, *, mc=None):
         import ttnn
 
         mf = self.moe_fast
@@ -651,7 +651,7 @@ class SparseMLP:
                 xrows=1,
                 fidelity=fid,
                 compact=True,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=mc or ttnn.DRAM_MEMORY_CONFIG,
             )
             ttnn.deallocate(h)
             return ops.rows(out, 1)
@@ -687,7 +687,9 @@ class SparseMLP:
         import ttnn
 
         n = x.shape[-2]
-        if n == 1 and self.fused_router is not None and self.shared_folded:
+        if n == 1 and self.fused_router is not None and (
+            self.shared_folded or (self.shared_glu_fast is not None and isinstance(self.down, kernels.Weight))
+        ):
             k_eff = self.cfg.k + 1
             ids = _alloc(x.device(), 1, k_eff, ttnn.uint16)
             coeff = _alloc(x.device(), 1, k_eff, ttnn.bfloat16)
@@ -702,9 +704,19 @@ class SparseMLP:
                 banks=self.router_banks,
                 cores_per_bank=self.router_cpb,
             )
-            out = self._run_decode_pack(x, ids, coeff, k_eff)
+            if self.shared_folded:
+                out = self._run_decode_pack(x, ids, coeff, k_eff)
+                ttnn.deallocate(ids)
+                ttnn.deallocate(coeff)
+                return out
+            l1 = ttnn.L1_MEMORY_CONFIG
+            routed = self._run_decode_pack(x, ids, coeff, self.cfg.k, mc=l1)
             ttnn.deallocate(ids)
+            sh_mid = self._shared_glu(x, scale_tensor=coeff, scale_col=self.cfg.k)
             ttnn.deallocate(coeff)
+            out = ops.linear(sh_mid, self.down, mc=l1, residual=routed)
+            ttnn.deallocate(sh_mid)
+            ttnn.deallocate(routed)
             return out
         if n % TILE:
             x = ttnn.fill_implicit_tile_padding(x, 0.0)

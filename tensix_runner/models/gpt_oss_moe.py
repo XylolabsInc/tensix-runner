@@ -136,7 +136,7 @@ def kernel_pack(ex, layer, c, device):
         banks = min(tiles, moe8.resolve_banks(device))
         try:
             kw_c = {
-                "cores_per_bank": min((int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 3), tiles // banks),
+                "cores_per_bank": min((int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 4), tiles // banks),
                 "banks": banks,
                 "kblock": kblock,
                 "gu_bias": gu_bias,
@@ -157,7 +157,7 @@ def kernel_pack(ex, layer, c, device):
         down[e] = down_slice[e]
     tiles = c.dim // TILE
     banks = min(tiles, __import__("moe.moe8", fromlist=["resolve_banks"]).resolve_banks(device))
-    kw = {"gu_bias": gu_bias, "kblock": kblock, "cores_per_bank": min((int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 3), tiles // banks)}
+    kw = {"gu_bias": gu_bias, "kblock": kblock, "cores_per_bank": min((int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 4), tiles // banks)}
     if fmt == "bfp8":
         kw["dtype"] = dtype
     if cache_ok and cdir is not None:
@@ -173,6 +173,14 @@ def _best_kw(tiles):
     if tiles >= 60 and tiles % 3 == 0:
         return 3
     return next(v for v in (6, 5, 4, 3, 2, 1) if tiles % v == 0)
+
+
+def _best_dn_kw(tiles, cpb):
+    if cpb == 6 and tiles % 3 == 0:
+        return 3
+    if tiles >= 60 and tiles % 5 == 0:
+        return 5
+    return _best_kw(tiles)
 
 
 def _scatter(logits, ids, scores, *, mc=None):
@@ -261,11 +269,48 @@ class Experts:
             ex.formats[layer, "mlp.router"],
             kernel=False,
         )
+        self.experts_count = c.experts
         self.router_bias = tile_tensor(
             device, ex.get(root + "mlp.router.bias")[None, :], ttnn.float32
         )
         kt_r = c.dim // TILE
         nt_r = c.experts // TILE
+        self.fused_router = None
+        self.router_sk = None
+        self.router_banks = self.router_cpb = None
+        if (
+            device is not None
+            and kernels.enabled()
+            and c.experts % TILE == 0
+            and c.experts <= 512
+            and os.environ.get("TENSIX_GPTOSS_FUSED_ROUTER", "1") != "0"
+        ):
+            try:
+                from moe import moe8 as _m8
+                from moe import router_fused as _rf
+
+                max_b = _m8.resolve_banks(device)
+                chosen = None
+                for b in range(min(max_b, kt_r), 0, -1):
+                    if kt_r % b:
+                        continue
+                    per_b = kt_r // b
+                    for rcpb in (3, 2, 1):
+                        if per_b % rcpb == 0 and b * rcpb >= nt_r:
+                            chosen = (b, rcpb)
+                            break
+                    if chosen is not None:
+                        break
+                if chosen is not None:
+                    rb, rcpb = chosen
+                    self.router_sk = _rf.pack_router_splitk(
+                        device, ex.get(root + "mlp.router.weight"), banks=rb, cores_per_bank=rcpb
+                    )
+                    self.fused_router = _rf
+                    self.router_banks, self.router_cpb = rb, rcpb
+            except (ImportError, ValueError, RuntimeError):
+                self.fused_router = None
+                self.router_sk = None
         ibw = next((d for d in (30, 16, 15, 12, 10, 9, 8, 6, 5, 4, 3, 2, 1) if kt_r % d == 0), 1)
         self.router_pc = (
             ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
@@ -373,9 +418,22 @@ class Experts:
             opts = {"layout": ttnn.TILE_LAYOUT, "device": x.device(), "memory_config": l1}
             ids = ttnn.empty(shape, dtype=ttnn.uint16, **opts)
             scores = ttnn.empty(shape, dtype=ttnn.bfloat16, **opts)
-            moe8.route(logits, ids, scores, PICKS, kind="softmax")
+            if logits is None:
+                self.fused_router.moe_router_fused(
+                    x,
+                    self.router_sk,
+                    ids,
+                    scores,
+                    e=self.experts_count,
+                    k=PICKS,
+                    bias=self.router_bias,
+                    banks=self.router_banks,
+                    cores_per_bank=self.router_cpb,
+                )
+            else:
+                moe8.route(logits, ids, scores, PICKS, kind="softmax")
             gu_kw = _best_kw(self.pack["H"] // TILE)
-            dn_kw = _best_kw(self.pack["I"] // TILE)
+            dn_kw = _best_dn_kw(self.pack["I"] // TILE, self.pack["cpb"])
             h = y = None
             fused_bias_res = False
             if os.environ.get("TENSIX_MOE_FAST", "1") != "0":
@@ -383,7 +441,9 @@ class Experts:
                     from moe import moe_fast
 
                     fid = "hifi4" if int(self.pack.get("tb", 576)) != 576 else "hifi3"
-                    gu_cpb = moe8._clamp_cpb(x.device(), self.pack["banks"], PICKS)
+                    gu_groups = moe8.gu_groups(self.pack["I"] // TILE, self.pack["banks"])[0]
+                    want_gu_cpb = int(os.environ.get("TENSIX_MOE_GU_CPB", "") or 0) or (PICKS * gu_groups)
+                    gu_cpb = moe8._clamp_cpb(x.device(), self.pack["banks"], want_gu_cpb)
                     h = moe_fast.gate_up_fast(
                         x,
                         self.pack,
@@ -487,6 +547,13 @@ class Experts:
         import ttnn
 
         if decode and self.pack is not None and x.shape[-2] == 1:
+            if (
+                getattr(self, "router_sk", None) is not None
+                and os.environ.get("TENSIX_MOE_FAST", "1") != "0"
+                and os.environ.get("TENSIX_MOE_FUSED_DB", "1") != "0"
+                and self.down_bias is not None
+            ):
+                return self._kernel(x, None, True, residual=residual)
             logits = self.logits(x)
             out = self._kernel(x, logits, True, residual=residual)
             ttnn.deallocate(logits)

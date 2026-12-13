@@ -558,6 +558,16 @@ class Gemma4Layer:
             )
             lh = self.local_heads
             lkv = self.local_kv_heads if self.kv is not None else 0
+            sdpa_mod = None
+            if os.environ.get("TENSIX_GEMMA4_SDPA_SINK", "0") == "1":
+                try:
+                    from attention import sdpa_sink as _ss
+
+                    if hasattr(_ss, "paged_sdpa_sink_decode"):
+                        sdpa_mod = _ss
+                except ImportError:
+                    sdpa_mod = None
+            q_mc = ttnn.L1_MEMORY_CONFIG if sdpa_mod is not None else ttnn.DRAM_MEMORY_CONFIG
             q_dram, _, _, _ = self.attn_prep_k.attention_prep(
                 ops.rows(qkv, 1),
                 cos_i,
@@ -574,7 +584,7 @@ class Gemma4Layer:
                 v_norm=self.kv is not None,
                 kv_from_k=kv_from_k,
                 eps=c.eps,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=q_mc,
                 cache=cache,
                 heads_per_core=kernels.attn_hpc(qkv.device(), lh, lkv, self.hd),
             )
@@ -584,11 +594,37 @@ class Gemma4Layer:
             if sin_i is not sin:
                 ttnn.deallocate(sin_i)
             kv = self.kv if self.kv is not None else self.model.layers[self.src].kv
-            a = kv.attend(q_dram, pos, 1.0, ops.compute_config("hifi4"), 1, self.window)
-            ttnn.deallocate(q_dram)
             o_mc = ttnn.L1_MEMORY_CONFIG if isinstance(self.wo, kernels.Weight) else ttnn.DRAM_MEMORY_CONFIG
-            o = self.attn_prep_k.gated_join(a, None, heads=lh, head_dim=self.hd, memory_config=o_mc)
-            ttnn.deallocate(a)
+            if sdpa_mod is not None:
+                lkv_src = self.local_kv_heads if self.kv is not None else self.model.layers[self.src].local_kv_heads
+                win = int(self.window or 0)
+                g_dev = q_dram.device().compute_with_storage_grid_size()
+                max_sp = max(1, (g_dev.x * g_dev.y) // lkv_src)
+                if win > 0:
+                    splits = min(int(os.environ.get("TENSIX_GEMMA4_SDPA_SLIDE_SPLITS", "") or 0) or 4, max_sp)
+                else:
+                    splits = min(int(os.environ.get("TENSIX_GEMMA4_SDPA_FULL_SPLITS", "") or 0) or 8, max_sp)
+                o = sdpa_mod.paged_sdpa_sink_decode(
+                    q_dram,
+                    kv.k,
+                    kv.v,
+                    pos,
+                    kv.table(1),
+                    heads=lh,
+                    kv_heads=lkv_src,
+                    head_dim=self.hd,
+                    scale=1.0,
+                    sinks=None,
+                    sliding_window=win,
+                    splits=splits,
+                    memory_config=o_mc,
+                )
+                ttnn.deallocate(q_dram)
+            else:
+                a = kv.attend(q_dram, pos, 1.0, ops.compute_config("hifi4"), 1, self.window)
+                ttnn.deallocate(q_dram)
+                o = self.attn_prep_k.gated_join(a, None, heads=lh, head_dim=self.hd, memory_config=o_mc)
+                ttnn.deallocate(a)
             return self._rest(x, o, ple)
         qkv = self._qkv(h, ttnn.L1_MEMORY_CONFIG)
         ttnn.deallocate(h)
@@ -667,17 +703,34 @@ class Gemma4Layer:
             )
             ttnn.deallocate(y)
             ttnn.deallocate(xw)
-            h = self._norm(s, "pre_feedforward_layernorm", ttnn.L1_MEMORY_CONFIG)
-            m = ops.rows(self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG), n)
-            ttnn.deallocate(h)
-            if self.model.cfg.moe:
+            if (
+                self.model.cfg.moe
+                and hasattr(fr, "rms_norm_multi")
+                and getattr(self.experts, "router_norm_w", None) is not None
+                and s.dtype in (ttnn.bfloat16, ttnn.float32)
+                and isinstance(self.experts.router, kernels.Weight)
+                and os.environ.get("TENSIX_GEMMA4_RMSNORM3", "1") != "0"
+            ):
+                h, z, rx = fr.rms_norm_multi(
+                    s,
+                    (
+                        self.norms["pre_feedforward_layernorm"],
+                        self.norms["pre_feedforward_layernorm_2"],
+                        self.experts.router_norm_w,
+                    ),
+                    eps,
+                    scalars=(1.0, 1.0, self.model.cfg.dim**-0.5),
+                    memory_config=ttnn.L1_MEMORY_CONFIG,
+                )
+                m = ops.rows(self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG), n)
+                ttnn.deallocate(h)
                 dense = fr.rms_norm(
                     m, self.norms["post_feedforward_layernorm_1"], eps, memory_config=ttnn.L1_MEMORY_CONFIG
                 )
                 ttnn.deallocate(m)
-                z = self._norm(s, "pre_feedforward_layernorm_2", ttnn.L1_MEMORY_CONFIG)
-                routed = self.experts(s, z)
+                routed = self.experts(s, z, router_x=rx)
                 ttnn.deallocate(z)
+                ttnn.deallocate(rx)
                 m = fr.rms_norm(
                     routed,
                     self.norms["post_feedforward_layernorm_2"],
@@ -687,6 +740,27 @@ class Gemma4Layer:
                 )
                 ttnn.deallocate(routed)
                 ttnn.deallocate(dense)
+            else:
+                h = self._norm(s, "pre_feedforward_layernorm", ttnn.L1_MEMORY_CONFIG)
+                m = ops.rows(self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG), n)
+                ttnn.deallocate(h)
+                if self.model.cfg.moe:
+                    dense = fr.rms_norm(
+                        m, self.norms["post_feedforward_layernorm_1"], eps, memory_config=ttnn.L1_MEMORY_CONFIG
+                    )
+                    ttnn.deallocate(m)
+                    z = self._norm(s, "pre_feedforward_layernorm_2", ttnn.L1_MEMORY_CONFIG)
+                    routed = self.experts(s, z)
+                    ttnn.deallocate(z)
+                    m = fr.rms_norm(
+                        routed,
+                        self.norms["post_feedforward_layernorm_2"],
+                        eps,
+                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                        residual=dense,
+                    )
+                    ttnn.deallocate(routed)
+                    ttnn.deallocate(dense)
             if not self.model.cfg.ple_dim:
                 out = fr.rms_norm(
                     m,
@@ -930,12 +1004,12 @@ class Gemma4(Qwen3):
         RMSNorm's FP32 working buffers fit in L1, including for a single decode row."""
         import ttnn
 
-        x = self._narrow(x)
         out_mc = mc or ttnn.DRAM_MEMORY_CONFIG
         if x.shape[-2] == 1 and kernels.enabled():
             fr = kernels.fast_rmsnorm_mod()
-            if fr is not None:
+            if fr is not None and x.dtype in (ttnn.bfloat16, ttnn.float32):
                 return fr.rms_norm(x, weight, self.cfg.eps, memory_config=out_mc)
+        x = self._narrow(x)
         if self.norm_shard is None:
             return ops.rms_norm(x, weight, self.cfg.eps) if mc is None else ops.rms_norm(x, weight, self.cfg.eps, mc)
 
