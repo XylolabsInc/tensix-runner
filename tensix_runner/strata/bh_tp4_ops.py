@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
-"""Clean-room Megatron TP4 + EP4 tensor-parallel helpers for Tenstorrent Blackhole meshes (1, 2, or 4 chips).
+"""Megatron TP4 + EP4 tensor-parallel helpers for Tenstorrent Blackhole meshes (1, 2, or 4 chips).
 
 Eliminates redundant all_gather CCLs by keeping column-parallel projections local per chip and using
 row-parallel output projections with a single reduce_sum_mesh at block boundaries (and fusing

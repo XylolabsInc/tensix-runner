@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Xylolabs
-"""Clean-room shared Blackhole TT-NN + exact PyTorch reference building blocks for
+"""Shared Blackhole TT-NN + exact PyTorch reference building blocks for
 100B-320B Strata MoE models:
   - Target #2: inclusionAI/Ling-3.2-air (bailing_moe_v3_vl: KDA + Absorbed MLA + Group Sigmoid Router)
   - Target #3: zai-org/GLM-5.3-Flash    (glm5_next:         KDA + Absorbed NoPE MLA + Sinkhorn mHC + Sigmoid Router)
@@ -324,7 +324,7 @@ def absorbed_mla_forward_ref(
 
 
 # ================================================================================================
-# 2. Clean-Room Blackhole TT-NN Modules (TP2 MeshShape(1,2) & 1-Chip PP4, Trace-Compatible!)
+# 2. Blackhole TT-NN Modules (TP2 MeshShape(1,2) & 1-Chip PP4, Trace-Compatible!)
 # ================================================================================================
 
 def _rep_kw(dev, chips: int) -> dict:
@@ -556,7 +556,7 @@ class BlackholeSigmoidGroupRouter:
 
 
 class BlackholeKDA:
-    """Clean-room Blackhole TT-NN Kimi Delta Attention (trace-safe in-place state & conv ring).
+    """Blackhole TT-NN Kimi Delta Attention (trace-safe in-place state & conv ring).
 
     Supports both Ling-3.2-air (32H x 128, direct f/g) and GLM-5.3-Flash (64H x 128, low-rank f_a/f_b, g_a/g_b).
     On multi-chip meshes (chips=2 or 4), runs Megatron Head-Parallel KDA (H // chips heads/chip, fused
@@ -1027,7 +1027,7 @@ class BlackholeKDA:
 
 
 class BlackholeAbsorbedMLA:
-    """Clean-room Absorbed-KV Multi-Head Latent Attention (17.8x smaller KV cache!).
+    """Absorbed-KV Multi-Head Latent Attention (17.8x smaller KV cache!).
 
     Supports BOTH:
       - Ling-3.2-air: direct q_proj, kv_lora=512, qk_nope=128, qk_rope=64, v=128, head-wise sigmoid g_proj
@@ -1433,7 +1433,7 @@ class BlackholeAbsorbedMLA:
 
 
 class BlackholeSinkhornMHC:
-    """Clean-room Blackhole TT-NN Glm5NextTextHyperConnection (hc_mult=4, 20-iter Sinkhorn-Knopp)."""
+    """Blackhole TT-NN Glm5NextTextHyperConnection (hc_mult=4, 20-iter Sinkhorn-Knopp)."""
 
     def __init__(self, dev, chips: int, fn: torch.Tensor, base: torch.Tensor, scale: torch.Tensor, *, hc_mult: int = 4, iters: int = 20, hc_eps: float = 1e-6, rms_eps: float = 1e-5):
         import ttnn

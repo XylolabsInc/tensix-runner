@@ -225,7 +225,7 @@ counted, duplicates included; "Lines in tt-metal" counts those also found in the
 | `tests/test_review_fixes.py` | ours |  | 184 | 6 | Regression tests for the 2026-11-28 review fixes, mostly on the host with stand-ins for the device; the decode sharding and compute-config tests use ttnn (and ttsim) |
 | `tests/test_rldx.py` | ours |  | 177 | 4 | GR-1 policy layout, stage and command tests |
 | `tests/test_speech_worker.py` | ours |  | 262 | 7 | Whisper and Qwen3-TTS worker requests on the host |
-| `tests/test_strata_runner.py` | ours |  | 35 | 1 | host tests for tensix_runner.strata paths and stage specs |
+| `tests/test_strata_runner.py` | ours |  | 34 | 1 | host tests for tensix_runner.strata paths and stage specs |
 | `tests/test_tensor_parallel.py` | ours |  | 42 | 5 | Two-chip tensor parallel: column split, gather, per-chip DRAM plan and a one-row product on a 1 x 2 mesh |
 | `tests/test_wave2_host.py` | ours |  | 89 | 4 | host unit tests for absorbed MLA, 2-tier top-p, and Wave 2 fast paths |
 | `tests/test_wave3_host.py` | ours |  | 202 | 5 | host unit tests for Wave 3 GptOss, Qwen3-TTS, MiniCPM5, Whisper, and Flung fast paths |

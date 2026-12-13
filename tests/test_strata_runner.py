@@ -73,5 +73,4 @@ def test_strata_modules_have_no_hardcoded_tmp_paths():
     )
     for mod in mods:
         txt = Path(mod.__file__).read_text(encoding="utf-8")
-        assert "/tmp/qb-strata" not in txt, mod.__name__
-        assert "/tmp/qb-tensix" not in txt, mod.__name__
+        assert '"/tmp/' not in txt and "'/tmp/" not in txt, mod.__name__
