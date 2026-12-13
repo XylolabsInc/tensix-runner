@@ -417,6 +417,7 @@ class Experts:
 
         n_chips = chips(device) if device is not None else 1
         self.mesh_tp = False
+        self.mesh_chips = n_chips
         self.pack = None
         bd = ex.get(root + EXPERT_DOWN + "_bias")
         if kernels.enabled() and fmt in ("bfp4", "bfp8") and ex.formats[layer, EXPERT_DOWN] == fmt:
@@ -524,7 +525,7 @@ class Experts:
             del a, y, coef, term
         return ttnn.typecast(out, ttnn.bfloat16)
 
-    def _kernel(self, x, logits, decode, *, residual=None):
+    def _kernel(self, x, logits, decode, *, residual=None, next_norm=None, next_eps=None):
         import ttnn
         from moe import moe8, moe_grouped
 
@@ -577,6 +578,24 @@ class Experts:
                     dn_ring = 2
                     fuse_db = os.environ.get("TENSIX_MOE_FUSED_DB", "1") != "0" and self.down_bias is not None
                     mesh_tp = getattr(self, "mesh_tp", False)
+                    use_r2n_moe = (
+                        mesh_tp
+                        and fuse_db
+                        and residual is not None
+                        and next_norm is not None
+                        and next_eps is not None
+                        and getattr(self, "mesh_chips", 0) == 2
+                        and os.environ.get("TENSIX_TP2_FUSE_R2N", "1") != "0"
+                    )
+                    use_dccl_moe = use_r2n_moe and os.environ.get("TENSIX_TP2_DENSE_CCL", "1") != "0"
+                    use_1c_dn_moe = (
+                        not mesh_tp
+                        and fuse_db
+                        and residual is not None
+                        and next_norm is not None
+                        and next_eps is not None
+                        and os.environ.get("TENSIX_1C_DENSE_NORM", "1") != "0"
+                    )
                     y = moe_fast.down_fast(
                         h,
                         self.pack,
@@ -588,11 +607,51 @@ class Experts:
                         xrows=1,
                         fidelity=fid,
                         memory_config=l1,
-                        residual=(None if mesh_tp else (residual if fuse_db else None)),
+                        residual=(None if (mesh_tp or use_1c_dn_moe) else (residual if fuse_db else None)),
                         down_bias=self.down_bias if fuse_db else None,
                         scores=scores if fuse_db else None,
+                        dense_out=(use_dccl_moe or use_1c_dn_moe),
                     )
+                    if use_1c_dn_moe:
+                        from dense_reader import fast_rmsnorm as _frn
+
+                        r2n_c = int(os.environ.get("TENSIX_R2N_CORES", "0") or 0) or None
+                        x_new, h_next = _frn.dense_add_rmsnorm(
+                            y,
+                            residual,
+                            next_norm,
+                            next_eps,
+                            cores=r2n_c,
+                            memory_config=l1,
+                            dense_x_out=True,
+                        )
+                        ttnn.deallocate(y)
+                        ttnn.deallocate(h)
+                        ttnn.deallocate(ids)
+                        ttnn.deallocate(scores)
+                        return x_new, h_next
                     if mesh_tp:
+                        if use_r2n_moe:
+                            from dense_reader import fast_rmsnorm as _frn
+
+                            r2n_c = int(os.environ.get("TENSIX_R2N_CORES", "0") or 0) or None
+                            y_all = ttnn.all_gather(y, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
+                            ttnn.deallocate(y)
+                            x_new, h_next = _frn.reduce2_add_rmsnorm(
+                                y_all,
+                                residual,
+                                next_norm,
+                                next_eps,
+                                cores=r2n_c,
+                                memory_config=l1,
+                                dense_in=use_dccl_moe,
+                                dense_x_out=use_dccl_moe,
+                            )
+                            ttnn.deallocate(y_all)
+                            ttnn.deallocate(h)
+                            ttnn.deallocate(ids)
+                            ttnn.deallocate(scores)
+                            return x_new, h_next
                         y_sum = ttnn.all_reduce(y, memory_config=l1, **ops._ccl_kwargs(ttnn))
                         ttnn.deallocate(y)
                         y = y_sum
@@ -673,7 +732,7 @@ class Experts:
         )
         return y[:, :, :n, :] if n % TILE else y
 
-    def __call__(self, x, decode=False, *, residual=None):
+    def __call__(self, x, decode=False, *, residual=None, next_norm=None, next_eps=None):
         """Bound the stock temporaries and apply each grouped call's own down-bias routes."""
         import ttnn
 
@@ -684,9 +743,9 @@ class Experts:
                 and os.environ.get("TENSIX_MOE_FUSED_DB", "1") != "0"
                 and self.down_bias is not None
             ):
-                return self._kernel(x, None, True, residual=residual)
+                return self._kernel(x, None, True, residual=residual, next_norm=next_norm, next_eps=next_eps)
             logits = self.logits(x)
-            out = self._kernel(x, logits, True, residual=residual)
+            out = self._kernel(x, logits, True, residual=residual, next_norm=next_norm, next_eps=next_eps)
             ttnn.deallocate(logits)
             return out
         ys = []

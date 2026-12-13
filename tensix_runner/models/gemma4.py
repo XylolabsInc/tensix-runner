@@ -691,18 +691,66 @@ class Gemma4Layer:
                 else (not (self.model.cfg.moe and self.o_fmt == "bfp8"))
             )
             res_mc = ttnn.L1_MEMORY_CONFIG if use_l1_res else ttnn.DRAM_MEMORY_CONFIG
-            y = ops.rows(ops.linear(o, self.wo, self._fidelity(self.o_fmt), ttnn.L1_MEMORY_CONFIG), n)
-            ttnn.deallocate(o)
-            xw = widen(x)
-            s = fr.rms_norm(
-                y,
-                self.norms["post_attention_layernorm"],
-                eps,
-                memory_config=res_mc,
-                residual=xw,
+            use_g4_dccl = (
+                hasattr(fr, "reduce2_rmsnorm")
+                and getattr(self.wo, "mesh_split", False)
+                and getattr(self.wo, "mesh_axis", "col") == "row"
+                and getattr(self.wo, "_fast", None) is not None
+                and int(self.wo._fast.get("mesh_chips", 0)) == 2
+                and os.environ.get("TENSIX_TP2_DENSE_CCL", "1") != "0"
             )
-            ttnn.deallocate(y)
-            ttnn.deallocate(xw)
+            use_g4_1c_dense = (
+                not use_g4_dccl
+                and hasattr(fr, "dense_rmsnorm")
+                and not getattr(self.wo, "mesh_split", False)
+                and getattr(self.wo, "_fast", None) is not None
+                and os.environ.get("TENSIX_1C_DENSE_NORM", "1") != "0"
+            )
+            xw = widen(x)
+            if use_g4_dccl:
+                y_part = ops.linear(
+                    o, self.wo, self._fidelity(self.o_fmt), ttnn.L1_MEMORY_CONFIG, reduce=False, dense_out=True
+                )
+                ttnn.deallocate(o)
+                y_all = ttnn.all_gather(
+                    y_part, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
+                )
+                ttnn.deallocate(y_part)
+                s = fr.reduce2_rmsnorm(
+                    y_all,
+                    self.norms["post_attention_layernorm"],
+                    eps,
+                    residual=xw,
+                    memory_config=res_mc,
+                )
+                ttnn.deallocate(y_all)
+                ttnn.deallocate(xw)
+            elif use_g4_1c_dense:
+                y_d = ops.linear(
+                    o, self.wo, self._fidelity(self.o_fmt), ttnn.L1_MEMORY_CONFIG, dense_out=True
+                )
+                ttnn.deallocate(o)
+                s = fr.dense_rmsnorm(
+                    y_d,
+                    self.norms["post_attention_layernorm"],
+                    eps,
+                    residual=xw,
+                    memory_config=res_mc,
+                )
+                ttnn.deallocate(y_d)
+                ttnn.deallocate(xw)
+            else:
+                y = ops.rows(ops.linear(o, self.wo, self._fidelity(self.o_fmt), ttnn.L1_MEMORY_CONFIG), n)
+                ttnn.deallocate(o)
+                s = fr.rms_norm(
+                    y,
+                    self.norms["post_attention_layernorm"],
+                    eps,
+                    memory_config=res_mc,
+                    residual=xw,
+                )
+                ttnn.deallocate(y)
+                ttnn.deallocate(xw)
             if (
                 self.model.cfg.moe
                 and hasattr(fr, "rms_norm_multi")
@@ -729,28 +777,182 @@ class Gemma4Layer:
                 )
                 if s_in is not s:
                     ttnn.deallocate(s_in)
-                m = ops.rows(self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG), n)
-                ttnn.deallocate(h)
-                dense = fr.rms_norm(
-                    m, self.norms["post_feedforward_layernorm_1"], eps, memory_config=ttnn.L1_MEMORY_CONFIG
+                fuse_ar = (
+                    getattr(self.experts.banks, "mesh_tp", False)
+                    and getattr(self.mlp.down, "mesh_axis", "col") == "row"
+                    and getattr(self.mlp.down, "mesh_split", False)
+                    and os.environ.get("TENSIX_GEMMA4_FUSE_AR", "1") != "0"
                 )
-                ttnn.deallocate(m)
-                routed = self.experts(s, z, router_x=rx)
-                ttnn.deallocate(z)
-                ttnn.deallocate(rx)
-                m = fr.rms_norm(
-                    routed,
-                    self.norms["post_feedforward_layernorm_2"],
-                    eps,
-                    memory_config=ttnn.L1_MEMORY_CONFIG,
-                    residual=dense,
+                use_ff_dccl = (
+                    hasattr(fr, "reduce2_rmsnorm")
+                    and getattr(self.experts.banks, "mesh_tp", False)
+                    and getattr(self.mlp.down, "mesh_axis", "col") == "row"
+                    and getattr(self.mlp.down, "mesh_split", False)
+                    and getattr(self.mlp.down, "_fast", None) is not None
+                    and int(self.mlp.down._fast.get("mesh_chips", 0)) == 2
+                    and os.environ.get("TENSIX_TP2_DENSE_CCL", "1") != "0"
                 )
-                ttnn.deallocate(routed)
-                ttnn.deallocate(dense)
+                use_ff_1c_dense = (
+                    not use_ff_dccl
+                    and hasattr(fr, "dense_rmsnorm")
+                    and not getattr(self.experts.banks, "mesh_tp", False)
+                    and not getattr(self.mlp.down, "mesh_split", False)
+                    and getattr(self.mlp.down, "_fast", None) is not None
+                    and self.experts.banks is not None
+                    and getattr(self.experts.banks, "pack", None) is not None
+                    and not self.experts.banks.pack.get("dn8", False)
+                    and os.environ.get("TENSIX_1C_DENSE_NORM", "1") != "0"
+                )
+                m_is_dense = False
+                if use_ff_dccl:
+                    m_part = self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG, reduce=False, dense_out=True)
+                    ttnn.deallocate(h)
+                    m_all = ttnn.all_gather(
+                        m_part, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
+                    )
+                    ttnn.deallocate(m_part)
+                    dense = fr.reduce2_rmsnorm(
+                        m_all,
+                        self.norms["post_feedforward_layernorm_1"],
+                        eps,
+                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                        dense_out=True,
+                    )
+                    ttnn.deallocate(m_all)
+                    r_part = self.experts(s, z, router_x=rx, reduce=False, dense_out=True)
+                    ttnn.deallocate(z)
+                    ttnn.deallocate(rx)
+                    r_all = ttnn.all_gather(
+                        r_part, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
+                    )
+                    ttnn.deallocate(r_part)
+                    m_dense_out = not self.model.cfg.ple_dim and hasattr(fr, "dense_rmsnorm")
+                    m = fr.reduce2_rmsnorm(
+                        r_all,
+                        self.norms["post_feedforward_layernorm_2"],
+                        eps,
+                        residual=dense,
+                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                        dense_out=m_dense_out,
+                    )
+                    m_is_dense = m_dense_out
+                    ttnn.deallocate(r_all)
+                    ttnn.deallocate(dense)
+                elif use_ff_1c_dense:
+                    m_d = self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG, dense_out=True)
+                    ttnn.deallocate(h)
+                    dense = fr.dense_rmsnorm(
+                        m_d,
+                        self.norms["post_feedforward_layernorm_1"],
+                        eps,
+                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                        dense_out=True,
+                    )
+                    ttnn.deallocate(m_d)
+                    r_d = self.experts(s, z, router_x=rx, dense_out=True)
+                    ttnn.deallocate(z)
+                    ttnn.deallocate(rx)
+                    m_dense_out = not self.model.cfg.ple_dim
+                    m = fr.dense_rmsnorm(
+                        r_d,
+                        self.norms["post_feedforward_layernorm_2"],
+                        eps,
+                        residual=dense,
+                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                        dense_out=m_dense_out,
+                    )
+                    m_is_dense = m_dense_out
+                    ttnn.deallocate(r_d)
+                    ttnn.deallocate(dense)
+                else:
+                    if fuse_ar:
+                        m_part = ops.rows(self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG, reduce=False), n)
+                        ttnn.deallocate(h)
+                        r_part = self.experts(s, z, router_x=rx, reduce=False)
+                        ttnn.deallocate(z)
+                        ttnn.deallocate(rx)
+                        both = ttnn.concat([m_part, r_part], dim=1, memory_config=ttnn.L1_MEMORY_CONFIG)
+                        ttnn.deallocate(m_part)
+                        ttnn.deallocate(r_part)
+                        both_sum = ttnn.all_reduce(
+                            both, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
+                        )
+                        ttnn.deallocate(both)
+                        dim = self.model.cfg.dim
+                        m = ttnn.slice(
+                            both_sum, [0, 0, 0, 0], [1, 1, 1, dim], memory_config=ttnn.L1_MEMORY_CONFIG
+                        )
+                        routed = ttnn.slice(
+                            both_sum, [0, 1, 0, 0], [1, 2, 1, dim], memory_config=ttnn.L1_MEMORY_CONFIG
+                        )
+                        ttnn.deallocate(both_sum)
+                        dense = fr.rms_norm(
+                            m, self.norms["post_feedforward_layernorm_1"], eps, memory_config=ttnn.L1_MEMORY_CONFIG
+                        )
+                        ttnn.deallocate(m)
+                    else:
+                        m = ops.rows(self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG), n)
+                        ttnn.deallocate(h)
+                        dense = fr.rms_norm(
+                            m, self.norms["post_feedforward_layernorm_1"], eps, memory_config=ttnn.L1_MEMORY_CONFIG
+                        )
+                        ttnn.deallocate(m)
+                        routed = self.experts(s, z, router_x=rx)
+                        ttnn.deallocate(z)
+                        ttnn.deallocate(rx)
+                    m = fr.rms_norm(
+                        routed,
+                        self.norms["post_feedforward_layernorm_2"],
+                        eps,
+                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                        residual=dense,
+                    )
+                    ttnn.deallocate(routed)
+                    ttnn.deallocate(dense)
             else:
+                m_is_dense = False
                 h = self._norm(s, "pre_feedforward_layernorm", ttnn.L1_MEMORY_CONFIG)
-                m = ops.rows(self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG), n)
-                ttnn.deallocate(h)
+                if (
+                    not self.model.cfg.moe
+                    and not self.model.cfg.ple_dim
+                    and getattr(self.mlp.down, "_fast", None) is not None
+                    and getattr(self.mlp.down, "mesh_split", False)
+                    and getattr(self.mlp.down, "mesh_axis", "col") == "row"
+                    and int(self.mlp.down._fast.get("mesh_chips", 0)) == 2
+                    and hasattr(fr, "reduce2_rmsnorm")
+                    and os.environ.get("TENSIX_TP2_DENSE_CCL", "1") != "0"
+                ):
+                    m_part = self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG, reduce=False, dense_out=True)
+                    ttnn.deallocate(h)
+                    m_all = ttnn.all_gather(
+                        m_part, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
+                    )
+                    ttnn.deallocate(m_part)
+                    out = fr.reduce2_rmsnorm(
+                        m_all,
+                        self.norms["post_feedforward_layernorm"],
+                        eps,
+                        residual=s,
+                        scalar=self.scalar,
+                        memory_config=res_mc,
+                    )
+                    ttnn.deallocate(m_all)
+                    ttnn.deallocate(s)
+                    return out
+                if (
+                    not self.model.cfg.moe
+                    and not self.model.cfg.ple_dim
+                    and getattr(self.mlp.down, "_fast", None) is not None
+                    and not getattr(self.mlp.down, "mesh_split", False)
+                    and hasattr(fr, "dense_rmsnorm")
+                    and os.environ.get("TENSIX_1C_DENSE_NORM", "1") != "0"
+                ):
+                    m = self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG, dense_out=True)
+                    ttnn.deallocate(h)
+                    m_is_dense = True
+                else:
+                    m = ops.rows(self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG), n)
+                    ttnn.deallocate(h)
                 if self.model.cfg.moe:
                     dense = fr.rms_norm(
                         m, self.norms["post_feedforward_layernorm_1"], eps, memory_config=ttnn.L1_MEMORY_CONFIG
@@ -769,14 +971,24 @@ class Gemma4Layer:
                     ttnn.deallocate(routed)
                     ttnn.deallocate(dense)
             if not self.model.cfg.ple_dim:
-                out = fr.rms_norm(
-                    m,
-                    self.norms["post_feedforward_layernorm"],
-                    eps,
-                    memory_config=res_mc,
-                    residual=s,
-                    scalar=self.scalar,
-                )
+                if m_is_dense:
+                    out = fr.dense_rmsnorm(
+                        m,
+                        self.norms["post_feedforward_layernorm"],
+                        eps,
+                        residual=s,
+                        scalar=self.scalar,
+                        memory_config=res_mc,
+                    )
+                else:
+                    out = fr.rms_norm(
+                        m,
+                        self.norms["post_feedforward_layernorm"],
+                        eps,
+                        memory_config=res_mc,
+                        residual=s,
+                        scalar=self.scalar,
+                    )
                 ttnn.deallocate(m)
                 ttnn.deallocate(s)
                 return out
@@ -869,14 +1081,14 @@ class Gemma4Layer:
 
 
 def _tok_ring_module():
-    """Return tensix-kernels' ple.tok_advance_ring when available, else None."""
+    """Return tensix-kernels' ple.tok_ring when available, else None."""
     if not kernels.enabled():
         return None
     try:
-        from ple import tok_advance_ring
+        from ple import tok_ring
     except ImportError:
         return None
-    return tok_advance_ring
+    return tok_ring
 
 
 class Gemma4(Qwen3):
@@ -1236,7 +1448,7 @@ class Gemma4(Qwen3):
         return out
 
     def decode_ring(self, first_token, start_pos, steps, *, stop=(), on_token=None, ring_rows=None):
-        """Decode up to `steps` tokens using `ple.tok_advance_ring` when provided by tensix-kernels
+        """Decode up to `steps` tokens using `ple.tok_ring` when provided by tensix-kernels
         (allocating a persistent device history ring alongside pos, pos_u and tok), falling back
         cleanly to eager decode otherwise."""
         if steps <= 0:
@@ -1263,23 +1475,28 @@ class Gemma4(Qwen3):
         hist = tok_ring.history(self.device, rows)
         pos, pos_u = self.position(start_pos)
         tok = self.ids([first_token])
+        limit = start_pos + steps
         out = []
         try:
+            cur_pos = start_pos
             remaining = steps
             while remaining > 0:
                 chunk = min(remaining, rows)
-                for slot in range(chunk):
+                chunk_start = cur_pos
+                for _ in range(chunk):
                     picked = self._decode_step(tok, pos, pos_u)
-                    tok_ring.advance(picked, tok, pos, pos_u, hist, slot)
-                    ttnn.deallocate(picked)
-                raw = ttnn.to_torch(hist).reshape(-1)[:chunk].tolist()
-                for token_id in raw:
-                    token_id = int(token_id)
+                    tok_ring.advance(pos, pos_u, tok, hist, limit, pick=picked)
+                    if getattr(self, "khead", None) is None:
+                        ttnn.deallocate(picked)
+                history = ttnn.to_torch(hist).reshape(rows, 8)
+                for j in range(chunk):
+                    token_id = int(history[(chunk_start + j + 1) % rows, 0])
                     out.append(token_id)
                     if on_token is not None:
                         on_token(token_id)
                     if token_id in stop:
                         return out
+                cur_pos += chunk
                 remaining -= chunk
             return out
         finally:

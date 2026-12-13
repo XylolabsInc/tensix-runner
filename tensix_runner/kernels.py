@@ -245,7 +245,7 @@ class Weight:
         )
         return weight
 
-    def __call__(self, x, fidelity, mc, *, out32=False, residual=None, residual2=None):
+    def __call__(self, x, fidelity, mc, *, out32=False, residual=None, residual2=None, dense_out=False):
         import ttnn
 
         fast = getattr(self, "_fast", None)
@@ -259,6 +259,7 @@ class Weight:
                 fidelity=fidelity,
                 memory_config=mc,
                 out32=out32,
+                dense_out=dense_out,
             )
         options = {"out32": True} if out32 else {}
         y = _STATE["dr"].matmul(x, self.t, None, fidelity=fidelity, memory_config=mc, **options)

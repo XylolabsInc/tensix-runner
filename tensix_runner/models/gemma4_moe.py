@@ -745,7 +745,7 @@ class RoutedExperts:
         y = ttnn.multiply(ttnn.typecast(d, ttnn.float32), w)
         return ttnn.typecast(ttnn.sum(y, dim=1, keepdim=True), ttnn.bfloat16)
 
-    def _tile(self, z, logits, *, ids_w=None):
+    def _tile(self, z, logits, *, ids_w=None, reduce=True, dense_out=False):
         import ttnn
 
         c, rows, pack = self.cfg, z.shape[-2], self.banks.pack
@@ -808,6 +808,7 @@ class RoutedExperts:
                         compact=use_compact,
                         memory_config=ttnn.L1_MEMORY_CONFIG,
                     )
+                    use_dn_dense = bool(dense_out and ((getattr(self.banks, "mesh_tp", False) and not reduce) or not getattr(self.banks, "mesh_tp", False)))
                     out = mf.down_fast(
                         h,
                         pack,
@@ -819,10 +820,13 @@ class RoutedExperts:
                         fidelity=ffid,
                         compact=use_compact,
                         memory_config=ttnn.L1_MEMORY_CONFIG,
+                        dense_out=use_dn_dense,
                     )
                     ttnn.deallocate(h)
+                    if use_dn_dense:
+                        return out
                     y = ops.rows(out, 1)
-                    if getattr(self.banks, "mesh_tp", False):
+                    if reduce and getattr(self.banks, "mesh_tp", False):
                         y_sum = ttnn.all_reduce(
                             y, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
                         )
@@ -877,7 +881,7 @@ class RoutedExperts:
         ]
         return ys[0] if rows == 1 else ttnn.concat(ys, dim=2)
 
-    def __call__(self, residual, z, *, router_x=None):
+    def __call__(self, residual, z, *, router_x=None, reduce=True, dense_out=False):
         import ttnn
 
         rows, c, pack = z.shape[-2], self.cfg, self.banks.pack
@@ -898,13 +902,13 @@ class RoutedExperts:
                 banks=self.router_banks,
                 cores_per_bank=1,
             )
-            out = self._tile(z, None, ids_w=(ids, w))
+            out = self._tile(z, None, ids_w=(ids, w), reduce=reduce, dense_out=dense_out)
             ttnn.deallocate(ids)
             ttnn.deallocate(w)
             return out
         logits = self.logits(residual, router_x=router_x)
         if rows <= TILE:
-            return self._tile(z, logits)
+            return self._tile(z, logits, reduce=reduce, dense_out=dense_out)
         if pack is not None and c.top_k <= 8:
             fid = self.workspace.resolve_fidelity(bfp4_lofi=self.bfp4_lofi, all_bfp4=self.all_bfp4)
             y = self.workspace.run(z, logits, pack, c, self.device, fidelity=fid)

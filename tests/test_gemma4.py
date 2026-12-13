@@ -340,18 +340,54 @@ def test_gemma4_decode_ring_matches_eager_and_falls_back(monkeypatch):
         @staticmethod
         def history(device, rows):
             assert device == "dev" and rows == 4
-            return torch.zeros(rows, dtype=torch.int32)
+            return torch.zeros((rows, 8), dtype=torch.int32)
 
         @staticmethod
-        def advance(picked, tok, pos, pos_u, hist, slot):
-            hist[slot] = picked[0]
-            tok[0] = picked[0]
+        def advance(pos, pos_u, tok, hist, limit, *, pick=None):
+            p = int(pos[0])
+            assert p < limit
+            val = (pick if pick is not None else tok)[0]
+            hist[(p + 1) % hist.shape[0], 0] = val
+            tok[0] = val
             pos[0] += 1
             pos_u[0, 0] += 1
 
     monkeypatch.setattr(kernels, "enabled", lambda: True)
-    monkeypatch.setitem(sys.modules, "ple", SimpleNamespace(tok_advance_ring=FakeRing))
-    monkeypatch.setitem(sys.modules, "ple.tok_advance_ring", FakeRing)
+    monkeypatch.setitem(sys.modules, "ple", SimpleNamespace(tok_ring=FakeRing))
+    monkeypatch.setitem(sys.modules, "ple.tok_ring", FakeRing)
     seen = []
     got = model.decode_ring(5, 10, 6, stop={99}, on_token=seen.append)
     assert got == expected_stream and seen == expected_stream
+
+
+def test_fast_head_bf16_scan_dtype_when_bfp4_scan_disabled(monkeypatch):
+    """Disabling TENSIX_FAST_HEAD_BFP4_SCAN must select bfloat8_b (not bfloat4_b) for bf16 heads."""
+    import types
+
+    seen = {}
+    fake_ttnn = SimpleNamespace(bfloat4_b="bfp4", bfloat8_b="bfp8")
+
+    class FakeFastDeviceHead:
+        def __init__(self, device, w, **kwargs):
+            seen.update(kwargs)
+            self.n_chips = 1
+
+    fh_mod = types.ModuleType("lm_head_topk.fast_head")
+    fh_mod.FastDeviceHead = FakeFastDeviceHead
+    pkg = types.ModuleType("lm_head_topk")
+    pkg.fast_head = fh_mod
+
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
+    monkeypatch.setitem(sys.modules, "lm_head_topk", pkg)
+    monkeypatch.setitem(sys.modules, "lm_head_topk.fast_head", fh_mod)
+    monkeypatch.setenv("TENSIX_FAST_HEAD_BFP4_SCAN", "0")
+
+    dev = SimpleNamespace(
+        compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10),
+        dram_grid_size=lambda: SimpleNamespace(x=8, y=1),
+    )
+    kernels.FastHead(dev, torch.zeros(64, 64), fmt="bf16", rescore=True)
+    assert seen["dtype"] == "bfp8" and seen["fidelity"] == "hifi4"
+    seen.clear()
+    kernels.FastHead(dev, torch.zeros(64, 64), fmt="bfp4", rescore=True)
+    assert seen["dtype"] == "bfp4" and seen["fidelity"] == "lofi"

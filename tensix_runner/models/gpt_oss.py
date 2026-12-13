@@ -11,7 +11,6 @@ or call (200012) and continues across the channel boundary end (200007).
 import json
 import math
 import os
-import warnings
 
 import torch
 
@@ -397,6 +396,16 @@ class GptOssLayer:
             self.sink = ttnn.multiply(tile_tensor(dev, sinks.reshape(1, c.heads, 1, 1)), 1 / self.scale)
         self.use_sdpa_sink = use_sdpa_sink
         self.grouped_decode = (c.kv_heads > 1) and not use_sdpa_sink
+        self.use_grouped_k = False
+        if self.grouped_decode and kernels.enabled():
+            try:
+                from attention import prep as attn_prep
+
+                self.use_grouped_k = hasattr(attn_prep, "attention_prep_grouped") and hasattr(
+                    attn_prep, "gated_join_grouped"
+                )
+            except ImportError:
+                self.use_grouped_k = False
         if self.use_sdpa_sink:
             from attention import sdpa_sink
 
@@ -441,29 +450,34 @@ class GptOssLayer:
             "memory_config": ttnn.DRAM_MEMORY_CONFIG,
         }
 
-    def _qkv(self, x):
+    def _qkv(self, x, *, h_in=None):
         import ttnn
 
-        is_dec = x.shape[-2] == 1
+        rows_n = 1 if h_in is not None else x.shape[-2]
+        is_dec = rows_n == 1
         mc = ttnn.L1_MEMORY_CONFIG if is_dec else ttnn.DRAM_MEMORY_CONFIG
-        h = ops.rms_norm(x, self.attn_norm, self.model.cfg.eps, mc=mc)
+        h = h_in if h_in is not None else ops.rms_norm(x, self.attn_norm, self.model.cfg.eps, mc=mc)
         if getattr(self, "head_sharded", False):
             if is_dec and isinstance(self.wqkv, kernels.Weight):
                 out = self.wqkv(h, ops.fidelity_for(self.q_fmt), mc, residual=self.bqkv)
-                ttnn.deallocate(h)
+                if h_in is None:
+                    ttnn.deallocate(h)
                 return out
             proj = self.wqkv(h, ops.fidelity_for(self.q_fmt), mc)
-            ttnn.deallocate(h)
-            out = ops.rows(ttnn.add(proj, self.bqkv, memory_config=mc), x.shape[-2])
+            if h_in is None:
+                ttnn.deallocate(h)
+            out = ops.rows(ttnn.add(proj, self.bqkv, memory_config=mc), rows_n)
             ttnn.deallocate(proj)
             return out
         if is_dec and isinstance(self.wqkv, kernels.Weight):
             out = ops.linear(h, self.wqkv, mc=mc, residual=self.bqkv)
-            ttnn.deallocate(h)
+            if h_in is None:
+                ttnn.deallocate(h)
             return out
         proj = ops.linear(h, self.wqkv, mc=mc)
-        ttnn.deallocate(h)
-        out = ops.rows(ttnn.add(proj, self.bqkv, memory_config=mc), x.shape[-2])
+        if h_in is None:
+            ttnn.deallocate(h)
+        out = ops.rows(ttnn.add(proj, self.bqkv, memory_config=mc), rows_n)
         ttnn.deallocate(proj)
         return out
 
@@ -492,13 +506,13 @@ class GptOssLayer:
         o = ttnn.experimental.nlp_concat_heads(a, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         return self._rest(x, o, False)
 
-    def decode(self, x, cos, sin, cur, mcs=None):
+    def decode(self, x, cos, sin, cur, mcs=None, *, h_in=None, next_norm=None):
         """Write the real token's K and V before attending with exact per-head sinks (trace-safe)."""
         import ttnn
 
         c = self.model.cfg
         mcs = self.model.mcs if mcs is None else mcs
-        qkv = self._qkv(x)
+        qkv = self._qkv(x, h_in=h_in)
         if qkv.memory_config().buffer_type != ttnn.BufferType.L1:
             qkv_l1 = ttnn.to_memory_config(qkv, ttnn.L1_MEMORY_CONFIG)
             if qkv is not x:
@@ -535,6 +549,8 @@ class GptOssLayer:
                 kv_heads=lkv,
                 head_dim=c.head_dim,
                 rotary_dim=c.head_dim,
+                q_norm=False,
+                k_norm=False,
                 heads_per_core=kernels.attn_hpc(self.model.device, lh, lkv, c.head_dim),
                 cache=dict(k=self.kv.k, v=self.kv.v, pos=cur, page_table=self.kv.table()),
                 memory_config=l1,
@@ -563,21 +579,13 @@ class GptOssLayer:
                 memory_config=l1,
             )
             ttnn.deallocate(q)
-            return self._rest(x, o, True)
+            return self._rest(x, o, True, next_norm=next_norm)
         if self.grouped_decode:
             l1 = ttnn.L1_MEMORY_CONFIG
             gqa = c.heads // c.kv_heads
-            use_grouped_k = False
-            if kernels.enabled():
-                try:
-                    from attention import prep as attn_prep
-
-                    use_grouped_k = hasattr(attn_prep, "attention_prep_grouped") and hasattr(
-                        attn_prep, "gated_join_grouped"
-                    )
-                except ImportError:
-                    use_grouped_k = False
+            use_grouped_k = getattr(self, "use_grouped_k", False)
             if use_grouped_k:
+                from attention import prep as attn_prep
                 cos_i = (
                     ops.rows(ttnn.sharded_to_interleaved(cos, l1), 1)
                     if cos.memory_config().is_sharded()
@@ -706,22 +714,72 @@ class GptOssLayer:
             ttnn.deallocate(a_sh)
             o = ops.rows(ttnn.to_memory_config(o_sh, ttnn.L1_MEMORY_CONFIG), 1)
             ttnn.deallocate(o_sh)
-        return self._rest(x, o, True)
+        return self._rest(x, o, True, next_norm=next_norm)
 
-    def _rest(self, x, o, decode):
+    def _rest(self, x, o, decode, *, next_norm=None):
         import ttnn
 
         mc = ttnn.L1_MEMORY_CONFIG if decode else ttnn.DRAM_MEMORY_CONFIG
+        h = None
         if decode and getattr(self, "head_sharded", False) and getattr(self, "bo_sh", None) is not None and isinstance(self.wo, kernels.Weight):
-            y_part = self.wo(o, ops.fidelity_for(self.o_fmt), mc, residual=self.bo_sh)
+            use_r2n = (
+                getattr(self.model, "n_chips", 1) == 2
+                and x.memory_config().buffer_type == ttnn.BufferType.L1
+                and os.environ.get("TENSIX_TP2_FUSE_R2N", "1") != "0"
+            )
+            use_dccl = use_r2n and os.environ.get("TENSIX_TP2_DENSE_CCL", "1") != "0"
+            y_part = self.wo(o, ops.fidelity_for(self.o_fmt), mc, residual=self.bo_sh, dense_out=use_dccl)
             ttnn.deallocate(o)
-            y = ttnn.all_reduce(y_part, memory_config=mc, **ops._ccl_kwargs(ttnn))
-            ttnn.deallocate(y_part)
-            residual = ttnn.add(x, y, memory_config=mc)
-            ttnn.deallocate(y)
+            if use_r2n:
+                from dense_reader import fast_rmsnorm as _frn
+
+                r2n_c = int(os.environ.get("TENSIX_R2N_CORES", "0") or 0) or None
+                y_all = ttnn.all_gather(y_part, dim=3, memory_config=mc, **ops._ccl_kwargs(ttnn))
+                ttnn.deallocate(y_part)
+                residual, h = _frn.reduce2_add_rmsnorm(
+                    y_all,
+                    x,
+                    self.mlp_norm,
+                    self.model.cfg.eps,
+                    cores=r2n_c,
+                    memory_config=mc,
+                    dense_in=use_dccl,
+                    dense_x_out=(use_dccl and next_norm is not None),
+                )
+                ttnn.deallocate(y_all)
+            else:
+                y = ttnn.all_reduce(y_part, memory_config=mc, **ops._ccl_kwargs(ttnn))
+                ttnn.deallocate(y_part)
+                residual = ttnn.add(x, y, memory_config=mc)
+                ttnn.deallocate(y)
         elif decode and isinstance(self.wo, kernels.Weight):
-            residual = ops.linear(o, self.wo, mc=mc, residual=self.bo, residual2=x)
-            ttnn.deallocate(o)
+            from dense_reader import fast_rmsnorm as _frn
+
+            use_1c_dn = (
+                getattr(self.model, "n_chips", 1) == 1
+                and next_norm is not None
+                and x.memory_config().buffer_type == ttnn.BufferType.L1
+                and hasattr(_frn, "dense_add_rmsnorm")
+                and getattr(self.wo, "_fast", None) is not None
+                and os.environ.get("TENSIX_1C_DENSE_NORM", "1") != "0"
+            )
+            if use_1c_dn:
+                r2n_c = int(os.environ.get("TENSIX_R2N_CORES", "0") or 0) or None
+                y_d = self.wo(o, ops.fidelity_for(self.o_fmt), mc, residual=self.bo, dense_out=True)
+                ttnn.deallocate(o)
+                residual, h = _frn.dense_add_rmsnorm(
+                    y_d,
+                    x,
+                    self.mlp_norm,
+                    self.model.cfg.eps,
+                    cores=r2n_c,
+                    memory_config=mc,
+                    dense_x_out=True,
+                )
+                ttnn.deallocate(y_d)
+            else:
+                residual = ops.linear(o, self.wo, mc=mc, residual=self.bo, residual2=x)
+                ttnn.deallocate(o)
         else:
             proj = ops.linear(o, self.wo, mc=mc)
             if decode:
@@ -730,9 +788,16 @@ class GptOssLayer:
             ttnn.deallocate(proj)
             residual = ttnn.add(x, y, memory_config=mc)
             ttnn.deallocate(y)
-        h = ops.rms_norm(residual, self.mlp_norm, self.model.cfg.eps, mc=mc)
+        if h is None:
+            h = ops.rms_norm(residual, self.mlp_norm, self.model.cfg.eps, mc=mc)
         if decode and self.experts.pack is not None:
-            out = self.experts(h, decode, residual=residual)
+            out = self.experts(
+                h,
+                decode,
+                residual=residual,
+                next_norm=next_norm,
+                next_eps=self.model.cfg.eps if next_norm is not None else None,
+            )
             ttnn.deallocate(h)
             ttnn.deallocate(residual)
             return out
@@ -761,7 +826,7 @@ class GptOss(Qwen3):
         fmts = [export.formats[i, EXPERT_GU] for i in ids]
         from ..device import chips
 
-        n_chips = chips(device)
+        self.n_chips = n_chips = chips(device)
         budget, largest = dram_budget(
             c,
             fmts,
@@ -793,16 +858,81 @@ class GptOss(Qwen3):
         import ttnn
 
         mcs = self.decode_configs(users)
-        if users == 1 and kernels.enabled() and all(l.grouped_decode or getattr(l, "use_sdpa_sink", False) for l in self.layers.values()):
+        if users == 1 and kernels.enabled() and all(getattr(l, "use_grouped_k", False) or getattr(l, "use_sdpa_sink", False) for l in self.layers.values()):
             cos = ops.rows(ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)), 1)
             sin = ops.rows(ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.sin_rows, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)), 1)
         else:
-            cos, sin = self.rope.decode(idx, mcs["heads"])
+            cos, sin, *scale = self.rope.decode(idx, mcs["heads"])
+            assert not scale
         for i in sorted(self.layers):
             x = self.layers[i].decode(x, cos, sin, cur, mcs)
         ttnn.deallocate(cos)
         ttnn.deallocate(sin)
         return x
+
+    def _decode_step(self, ids, cur, idx):
+        import ttnn
+
+        use_2c_pipe = (
+            getattr(self, "n_chips", 1) == 2
+            and kernels.enabled()
+            and self.layers
+            and getattr(self, "final_norm", None) is not None
+            and os.environ.get("TENSIX_TP2_FUSE_R2N", "1") != "0"
+            and all(
+                getattr(l, "head_sharded", False)
+                and l.experts.pack is not None
+                and getattr(l.experts, "mesh_tp", False)
+                for l in self.layers.values()
+            )
+        )
+        use_1c_pipe = (
+            getattr(self, "n_chips", 1) == 1
+            and kernels.enabled()
+            and self.layers
+            and getattr(self, "final_norm", None) is not None
+            and os.environ.get("TENSIX_1C_DENSE_NORM", "1") != "0"
+            and all(
+                isinstance(l.wo, kernels.Weight)
+                and getattr(l.wo, "_fast", None) is not None
+                and l.experts.pack is not None
+                and not l.experts.pack.get("dn8", False)
+                and l.experts.down_bias is not None
+                for l in self.layers.values()
+            )
+        )
+        if use_2c_pipe or use_1c_pipe:
+            l1 = ttnn.L1_MEMORY_CONFIG
+            x = self.embed(ids, rows=1)
+            x_l1 = ttnn.to_memory_config(x, l1)
+            ttnn.deallocate(x)
+            x = x_l1
+            mcs = self.decode_configs(1)
+            if all(getattr(l, "use_grouped_k", False) or getattr(l, "use_sdpa_sink", False) for l in self.layers.values()):
+                cos = ops.rows(ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT, memory_config=l1)), 1)
+                sin = ops.rows(ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.sin_rows, layout=ttnn.TILE_LAYOUT, memory_config=l1)), 1)
+            else:
+                cos, sin, *scale = self.rope.decode(idx, mcs["heads"])
+                assert not scale
+            ids_l = sorted(self.layers)
+            h = ops.rms_norm(x, self.layers[ids_l[0]].attn_norm, self.cfg.eps, mc=l1)
+            for k, i in enumerate(ids_l):
+                next_w = self.layers[ids_l[k + 1]].attn_norm if k + 1 < len(ids_l) else self.final_norm
+                res = self.layers[i].decode(x, cos, sin, cur, mcs, h_in=h, next_norm=next_w)
+                ttnn.deallocate(x)
+                ttnn.deallocate(h)
+                if isinstance(res, tuple):
+                    x, h = res
+                else:
+                    x = res
+                    h = ops.rms_norm(x, next_w, self.cfg.eps, mc=l1)
+            ttnn.deallocate(cos)
+            ttnn.deallocate(sin)
+            ttnn.deallocate(x)
+            top = self._head_top1(h)
+            ttnn.deallocate(h)
+            return top
+        return super()._decode_step(ids, cur, idx)
 
     def _load_rope(self, inv):
         return super()._load_rope(inv, amplitude=self.cfg.gain)
@@ -831,6 +961,8 @@ class GptOss(Qwen3):
         if not kernels.enabled():
             return ops.matrix(self.device, w, fmt, kernel=False), None
         if w.shape[-1] % TILE == 0:
+            import warnings
+
             want_rescore = os.environ.get("TENSIX_GPTOSS_FAST_HEAD_RESCORE", "1") != "0"
             for use_rescore in ((True, False) if want_rescore else (False,)):
                 try:

@@ -784,3 +784,68 @@ def test_load_head_warns_on_fast_head_rescore_fallback(checkpoint, monkeypatch):
     with pytest.warns(RuntimeWarning, match=r"FastHead\(rescore=True\) failed"):
         head, khead = model._load_head()
     assert head is None and khead.rescore is False and calls == [True, False]
+
+
+def test_sdpa_sink_decode_disables_qk_norm(monkeypatch):
+    """GptOss has no Q/K RMSNorm: use_sdpa_sink must pass q_norm=False, k_norm=False to attention_prep."""
+    import math
+    import types
+
+    calls = {}
+    tt = MagicMock()
+    tt.BufferType.L1 = "L1"
+    tt.L1_MEMORY_CONFIG = "L1_MC"
+
+    def fake_tensor(shape):
+        mc = MagicMock()
+        mc.buffer_type = tt.BufferType.L1
+        mc.is_sharded.return_value = False
+        t = MagicMock()
+        t.shape = shape
+        t.memory_config.return_value = mc
+        return t
+
+    prep_mod = types.ModuleType("attention.prep")
+
+    def fake_prep(*args, **kwargs):
+        calls["prep"] = kwargs
+        return fake_tensor([1, 1, 64, 64]), None, None, None
+
+    prep_mod.attention_prep = fake_prep
+    sink_mod = types.ModuleType("attention.sdpa_sink")
+
+    def fake_sdpa(*args, **kwargs):
+        calls["sdpa"] = kwargs
+        return fake_tensor([1, 1, 1, 4096])
+
+    sink_mod.paged_sdpa_sink_decode = fake_sdpa
+    attn_pkg = types.ModuleType("attention")
+    attn_pkg.prep = prep_mod
+    attn_pkg.sdpa_sink = sink_mod
+
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    monkeypatch.setitem(sys.modules, "attention", attn_pkg)
+    monkeypatch.setitem(sys.modules, "attention.prep", prep_mod)
+    monkeypatch.setitem(sys.modules, "attention.sdpa_sink", sink_mod)
+    monkeypatch.setattr(family.ops, "rows", lambda t, n: t)
+    monkeypatch.setattr(family.kernels, "attn_hpc", lambda *a, **kw: 2)
+
+    c = family.GptOssConfig(CONFIG)
+    layer = object.__new__(family.GptOssLayer)
+    layer.i = 0
+    layer.local_heads = c.heads
+    layer.local_kv_heads = c.kv_heads
+    layer.scale = 1 / math.sqrt(c.head_dim)
+    layer.use_sdpa_sink = True
+    layer.sink_packed = MagicMock()
+    layer.kv = SimpleNamespace(k=MagicMock(), v=MagicMock(), table=lambda: MagicMock(), _sdpa=None)
+    layer.model = SimpleNamespace(cfg=c, device=MagicMock(), mcs={}, sliding_sdpa=None)
+    layer._attention_args = lambda: {}
+    layer._qkv = lambda x, h_in=None: fake_tensor([1, 1, 1, (c.heads + 2 * c.kv_heads) * c.head_dim])
+    layer._rest = lambda x, o, dec, next_norm=None: o
+
+    layer.decode(fake_tensor([1, 1, 1, c.dim]), fake_tensor([1, 1, 1, c.head_dim]), fake_tensor([1, 1, 1, c.head_dim]), MagicMock())
+    assert calls["prep"]["q_norm"] is False
+    assert calls["prep"]["k_norm"] is False
+    assert calls["sdpa"]["sliding_window"] == c.window
+    assert calls["sdpa"]["splits"] == 1

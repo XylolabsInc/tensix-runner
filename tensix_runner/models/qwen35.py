@@ -141,6 +141,13 @@ class Qwen35Rope(HfRope):
         return out
 
 
+def _local_linear(x, w, fmt, mc=None):
+    """Call a column-sharded fast_linear Weight locally without all_gather."""
+    import ttnn
+
+    return w(x, ops.fidelity_for(fmt), mc or ttnn.DRAM_MEMORY_CONFIG)
+
+
 class GatedAttention:
     def __init__(self, model, i, prefix=None, fmt=None):
         """Layer i's attention, or with prefix (e.g. "mtp.layers.0.") another one whose matrices
@@ -157,19 +164,24 @@ class GatedAttention:
             fmts = [fmt] * 3
             self.qkv_fmts = tuple(fmts)
         d, perm = c.head_dim, model.perm
+        tp_cand = getattr(model, "tp_chips", 1)
+        tp = self.tp = tp_cand if (tp_cand > 1 and c.heads % tp_cand == 0 and c.kv_heads % tp_cand == 0) else 1
+        self.loc_heads = c.heads // tp
+        self.loc_kv_heads = c.kv_heads // tp
         qg = ex.get(p + "q_proj.weight").reshape(c.heads, 2, d, -1)
         q = permute_heads(qg[:, 0].reshape(c.heads * d, -1), d, perm)
         gate = qg[:, 1].reshape(c.heads * d, -1).contiguous()
         k = permute_heads(ex.get(p + "k_proj.weight"), d, perm)
-        qkv = [q, k, ex.get(p + "v_proj.weight")]
+        v = ex.get(p + "v_proj.weight")
+        qkv = [q, k, v]
         self.attn_prep_k = None
         self.wqkv_fused = None
         self.q_norm_tile = self.k_norm_tile = None
         if (
             kernels.enabled()
             and len(set(fmts)) == 1
-            and 1 <= c.heads <= TILE
-            and 1 <= c.kv_heads <= TILE
+            and 1 <= self.loc_heads <= TILE
+            and 1 <= self.loc_kv_heads <= TILE
             and d % (2 * TILE) == 0
         ):
             try:
@@ -181,7 +193,26 @@ class GatedAttention:
         if self.attn_prep_k is not None:
             import ttnn
 
-            self.wqkv_fused = model.matrix(dev, torch.cat([q, gate, k, qkv[2]], 0), self.qkv_fmt)
+            if tp > 1:
+                lq, lkv = self.loc_heads * d, self.loc_kv_heads * d
+                fused_w = torch.cat(
+                    [
+                        torch.cat(
+                            [
+                                q[r * lq : (r + 1) * lq],
+                                gate[r * lq : (r + 1) * lq],
+                                k[r * lkv : (r + 1) * lkv],
+                                v[r * lkv : (r + 1) * lkv],
+                            ],
+                            dim=0,
+                        )
+                        for r in range(tp)
+                    ],
+                    dim=0,
+                ).contiguous()
+                self.wqkv_fused = model.matrix(dev, fused_w, self.qkv_fmt, mesh_axis="col")
+            else:
+                self.wqkv_fused = model.matrix(dev, torch.cat([q, gate, k, qkv[2]], 0), self.qkv_fmt)
             self.wqkv = self.wgate = None
             qn_raw = ex.get(p + "q_norm.weight")[perm]
             kn_raw = ex.get(p + "k_norm.weight")[perm]
@@ -209,8 +240,8 @@ class GatedAttention:
             self.wgate = model.matrix(dev, gate, self.qkv_fmt)
             self.q_norm = model.offset_norm(ex.get(p + "q_norm.weight")[perm])
             self.k_norm = model.offset_norm(ex.get(p + "k_norm.weight")[perm])
-        self.wo = model.matrix(dev, ex.get(p + "o_proj.weight"), self.o_fmt)
-        self.kv = PagedKV(dev, c.kv_heads, d, model.max_seq)
+        self.wo = model.matrix(dev, ex.get(p + "o_proj.weight"), self.o_fmt, **({"mesh_axis": "row"} if tp > 1 else {}))
+        self.kv = PagedKV(dev, self.loc_kv_heads, d, model.max_seq)
 
     def _qkv(self, h, mc=None):
         import ttnn
@@ -254,9 +285,9 @@ class GatedAttention:
         gate_fused = None
         if self.wqkv_fused is not None:
             t = h.shape[-2]
-            qd = c.heads * c.head_dim
-            kvd = c.kv_heads * c.head_dim
-            raw = ops.linear(h, self.wqkv_fused, ops.fidelity_for(self.qkv_fmt))
+            qd = self.loc_heads * c.head_dim
+            kvd = self.loc_kv_heads * c.head_dim
+            raw = _local_linear(h, self.wqkv_fused, self.qkv_fmt) if getattr(self, "tp", 1) > 1 else ops.linear(h, self.wqkv_fused, ops.fidelity_for(self.qkv_fmt))
             q_part = ttnn.slice(raw, [0, 0, 0, 0], [1, 1, t, qd])
             gate_fused = ttnn.slice(raw, [0, 0, 0, qd], [1, 1, t, 2 * qd])
             kv_part = ttnn.slice(raw, [0, 0, 0, 2 * qd], [1, 1, t, 2 * qd + 2 * kvd])
@@ -268,8 +299,8 @@ class GatedAttention:
             qkv = self._qkv(h)
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             qkv,
-            num_heads=c.heads,
-            num_kv_heads=c.kv_heads,
+            num_heads=self.loc_heads,
+            num_kv_heads=self.loc_kv_heads,
             transpose_k_heads=False,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
@@ -309,14 +340,18 @@ class GatedAttention:
         c = self.model.cfg
         users = mcs["users"]
         if self.attn_prep_k is not None and users == 1:
-            raw = ops.linear(h, self.wqkv_fused, ops.fidelity_for(self.qkv_fmt), ttnn.L1_MEMORY_CONFIG)
+            raw = (
+                _local_linear(h, self.wqkv_fused, self.qkv_fmt, ttnn.L1_MEMORY_CONFIG)
+                if getattr(self, "tp", 1) > 1
+                else ops.linear(h, self.wqkv_fused, ops.fidelity_for(self.qkv_fmt), ttnn.L1_MEMORY_CONFIG)
+            )
             cos_i = (
-                ttnn.sharded_to_interleaved(cos, ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.sharded_to_interleaved(cos, ttnn.L1_MEMORY_CONFIG)
                 if cos.memory_config().is_sharded()
                 else cos
             )
             sin_i = (
-                ttnn.sharded_to_interleaved(sin, ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.sharded_to_interleaved(sin, ttnn.L1_MEMORY_CONFIG)
                 if sin.memory_config().is_sharded()
                 else sin
             )
@@ -326,15 +361,15 @@ class GatedAttention:
                 sin_i,
                 self.q_norm_tile,
                 self.k_norm_tile,
-                heads=c.heads,
-                kv_heads=c.kv_heads,
+                heads=self.loc_heads,
+                kv_heads=self.loc_kv_heads,
                 head_dim=c.head_dim,
                 rotary_dim=c.head_dim,
                 gate="blocked",
                 eps=c.eps,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 cache={"k": self.kv.k, "v": self.kv.v, "pos": pos, "page_table": self.kv.table(1)},
-                heads_per_core=kernels.attn_hpc(raw.device(), c.heads, c.kv_heads, c.head_dim, gate="blocked"),
+                heads_per_core=kernels.attn_hpc(raw.device(), self.loc_heads, self.loc_kv_heads, c.head_dim, gate="blocked"),
             )
             ttnn.deallocate(raw)
             if cos_i is not cos:
@@ -346,7 +381,7 @@ class GatedAttention:
             y = self.attn_prep_k.gated_join(
                 a,
                 gate_t,
-                heads=c.heads,
+                heads=self.loc_heads,
                 head_dim=c.head_dim,
                 gate_mode="vector",
                 memory_config=ttnn.L1_MEMORY_CONFIG,
@@ -422,8 +457,18 @@ class GatedDeltaNet:
         b_fmt = f[(i, "linear_attn.in_proj_b")]
         self.b_fmt = b_fmt
         self.out_fmt = f[(i, "linear_attn.out_proj")]
-        self.kd, self.vd = c.k_heads * c.k_dim, c.v_heads * c.v_dim
+        tp_cand = getattr(model, "tp_chips", 1)
+        tp = self.tp = (
+            tp_cand
+            if (tp_cand > 1 and c.k_heads % tp_cand == 0 and c.v_heads % tp_cand == 0)
+            else 1
+        )
+        self.loc_k_heads = c.k_heads // tp
+        self.loc_v_heads = c.v_heads // tp
+        self.kd, self.vd = getattr(self, "loc_k_heads", c.k_heads) * c.k_dim, getattr(self, "loc_v_heads", c.v_heads) * c.v_dim
         self.conv_dim = 2 * self.kd + self.vd
+        full_kd, full_vd = c.k_heads * c.k_dim, c.v_heads * c.v_dim
+        full_conv = 2 * full_kd + full_vd
         g = ex.get
         can_fuse_qkvz = (
             kernels.enabled()
@@ -433,42 +478,105 @@ class GatedDeltaNet:
             and c.k_dim == c.v_dim
             and c.conv == 4
         )
-        if can_fuse_qkvz:
-            self.wqkvz = model.matrix(
-                dev,
-                torch.cat([g(p + "in_proj_qkv.weight"), g(p + "in_proj_z.weight")], 0),
-                self.qkv_fmt,
-            )
+        if tp > 1:
+            wqkv_raw = g(p + "in_proj_qkv.weight")
+            wz_raw = g(p + "in_proj_z.weight")
+            qkvz_parts = [
+                torch.cat(
+                    [
+                        wqkv_raw[r * self.kd : (r + 1) * self.kd],
+                        wqkv_raw[full_kd + r * self.kd : full_kd + (r + 1) * self.kd],
+                        wqkv_raw[2 * full_kd + r * self.vd : 2 * full_kd + (r + 1) * self.vd],
+                        wz_raw[r * self.vd : (r + 1) * self.vd],
+                    ],
+                    dim=0,
+                )
+                for r in range(tp)
+            ]
+            self.wqkvz = model.matrix(dev, torch.cat(qkvz_parts, 0).contiguous(), self.qkv_fmt, mesh_axis="col")
             self.wqkv = self.wz = None
+            a, b = g(p + "in_proj_a.weight"), g(p + "in_proj_b.weight")
+            loc_ab_w = max(TILE, -(-(2 * getattr(self, "loc_v_heads", c.v_heads)) // TILE) * TILE)
+            self.loc_ab_w = loc_ab_w
+            ab_parts = []
+            for r in range(tp):
+                ar = a[r * getattr(self, "loc_v_heads", c.v_heads) : (r + 1) * getattr(self, "loc_v_heads", c.v_heads)]
+                br = b[r * getattr(self, "loc_v_heads", c.v_heads) : (r + 1) * getattr(self, "loc_v_heads", c.v_heads)]
+                pad_n = loc_ab_w - 2 * getattr(self, "loc_v_heads", c.v_heads)
+                blk = torch.cat([ar, br, ar.new_zeros(pad_n, ar.shape[1])], dim=0) if pad_n else torch.cat([ar, br], dim=0)
+                ab_parts.append(blk)
+            self.wab = model.matrix(dev, torch.cat(ab_parts, 0).contiguous(), self.ab_fmt, mesh_axis="col")
+            self.wout = model.matrix(dev, g(p + "out_proj.weight"), self.out_fmt, mesh_axis="row")
         else:
-            self.wqkvz = None
-            self.wqkv = model.matrix(dev, g(p + "in_proj_qkv.weight"), self.qkv_fmt)
-            self.wz = model.matrix(dev, g(p + "in_proj_z.weight"), self.z_fmt)
-        a, b = g(p + "in_proj_a.weight"), g(p + "in_proj_b.weight")
-        if b_fmt != self.ab_fmt or c.v_heads % TILE:
-            self.wab = (model.matrix(dev, a, self.ab_fmt), model.matrix(dev, b, b_fmt))
-        else:
-            self.wab = model.matrix(dev, torch.cat([a, b], 0), self.ab_fmt)
-        self.wout = model.matrix(dev, g(p + "out_proj.weight"), self.out_fmt)
+            self.loc_ab_w = 2 * c.v_heads
+            if can_fuse_qkvz:
+                self.wqkvz = model.matrix(
+                    dev,
+                    torch.cat([g(p + "in_proj_qkv.weight"), g(p + "in_proj_z.weight")], 0),
+                    self.qkv_fmt,
+                )
+                self.wqkv = self.wz = None
+            else:
+                self.wqkvz = None
+                self.wqkv = model.matrix(dev, g(p + "in_proj_qkv.weight"), self.qkv_fmt)
+                self.wz = model.matrix(dev, g(p + "in_proj_z.weight"), self.z_fmt)
+            a, b = g(p + "in_proj_a.weight"), g(p + "in_proj_b.weight")
+            if b_fmt != self.ab_fmt or c.v_heads % TILE:
+                self.wab = (model.matrix(dev, a, self.ab_fmt), model.matrix(dev, b, b_fmt))
+            else:
+                self.wab = model.matrix(dev, torch.cat([a, b], 0), self.ab_fmt)
+            self.wout = model.matrix(dev, g(p + "out_proj.weight"), self.out_fmt)
         self.norm = ops.norm_weight(dev, g(p + "norm.weight"))
 
-        def row(t, dtype=ttnn.bfloat16):
-            return ttnn.as_tensor(
-                t.reshape(1, 1, 1, -1).float(),
+        def row(t, dtype=ttnn.bfloat16, shard_dim=None):
+            kw = dict(
                 dtype=dtype,
                 layout=ttnn.TILE_LAYOUT,
                 device=dev,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
+            if shard_dim is not None:
+                kw["mesh_mapper"] = ttnn.ShardTensorToMesh(dev, dim=shard_dim)
+            return ttnn.as_tensor(t.reshape(1, 1, 1, -1).float().contiguous(), **kw)
 
-        w = g(p + "conv1d.weight").float().reshape(self.conv_dim, c.conv)  # [C, 1, K] depthwise
-        self.taps = [row(w[:, j]) for j in range(c.conv)]
+        w_full = g(p + "conv1d.weight").float().reshape(full_conv, c.conv)  # [C, K] depthwise
+        if tp > 1:
+            w = torch.cat(
+                [
+                    torch.cat(
+                        [
+                            w_full[r * self.kd : (r + 1) * self.kd],
+                            w_full[full_kd + r * self.kd : full_kd + (r + 1) * self.kd],
+                            w_full[2 * full_kd + r * self.vd : 2 * full_kd + (r + 1) * self.vd],
+                        ],
+                        dim=0,
+                    )
+                    for r in range(tp)
+                ],
+                dim=0,
+            ).contiguous()
+            self.taps = [row(w[:, j], shard_dim=-1) for j in range(c.conv)]
+        else:
+            w = w_full
+            self.taps = [row(w[:, j]) for j in range(c.conv)]
         log = g(p + "A_log")
-        if c.moe:
+        dt_b_raw = g(p + "dt_bias").float()
+        if tp > 1:
+            loc_vp = max(TILE, -(-getattr(self, "loc_v_heads", c.v_heads) // TILE) * TILE)
+            an_f = -log.float().exp()
+            an_pad = torch.zeros(tp * loc_vp, dtype=torch.float32)
+            dt_pad = torch.zeros(tp * loc_vp, dtype=torch.float32)
+            for r in range(tp):
+                an_pad[r * loc_vp : r * loc_vp + getattr(self, "loc_v_heads", c.v_heads)] = an_f[r * getattr(self, "loc_v_heads", c.v_heads) : (r + 1) * getattr(self, "loc_v_heads", c.v_heads)]
+                dt_pad[r * loc_vp : r * loc_vp + getattr(self, "loc_v_heads", c.v_heads)] = dt_b_raw[r * getattr(self, "loc_v_heads", c.v_heads) : (r + 1) * getattr(self, "loc_v_heads", c.v_heads)]
+            self.a_neg = row(an_pad, ttnn.float32, shard_dim=-1)
+            self.dt_bias = row(dt_pad, ttnn.float32, shard_dim=-1)
+        elif c.moe:
             self.a_neg = ttnn.neg(ttnn.exp(row(log, ttnn.float32)))
+            self.dt_bias = row(dt_b_raw, ttnn.float32)
         else:
             self.a_neg = row(-log.float().exp(), ttnn.float32)
-        self.dt_bias = row(g(p + "dt_bias").float(), ttnn.float32)
+            self.dt_bias = row(dt_b_raw, ttnn.float32)
         zeros = {"dtype": ttnn.bfloat16, "layout": ttnn.TILE_LAYOUT, "device": dev}
         # the conv's last conv - 1 inputs, oldest first, one logical row each (decode)
         self.conv_state = [
@@ -476,13 +584,14 @@ class GatedDeltaNet:
             for _ in range(c.conv - 1)
         ]
         self.state = ttnn.zeros(
-            [1, c.v_heads, c.k_dim, c.v_dim],
+            [1, getattr(self, "loc_v_heads", c.v_heads), c.k_dim, c.v_dim],
             dtype=ttnn.float32,
             layout=ttnn.TILE_LAYOUT,
             device=dev,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         self.gdn_decode_k = None
+        self.gate_tensor = None
         if kernels.enabled() and c.k_dim == c.v_dim and c.conv == 4:
             try:
                 from gated_delta import gdn_decode as _gd_dec
@@ -490,18 +599,35 @@ class GatedDeltaNet:
                 _gd_dec = None
             if _gd_dec is not None and hasattr(_gd_dec, "gated_delta_decode"):
                 self.gdn_decode_k = _gd_dec
-                self.a_neg_list = (-log.float().exp()).tolist()
-                self.dt_bias_list = g(p + "dt_bias").float().tolist()
-                self.conv_taps_k = [
-                    ttnn.as_tensor(
-                        w[:, j].reshape(1, 1, -1).to(torch.bfloat16).contiguous(),
-                        dtype=ttnn.bfloat16,
-                        layout=ttnn.TILE_LAYOUT,
-                        device=dev,
-                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    )
-                    for j in range(c.conv)
-                ]
+                if tp > 1:
+                    from gated_delta import gdn_verify as _gv
+
+                    self.gate_tensor = _gv.pack_gate_tensor(dev, -log.float().exp(), dt_b_raw, mesh_chips=tp)
+                    self.a_neg_list = self.dt_bias_list = None
+                    self.conv_taps_k = [
+                        ttnn.as_tensor(
+                            w[:, j].reshape(1, 1, -1).to(torch.bfloat16).contiguous(),
+                            dtype=ttnn.bfloat16,
+                            layout=ttnn.TILE_LAYOUT,
+                            device=dev,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                            mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=-1),
+                        )
+                        for j in range(c.conv)
+                    ]
+                else:
+                    self.a_neg_list = (-log.float().exp()).tolist()
+                    self.dt_bias_list = dt_b_raw.tolist()
+                    self.conv_taps_k = [
+                        ttnn.as_tensor(
+                            w[:, j].reshape(1, 1, -1).to(torch.bfloat16).contiguous(),
+                            dtype=ttnn.bfloat16,
+                            layout=ttnn.TILE_LAYOUT,
+                            device=dev,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        )
+                        for j in range(c.conv)
+                    ]
                 self.conv_state_k = ttnn.zeros(
                     [1, c.conv - 1, self.conv_dim],
                     dtype=ttnn.bfloat16,
@@ -529,17 +655,24 @@ class GatedDeltaNet:
                 for w in self.wab
             )
         else:
-            ab = ops.linear(h, self.wab, ops.fidelity_for(self.ab_fmt))
-            a = ttnn.slice(ab, [0, 0, 0, 0], [1, 1, rows, c.v_heads])
-            b = ttnn.slice(ab, [0, 0, 0, c.v_heads], [1, 1, rows, 2 * c.v_heads])
+            vh = getattr(self, "loc_v_heads", c.v_heads)
+            ab = _local_linear(h, self.wab, self.ab_fmt) if getattr(self, "tp", 1) > 1 else ops.linear(h, self.wab, ops.fidelity_for(self.ab_fmt))
+            a = ttnn.slice(ab, [0, 0, 0, 0], [1, 1, rows, vh])
+            b = ttnn.slice(ab, [0, 0, 0, vh], [1, 1, rows, 2 * vh])
             ttnn.deallocate(ab)
         a = ttnn.typecast(a, ttnn.float32)
-        sp = ttnn.softplus(ttnn.add(a, self.dt_bias))
-        gdec = ttnn.multiply(sp, self.a_neg)
+        dt_b = ttnn.slice(self.dt_bias, [0, 0, 0, 0], [1, 1, 1, getattr(self, "loc_v_heads", c.v_heads)]) if getattr(self, "tp", 1) > 1 and int(self.dt_bias.shape[-1]) != getattr(self, "loc_v_heads", c.v_heads) else self.dt_bias
+        an_t = ttnn.slice(self.a_neg, [0, 0, 0, 0], [1, 1, 1, getattr(self, "loc_v_heads", c.v_heads)]) if getattr(self, "tp", 1) > 1 and int(self.a_neg.shape[-1]) != getattr(self, "loc_v_heads", c.v_heads) else self.a_neg
+        sp = ttnn.softplus(ttnn.add(a, dt_b))
+        gdec = ttnn.multiply(sp, an_t)
         beta = ttnn.sigmoid(ttnn.typecast(b, ttnn.float32))
         for t in (a, b, sp):
             ttnn.deallocate(t)
-        return ttnn.reshape(gdec, (1, rows, c.v_heads)), ttnn.reshape(beta, (1, rows, c.v_heads))
+        if dt_b is not self.dt_bias:
+            ttnn.deallocate(dt_b)
+        if an_t is not self.a_neg:
+            ttnn.deallocate(an_t)
+        return ttnn.reshape(gdec, (1, rows, getattr(self, "loc_v_heads", c.v_heads))), ttnn.reshape(beta, (1, rows, getattr(self, "loc_v_heads", c.v_heads)))
 
     def _out(self, o, z):
         """RMSNorm per value head (weight as stored), times silu(z), then out_proj. o and z are
@@ -560,7 +693,7 @@ class GatedDeltaNet:
 
         if getattr(self, "wqkvz", None) is not None:
             t = h.shape[-2]
-            qkvz = ops.linear(h, self.wqkvz, ops.fidelity_for(self.qkv_fmt))
+            qkvz = _local_linear(h, self.wqkvz, self.qkv_fmt) if getattr(self, "tp", 1) > 1 else ops.linear(h, self.wqkvz, ops.fidelity_for(self.qkv_fmt))
             qkv = ttnn.slice(qkvz, [0, 0, 0, 0], [1, 1, t, self.conv_dim])
             z = ttnn.slice(qkvz, [0, 0, 0, self.conv_dim], [1, 1, t, self.conv_dim + self.vd])
             ttnn.deallocate(qkvz)
@@ -584,7 +717,7 @@ class GatedDeltaNet:
                 pos = ttnn.moreh_arange(0, T, 1, h.device(), dtype=ttnn.float32)
                 m = ttnn.reshape(ttnn.lt(pos, n), (1, T, 1))
             else:
-                keep = torch.zeros(1, T, c.v_heads)
+                keep = torch.zeros(1, T, getattr(self, "loc_v_heads", c.v_heads))
                 keep[0, :n] = 1.0
                 m = ttnn.from_torch(
                     keep, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=h.device()
@@ -622,8 +755,8 @@ class GatedDeltaNet:
         x = self._conv_prefill(rm)
         ttnn.deallocate(rm)
         # q and k to unit L2 norm per head, as decode and verify do
-        q = self._l2(ttnn.slice(x, [0, 0, 0, 0], [1, 1, T, self.kd]), c.k_heads, T)
-        k = self._l2(ttnn.slice(x, [0, 0, 0, self.kd], [1, 1, T, 2 * self.kd]), c.k_heads, T)
+        q = self._l2(ttnn.slice(x, [0, 0, 0, 0], [1, 1, T, self.kd]), getattr(self, "loc_k_heads", c.k_heads), T)
+        k = self._l2(ttnn.slice(x, [0, 0, 0, self.kd], [1, 1, T, 2 * self.kd]), getattr(self, "loc_k_heads", c.k_heads), T)
         v = ttnn.slice(x, [0, 0, 0, 2 * self.kd], [1, 1, T, self.conv_dim])
         ttnn.deallocate(x)
         if recurrence is None:
@@ -641,7 +774,7 @@ class GatedDeltaNet:
         ttnn.copy(st, self.state)
         ttnn.deallocate(st)
         o = ttnn.to_layout(ttnn.typecast(o, ttnn.bfloat16), ttnn.TILE_LAYOUT)  # [1, T, HV, V]
-        z = ttnn.reshape(z, (1, T, c.v_heads, c.v_dim))
+        z = ttnn.reshape(z, (1, T, getattr(self, "loc_v_heads", c.v_heads), c.v_dim))
         return self._out(o, z)
 
     def _conv_prefill(self, rm):
@@ -667,7 +800,12 @@ class GatedDeltaNet:
 
         c = self.model.cfg
         if getattr(self, "wqkvz", None) is not None:
-            qkv = ops.rows(ops.linear(h, self.wqkvz, ops.fidelity_for(self.qkv_fmt), ttnn.L1_MEMORY_CONFIG), 1)
+            qkv = ops.rows(
+                _local_linear(h, self.wqkvz, self.qkv_fmt, ttnn.L1_MEMORY_CONFIG)
+                if getattr(self, "tp", 1) > 1
+                else ops.linear(h, self.wqkvz, ops.fidelity_for(self.qkv_fmt), ttnn.L1_MEMORY_CONFIG),
+                1,
+            )
             z = qkv
             gate_col = self.conv_dim // TILE
         else:
@@ -679,11 +817,16 @@ class GatedDeltaNet:
             b_t = ops.rows(ops.linear(h, self.wab[1], ops.fidelity_for(self.b_fmt), ttnn.L1_MEMORY_CONFIG), 1)
             a_col, b_col = 0, 0
         else:
-            a_t = ops.rows(ops.linear(h, self.wab, ops.fidelity_for(self.ab_fmt), ttnn.L1_MEMORY_CONFIG), 1)
+            a_t = ops.rows(
+                _local_linear(h, self.wab, self.ab_fmt, ttnn.L1_MEMORY_CONFIG)
+                if getattr(self, "tp", 1) > 1
+                else ops.linear(h, self.wab, ops.fidelity_for(self.ab_fmt), ttnn.L1_MEMORY_CONFIG),
+                1,
+            )
             b_t = a_t
-            a_col, b_col = 0, c.v_heads
+            a_col, b_col = 0, getattr(self, "loc_v_heads", c.v_heads)
         conv_out = None
-        if c.v_heads > c.k_heads and getattr(self, "gdn_conv_k", None) is not None:
+        if getattr(self, "loc_v_heads", c.v_heads) > getattr(self, "loc_k_heads", c.k_heads) and getattr(self, "gdn_conv_k", None) is not None:
             conv_out = self.gdn_conv_k.gated_conv_step(
                 qkv,
                 self.conv_state_k,
@@ -698,19 +841,23 @@ class GatedDeltaNet:
         else:
             gdn_in = qkv
             conv_arg = (self.conv_state_k, self.conv_taps_k, None, None)
+        g_kw = (
+            {"gate_tensor": self.gate_tensor}
+            if getattr(self, "gate_tensor", None) is not None
+            else {"raw_gates": (self.a_neg_list, self.dt_bias_list)}
+        )
         o = self.gdn_decode_k.gated_delta_decode(
             gdn_in,
             a_t,
             b_t,
             self.state,
-            num_heads=c.k_heads,
-            num_v_heads=c.v_heads,
+            num_heads=getattr(self, "loc_k_heads", c.k_heads),
+            num_v_heads=getattr(self, "loc_v_heads", c.v_heads),
             head_k_dim=c.k_dim,
             head_v_dim=c.v_dim,
             cols=(0, self.kd // TILE, (2 * self.kd) // TILE),
             a_col=a_col,
             b_col=b_col,
-            raw_gates=(self.a_neg_list, self.dt_bias_list),
             gate=z,
             gate_col=gate_col,
             norm_weight=self.norm_tile,
@@ -718,6 +865,7 @@ class GatedDeltaNet:
             conv=conv_arg,
             output_gate_type=self._gdn_output_gate_type,
             memory_config=ttnn.L1_MEMORY_CONFIG,
+            **g_kw,
         )
         if conv_out is not None:
             ttnn.deallocate(conv_out)

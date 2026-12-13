@@ -40,7 +40,13 @@ def open_device(device_id=0, l1_small_size=24576, trace_region_size=0, chips=1):
         import os
         f_name = os.environ.get("TENSIX_FABRIC_CONFIG", "FABRIC_1D").strip().upper()
         f_cfg = getattr(ttnn.FabricConfig, f_name, ttnn.FabricConfig.FABRIC_1D)
-        ttnn.set_fabric_config(f_cfg)
+        pkt_s = os.environ.get("TENSIX_FABRIC_PACKET_BYTES", "8192" if chips == 2 else "").strip()
+        if pkt_s and pkt_s != "0" and hasattr(ttnn, "FabricRouterConfig"):
+            rc = ttnn.FabricRouterConfig()
+            rc.max_packet_payload_size_bytes = int(pkt_s)
+            ttnn.set_fabric_config(f_cfg, router_config=rc)
+        else:
+            ttnn.set_fabric_config(f_cfg)
         return ttnn.open_mesh_device(
             ttnn.MeshShape(1, chips),
             l1_small_size=l1_small_size,

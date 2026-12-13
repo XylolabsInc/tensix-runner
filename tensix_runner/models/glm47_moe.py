@@ -240,10 +240,19 @@ class SparseMLP:
         from moe import moe8
 
         c, rows = self.cfg, logits.shape[-2]
+        mc = (
+            getattr(ttnn, "L1_MEMORY_CONFIG", ttnn.DRAM_MEMORY_CONFIG)
+            if rows == 1
+            else ttnn.DRAM_MEMORY_CONFIG
+        )
 
         def slots(dtype):
             return ttnn.empty(
-                [1, 1, rows, c.k], dtype=dtype, layout=ttnn.TILE_LAYOUT, device=self.device
+                [1, 1, rows, c.k],
+                dtype=dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=mc,
             )
 
         ids, w = slots(ttnn.uint16), slots(ttnn.bfloat16)

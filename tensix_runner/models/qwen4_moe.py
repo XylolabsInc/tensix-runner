@@ -27,7 +27,7 @@ from pathlib import Path
 import torch
 
 from .. import kernels, ops, weights
-from ..device import info
+from ..device import chips, info
 from ..export import EXPERT_DOWN, EXPERT_GATE_UP, ExportError
 from . import qwen35, qwen35_moe
 from .qwen3 import TILE, Qwen3, head_for
@@ -1810,7 +1810,7 @@ class Qwen4SparseMLP:
                         self.shared_folded = True
         self.can_use_pre_routed = True
 
-    def _run_pack_decode(self, x, pack, ids, w, k_run: int):
+    def _run_pack_decode(self, x, pack, ids, w, k_run: int, *, reduce: bool = True):
         import ttnn
 
         moe8 = self.model.moe_kernels[1]
@@ -1866,7 +1866,12 @@ class Qwen4SparseMLP:
                 memory_config=ttnn.L1_MEMORY_CONFIG,
             )
             ttnn.deallocate(h)
-            return ops.rows(out, 1)
+            y = ops.rows(out, 1)
+            if reduce and getattr(self.base_mlp, "mesh_tp", False):
+                y_sum = ttnn.all_reduce(y, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn))
+                ttnn.deallocate(y)
+                return y_sum
+            return y
 
         kw = {"fidelity": "hifi4", "memory_config": ttnn.DRAM_MEMORY_CONFIG}
         h = moe8.gate_up(x, pack, ids, w, k_run, act="silu", **kw)
@@ -1886,13 +1891,42 @@ class Qwen4SparseMLP:
             and isinstance(self.base_mlp.down, kernels.Weight)
             and os.environ.get("TENSIX_FUSED_SHARED_SCALE", "1") != "0"
         ):
+            l1 = ttnn.L1_MEMORY_CONFIG
+            if getattr(self.base_mlp, "mesh_tp", False) and getattr(self.base_mlp.down, "mesh_split", False):
+                routed_p = self._run_pack_decode(x, self.base_mlp.pack, ids, w, m.k, reduce=False)
+                sh_h = self.base_mlp._shared_glu(x, scale_tensor=w, scale_col=m.k)
+                frn = kernels.fast_rmsnorm_mod()
+                use_dccl = (
+                    frn is not None
+                    and hasattr(frn, "reduce2_unpack")
+                    and getattr(self.model, "tp_chips", 1) == 2
+                    and os.environ.get("TENSIX_TP2_DENSE_CCL", "1") != "0"
+                )
+                y_part = self.base_mlp.down(
+                    sh_h,
+                    ops.fidelity_for(self.base_mlp.shared_glu_fmt),
+                    l1,
+                    residual=routed_p,
+                    dense_out=use_dccl,
+                )
+                ttnn.deallocate(sh_h)
+                ttnn.deallocate(routed_p)
+                if use_dccl:
+                    y_all = ttnn.all_gather(y_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
+                    ttnn.deallocate(y_part)
+                    out = frn.reduce2_unpack(y_all, kt=self.base_mlp.down.n // TILE, memory_config=l1)
+                    ttnn.deallocate(y_all)
+                    return out
+                out = ttnn.all_reduce(y_part, memory_config=l1, **ops._ccl_kwargs(ttnn))
+                ttnn.deallocate(y_part)
+                return out
             routed = self._run_pack_decode(x, self.base_mlp.pack, ids, w, m.k)
             sh_h = self.base_mlp._shared_glu(x, scale_tensor=w, scale_col=m.k)
             out = ops.linear(
                 sh_h,
                 self.base_mlp.down,
                 ops.fidelity_for(self.base_mlp.shared_glu_fmt),
-                ttnn.L1_MEMORY_CONFIG,
+                l1,
                 residual=routed,
             )
             ttnn.deallocate(sh_h)
@@ -2763,20 +2797,32 @@ class Qwen4Moe:
 
         ids = list(range(c.layers)) if layers is None else sorted(set(layers))
         self.device_info = info(device)
+        self.n_chips = n_chips = chips(device)
+        tp_ok = (
+            n_chips > 1
+            and kernels.enabled()
+            and c.k_heads % n_chips == 0
+            and c.v_heads % n_chips == 0
+            and c.heads % n_chips == 0
+            and c.kv_heads % n_chips == 0
+            and (c.moe.width // TILE) % n_chips == 0
+        )
+        self.tp_chips = n_chips if tp_ok else 1
         self.opt_kernels = probe_optional_kernels()
         self.moe_kernels = qwen35_moe.kernel_modules() if kernels.enabled() else None
         validate_weights(export, c, ids, head, require_bfp4_experts=kernels.enabled())
 
-        dram_view = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
-        has_sidecar = any(
-            ple_table_info(export, i, c)["mode"] == "int2_sidecar" for i in ids if i in c.ple_layers
-        )
-        use_int2_ple = has_sidecar or (
-            self.opt_kernels.ple_gather is not None and c.ple_head_dim == PLE_ROW_DIM
-        )
-        check_dram_budget(
-            export, c, ids, head, max_seq, self.device_info, dram_view, use_int2_ple=use_int2_ple
-        )
+        if n_chips == 1:
+            dram_view = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
+            has_sidecar = any(
+                ple_table_info(export, i, c)["mode"] == "int2_sidecar" for i in ids if i in c.ple_layers
+            )
+            use_int2_ple = has_sidecar or (
+                self.opt_kernels.ple_gather is not None and c.ple_head_dim == PLE_ROW_DIM
+            )
+            check_dram_budget(
+                export, c, ids, head, max_seq, self.device_info, dram_view, use_int2_ple=use_int2_ple
+            )
 
         self.matrix = ops.matrix
         self.moe_rows = min(1024, max_seq)
@@ -2887,8 +2933,12 @@ class Qwen4Moe:
             or not hasattr(self.layers[i].mix, "kv")
             for i in self.layers
         ):
-            cos = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT))
-            sin = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.sin_rows, layout=ttnn.TILE_LAYOUT))
+            cos = ttnn.unsqueeze_to_4D(
+                ttnn.embedding(idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
+            )
+            sin = ttnn.unsqueeze_to_4D(
+                ttnn.embedding(idx, self.rope.sin_rows, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
+            )
         else:
             cos, sin = self.rope.decode(idx, self.mcs["rope"])
         pending = None

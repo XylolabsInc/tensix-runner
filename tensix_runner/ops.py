@@ -113,7 +113,7 @@ def join_heads(attention, decode_heads=None):
 _COLUMN_SPLIT = set()  # ids of matrices split by output columns over a mesh; linear() gathers them
 
 
-def matrix(device, w, fmt, kernel=True, *, interleaved=False):
+def matrix(device, w, fmt, kernel=True, *, interleaved=False, mesh_axis="col"):
     """A PyTorch [out, in] weight on the device as [in, out] at fmt, in DRAM (packed exactly): a
     dense-reader weight when the tensix-kernels path is on (kernels.py) and kernel is True, else a
     ttnn tensor. On a 1 x N mesh (device.open_device with chips=N) each chip holds 1/N of the
@@ -134,7 +134,7 @@ def matrix(device, w, fmt, kernel=True, *, interleaved=False):
             and w.shape[1] % TILE == 0
             and os.environ.get("TENSIX_MESH_FAST_LINEAR", "1") != "0"
         ):
-            return kernels.Weight(device, w, fmt, interleaved=False)
+            return kernels.Weight(device, w, fmt, interleaved=False, mesh_axis=mesh_axis)
         split = w.shape[0] % (TILE * n) == 0
         t = ttnn.as_tensor(
             w.T.contiguous(),
@@ -618,16 +618,41 @@ def _ccl_kwargs(ttnn):
     return kw
 
 
-def linear(x, w, fidelity="hifi4", mc=None, *, residual=None, residual2=None):
+def linear(x, w, fidelity="hifi4", mc=None, *, residual=None, residual2=None, reduce=True, dense_out=False):
     import ttnn
 
     if isinstance(w, kernels.Weight):
         out_mc = mc or ttnn.DRAM_MEMORY_CONFIG
         if getattr(w, "mesh_split", False):
             loc_mc = ttnn.L1_MEMORY_CONFIG if x.shape[-2] <= TILE else ttnn.DRAM_MEMORY_CONFIG
-            y_local = w(x, fidelity, loc_mc)
+            is_row = getattr(w, "mesh_axis", "col") == "row"
+            if (
+                reduce
+                and is_row
+                and not dense_out
+                and x.shape[-2] == 1
+                and getattr(out_mc, "buffer_type", None)
+                == getattr(getattr(ttnn, "BufferType", None), "L1", object())
+                and not (callable(getattr(out_mc, "is_sharded", None)) and out_mc.is_sharded())
+                and residual is None
+                and residual2 is None
+                and getattr(w, "_fast", None) is not None
+                and int(w._fast.get("mesh_chips", 0)) == 2
+                and os.environ.get("TENSIX_TP2_DENSE_CCL", "1") != "0"
+            ):
+                frn = kernels.fast_rmsnorm_mod()
+                if frn is not None and hasattr(frn, "reduce2_unpack"):
+                    y_local = w(x, fidelity, loc_mc, dense_out=True)
+                    y_all = ttnn.all_gather(y_local, dim=3, memory_config=loc_mc, **_ccl_kwargs(ttnn))
+                    ttnn.deallocate(y_local)
+                    y = frn.reduce2_unpack(y_all, kt=w.n // TILE, memory_config=out_mc)
+                    ttnn.deallocate(y_all)
+                    return y
+            y_local = w(x, fidelity, loc_mc, dense_out=dense_out)
+            if not reduce and is_row:
+                return y_local
             ccl_kw = _ccl_kwargs(ttnn)
-            if getattr(w, "mesh_axis", "col") == "row":
+            if is_row:
                 y = ttnn.all_reduce(y_local, memory_config=out_mc, **ccl_kw)
             else:
                 y = ttnn.all_gather(y_local, dim=len(y_local.shape) - 1, memory_config=out_mc, **ccl_kw)
@@ -650,7 +675,7 @@ def linear(x, w, fidelity="hifi4", mc=None, *, residual=None, residual2=None):
                 ttnn.deallocate(y)
                 return z
             return y
-        y = w(x, fidelity, out_mc)
+        y = w(x, fidelity, out_mc, dense_out=dense_out)
         if residual is not None:
             z = ttnn.add(residual, y, memory_config=out_mc)
             ttnn.deallocate(y)
@@ -671,7 +696,7 @@ def linear(x, w, fidelity="hifi4", mc=None, *, residual=None, residual2=None):
         **({"program_config": program} if program is not None else {}),
     )
     if split:
-        y = ttnn.all_gather(y, dim=3, memory_config=mc or ttnn.DRAM_MEMORY_CONFIG)
+        y = ttnn.all_gather(y, dim=3, memory_config=mc or ttnn.DRAM_MEMORY_CONFIG, **_ccl_kwargs(ttnn))
     if residual is not None:
         z = ttnn.add(residual, y, memory_config=mc or ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(y)
@@ -827,7 +852,7 @@ class SwiGLU:
     def _fidelity(self, fmt):
         return fidelity_for(fmt, bfp4_lofi=True) if self.bfp4_lofi else fidelity_for(fmt)
 
-    def __call__(self, x, *, residual=None, mc=None):
+    def __call__(self, x, *, residual=None, mc=None, reduce=True, dense_out=False):
         import ttnn
 
         if getattr(self, "_glu_weight", None) is not None:
@@ -841,13 +866,17 @@ class SwiGLU:
                     a_local = self._glu_weight.call_glu(
                         x, self._fidelity(self.fmts[0]), self._glu_act, out_mc
                     )
-                    a = ttnn.all_gather(a_local, dim=3, memory_config=out_mc)
+                    a = ttnn.all_gather(a_local, dim=3, memory_config=out_mc, **_ccl_kwargs(ttnn))
                     ttnn.deallocate(a_local)
             else:
                 a = self._glu_weight.call_glu(
                     x, self._fidelity(self.fmts[0]), self._glu_act, out_mc
                 )
             kw = {"residual": residual} if residual is not None else {}
+            if not reduce:
+                kw["reduce"] = False
+            if dense_out:
+                kw["dense_out"] = True
             y = linear(a, self.down, self._fidelity(self.fmts[2]), mc, **kw)
             ttnn.deallocate(a)
             return y

@@ -267,32 +267,55 @@ class Qwen3Layer:
         ttnn.deallocate(a)
         return self._rest(x, o)
 
-    def decode(self, x, cos, sin, pos, mcs, q_scale=None):
+    def decode(self, x, cos, sin, pos, mcs, q_scale=None, *, h_in=None, next_norm=None):
         """x [1, 1, 32, dim] (row 0 the token) at the position in pos (int32 [1] on the device)."""
         import ttnn
 
         c = self.model.cfg
         users = mcs["users"]  # one decode row, or a verify's T rows as T users
-        if users == 1 and isinstance(self.wqkv, kernels.Weight) and type(self) is Qwen3Layer:
-            h = ops.rows(ops.rms_norm(x, self.attn_norm, c.eps, ttnn.L1_MEMORY_CONFIG), 1)
+        if h_in is not None:
+            qkv = self._project_qkv(h_in, decode=True)
         else:
-            h = ops.rows(self._input_norm(x), users)
-        qkv = self._project_qkv(h, decode=True)
-        ttnn.deallocate(h)
+            if users == 1 and isinstance(self.wqkv, kernels.Weight) and type(self) is Qwen3Layer:
+                h = ops.rows(ops.rms_norm(x, self.attn_norm, c.eps, ttnn.L1_MEMORY_CONFIG), 1)
+            else:
+                h = ops.rows(self._input_norm(x), users)
+            qkv = self._project_qkv(h, decode=True)
+            ttnn.deallocate(h)
         if getattr(self, "attn_prep_k", None) is not None and users == 1 and q_scale is None:
+            l1 = ttnn.L1_MEMORY_CONFIG
+            lh = getattr(self, "local_heads", c.heads)
+            lkv = getattr(self, "local_kv_heads", c.kv_heads)
+            use_sdpa_sink = (
+                type(self) is Qwen3Layer
+                and type(self.kv) is PagedKV
+                and lkv >= 1
+                and lh % lkv == 0
+                and lh // lkv <= TILE
+                and c.head_dim % TILE == 0
+                and os.environ.get("TENSIX_QWEN3_SDPA_SINK", "1") != "0"
+            )
+            sdpa_mod = None
+            if use_sdpa_sink:
+                try:
+                    from attention import sdpa_sink as _ss
+
+                    if hasattr(_ss, "paged_sdpa_sink_decode"):
+                        sdpa_mod = _ss
+                except ImportError:
+                    sdpa_mod = None
+            q_mc = l1 if sdpa_mod is not None else ttnn.DRAM_MEMORY_CONFIG
             cos_i = (
-                ttnn.sharded_to_interleaved(cos, ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.sharded_to_interleaved(cos, q_mc)
                 if cos.memory_config().is_sharded()
                 else cos
             )
             sin_i = (
-                ttnn.sharded_to_interleaved(sin, ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.sharded_to_interleaved(sin, q_mc)
                 if sin.memory_config().is_sharded()
                 else sin
             )
-            lh = getattr(self, "local_heads", c.heads)
-            lkv = getattr(self, "local_kv_heads", c.kv_heads)
-            q_dram, _, _, _ = self.attn_prep_k.attention_prep(
+            q_out, _, _, _ = self.attn_prep_k.attention_prep(
                 ops.rows(qkv, 1),
                 cos_i,
                 sin_i,
@@ -306,7 +329,7 @@ class Qwen3Layer:
                 q_norm=c.qk_norm,
                 k_norm=c.qk_norm,
                 eps=c.eps,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=q_mc,
                 cache={"k": self.kv.k, "v": self.kv.v, "pos": pos, "page_table": self.kv.table(1)},
                 heads_per_core=kernels.attn_hpc(qkv.device(), lh, lkv, c.head_dim),
             )
@@ -315,17 +338,38 @@ class Qwen3Layer:
                 ttnn.deallocate(cos_i)
             if sin_i is not sin:
                 ttnn.deallocate(sin_i)
-            a = self.kv.attend(q_dram, pos, c.attention_scale, ops.compute_config("hifi4"), 1)
-            ttnn.deallocate(q_dram)
+            if sdpa_mod is not None:
+                grid = self.model.device.compute_with_storage_grid_size()
+                max_sp = max(1, (grid.x * grid.y) // lkv)
+                sp_env = int(os.environ.get("TENSIX_QWEN3_SDPA_SPLITS", "0") or 0)
+                splits = min(sp_env if sp_env > 0 else 12, max_sp)
+                o = sdpa_mod.paged_sdpa_sink_decode(
+                    q_out,
+                    self.kv.k,
+                    self.kv.v,
+                    pos,
+                    self.kv.table(1),
+                    heads=lh,
+                    kv_heads=lkv,
+                    head_dim=c.head_dim,
+                    scale=c.attention_scale,
+                    sinks=None,
+                    splits=splits,
+                    memory_config=l1,
+                )
+                ttnn.deallocate(q_out)
+                return self._rest(x, o, next_norm=next_norm)
+            a = self.kv.attend(q_out, pos, c.attention_scale, ops.compute_config("hifi4"), 1)
+            ttnn.deallocate(q_out)
             o = self.attn_prep_k.gated_join(
                 a,
                 None,
                 heads=lh,
                 head_dim=c.head_dim,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
+                memory_config=l1,
             )
             ttnn.deallocate(a)
-            return self._rest(x, o)
+            return self._rest(x, o, next_norm=next_norm)
         qkv = ttnn.reshape(qkv, (1, 1, users, qkv.shape[-1]), (1, 1, TILE, qkv.shape[-1]))
         lh = getattr(self, "local_heads", c.heads)
         lkv = getattr(self, "local_kv_heads", c.kv_heads)
@@ -337,6 +381,53 @@ class Qwen3Layer:
             q = ttnn.to_memory_config(q, ttnn.L1_MEMORY_CONFIG)
             q = ttnn.multiply(q, q_scale, memory_config=ttnn.L1_MEMORY_CONFIG)
             q = ttnn.to_memory_config(q, mc)
+        if (
+            users == 1
+            and kernels.enabled()
+            and type(self.kv) is PagedKV
+            and lkv >= 1
+            and lh % lkv == 0
+            and lh // lkv <= TILE
+            and c.head_dim % TILE == 0
+            and os.environ.get("TENSIX_QWEN3_SDPA_SINK", "1") != "0"
+        ):
+            try:
+                from attention import sdpa_sink as _ss
+            except ImportError:
+                _ss = None
+            if _ss is not None and hasattr(_ss, "paged_sdpa_sink_decode"):
+                l1 = ttnn.L1_MEMORY_CONFIG
+                self.kv.update(k, v, pos, 1)
+                ttnn.deallocate(k)
+                ttnn.deallocate(v)
+                q_l1 = (
+                    ttnn.sharded_to_interleaved(q, l1)
+                    if q.memory_config().is_sharded()
+                    else q
+                )
+                if q_l1 is not q:
+                    ttnn.deallocate(q)
+                grid = self.model.device.compute_with_storage_grid_size()
+                max_sp = max(1, (grid.x * grid.y) // lkv)
+                sp_env = int(os.environ.get("TENSIX_QWEN3_SDPA_SPLITS", "0") or 0)
+                splits = min(sp_env if sp_env > 0 else (1 if self.window else 12), max_sp)
+                o = _ss.paged_sdpa_sink_decode(
+                    q_l1,
+                    self.kv.k,
+                    self.kv.v,
+                    pos,
+                    self.kv.table(1),
+                    heads=lh,
+                    kv_heads=lkv,
+                    head_dim=c.head_dim,
+                    scale=c.attention_scale,
+                    sinks=None,
+                    sliding_window=self.window or 0,
+                    splits=splits,
+                    memory_config=l1,
+                )
+                ttnn.deallocate(q_l1)
+                return self._rest(x, o, next_norm=next_norm)
         a = self._decode_attention(q, k, v, pos, users)
         ttnn.deallocate(q)
         a = ttnn.to_memory_config(a, mcs["sdpa_out"])
@@ -345,7 +436,7 @@ class Qwen3Layer:
         o = ops.rows(ttnn.to_memory_config(o, ttnn.DRAM_MEMORY_CONFIG), users)
         return self._rest(x, o)
 
-    def _rest(self, x, o):
+    def _rest(self, x, o, *, next_norm=None):
         """The output projection, the residual adds and the MLP."""
         import ttnn
 
@@ -359,12 +450,69 @@ class Qwen3Layer:
             and isinstance(self.wo, kernels.Weight)
             and x.dtype == ttnn.bfloat16
         )
+        if fuse_res and next_norm is not None and x.memory_config().buffer_type == ttnn.BufferType.L1:
+            from dense_reader import fast_rmsnorm as _frn
+
+            l1 = ttnn.L1_MEMORY_CONFIG
+            n_ch = getattr(self.model, "n_chips", 1)
+            r2n_c = int(os.environ.get("TENSIX_R2N_CORES", "0") or 0) or None
+            if (
+                n_ch == 2
+                and getattr(self.wo, "mesh_split", False)
+                and getattr(self.wo, "mesh_axis", "col") == "row"
+                and getattr(self.wo, "_fast", None) is not None
+                and hasattr(_frn, "reduce2_add_rmsnorm")
+                and os.environ.get("TENSIX_TP2_FUSE_R2N", "1") != "0"
+                and os.environ.get("TENSIX_TP2_DENSE_CCL", "1") != "0"
+            ):
+                y_part = ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt), l1, reduce=False, dense_out=True)
+                ttnn.deallocate(o)
+                y_all = ttnn.all_gather(y_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
+                ttnn.deallocate(y_part)
+                s, h = _frn.reduce2_add_rmsnorm(
+                    y_all, x, self.mlp_norm, c.eps, cores=r2n_c, memory_config=l1, dense_in=True, dense_x_out=True
+                )
+                ttnn.deallocate(y_all)
+                ttnn.deallocate(x)
+                m_part = self.mlp(h, mc=l1, reduce=False, dense_out=True)
+                ttnn.deallocate(h)
+                m_all = ttnn.all_gather(m_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
+                ttnn.deallocate(m_part)
+                x_new, h_next = _frn.reduce2_add_rmsnorm(
+                    m_all, s, next_norm, c.eps, cores=r2n_c, memory_config=l1, dense_in=True, dense_x_out=True
+                )
+                ttnn.deallocate(m_all)
+                ttnn.deallocate(s)
+                return x_new, h_next
+            if (
+                n_ch == 1
+                and not getattr(self.wo, "mesh_split", False)
+                and getattr(self.wo, "_fast", None) is not None
+                and hasattr(_frn, "dense_add_rmsnorm")
+                and os.environ.get("TENSIX_1C_DENSE_NORM", "1") != "0"
+            ):
+                y_d = ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt), l1, dense_out=True)
+                ttnn.deallocate(o)
+                s, h = _frn.dense_add_rmsnorm(
+                    y_d, x, self.mlp_norm, c.eps, cores=r2n_c, memory_config=l1, dense_x_out=True
+                )
+                ttnn.deallocate(y_d)
+                ttnn.deallocate(x)
+                m_d = self.mlp(h, mc=l1, dense_out=True)
+                ttnn.deallocate(h)
+                x_new, h_next = _frn.dense_add_rmsnorm(
+                    m_d, s, next_norm, c.eps, cores=r2n_c, memory_config=l1, dense_x_out=True
+                )
+                ttnn.deallocate(m_d)
+                ttnn.deallocate(s)
+                return x_new, h_next
         if fuse_res:
-            s = ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt), residual=x)
+            res_mc = ttnn.L1_MEMORY_CONFIG if (n == 1 and x.memory_config().buffer_type == ttnn.BufferType.L1) else None
+            s = ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt), res_mc, residual=x)
             ttnn.deallocate(o)
             ttnn.deallocate(x)
             h = ops.rms_norm(s, self.mlp_norm, c.eps, ttnn.L1_MEMORY_CONFIG)
-            out = self.mlp(h, residual=s)
+            out = self.mlp(h, residual=s, mc=res_mc)
             ttnn.deallocate(h)
             ttnn.deallocate(s)
             return out
@@ -564,7 +712,10 @@ class Qwen3:
         """Load the selected layers, with the embedding, final norm and head on request."""
         import ttnn
 
+        from ..device import chips as _chips
+
         self.export, self.device, self.max_seq = export, device, max_seq
+        self.n_chips = _chips(device)
         self.trace, self._trace = trace, None
         self.cfg = config
         self.rope = self._load_rope(inv)
@@ -823,6 +974,60 @@ class Qwen3:
 
     def _decode_step(self, ids, cur, idx):
         """One decode step from device inputs to the argmax ids on the device."""
+        import ttnn
+
+        n_ch = getattr(self, "n_chips", 1)
+        if (
+            type(self) is Qwen3
+            and kernels.enabled()
+            and self.layers
+            and getattr(self, "final_norm", None) is not None
+            and self.cfg.residual_multiplier == 1.0
+            and isinstance(self.rope, HfRope)
+            and not getattr(self.rope, "fp32", False)
+            and (
+                (n_ch == 2 and os.environ.get("TENSIX_TP2_FUSE_R2N", "1") != "0" and os.environ.get("TENSIX_TP2_DENSE_CCL", "1") != "0")
+                or (n_ch == 1 and os.environ.get("TENSIX_1C_DENSE_NORM", "1") != "0")
+            )
+            and all(
+                type(l) is Qwen3Layer
+                and l.attn_scale is None
+                and l.mlp_scale is None
+                and getattr(l, "attn_prep_k", None) is not None
+                and isinstance(l.wo, kernels.Weight)
+                and getattr(l.wo, "_fast", None) is not None
+                and getattr(l.mlp, "_glu_weight", None) is not None
+                and isinstance(l.mlp.down, kernels.Weight)
+                and getattr(l.mlp.down, "_fast", None) is not None
+                and (n_ch == 1 or (getattr(l.wo, "mesh_axis", "col") == "row" and getattr(l.mlp.down, "mesh_axis", "col") == "row"))
+                for l in self.layers.values()
+            )
+        ):
+            l1 = ttnn.L1_MEMORY_CONFIG
+            x = self.embed(ids, rows=1)
+            x_l1 = ttnn.to_memory_config(x, l1)
+            ttnn.deallocate(x)
+            x = x_l1
+            mcs = self.decode_configs(1)
+            cos = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT, memory_config=l1))
+            sin = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.sin_rows, layout=ttnn.TILE_LAYOUT, memory_config=l1))
+            ids_l = sorted(self.layers)
+            h = ops.rows(ops.rms_norm(x, self.layers[ids_l[0]].attn_norm, self.cfg.eps, mc=l1), 1)
+            for k, i in enumerate(ids_l):
+                next_w = self.layers[ids_l[k + 1]].attn_norm if k + 1 < len(ids_l) else self.final_norm
+                res = self.layers[i].decode(x, cos, sin, cur, mcs, h_in=h, next_norm=next_w)
+                ttnn.deallocate(h)
+                if isinstance(res, tuple):
+                    x, h = res
+                else:
+                    x = res
+                    h = ops.rows(ops.rms_norm(x, next_w, self.cfg.eps, mc=l1), 1)
+            ttnn.deallocate(cos)
+            ttnn.deallocate(sin)
+            ttnn.deallocate(x)
+            top = self._head_top1(h)
+            ttnn.deallocate(h)
+            return top
         x = self._decode_layers(self.embed(ids, rows=1), cur, idx)
         return self._top1(x)
 
@@ -881,15 +1086,16 @@ class Qwen3:
 
         if self.trace:
             return self.decode_traced(token, pos)
-        if self.khead is not None:
+        if self.khead is not None and not hasattr(self.khead, "pick_device"):
             x = self._decode_layers(self.embed(self.ids([token]), rows=1), *self.position(pos))
             out = self.greedy(x, 1)[0]
             ttnn.deallocate(x)
             return out
         top = self._decode_step(self.ids([token]), *self.position(pos))
         out = self._read_top1(top)
-        for t_d in (top if isinstance(top, tuple) else (top,)):
-            ttnn.deallocate(t_d)
+        if self.khead is None:
+            for t_d in (top if isinstance(top, tuple) else (top,)):
+                ttnn.deallocate(t_d)
         return out
 
     def decode_traced(self, token, pos):
