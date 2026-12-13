@@ -1101,16 +1101,128 @@ class Qwen3:
     def decode_traced(self, token, pos):
         """decode() replayed from a trace: the first call runs the step eagerly on persistent
         inputs (the token id, the position), then captures the same step; later calls copy the
-        new id and position into those inputs and replay. Needs a card (ttsim has no traces) and
-        a device opened with a trace region."""
+        new id and position into those inputs and replay. When FastHead and ple.tok_ring are
+        available, sequential decode advances (token, pos) on the device inside the trace so
+        host H2D copies are skipped unless a caller supplies a non-sequential (token, pos)."""
         import ttnn
 
         if self.khead is not None and not hasattr(self.khead, "pick_device"):
             raise NotImplementedError("--trace with --kernels: this head does not support trace")
-        host = (self.ids([token], device=False), *self.position(pos, device=False))
         if self._trace is None:
+            host = (self.ids([token], device=False), *self.position(pos, device=False))
             self._trace_in = [ttnn.to_device(h, self.device) for h in host]
+            self._trace_aa = None
+            self._trace_hist = None
+            self._trace_merged_out = None
+            self._trace_next = None
             top = self._decode_step(*self._trace_in)
+
+            tok_ring = None
+            if (
+                os.environ.get("TENSIX_TRACED_AUTO_ADVANCE", "1") != "0"
+                and getattr(type(self), "position", None) is Qwen3.position
+                and self.khead is not None
+                and hasattr(self.khead, "pick_device")
+                and len(self._trace_in) == 3
+                and pos + 1 < self.max_seq
+                and hasattr(top, "dtype")
+                and top.dtype == ttnn.uint32
+            ):
+                try:
+                    from ple import tok_ring as _tr
+
+                    tok_ring = _tr
+                except ImportError:
+                    tok_ring = None
+
+            from ..device import chips as _chips
+
+            n_ch = _chips(self.device)
+            kh_ch = int(getattr(self.khead, "n_chips", 1)) if self.khead is not None else 1
+            if tok_ring is not None and n_ch == 1 and kh_ch == 1 and hasattr(tok_ring, "advance"):
+                ids, cur, idx = self._trace_in
+                if (
+                    ids.dtype == ttnn.uint32
+                    and cur.dtype == ttnn.int32
+                    and idx.dtype == ttnn.uint32
+                ):
+                    out = self._read_top1(top)
+                    self._trace_hist = tok_ring.history(self.device, 1)
+                    tok_ring.advance(cur, idx, ids, self._trace_hist, self.max_seq, pick=top)
+                    tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                    self._trace_out = self._decode_step(*self._trace_in)
+                    tok_ring.advance(
+                        cur, idx, ids, self._trace_hist, self.max_seq, pick=self._trace_out
+                    )
+                    ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                    self._trace = tid
+                    self._trace_aa = "single"
+                    self._trace_next = (out, pos + 1)
+                    return out
+
+            shard_v = int(getattr(getattr(self.khead, "head", None), "shard_vocab", 0))
+            if (
+                tok_ring is not None
+                and n_ch > 1
+                and kh_ch == n_ch
+                and shard_v > 0
+                and hasattr(tok_ring, "merge_advance")
+                and os.environ.get("TENSIX_TRACED_MESH_ADVANCE", "1") != "0"
+            ):
+                ids, cur, idx = self._trace_in
+                if (
+                    ids.dtype == ttnn.uint32
+                    and cur.dtype == ttnn.int32
+                    and idx.dtype == ttnn.uint32
+                ):
+                    self._trace_hist = tok_ring.history(self.device, 1)
+                    self._trace_merged_out = ttnn.from_torch(
+                        torch.zeros((1, 1, 32, 32), dtype=torch.int32),
+                        dtype=ttnn.uint32,
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                        device=self.device,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    ccl_kw = ops._ccl_kwargs(ttnn)
+                    pick_all = ttnn.all_gather(
+                        top, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ccl_kw
+                    )
+                    tok_ring.merge_advance(
+                        cur,
+                        idx,
+                        ids,
+                        self._trace_hist,
+                        self.max_seq,
+                        pick_all,
+                        shard_v,
+                        out=self._trace_merged_out,
+                    )
+                    ttnn.deallocate(pick_all)
+                    s0 = ttnn.get_device_tensors(self._trace_merged_out)[0]
+                    out = int(ttnn.to_torch(s0).reshape(32, 32)[0, 0].item()) & 0xFFFFFFFF
+                    tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                    local_top = self._decode_step(*self._trace_in)
+                    pick_all_t = ttnn.all_gather(
+                        local_top, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ccl_kw
+                    )
+                    tok_ring.merge_advance(
+                        cur,
+                        idx,
+                        ids,
+                        self._trace_hist,
+                        self.max_seq,
+                        pick_all_t,
+                        shard_v,
+                        out=self._trace_merged_out,
+                    )
+                    ttnn.deallocate(pick_all_t)
+                    ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                    self._trace_out = self._trace_merged_out
+                    self._trace = tid
+                    self._trace_aa = "mesh"
+                    self._trace_next = (out, pos + 1)
+                    return out
+
             out = self._read_top1(top)
             if self.khead is None:
                 for t_d in (top if isinstance(top, tuple) else (top,)):
@@ -1120,6 +1232,24 @@ class Qwen3:
             ttnn.end_trace_capture(self.device, tid, cq_id=0)
             self._trace = tid
             return out
+
+        aa = getattr(self, "_trace_aa", None)
+        if aa is not None:
+            exp = getattr(self, "_trace_next", None)
+            if exp is None or token != exp[0] or pos != exp[1]:
+                host = (self.ids([token], device=False), *self.position(pos, device=False))
+                for h, d in zip(host, self._trace_in):
+                    ttnn.copy_host_to_device_tensor(h, d)
+            ttnn.execute_trace(self.device, self._trace, cq_id=0, blocking=False)
+            if aa == "mesh":
+                s0 = ttnn.get_device_tensors(self._trace_out)[0]
+                out = int(ttnn.to_torch(s0).reshape(32, 32)[0, 0].item()) & 0xFFFFFFFF
+            else:
+                out = self._read_top1(self._trace_out)
+            self._trace_next = (out, pos + 1)
+            return out
+
+        host = (self.ids([token], device=False), *self.position(pos, device=False))
         for h, d in zip(host, self._trace_in):
             ttnn.copy_host_to_device_tensor(h, d)
         ttnn.execute_trace(self.device, self._trace, cq_id=0, blocking=False)
@@ -1159,4 +1289,9 @@ class Qwen3:
         if getattr(self, "_trace_out", None) is not None and getattr(self, "khead", None) is None:
             for t_d in (self._trace_out if isinstance(self._trace_out, tuple) else (self._trace_out,)):
                 ttnn.deallocate(t_d)
-        self._trace_in = self._trace_out = None
+        for attr in ("_trace_hist", "_trace_posu", "_trace_merged_out"):
+            t = getattr(self, attr, None)
+            if t is not None:
+                ttnn.deallocate(t)
+                setattr(self, attr, None)
+        self._trace_in = self._trace_out = self._trace_aa = self._trace_next = None

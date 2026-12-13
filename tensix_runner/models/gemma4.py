@@ -1125,7 +1125,10 @@ class Gemma4(Qwen3):
             raise ValueError(f"ring_rows must be a positive integer, got {ring_rows!r}")
         if head and head_lofi and export.head_format != "bfp4":
             raise ValueError(f"head_lofi requires a bfp4 head, got {export.head_format!r}")
+        from ..device import chips as _chips
+
         self.export, self.device, self.max_seq = export, device, max_seq
+        self.n_chips = _chips(device)
         self.trace, self._trace = trace, None
         self.bfp4_lofi = bool(bfp4_lofi)
         self.head_lofi = bool(head_lofi)

@@ -1852,6 +1852,15 @@ class Qwen4SparseMLP:
                 compact=True,
                 memory_config=ttnn.L1_MEMORY_CONFIG,
             )
+            frn = kernels.fast_rmsnorm_mod()
+            use_dccl = (
+                reduce
+                and getattr(self.base_mlp, "mesh_tp", False)
+                and frn is not None
+                and hasattr(frn, "reduce2_unpack")
+                and getattr(self.model, "tp_chips", 1) == 2
+                and os.environ.get("TENSIX_TP2_DENSE_CCL", "1") != "0"
+            )
             out = mf.down_fast(
                 h,
                 pack,
@@ -1863,9 +1872,20 @@ class Qwen4SparseMLP:
                 xrows=1,
                 fidelity=fid,
                 compact=True,
+                dense_out=use_dccl,
                 memory_config=ttnn.L1_MEMORY_CONFIG,
             )
             ttnn.deallocate(h)
+            if use_dccl:
+                y_all = ttnn.all_gather(
+                    out, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
+                )
+                ttnn.deallocate(out)
+                y_sum = frn.reduce2_unpack(
+                    y_all, kt=pack["H"] // TILE, memory_config=ttnn.L1_MEMORY_CONFIG
+                )
+                ttnn.deallocate(y_all)
+                return y_sum
             y = ops.rows(out, 1)
             if reduce and getattr(self.base_mlp, "mesh_tp", False):
                 y_sum = ttnn.all_reduce(y, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn))
