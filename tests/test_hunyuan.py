@@ -385,6 +385,103 @@ def test_nonuniform_head_norm_after_rotation(monkeypatch, decode):
         )
 
 
+def test_hunyuan_fp32_residual_accumulation_and_norm(monkeypatch):
+    class FakeTensor:
+        def __init__(self, data, dtype, *, layout="TILE", sharded=False):
+            self.data = data.to(torch.float32 if dtype == "fp32" else torch.bfloat16)
+            self.dtype = dtype
+            self.layout = layout
+            self._sharded = sharded
+            self.shape = tuple(self.data.shape)
+            self.freed = False
+
+        def is_sharded(self):
+            return self._sharded
+
+    def typecast(t, dtype):
+        assert not t.freed
+        return FakeTensor(t.data, dtype, layout=t.layout, sharded=t._sharded)
+
+    def add(a, b):
+        assert not a.freed and not b.freed
+        assert a.dtype == b.dtype == "fp32"
+        return FakeTensor(a.data + b.data, "fp32")
+
+    def deallocate(t):
+        t.freed = True
+
+    fake_ttnn = SimpleNamespace(
+        float32="fp32",
+        bfloat16="bf16",
+        TILE_LAYOUT="TILE",
+        DRAM_MEMORY_CONFIG="DRAM",
+        typecast=typecast,
+        add=add,
+        deallocate=deallocate,
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
+    monkeypatch.setattr(kernels, "enabled", lambda: False)
+    monkeypatch.setattr(ops, "fidelity_for", lambda fmt: "hifi4")
+    monkeypatch.setattr(ops, "scale", lambda t, m: t)
+    monkeypatch.setattr(ops, "rows", lambda t, n: t)
+    monkeypatch.setattr(ops, "linear", lambda o, w, fid: FakeTensor(o.data, "bf16"))
+
+    norm_inputs = []
+
+    def fake_rms_norm(x, w, eps, mc=None):
+        assert not x.freed and x.dtype == "bf16"
+        norm_inputs.append((x, w, eps))
+        return FakeTensor(x.data * 0.5, "bf16")
+
+    monkeypatch.setattr(ops, "rms_norm", fake_rms_norm)
+
+    layer = object.__new__(hunyuan.HunyuanLayer)
+    layer.model = SimpleNamespace(cfg=SimpleNamespace(eps=1e-5, residual_multiplier=1.0))
+    layer.attn_norm = "attn_w"
+    layer.mlp_norm = "mlp_w"
+    layer.wo = "wo"
+    layer.o_fmt = "bfp8"
+    layer.attn_scale = None
+    layer.mlp_scale = None
+    layer.mlp = lambda h: FakeTensor(torch.full_like(h.data, 2**-10), "bf16")
+
+    x0 = FakeTensor(torch.ones((1, 1, 1, 32)), "bf16")
+    o0 = FakeTensor(torch.full((1, 1, 1, 32), 2**-10), "bf16")
+    out0 = layer._rest(x0, o0, next_norm="ignored")
+    assert out0.dtype == "fp32" and not out0.freed
+    assert x0.freed and o0.freed
+    # Two small updates (each below BF16's 1.0 ULP = 2^-7) survive in FP32.
+    torch.testing.assert_close(out0.data, torch.full((1, 1, 1, 32), 1.0 + 2**-9), rtol=0, atol=0)
+    assert len(norm_inputs) == 1 and norm_inputs[0][0].freed and norm_inputs[0][1] == "mlp_w"
+
+    h_in = layer._input_norm(out0)
+    assert h_in.dtype == "bf16" and not out0.freed
+    assert norm_inputs[-1][0].freed and norm_inputs[-1][1] == "attn_w"
+
+    model = object.__new__(hunyuan.Hunyuan)
+    model.cfg = layer.model.cfg
+    model.final_norm = "final_w"
+    h_fin = model._norm_final(out0)
+    assert h_fin.dtype == "bf16" and not out0.freed
+    assert norm_inputs[-1][0].freed and norm_inputs[-1][1] == "final_w"
+
+    # With kernels enabled, single-row FP32 norms dispatch directly to fast_rmsnorm.
+    fast_calls = []
+    monkeypatch.setattr(kernels, "enabled", lambda: True)
+    monkeypatch.setattr(
+        kernels,
+        "fast_rmsnorm_mod",
+        lambda: SimpleNamespace(
+            rms_norm=lambda x, w, eps, memory_config=None: (
+                fast_calls.append((x.dtype, w, eps, memory_config)) or FakeTensor(x.data, "bf16")
+            )
+        ),
+    )
+    h_fast = model._norm_final(out0)
+    assert h_fast.dtype == "bf16" and not out0.freed
+    assert fast_calls == [("fp32", "final_w", 1e-5, "DRAM")]
+
+
 @pytest.mark.parametrize("small", [True, False], ids=["1.8B", "7B"])
 def test_chat_text_ids_and_stops_match_transformers(tmp_path, small):
     hf = pytest.importorskip("transformers")

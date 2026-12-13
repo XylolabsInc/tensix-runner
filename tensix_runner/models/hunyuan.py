@@ -9,7 +9,7 @@ rotation. Its tied BF16 embedding head uses tiled argmax over the logical vocabu
 import math
 from types import MappingProxyType
 
-from .. import ops
+from .. import kernels, ops
 from ..device import info as device_info
 from ..export import FORMATS, ExportError
 from ..rope import inv_freq
@@ -189,12 +189,75 @@ def _check_dram(device, bank_count, tiled, rows):
         )
 
 
+def _widen(x):
+    """Promote a residual tensor to float32, releasing the input when converted."""
+    import ttnn
+
+    if x.dtype == ttnn.float32:
+        return x
+    out = ttnn.typecast(x, ttnn.float32)
+    ttnn.deallocate(x)
+    return out
+
+
+def _norm(x, weight, eps):
+    """Apply RMSNorm to a float32 or bfloat16 residual stream, returning bfloat16."""
+    import ttnn
+
+    if (
+        kernels.enabled()
+        and x.dtype == ttnn.float32
+        and x.shape[-2] == 1
+        and math.prod(tuple(x.shape)[:-1]) == 1
+        and not x.is_sharded()
+        and x.layout == ttnn.TILE_LAYOUT
+    ):
+        fr = kernels.fast_rmsnorm_mod()
+        if fr is not None:
+            return fr.rms_norm(x, weight, eps, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    if x.dtype == ttnn.float32:
+        narrow = ttnn.typecast(x, ttnn.bfloat16)
+        out = ops.rms_norm(narrow, weight, eps)
+        ttnn.deallocate(narrow)
+        return out
+    return ops.rms_norm(x, weight, eps)
+
+
 class HunyuanLayer(Qwen3Layer):
-    """Interleaved projection weights and Q/K normalization after rotation."""
+    """Interleaved projection weights, Q/K normalization after rotation, and FP32 residuals."""
 
     _pack_options = MappingProxyType({"interleaved": True})
     _qk_norm_names = _QK_NORMS
     _norm_after_rope = True
+
+    def _input_norm(self, x):
+        return _norm(x, self.attn_norm, self.model.cfg.eps)
+
+    def _rest(self, x, o, *, next_norm=None):
+        """Accumulate the attention and MLP residual updates in float32."""
+        import ttnn
+
+        c = self.model.cfg
+        n = x.shape[-2]
+        y = ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt))
+        y = ops.rows(ops.scale(y, c.residual_multiplier), n)
+        ttnn.deallocate(o)
+        if self.attn_scale is not None:
+            y = ttnn.multiply(y, self.attn_scale)
+        x32, y32 = _widen(x), _widen(y)
+        s = ttnn.add(x32, y32)
+        ttnn.deallocate(y32)
+        ttnn.deallocate(x32)
+        h = _norm(s, self.mlp_norm, c.eps)
+        m = ops.rows(ops.scale(self.mlp(h), c.residual_multiplier), n)
+        ttnn.deallocate(h)
+        if self.mlp_scale is not None:
+            m = ttnn.multiply(m, self.mlp_scale)
+        m32 = _widen(m)
+        out = ttnn.add(s, m32)
+        ttnn.deallocate(m32)
+        ttnn.deallocate(s)
+        return out
 
 
 class Hunyuan(Qwen3):
@@ -218,6 +281,9 @@ class Hunyuan(Qwen3):
     def _load_head(self):
         ex = self.export
         return ops.matrix(self.device, ex.get(ex.embed_name), "bf16", kernel=False), None
+
+    def _norm_final(self, x):
+        return _norm(x, self.final_norm, self.cfg.eps)
 
     def _head_top1(self, h):
         """Select from the logical vocabulary width of the tiled head output."""
