@@ -143,6 +143,8 @@ def fast_rmsnorm_mod():
         return None
     from dense_reader import fast_rmsnorm
 
+    return fast_rmsnorm
+
 
 _BH_FAST_AUX = None
 
@@ -160,8 +162,6 @@ def bh_fast_aux_mod():
         except ImportError:
             _BH_FAST_AUX = False
     return _BH_FAST_AUX or None
-
-    return fast_rmsnorm
 
 
 def attn_hpc(device, heads, kv_heads=0, head_dim=128, gate="none"):

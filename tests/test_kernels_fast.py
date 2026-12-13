@@ -25,3 +25,19 @@ def test_attn_hpc_blackhole_and_wormhole():
     # Very small grid falls back cleanly without exceeding grid capacity
     assert kernels.attn_hpc(_FakeDev(2, 2), heads=32, kv_heads=8, head_dim=128) == 16
     assert kernels.attn_hpc(_FakeDev(3, 1), heads=32, kv_heads=8, head_dim=128) == 32
+
+
+def test_fast_rmsnorm_mod_returns_module(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    (tmp_path / "dense_reader").mkdir()
+    (tmp_path / "dense_reader" / "fast_rmsnorm.py").write_text("")
+    fake_pkg = types.ModuleType("dense_reader")
+    fake_mod = types.ModuleType("dense_reader.fast_rmsnorm")
+    fake_pkg.fast_rmsnorm = fake_mod
+    monkeypatch.setitem(sys.modules, "dense_reader", fake_pkg)
+    monkeypatch.setitem(sys.modules, "dense_reader.fast_rmsnorm", fake_mod)
+    monkeypatch.setitem(kernels._STATE, "path", tmp_path)
+    monkeypatch.delenv("TENSIX_FAST_RMSNORM", raising=False)
+    assert kernels.fast_rmsnorm_mod() is fake_mod
