@@ -482,9 +482,9 @@ class MLA:
     def sparse_row(self, q, iq, weights, rows, n):
         import ttnn
 
-        ids = ttnn.typecast(
-            self.select(iq, ttnn.typecast(weights, ttnn.float32), rows, n), ttnn.uint32
-        )
+        ids = self.select(iq, ttnn.typecast(weights, ttnn.float32), rows, n)
+        ids, _ = ttnn.sort(ids, descending=False, stable=True)
+        ids = ttnn.typecast(ids, ttnn.uint32)
         ids = ttnn.reshape(ttnn.to_layout(ids, ttnn.ROW_MAJOR_LAYOUT), (1, self.topk))
         shape = (rows.shape[-2], self.cache_width)
         table = ttnn.reshape(ttnn.to_layout(rows, ttnn.ROW_MAJOR_LAYOUT), shape)
@@ -493,10 +493,19 @@ class MLA:
         )
         k, v = self.expand(picked)
         q = ttnn.transpose(q, 1, 2)
-        score = ttnn.matmul(q, ttnn.transpose(k, -2, -1), compute_kernel_config=self.model.compute)
-        out = ttnn.matmul(
-            ttnn.softmax(score * self.scale, dim=-1), v, compute_kernel_config=self.model.compute
+        score = ttnn.matmul(
+            q, ttnn.transpose(k, -2, -1), compute_kernel_config=self.model.compute, dtype=ttnn.float32
         )
+        probs = ttnn.typecast(
+            ttnn.softmax(
+                score * self.scale,
+                dim=-1,
+                numeric_stable=True,
+                compute_kernel_config=ops.compute_config("hifi4"),
+            ),
+            q.dtype,
+        )
+        out = ttnn.matmul(probs, v, compute_kernel_config=self.model.compute)
         return self.join_heads(out)
 
     def join_heads(self, y):

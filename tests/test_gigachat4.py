@@ -109,6 +109,73 @@ def test_load_layout_and_formats(gigachat4_export):
     assert 0 < largest <= mixed < need and mixed < eight
 
 
+def test_sparse_row_sorts_ids_and_runs_fp32_softmax(monkeypatch):
+    from tensix_runner.models.gigachat4 import MLA
+
+    recorded = {}
+
+    class StubTensor:
+        def __init__(self, data, dtype="bf16"):
+            self.data, self.dtype = data, dtype
+            self.shape = tuple(data.shape)
+
+        def __mul__(self, scale):
+            return StubTensor(self.data * scale, self.dtype)
+
+    def _sort(t, descending=False, stable=True):
+        recorded["sort_desc"] = descending
+        return StubTensor(t.data.sort(dim=-1, descending=descending).values, t.dtype), None
+
+    def _embedding(ids, table, layout=None):
+        recorded["embed_ids"] = ids.data.tolist()
+        return StubTensor(table.data[ids.data.long()])
+
+    def _matmul(a, b, compute_kernel_config=None, dtype=None):
+        recorded.setdefault("matmul_dtypes", []).append((a.dtype, b.dtype, dtype))
+        return StubTensor(torch.matmul(a.data.float(), b.data.float()), dtype or a.dtype)
+
+    def _softmax(t, dim=-1, numeric_stable=False, compute_kernel_config=None):
+        recorded.update(softmax_dtype=t.dtype, numeric_stable=numeric_stable)
+        return StubTensor(torch.softmax(t.data.float(), dim=dim), t.dtype)
+
+    tt = SimpleNamespace(
+        float32="fp32",
+        uint32="u32",
+        bfloat16="bf16",
+        ROW_MAJOR_LAYOUT="rm",
+        TILE_LAYOUT="tile",
+        typecast=lambda t, dt: StubTensor(t.data, dt),
+        sort=_sort,
+        to_layout=lambda t, layout: t,
+        reshape=lambda t, shape: StubTensor(t.data.reshape(shape), t.dtype),
+        embedding=_embedding,
+        transpose=lambda t, a, b: StubTensor(t.data.transpose(a, b), t.dtype),
+        matmul=_matmul,
+        softmax=_softmax,
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    monkeypatch.setattr("tensix_runner.models.gigachat4.ops.compute_config", lambda *a, **k: "hifi4")
+
+    mla = object.__new__(MLA)
+    mla.topk, mla.cache_width, mla.scale = 4, 8, 0.5
+    mla.model = SimpleNamespace(compute="c")
+    mla.select = lambda iq, w, rows, n: StubTensor(torch.tensor([[[[9.0, 2.0, 7.0, 4.0]]]]), "fp32")
+    mla.expand = lambda picked: (
+        StubTensor(torch.ones(1, 2, 4, 4), "bf16"),
+        StubTensor(torch.ones(1, 2, 4, 4), "bf16"),
+    )
+    mla.join_heads = lambda out: out
+
+    q = StubTensor(torch.ones(1, 1, 2, 4), "bf16")
+    rows = StubTensor(torch.zeros(1, 1, 10, 8), "bf16")
+    mla.sparse_row(q, None, StubTensor(torch.ones(1, 1, 1, 1), "bf16"), rows, 10)
+    assert recorded["sort_desc"] is False
+    assert recorded["embed_ids"] == [[2.0, 4.0, 7.0, 9.0]]
+    assert recorded["softmax_dtype"] == "fp32"
+    assert recorded["numeric_stable"] is True
+    assert recorded["matmul_dtypes"] == [("bf16", "bf16", "fp32"), ("bf16", "bf16", None)]
+
+
 @pytest.mark.parametrize("resident", [(1,), ()])
 @pytest.mark.parametrize("options", [{}, {"layers": None, "head": True, "trace": False}])
 @pytest.mark.parametrize("need,largest,free,contiguous", [(5, 1, 4, 3), (4, 3, 4, 2)])
