@@ -366,8 +366,16 @@ class GatedAttention:
                 if sin.memory_config().is_sharded()
                 else sin
             )
+            raw1 = ops.rows(raw, 1)
+            skip_gate = getattr(self, "_attn_prep_gate_out", None)
+            if skip_gate is None:
+                import inspect
+
+                skip_gate = "gate_out" in inspect.signature(self.attn_prep_k.attention_prep).parameters
+                self._attn_prep_gate_out = skip_gate
+            prep_kw = {"gate_out": False} if skip_gate else {}
             q_dram, _, _, gate_t = self.attn_prep_k.attention_prep(
-                ops.rows(raw, 1),
+                raw1,
                 cos_i,
                 sin_i,
                 self.q_norm_tile,
@@ -380,9 +388,13 @@ class GatedAttention:
                 eps=c.eps,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 cache={"k": self.kv.k, "v": self.kv.v, "pos": pos, "page_table": self.kv.table(1)},
-                heads_per_core=kernels.attn_hpc(raw.device(), self.loc_heads, self.loc_kv_heads, c.head_dim, gate="blocked"),
+                heads_per_core=kernels.attn_hpc(
+                    raw.device(), self.loc_heads, self.loc_kv_heads, c.head_dim, gate="none" if skip_gate else "blocked"
+                ),
+                **prep_kw,
             )
-            ttnn.deallocate(raw)
+            if not skip_gate:
+                ttnn.deallocate(raw)
             if cos_i is not cos:
                 ttnn.deallocate(cos_i)
             if sin_i is not sin:
@@ -391,14 +403,15 @@ class GatedAttention:
             ttnn.deallocate(q_dram)
             y = self.attn_prep_k.gated_join(
                 a,
-                gate_t,
+                raw1 if skip_gate else gate_t,
                 heads=self.loc_heads,
                 head_dim=c.head_dim,
                 gate_mode="vector",
+                gate_offset=self.loc_heads * (c.head_dim // TILE) if skip_gate else 0,
                 memory_config=ttnn.L1_MEMORY_CONFIG,
             )
             ttnn.deallocate(a)
-            ttnn.deallocate(gate_t)
+            ttnn.deallocate(raw if skip_gate else gate_t)
             out_mc = ttnn.L1_MEMORY_CONFIG if isinstance(self.wo, kernels.Weight) else None
             if (
                 dense_branch

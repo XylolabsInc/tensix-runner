@@ -539,24 +539,31 @@ class Mamba:
                 if self.tp > 1
                 else _linear(h, self.win_fused)
             )
-            xd_all = xdz_all[..., : self.xd_dim]
             z_all = xdz_all[..., self.xd_dim :]
-            dealloc(xdz_all)
+            xd_all = None
         elif self.tp > 1:
+            xdz_all = None
             xd_all = _local_linear(h, self.xd, self.in_fmt)
             z_all = _local_linear(h, self.z, self.in_fmt)
         else:
+            xdz_all = None
             xd_all = _linear(h, self.xd)
             z_all = _linear(h, self.z)
         ys = []
         limit = TILE - c.taps + 1
         for start in range(0, h.shape[-2], limit):
             n_rows = min(limit, h.shape[-2] - start)
-            xd_c = _rows(xd_all, start, n_rows)
+            if xdz_all is not None:
+                xd_c = xdz_all[..., start : start + n_rows, : self.xd_dim]
+            else:
+                xd_c = _rows(xd_all, start, n_rows)
             ys.append(self._scan(xd_c))
-            if xd_c is not xd_all:
+            if xd_c is not xd_all and xd_c is not xdz_all:
                 dealloc(xd_c)
-        dealloc(xd_all)
+        if xdz_all is not None:
+            dealloc(xdz_all)
+        if xd_all is not None:
+            dealloc(xd_all)
         y_all = _join(ys)
         for t in ys:
             if t is not y_all:

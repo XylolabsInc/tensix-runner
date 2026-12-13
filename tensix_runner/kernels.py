@@ -165,14 +165,14 @@ def bh_fast_aux_mod():
 
 
 def attn_hpc(device, heads, kv_heads=0, head_dim=128, gate="none"):
-    """Smallest heads_per_core >= 2 that fits attention_prep on device (bit-identical output)."""
+    """Smallest heads_per_core >= 1 that fits attention_prep on device (bit-identical output)."""
     import math
 
     g = device.compute_with_storage_grid_size()
     max_cores = g.x * g.y
     nt = max(1, head_dim // 32)
     ng = min(heads * nt, max(1, (heads * nt) // 8)) if gate != "none" else 0
-    for hpc in (2, 4, 8, 16, 32):
+    for hpc in (1, 2, 4, 8, 16, 32):
         need = math.ceil(heads / hpc) + (2 * math.ceil(kv_heads / hpc) if kv_heads else 0) + ng
         if need <= max_cores:
             return hpc

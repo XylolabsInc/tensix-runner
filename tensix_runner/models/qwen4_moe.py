@@ -969,7 +969,7 @@ def _pick_mega_grid(dram_banks: int, wt: int, lr_t: int, *, use_combine: bool):
             want_cpb = os.environ.get("TENSIX_MHC_MEGA_CPB", "").strip()
             if want_cpb and cpb != int(want_cpb):
                 continue
-            score = (max_nj <= 4, b, cpb)
+            score = (max_nj <= 4, b, -cpb)
             if best is None or score > best[0]:
                 best = (score, (b, cpb))
     return None if best is None else best[1]
