@@ -1,15 +1,28 @@
-<div align="center">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/assets/xylolabs-lockup-dark.svg">
+    <img src="https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/assets/xylolabs-lockup.svg" alt="Xylolabs" width="360">
+  </picture>
+</p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/XylolabsInc/tensix-bfp-gptq/main/assets/xylolabs-lockup-dark.svg">
-  <img src="https://raw.githubusercontent.com/XylolabsInc/tensix-bfp-gptq/main/assets/xylolabs-lockup.svg" alt="Xylolabs" height="40">
-</picture>
+<h1 align="center">tensix-runner</h1>
 
-# tensix-runner
+<p align="center"><b>BFP4 and BFP8 LLMs on Tenstorrent chips through stock ttnn</b></p>
 
-[License](LICENSE) · [Python 3.12](pyproject.toml) · [ttnn 0.83.0](https://github.com/tenstorrent/tt-metal/releases/tag/v0.83.0) · [Hugging Face](https://huggingface.co/Xylolabs)
+<p align="center">
+  <img alt="One chip: supported" src="https://img.shields.io/badge/one%20chip-supported-41B9B9">
+  <img alt="Two chips: tensor parallel" src="https://img.shields.io/badge/two%20chips-tensor%20parallel-41B9B9">
+  <img alt="Four chips: experimental" src="https://img.shields.io/badge/four%20chips-experimental-lightgrey">
+  <img alt="ttsim: supported" src="https://img.shields.io/badge/ttsim-supported-41B9B9">
+  <br>
+  <img alt="Tenstorrent Wormhole / Blackhole" src="https://img.shields.io/badge/Tenstorrent-Wormhole%20%2F%20Blackhole-6C3BAA">
+  <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&amp;logoColor=white">
+  <img alt="PyTorch 2.6+" src="https://img.shields.io/badge/PyTorch-2.6%2B-EE4C2C?logo=pytorch&amp;logoColor=white">
+  <img alt="ttnn 0.83.0" src="https://img.shields.io/badge/ttnn-0.83.0-6C3BAA">
+  <img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-555555">
+</p>
 
-</div>
+[Hugging Face](https://huggingface.co/Xylolabs)
 
 tensix-runner runs Xylolabs' Hugging Face exports of LLMs on a Tenstorrent Wormhole or Blackhole chip, through the
 public ttnn API of [tt-metal](https://github.com/tenstorrent/tt-metal) v0.83.0. The exports are quantized with GPTQ to
