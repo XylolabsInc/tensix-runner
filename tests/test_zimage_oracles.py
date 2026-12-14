@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """FP32 device oracles checked against the pinned CPU reference."""
 
 import math

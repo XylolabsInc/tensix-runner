@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 #
 # download.sh NAME [--repo ORG/NAME] [--dir DIR] [--variant FOLDER]
 # Fetch into exports/<repo name> (or DIR); folder exports go into their variant folder beneath it.

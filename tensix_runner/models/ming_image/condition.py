@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Ming-Image conditioning: prompt ids, the Bailing prefill, the Qwen2 connector and projections.
 
 The prompt follows the upstream processor: a fixed system turn with thinking off, one HUMAN turn

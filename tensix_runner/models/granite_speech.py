@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Granite Speech 4.1 on one chip: log-mel front end, Conformer encoder, Q-Former projector and the
 Granite decoder.
 

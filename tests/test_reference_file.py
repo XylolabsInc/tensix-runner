@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """pcc --reference FILE: transformers' greedy reference kept in a file and read back only for the
 same export, prompt, step count and overrides."""
 

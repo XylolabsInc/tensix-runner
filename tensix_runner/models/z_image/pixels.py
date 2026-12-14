@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Pack a tiled BF16 decoder output on the device and encode its RGB bytes."""
 
 from dataclasses import dataclass

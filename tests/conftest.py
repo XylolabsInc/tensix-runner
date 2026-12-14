@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Shared fixtures. `device` opens one chip (a card or ttsim) for the module and skips the tests that
 take it when ttnn is missing or sees no chip; `tiny_export` writes a small synthetic export."""
 

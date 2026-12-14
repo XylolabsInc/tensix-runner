@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Decoder replay on the pinned 256x256 BF16 fixtures.
 
 Set ZIMAGE_CHECKPOINT to the original model root and ZIMAGE_FIXTURES to the fixture root.

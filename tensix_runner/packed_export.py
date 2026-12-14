@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Read `tensix_pack.json` tile records for every model family and decode them to the bf16 grid.
 
 A packed export lists some matrices (2-D, or 3-D with one matrix per expert) as U8 tile records:

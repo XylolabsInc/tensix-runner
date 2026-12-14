@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Qwen4 MoE host tests and Blackhole ttsim verification.
 
 Covers configuration parsing, manifest and manifest-less HF export loading, weight validation,

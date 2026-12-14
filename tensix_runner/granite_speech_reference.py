@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Record Granite Speech's transformers forward pass in float32 on the CPU, for the device checks.
 
 Run in a Python with transformers and torchaudio (`TENSIX_SPEECH_ORACLE_PYTHON`). The weights are

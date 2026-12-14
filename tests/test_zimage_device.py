@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """DiT device readback against step-1 oracles and both 256x256 reference cases.
 
 Set ZIMAGE_FIXTURES, ZIMAGE_CHECKPOINT and ZIMAGE_ORACLES to the fixture root, the

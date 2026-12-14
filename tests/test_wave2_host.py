@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Host unit tests for GLM-4.7-Flash absorbed MLA decode, FLUNG 2-tier top_p, and Qwen3.5 MoE defaults."""
 
 from types import SimpleNamespace

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Record real Qwen3-TTS layer inputs and outputs with the offline qwen-tts 0.1.1 oracle.
 
 Run in the oracle's Python. The binary trace on stdout contains safetensors with the weight

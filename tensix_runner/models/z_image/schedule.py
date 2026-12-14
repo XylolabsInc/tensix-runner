@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """The fixed-shift inclusive-zero schedule and FP32 latent update."""
 
 from dataclasses import dataclass

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """The conftest rule that turns off the instruction the simulator does not support."""
 
 from conftest import apply_simulator_env

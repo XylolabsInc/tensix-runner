@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Host tests for Cohere-Transcribe-2.0, GR00T-Eagle, Kandinsky-ImageSR-2.0, and LemonDecider-4B."""
 
 from types import SimpleNamespace

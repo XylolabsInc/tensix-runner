@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """The GR-1 action flow: embodiment projections, joint MSAT attention and four Euler updates."""
 
 import json

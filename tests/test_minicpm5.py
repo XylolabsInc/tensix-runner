@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """MiniCPM5 MoE on the host: the config's refusals, the gated q_proj split, a tiny synthetic
 export's layout checks and exact packing, the DRAM plan of the published model, the sampling
 settings, and transformers' router on the export (where transformers has MiniCPM5)."""

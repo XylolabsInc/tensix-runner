@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """The greedy check's bookkeeping on the host: bfloat16's spacing and the tie rule."""
 
 import torch

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Qwen3 dense (Qwen3-0.6B to Qwen3-32B) on one chip.
 
 Each decoder layer: RMSNorm, attention with grouped KV heads, a per-head RMSNorm on q and k

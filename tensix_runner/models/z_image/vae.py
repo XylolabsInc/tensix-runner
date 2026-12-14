@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Z-Image-Turbo's BF16 decoder with interleaved DRAM feature maps in flattened NHWC."""
 
 import os

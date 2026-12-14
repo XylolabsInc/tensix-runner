@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """The optional tensix-kernels path: a checkout is found or refused on the host; on the device
 (TENSIX_KERNELS a tensix-kernels checkout), the dense reader's matmul against ttnn.linear on a
 matrix already on its BFP grid, at 1 and 32 rows and with an out dimension that does not divide

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Qwen3.5 on one Blackhole chip with Gated DeltaNet and gated attention layers.
 
 The dense Qwen3.5 models use SwiGLU. The qwen3_5_moe and qwen3_5_moe_text exports use routed

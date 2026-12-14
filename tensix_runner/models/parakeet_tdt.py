@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Parakeet TDT: a FastConformer encoder and a token-and-duration transducer on one chip.
 
 The device computes the log-mel features, the 8x convolutional subsampling, every Conformer block

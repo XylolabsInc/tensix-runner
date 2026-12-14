@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Host-only unit tests for Wave 5 multi-chip FastHead, Qwen3 head sharding, and CCL helpers."""
 
 from types import SimpleNamespace

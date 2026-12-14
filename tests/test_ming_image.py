@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Ming-Image-0.2-Design on the host: a tiny synthetic bundle, the prompt layout and requests."""
 
 import hashlib

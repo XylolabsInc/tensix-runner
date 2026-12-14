@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Host-only unit tests for Blackhole kernel helpers (attn_hpc, fast_linear/fast_rmsnorm toggles)."""
 
 from types import SimpleNamespace

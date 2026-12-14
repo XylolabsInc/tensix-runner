@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """LemonDecider-4B-preview hybrid Gated DeltaNet + bidirectional attention classifier on Tensix.
 
 Prefill-only decision classification architecture (zero KV cache, zero `lm_head`):

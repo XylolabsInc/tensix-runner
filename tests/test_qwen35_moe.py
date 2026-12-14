@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Qwen3.5 MoE exports, expert packing, routing, shared gates and row counts on Blackhole."""
 
 import os

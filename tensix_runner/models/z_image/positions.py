@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Device positions and gathers from the exported FP32 axial rotary tables."""
 
 from dataclasses import dataclass

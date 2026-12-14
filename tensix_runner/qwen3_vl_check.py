@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Check the actual Qwen3-VL weight layouts one matrix or decoder block at a time."""
 
 from types import SimpleNamespace

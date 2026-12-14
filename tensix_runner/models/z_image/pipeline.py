@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Run Z-Image-Turbo from a validated bundle on one device."""
 
 from collections.abc import Callable, Collection

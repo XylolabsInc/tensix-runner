@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Capture GR-1 stages from upstream RLDX-1 v1.1.0, or replay the public packed weights on CUDA.
 
 The supplied upstream checkout and backbone processor must be local. A reference run writes six

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """tensix-runner's command line.
 
 tensix-runner download NAME [--repo ORG/NAME] [--dir DIR] [--variant FOLDER]

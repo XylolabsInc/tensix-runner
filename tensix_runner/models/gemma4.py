@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Gemma 4's text models on one chip, including the dense 31B and the routed 26B-A4B.
 
 The 31B has a 21504-wide dense MLP. The 26B-A4B adds its 2112-wide dense branch to the

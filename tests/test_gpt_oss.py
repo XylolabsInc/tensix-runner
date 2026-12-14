@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Sharded GPT-OSS exports on both exponent axes, YaRN, expert routing and Harmony turns."""
 
 import json

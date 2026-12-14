@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Qwen3-VL on one chip. Text uses Qwen3's decoder. One still image supplies a span of
 embeddings, three DeepStack additions and three interleaved rotary position streams."""
 

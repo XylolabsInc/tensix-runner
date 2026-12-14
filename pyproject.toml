@@ -11,7 +11,7 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 # ttnn 0.83.0 ships wheels for CPython 3.12 (and 3.10) on Linux x86_64; newer Pythons wait on Tenstorrent's wheels
 requires-python = ">=3.12"
-authors = [{ name = "Xylolabs" }]
+authors = [{ name = "Jiyong Youn (Xylolabs Inc.)" }]
 keywords = ["tenstorrent", "tensix", "ttnn", "tt-metal", "llm", "inference", "block floating point"]
 classifiers = [
   "Programming Language :: Python :: 3",

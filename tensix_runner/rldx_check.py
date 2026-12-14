@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Compare all 16 GR-1 replays, checking shapes and finiteness before computing any metrics."""
 
 import math

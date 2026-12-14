@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Qwen3.5's partial RoPE through the channel permutation, on the host: rotate_half over the whole
 permuted head with tables() equals transformers' rotation of the first rotary channels, and the
 permutation moves whole tiles of 32 channels (so permuted BFP weights stay exact)."""

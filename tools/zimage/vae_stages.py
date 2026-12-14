@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Compare every Z-Image VAE decoder operation with a float32 CPU calculation.
 
 Run from the repository root with ``python -m tools.zimage.vae_stages``. The VAE

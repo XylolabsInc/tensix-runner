@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Prompts, stop tokens and the generation loop.
 
 The chat template is the checkpoint's own (chat_template.jinja, or tokenizer_config.json's

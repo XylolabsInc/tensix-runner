@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """The six stages of the RLDX-1.1 GR-1 policy on one Tensix device, with stored or device noise."""
 
 import json

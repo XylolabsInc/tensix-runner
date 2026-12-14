@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Gemma 4's parallel feed-forward branches, expert layouts, FP32 routing and one-chip capacity.
 Small indexed checkpoints use different experts, gate/up halves and learned RMSNorm weights."""
 

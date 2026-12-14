@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Gemma 4's routed GELU experts. The router compares FP32 logits on device. A BFP4 kernel
 pack holds up then gate as tile pairs. Indexed TT-NN matmuls use gate then up at the export's
 format. Both read the same folded down weights and return one weighted hidden row per token."""

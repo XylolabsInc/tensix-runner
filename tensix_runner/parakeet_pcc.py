@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Compare Parakeet TDT's layer kinds and greedy ids with transformers on the same export.
 
 Each layer kind takes transformers' input on the device, so a score measures that kind alone: the

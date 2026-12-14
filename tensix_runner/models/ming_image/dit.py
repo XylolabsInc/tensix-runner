@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Ming-Image's DiT: Z-Image's blocks with two caption sources and zero-masked padding.
 
 The caption stream is the 256 connector rows through cap_embedder (RMSNorm, linear) followed by

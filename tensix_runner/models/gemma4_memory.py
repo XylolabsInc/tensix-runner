@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Plan the resident text tensors and peak scratch of the large Gemma models on one open chip.
 The compact tied head reads the embedding table in vocabulary order, one tile block at a time."""
 

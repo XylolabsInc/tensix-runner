@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Capture a pinned CPU BF16 Ming-Image-0.2-Design text-to-image run as safetensors.
 
 Runs the upstream code (inclusionAI/Ming-Image, `--code-dir`) on the original checkpoint with the

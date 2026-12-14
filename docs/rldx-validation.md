@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-<!-- Copyright 2026 Xylolabs -->
+<!-- Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.) -->
 # RLDX-1.1 GR-1 validation
 
 December 5 and 6, 2026

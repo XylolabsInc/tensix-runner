@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Write a reduced-layer copy of a Ming-Image bundle for end-to-end simulator checks.
 
 The one reduction: every block stack keeps only its first blocks, `--layers` of the conditioning

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Granite dense (3.0, 3.3 and 4.2) on one chip, using the shared Llama decoder.
 
 The embedding multiplier scales gathered rows. The attention multiplier sets the full score

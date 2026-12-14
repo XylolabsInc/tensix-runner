@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Host algebraic and contract tests for GR00T-N1.7-3B with zero-RM pure-TILE AlternateVLDiT."""
 
 import json

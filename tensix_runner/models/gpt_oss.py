@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """GPT-OSS uses four of 32 or 128 resident experts in every sliding or full sink-attention layer.
 BFP4 groups 16 inputs per output. BFP8 groups 16 outputs per input after separating gate and up.
 The 20B fits Blackhole at short context. A 12 GiB Wormhole can check weights or run selected layers.

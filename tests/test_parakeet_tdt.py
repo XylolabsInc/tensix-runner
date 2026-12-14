@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Parakeet TDT on a tiny synthetic checkpoint: the family's device code run over torch against
 transformers' ParakeetForTDT, exact packing, and the transcribe entry points."""
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Host-only unit tests for Wave 4 runner changes:
 - gpt-oss bfp8 banked MoE eligibility & fidelity selection
 - Nemotron-H grouped relu2 prefill & unary relu2 shared_up dispatch

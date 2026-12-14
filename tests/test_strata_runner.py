@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Host-side unit tests for `tensix_runner.strata` 4-chip Blackhole TP4+EP4 runners and packers."""
 
 from pathlib import Path

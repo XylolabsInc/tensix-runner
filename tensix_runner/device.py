@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """One Tenstorrent chip through ttnn, and what the runner needs to know about it, read from the
 device itself: the architecture, the worker grid, the DRAM banks and the L1 per core. Nothing here
 assumes a particular card (n150, n300's first chip, p100, p150, or ttsim's simulated chips)."""

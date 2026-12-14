@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Counts and lengths are checked before the runner runs: speculation's k, the greedy check's
 lengths and allocation, the benchmark's lengths, zero and negative generation counts, and a pcc
 command line that checks nothing. Stub models, heads and exports; no device is opened."""

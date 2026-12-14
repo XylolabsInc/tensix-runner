@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Maxwell MoE (maxwell_moe, Maxwell-V1-Flash) on one chip.
 
 The residual is `num_residual_streams` (4) streams of the hidden size, kept in float32 on the

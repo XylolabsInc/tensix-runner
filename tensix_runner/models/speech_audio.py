@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """The 12 Hz Qwen speech tokenizer and mono WAV transport.
 
 Time-domain device activations have shape [1,1,time,channels]. Convolution consumes only valid

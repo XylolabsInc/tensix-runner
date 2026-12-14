@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """GR00T-N1.6-3B, GR00T-N1.5-3B, and GR00T-N1-2B Eagle-backbone VLA policies on Tensix.
 
 Parameterized pure-TILE runner covering all three Eagle-backbone NVIDIA GR00T policies alongside

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Compare Chronos-3 singleton forecasts and layer checkpoints with the public CPU pipeline."""
 
 import math

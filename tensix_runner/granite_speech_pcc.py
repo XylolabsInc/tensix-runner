@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Compare Granite Speech's front end, Conformer blocks, CTC branch, Q-Former layers, projector and
 decoder layers with transformers in float32 on the same export, and its greedy transcript.
 

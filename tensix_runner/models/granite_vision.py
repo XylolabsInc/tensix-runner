@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Granite-Embedding-748M-Vision-R2 on one chip: a bidirectional ModernBERT text encoder, a SigLIP2
 NaFlex vision tower and its window Q-Former connector, with the normalized CLS vector and the
 normalized 128-wide token vectors (late interaction) as outputs.

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Xylolabs
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """GLM-4.6V-Flash's text decoder with partial M-RoPE and grouped-query attention."""
 
 import math
