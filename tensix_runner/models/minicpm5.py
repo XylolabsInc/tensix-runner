@@ -335,7 +335,7 @@ class MiniCPM5Layer(Qwen3Layer):
         self._gate = ops.linear(x, self.wgate, ops.fidelity_for(self.qkv_fmt), mc)
         return super()._project_qkv(x, decode)
 
-    def _rest(self, x, o):
+    def _rest(self, x, o, next_norm=None):
         """o * sigmoid(gate), then Qwen3's o_proj, residual adds and MLP."""
         import ttnn
 
@@ -351,7 +351,7 @@ class MiniCPM5Layer(Qwen3Layer):
         ttnn.deallocate(self._gate)
         ttnn.deallocate(o)
         self._gate = None
-        return super()._rest(x, gated)
+        return super()._rest(x, gated, next_norm=next_norm)
 
 
 class MiniCPM5(Qwen3):

@@ -385,3 +385,11 @@ def test_transformers_router_on_the_export(tmp_path):
         assert torch.allclose(w, picked / (picked.sum(-1, keepdim=True) + 1e-20) * c.scale)
     finally:
         ex.close()
+
+
+def test_sparse_mlp_accepts_mc_and_layer_rest_accepts_next_norm():
+    import inspect
+    from tensix_runner.models.minicpm5_moe import SparseMLP
+
+    assert "mc" in inspect.signature(SparseMLP.__call__).parameters
+    assert "next_norm" in inspect.signature(M.MiniCPM5Layer._rest).parameters

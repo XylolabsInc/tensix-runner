@@ -349,7 +349,7 @@ class SparseMLP:
         ids, w = self.select(x)
         return self.experts(x, ids, w)
 
-    def __call__(self, x, *, residual=None):
+    def __call__(self, x, *, residual=None, mc=None):
         """x [1, 1, T, dim]: the routed experts a tile of rows at a time, plus the shared expert."""
         import ttnn
 
@@ -361,7 +361,7 @@ class SparseMLP:
             blocks.append(ops.rows(self._routed(block), rows))
         routed = blocks[0] if len(blocks) == 1 else ttnn.concat(blocks, dim=2)
         shared = ops.rows(self.shared(x, residual=residual), n)
-        out = ttnn.add(routed, shared)
+        out = ttnn.add(routed, shared, **({"memory_config": mc} if mc is not None else {}))
         ttnn.deallocate(shared)
         ttnn.deallocate(routed)
         return out
