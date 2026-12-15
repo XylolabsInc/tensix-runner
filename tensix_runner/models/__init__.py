@@ -15,6 +15,7 @@ FAMILIES = {
     "qwen3_vl_text": "qwen3_vl",
     "qwen3_tts": "qwen3_tts",
     "llama": "llama",
+    "nanbeige": "nanbeige",
     "lfm3": "lfm3",
     "mistral": "llama",
     "granite": "granite",
@@ -162,6 +163,10 @@ def load(export, device, **kw):
         from .qwen3 import Qwen3
 
         return Qwen3(export, device, llama=family == "llama", **kw)
+    if family == "nanbeige":
+        from .nanbeige import Nanbeige
+
+        return Nanbeige(export, device, **kw)
     if family == "granite":
         from .granite import Granite
 

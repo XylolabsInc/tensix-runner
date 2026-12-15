@@ -273,6 +273,31 @@ def check_router(model, tokens, layers, log=print):
     return out
 
 
+def _nanbeige_reference(export, layers=None):
+    """Upstream Nanbeige modeling code shipped beside config.json (trust_remote_code), float32 on
+    the CPU, supporting both unpacked and tile-packed exports."""
+    from transformers import AutoConfig, AutoModelForCausalLM
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+    cfg = AutoConfig.from_pretrained(str(export.root), trust_remote_code=True, local_files_only=True)
+    cfg._attn_implementation = "eager"
+    if getattr(export, "records", None) is None:
+        return AutoModelForCausalLM.from_pretrained(
+            str(export.root),
+            config=cfg,
+            trust_remote_code=True,
+            local_files_only=True,
+            dtype=torch.float32,
+            attn_implementation="eager",
+        )
+    auto_map = getattr(cfg, "auto_map", None) or {}
+    cls_ref = auto_map.get("AutoModelForCausalLM")
+    if not cls_ref:
+        raise NotImplementedError("nanbeige packed export requires auto_map.AutoModelForCausalLM")
+    cls = get_class_from_dynamic_module(cls_ref, str(export.root), local_files_only=True)
+    return from_export(cls, export, str(export.root), config=cfg, dtype=torch.float32)
+
+
 def _hf_model(export, overrides=None, layers=None):
     """The export in transformers, float32 on the CPU; overrides: text config values to change."""
     model_type = getattr(export, "model_type", None)
@@ -280,6 +305,10 @@ def _hf_model(export, overrides=None, layers=None):
         if overrides:
             raise NotImplementedError("maxwell_moe: reference overrides")
         return _maxwell_reference(export, layers)
+    if model_type == "nanbeige":
+        if overrides:
+            raise NotImplementedError("nanbeige: reference overrides")
+        return _nanbeige_reference(export, layers)
     if model_type == "nemotron_h":
         return _nemotron_reference(export, None if layers is None else max(layers))
     if model_type == "lfm3":
@@ -465,11 +494,12 @@ def reference(export, tokens, layers, overrides=None, *, mixers=None, attention=
             ple = args[1] if len(args) > 1 and torch.is_tensor(args[1]) else None
             ple = kwargs.get("per_layer_input", ple)
             y = out[0] if isinstance(out, tuple) else out
-            rec[i] = (
-                x[0].detach().clone(),
-                y[0].detach().clone(),
-                None if ple is None else ple[0].detach().clone(),
-            )
+            if i not in rec:
+                rec[i] = (
+                    x[0].detach().clone(),
+                    y[0].detach().clone(),
+                    None if ple is None else ple[0].detach().clone(),
+                )
 
         return f
 

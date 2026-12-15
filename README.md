@@ -55,6 +55,7 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | Gemma 4 | gemma-4-26B-A4B (BFP4) | Blackhole | layers (0, 5) with stock TT-NN |
 | Llama | Llama-3.1-8B-Instruct | Blackhole, Wormhole | layers |
 | Llama | Nanbeige4.3-33B (BFP4) | Blackhole | layers (0, 51) |
+| Nanbeige (looped Llama) | Nanbeige4.3-3B (BFP4, BFP8) | Blackhole | full model (traced, `--kernels`) |
 | Mistral | Mistral-7B-Instruct-v0.3 | Blackhole, Wormhole | layers |
 | Phi-4 | Phi-4-mini-instruct (BFP4) | Blackhole | layers (0, 31) with `--max-seq 4128` |
 | Qwen2.5 | Qwen2.5-7B-Instruct | Blackhole | layers |
