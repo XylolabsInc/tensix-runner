@@ -381,3 +381,7 @@ first and last manifest layers.
 
 Apache 2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)). Files adapted from other projects are listed in
 [ORIGINS.md](ORIGINS.md). Each export carries its base model's license.
+
+## Trademarks
+
+Independent community project; not affiliated with, endorsed by, or sponsored by Tenstorrent Inc. Tenstorrent, Tensix, Blackhole, and Wormhole are trademarks or registered trademarks of Tenstorrent Inc.
