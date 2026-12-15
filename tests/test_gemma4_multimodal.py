@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Host unit tests and transformers CPU parity for Gemma 4 Vision, Audio and Omni."""
 
 import json

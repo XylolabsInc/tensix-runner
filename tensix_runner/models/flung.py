@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """FLUNG-8B (FlungModel) bidirectional flow-matching Text-DiT on one Tensix chip.
 
 Implements 34 two-stage gated AdaLN FLUX-style blocks (SwiGLU MLP, per-head Q/K RMSNorm, 1-axis

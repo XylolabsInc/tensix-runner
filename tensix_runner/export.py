@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """A Xylolabs Tensix export on disk: a Hugging Face checkpoint with formats from `quant4.json`
 or, when it is absent, from the grids of the stored decoder projections.
 

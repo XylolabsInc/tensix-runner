@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """MiniCPM5's sparse MLP: a sigmoid router with a correction bias over the routed experts, the top
 k of them weighted, and one shared SwiGLU expert at unit weight.
 

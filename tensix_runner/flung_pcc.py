@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """FLUNG-8B on the device against the export's own FlungModel (transformers, float32, CPU, same weights).
 
 FLUNG denoises 128-token blocks instead of decoding token by token, so greedy decoding does not apply. The check

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Qwen3.5's routed and shared experts on Blackhole, using the public tensix-kernels MoE pack.
 
 The router and shared scalar gate share a BF16 projection. Routing keeps its FP32 result until

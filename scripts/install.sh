@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 #
 # install.sh [--ttsim bh|wh] [--venv DIR]: a Python 3.12 virtual environment with tensix-runner, ttnn 0.83.0
 # (Linux x86_64 only) and torch for the CPU, then SFPI 7.96.0 unpacked into ttnn's runtime directory (the ttnn

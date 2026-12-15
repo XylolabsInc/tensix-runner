@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Hunyuan dense v1 on the shared Qwen3 decoder.
 
 Hy-MT3 builds fixed-alpha NTK RoPE tables on the host and applies the per-head Q/K norms after

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Gemma 4 on the host: which layer's KV cache each layer reads, the RoPE frequencies of both
 layer types (against transformers where it is installed), and gemma-4-12B's KV heads, keys as values
 and loading without per-layer inputs. The device tests pack gemma-4-12B's fused q, k and k matrices

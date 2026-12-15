@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Layer and model checks against transformers on the same export (the `ref` extra).
 
 The reference runs the export on the CPU and records every decoder layer's input and

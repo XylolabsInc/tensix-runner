@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Build the 16 GR-1 observations from one episode of the pinned public simulation dataset.
 
 Run with a case directory, PyArrow and ffmpeg. Each safetensors file carries the instruction,

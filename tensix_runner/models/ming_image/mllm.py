@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Ming-Image's Bailing MoE v2 conditioning model: one causal prefill on the device.
 
 Attention uses a fused Q/K/V, per-head Q/K RMSNorm and the video RoPE on half of each head (the

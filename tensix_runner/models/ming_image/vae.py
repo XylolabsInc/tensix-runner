@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Ming-Image's Qwen-Image VAE decoder for one frame, BF16, in flattened NHWC on the device.
 
 One frame decoded from an empty causal cache reduces every 3x3x3 convolution to its last

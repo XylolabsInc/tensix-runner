@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """The paged KV cache on the device: a verify's rows (several users at consecutive positions of
 one sequence, inside one block) all land, a decode row lands where pos says, and decode attention
 with a sliding window matches torch."""

@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 #
 # source scripts/ttsim.sh bh|wh [DIR]: point ttnn at Tenstorrent's simulator instead of a card. DIR holds
 # libttsim_<arch>.so and its soc_descriptor.yaml (default: ./ttsim/<arch>, as scripts/install.sh --ttsim puts them).

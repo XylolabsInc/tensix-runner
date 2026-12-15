@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Compare one height-sliced VAE convolution with a float32 CPU calculation.
 
 Run from the repository root with ``python -m tools.zimage.conv_slices``. The

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Inkling-2-Mini / TML-d24-varloop-research / Tess-4.5-26B-A3B (inkling2_loop) on one Blackhole chip.
 
 Implements unrolled recurrent loop execution (prelude 0..5, P passes of core 6..17, epilogue 18..23),

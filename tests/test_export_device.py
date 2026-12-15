@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """A real export (TENSIX_RUNNER_EXPORT, a downloaded directory) through ttnn's packer and a device's
 DRAM, layers 0 and the last (TENSIX_RUNNER_LAYERS overrides them; "all" checks every layer)."""
 

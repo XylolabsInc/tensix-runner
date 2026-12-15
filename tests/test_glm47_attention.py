@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Compare the MLA tensor operations with Transformers using small FP32 host tensors.
 
 The stand-ins cover the device op boundaries, including the paged write and SDPA position mask.

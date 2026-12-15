@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """DRAM fit checks for the Phi-4 layouts on the stock Llama path.
 
 Each interleaved buffer reserves the same number of aligned pages on every bank. We budget the

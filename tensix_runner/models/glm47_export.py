@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """The GLM-4.7-Flash decoder's physical tensors and their layouts in the bfp4 export.
 
 The manifest groups the routed experts by projection. The index lists individual matrices.

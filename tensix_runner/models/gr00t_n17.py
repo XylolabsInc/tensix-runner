@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """NVIDIA GR00T-N1.7-3B (Gr00tN1d7) vision-language-action policy on one Tensix chip.
 
 Implements all five stages (24-block ViT + 3 deepstack + final merger, 16-layer Qwen3-VL language

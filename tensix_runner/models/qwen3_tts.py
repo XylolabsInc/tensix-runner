@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Qwen3-TTS on one chip. The talker and residual predictor own independent Qwen3 layers.
 
 Tokenization and lengths are host operations. Text and codec lookup, both generation stacks,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Every model class on the host: each method that prefill and decode reach, through the methods they call on
 self, exists on the class. A class that borrows another family's methods (Qwen35 takes Qwen3's prefill and
 greedy helpers) then cannot reach a helper that was not borrowed, which otherwise fails only on a device."""

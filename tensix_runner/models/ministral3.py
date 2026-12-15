@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Ministral 3 14B text on the shared Llama decoder, using host-built YaRN tables.
 
 Both text-bfp4 and text-bfp8 exports use bias-free attention and an untied BF16 head.

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Packed `tensix_pack.json` exports load to exactly the bf16 grid of the unpacked export.
 
 Each test packs a family's synthetic export with tensix_bfp.packed and compares every decoded

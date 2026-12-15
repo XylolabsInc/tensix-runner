@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Qwen2.5 dense on the shared Qwen3/Llama decoder.
 
 The export supplies one format per matrix and BF16 Q/K/V biases. The biased projection and

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Cohere Transcribe 2.0 and 2.0-Nano Conformer ASR runner on one Tensix chip.
 
 Runs the full speech-to-token (and optional 10 ms word-timestamp / word-boundary alignment)

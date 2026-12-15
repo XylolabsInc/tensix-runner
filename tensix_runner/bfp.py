@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """TT-NN's block floating point grids in torch, for checks that run without ttnn.
 
 A block is 16 consecutive values along the last dimension of the [in, out] layout TT-NN's matmul

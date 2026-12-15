@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Maxwell MoE host tests: config refusals, the export's compact expert formats, exact expert
 packing, the Sinkhorn group-sum tables against the direct formulas, and the DRAM budget."""
 

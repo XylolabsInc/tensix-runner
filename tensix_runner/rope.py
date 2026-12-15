@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Rotary position embedding in Hugging Face's layout (rotate_half: the first and second halves of
 each head pair up), for ttnn.experimental.rotary_embedding_hf.
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Nemotron-H Nano and Lightning on one chip, and the dense Nemotron-3-Nano-4B.
 
 The 30B-A3B exports order 23 Mamba-2 and 23 MoE blocks around six causal attention blocks; the 4B

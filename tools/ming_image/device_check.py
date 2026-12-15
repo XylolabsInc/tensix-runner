@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Per-layer and end-to-end checks of Ming-Image on a device against a reference capture.
 
 Each check feeds the reference input of a layer to the device layer and compares the output by

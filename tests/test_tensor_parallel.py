@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Tensor parallel over a 1 x N mesh (--chips N): ops.matrix splits each matrix by its output columns, ops.linear
 gathers the products, and a host read of a replicated tensor takes the first chip's copy."""
 

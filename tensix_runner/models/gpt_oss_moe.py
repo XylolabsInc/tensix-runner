@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """The GPT-OSS router and biased experts. Keep exponent groups and expert IDs intact from
 the export through the stock matmuls or the optional banked BFP4 kernel pack."""
 

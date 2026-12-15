@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Compare Qwen3-VL's image encoder, splice and decoder with a float32 transformers prefill
 and teacher-forced decode. Readbacks and reference hooks are confined to this check."""
 

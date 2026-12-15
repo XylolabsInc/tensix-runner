@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """GLM-4.7-Flash on one chip. Each decoder layer keeps normalized KV latents and one rotary
 key per position. The first layer has a dense SwiGLU. The others add a shared SwiGLU and four
 sigmoid-routed experts. The eager embedding, final norm and greedy head use the Qwen3 interface.

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Regression tests for the correctness and host-overhead review fixes of 2026-11-28: Qwen3.5
 prefill normalization, speculation commits, decode sharding over the device's grid, pcc's argument
 handling and cache size, bench warmup, the token count check, the incremental stream and the

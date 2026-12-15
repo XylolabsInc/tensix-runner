@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 # The grid search, the short-query rule and its templates are adapted from
 # processing_modernvbert_granite_naflex_qformer.py of ibm-granite/granite-embedding-748m-vision-r2
 # (revision 7998c8b, Apache-2.0); see ORIGINS.md.

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Compare Granite-Embedding-748M-Vision-R2 on the device with float32 transformers on the same
 export: each vision layer, the Q-Former, the connector, each ModernBERT layer (global and local
 attention), and the final single and multi-vector embeddings. Readbacks and reference hooks are

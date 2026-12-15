@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """GLM's dense, shared and routed SwiGLUs. The host lays out weights, and expert selection,
 normalization and the weighted sum stay on the device for both TT-NN and moe8.
 """

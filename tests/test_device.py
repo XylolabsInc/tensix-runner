@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """The device side (a card or ttsim; skipped without one): what the device reports, and that values
 on the BFP4 and BFP8 grids pack and travel through DRAM unchanged while off-grid values do not."""
 
