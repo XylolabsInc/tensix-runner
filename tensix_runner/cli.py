@@ -827,6 +827,13 @@ def cmd_pcc(a):
     if getattr(a, "text", None) or getattr(a, "query", False):
         raise NotImplementedError("--text and --query are for granite_vision PCC")
     if any(getattr(a, k, None) for k in ("audio", "stack", "language")):
+        mtype = checkpoint_model_type(a.export)
+        if mtype in ("gemma4", "gemma4_text", "gemma4_unified", "gemma4_unified_text"):
+            if getattr(a, "stack", None) or getattr(a, "language", None):
+                raise NotImplementedError("Gemma 4 multimodal pcc uses --image and/or --audio")
+            from .gemma4_pcc import multimodal_pcc
+
+            return multimodal_pcc(a)
         if getattr(a, "image", None) or getattr(a, "max_seq", None) is not None:
             raise NotImplementedError("Whisper pcc supports --layers and --greedy")
         if a.stack == "frontend":
@@ -847,6 +854,15 @@ def cmd_pcc(a):
             ex.close()
     _check_pcc_args(a, lfm3=checkpoint_model_type(a.export) in ("lfm3", "lfm3_omni"))
     if a.image:
+        if checkpoint_model_type(a.export) in (
+            "gemma4",
+            "gemma4_text",
+            "gemma4_unified",
+            "gemma4_unified_text",
+        ):
+            from .gemma4_pcc import multimodal_pcc
+
+            return multimodal_pcc(a)
         from .qwen3_vl_pcc import image_pcc
 
         return image_pcc(a)
@@ -1323,18 +1339,33 @@ def _text_sampling(ex, a):
 def cmd_run(a):
     from . import generate as g
 
-    image = None
-    if getattr(a, "image", None):
+    image = audio = None
+    has_image = bool(getattr(a, "image", None))
+    has_audio = bool(getattr(a, "audio", None))
+    if has_image or has_audio:
         from .export import Export
+        from .gemma4_input import GEMMA4_TYPES, gemma4_multimodal_prompt
         from .qwen3_vl_input import image_prompt
 
         ex = Export(a.export)
         try:
             options = _text_sampling(ex, a)
-            ids, image = image_prompt(ex, a.prompt, a.image, raw=a.raw, thinking=a.think)
+            if ex.model_type in GEMMA4_TYPES:
+                ids, image, audio = gemma4_multimodal_prompt(
+                    ex,
+                    a.prompt,
+                    images=a.image or (),
+                    audios=a.audio or (),
+                    raw=a.raw,
+                    thinking=a.think,
+                )
+            elif has_audio:
+                raise NotImplementedError(f"{ex.model_type} does not support audio input")
+            else:
+                ids, image = image_prompt(ex, a.prompt, a.image, raw=a.raw, thinking=a.think)
             g.check_count(a.max_new)
             if a.max_new and len(ids) + a.max_new - 1 > a.max_seq:
-                raise ValueError("expanded image prompt and generation exceed --max-seq")
+                raise ValueError("expanded multimodal prompt and generation exceed --max-seq")
         except BaseException:
             ex.close()
             raise
@@ -1356,12 +1387,14 @@ def cmd_run(a):
     import ttnn
 
     try:
-        if image is not None:
+        if image is not None or audio is not None:
             tok = g.tokenizer(ex)
         stop = g.stop_ids(ex, tok)
         stream = Stream(tok, stop)
         if image is not None:
             options["image"] = image
+        if audio is not None:
+            options["audio"] = audio
         out, t_pf, t_dec = g.generate(model, ids, a.max_new, stop, stream, **options)
         stream.finish()
         print("\n" + _summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
@@ -1561,13 +1594,21 @@ def _trace_args(p):
 
 
 def _image_arg(p, *, allow_audio=False):
-    p.add_argument("--image", action="append", metavar="FILE", help="one still image for Qwen3-VL")
+    p.add_argument(
+        "--image", action="append", metavar="FILE", help="one still image for multimodal models"
+    )
+    if not allow_audio:
+        p.add_argument(
+            "--audio",
+            action="append",
+            metavar="FILE",
+            help="one audio WAV clip for multimodal models (Gemma 4)",
+        )
 
     def unsupported_media(_):
-        raise NotImplementedError("video and audio inputs are unsupported")
+        raise NotImplementedError("video inputs are unsupported")
 
-    flags = ("--video",) if allow_audio else ("--video", "--audio")
-    p.add_argument(*flags, type=unsupported_media, help=argparse.SUPPRESS)
+    p.add_argument("--video", type=unsupported_media, help=argparse.SUPPRESS)
 
 
 class _DefaultsParser(argparse.ArgumentParser):

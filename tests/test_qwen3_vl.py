@@ -911,12 +911,15 @@ def test_text_parity_after_image(export_dir, device):
     assert all(torch.equal(a, b) for a, b in zip(got, want))
 
 
-@pytest.mark.parametrize("flag", ["--video", "--audio"])
-def test_cli_rejects_unsupported_media(flag):
+def test_cli_rejects_unsupported_media(prompt_export, monkeypatch):
     from tensix_runner.cli import main
 
-    with pytest.raises(NotImplementedError, match="video and audio"):
-        main(["run", "unused", "describe", flag, "media"])
+    with pytest.raises(NotImplementedError, match="video"):
+        main(["run", "unused", "describe", "--video", "media"])
+    prompt_export.close = lambda: None
+    monkeypatch.setattr("tensix_runner.export.Export", lambda path: prompt_export)
+    with pytest.raises(NotImplementedError, match="audio"):
+        main(["run", "export", "describe", "--audio", "media.wav"])
 
 
 def test_declared_patch_layout(prompt_export):

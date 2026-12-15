@@ -271,6 +271,7 @@ _FIELDS = {
 _OPTIONAL_FIELDS = {
     "generate": {
         "image": _string,
+        "audio": _string,
         "temperature": _finite_number,
         "top_k": _nonnegative,
         "top_p": _finite_number,
@@ -782,29 +783,55 @@ class _Worker:
 
     def _image_prompt(self, tokens, path):
         """Prepare and check the image prompt before the model runs."""
-        if not hasattr(self.model, "image_inputs"):
-            raise NotImplementedError("this model does not support image input")
-        if not os.path.isabs(path):
-            raise ValueError("image must be an absolute path")
+        tokens, image, _ = self._multimodal_prompt(tokens, image_path=path)
+        return tokens, image
 
-        from .qwen3_vl_input import image_prompt_from_ids
+    def _multimodal_prompt(self, tokens, *, image_path=None, audio_path=None):
+        """Prepare and check image and/or audio prompts before the model runs."""
+        if image_path is not None:
+            if (
+                not hasattr(self.model, "image_inputs")
+                or getattr(self.model, "vision_cfg", True) is None
+            ):
+                raise NotImplementedError("this model does not support image input")
+            if not os.path.isabs(image_path):
+                raise ValueError("image must be an absolute path")
+        if audio_path is not None:
+            if (
+                not hasattr(self.model, "multimodal_inputs")
+                or getattr(self.model, "audio_cfg", None) is None
+            ):
+                raise NotImplementedError("this model does not support audio input")
+            if not os.path.isabs(audio_path):
+                raise ValueError("audio must be an absolute path")
 
-        tokens, image = image_prompt_from_ids(self.export, tokens, path)
+        from .gemma4_input import GEMMA4_TYPES, gemma4_multimodal_from_ids
+
+        if getattr(self.export, "model_type", None) in GEMMA4_TYPES:
+            tokens, image, audio = gemma4_multimodal_from_ids(
+                self.export, tokens, image_path=image_path, audio_path=audio_path
+            )
+        else:
+            from .qwen3_vl_input import image_prompt_from_ids
+
+            tokens, image = image_prompt_from_ids(self.export, tokens, image_path)
+            audio = None
         if len(tokens) > self.model.max_seq:
             raise ValueError(
-                f"expanded image prompt has {len(tokens)} tokens, exceeding max_seq "
+                f"expanded multimodal prompt has {len(tokens)} tokens, exceeding max_seq "
                 f"{self.model.max_seq}"
             )
-        return tokens, image
+        return tokens, image, audio
 
     def _generate(self, request):
         request_id = request["id"]
         tokens = request["tokens"]
         image_path = request.get("image")
+        audio_path = request.get("audio")
         n_prompt = len(tokens)
-        validate_image = image_path is not None and self.model is not None
-        queued_cancel = self._begin_request(request_id, run_if_canceled=validate_image)
-        if queued_cancel and not validate_image:
+        validate_mm = (image_path is not None or audio_path is not None) and self.model is not None
+        queued_cancel = self._begin_request(request_id, run_if_canceled=validate_mm)
+        if queued_cancel and not validate_mm:
             return _cancel_before_generation(request_id, n_prompt)
 
         t1 = t2 = None
@@ -848,17 +875,22 @@ class _Worker:
             except (ValueError, NotImplementedError) as exc:
                 return _exception_reply("generate", exc, request_id)
             options = {"sampling": sampling} if sampling is not None else {}
-            if image_path is not None:
+            if image_path is not None or audio_path is not None:
                 try:
-                    tokens, image = self._image_prompt(tokens, image_path)
-                except Exception as exc:  # noqa: BLE001 - Image input errors keep the model loaded.
+                    tokens, image, audio = self._multimodal_prompt(
+                        tokens, image_path=image_path, audio_path=audio_path
+                    )
+                except Exception as exc:  # noqa: BLE001 - Multimodal input errors keep the model loaded.
                     return _exception_reply("generate", exc, request_id)
                 n_prompt = len(tokens)
                 with self.cancel_lock:
                     if self.canceled:
                         return _cancel_before_generation(request_id, n_prompt)
 
-                options["image"] = image
+                if image is not None:
+                    options["image"] = image
+                if audio is not None:
+                    options["audio"] = audio
 
             max_new, stop = request["max_new"], set(request["stop_ids"])
             fits = 0 < n_prompt <= self.model.max_seq

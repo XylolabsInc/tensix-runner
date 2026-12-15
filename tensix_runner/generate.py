@@ -165,6 +165,9 @@ def chat_template(export):
     f = root / "chat_template.jinja"
     if f.exists():
         return f.read_text()
+    jf = root / "chat_template.json"
+    if jf.exists():
+        return json.loads(jf.read_text())["chat_template"]
     cfg = json.loads((root / "tokenizer_config.json").read_text())
     t = cfg.get("chat_template")
     if not t:
@@ -434,12 +437,14 @@ def sample_logits(logits, sampling, position, *, seen=None):
     return scores / scale + (sampling.temperature / scale) * noise
 
 
-def generate(model, tokens, max_new, stop=(), on_token=None, *, image=None, sampling=None):
+def generate(model, tokens, max_new, stop=(), on_token=None, *, image=None, audio=None, sampling=None):
     """Choose tokens after the prompt tokens, until a stop token or max_new. max_new 0 returns no
     tokens and runs nothing. Returns (tokens, prefill seconds, decode seconds)."""
     check_count(max_new)
     if image is not None and not hasattr(model, "image_inputs"):
         raise NotImplementedError("this model does not support image input")
+    if audio is not None and not hasattr(model, "multimodal_inputs"):
+        raise NotImplementedError("this model does not support audio input")
     if max_new == 0:
         return [], 0.0, 0.0
     if not tokens:
@@ -453,7 +458,7 @@ def generate(model, tokens, max_new, stop=(), on_token=None, *, image=None, samp
             f"{len(tokens)} prompt + {max_new} new tokens exceed max_seq {model.max_seq}"
         )
     stepwise = sampling is not None and hasattr(model, "prefill_sampled")
-    if stepwise and image is not None:
+    if stepwise and (image is not None or audio is not None):
         raise NotImplementedError("this model samples text prompts only")
     t0 = time.perf_counter()
     if sampling is None:
@@ -462,7 +467,11 @@ def generate(model, tokens, max_new, stop=(), on_token=None, *, image=None, samp
         options = {"sample": model.sampler(sampling)}
     else:
         options = {"sampling": sampling}
-    prefill_options = {**options, "image": image} if image is not None else options
+    prefill_options = dict(options)
+    if image is not None:
+        prefill_options["image"] = image
+    if audio is not None:
+        prefill_options["audio"] = audio
     if stepwise:
         out = [model.prefill_sampled(tokens, sampling)]
     else:

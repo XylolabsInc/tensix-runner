@@ -87,6 +87,7 @@ class Config:
         self.first_shared = self.layers - (tc.get("num_kv_shared_layers") or 0)
         self.ple_dim = tc.get("hidden_size_per_layer_input") or 0
         self.softcap = tc.get("final_logit_softcapping")
+        self.pad_token_id = int(tc.get("pad_token_id", 0))
         self.rope = tc["rope_parameters"]
         self.moe = tc.get("enable_moe_block", False)
         self.intermediate = tc.get("intermediate_size")
@@ -100,6 +101,7 @@ class Config:
         bidirectional = tc.get("use_bidirectional_attention")
         if bidirectional and bidirectional != "vision":
             raise NotImplementedError("Gemma 4 with bidirectional attention")
+        self.bidirectional = bidirectional
         if len(self.types) != self.layers:
             raise ExportError("layer_types must name each Gemma 4 decoder layer")
         for kind in set(self.types):
@@ -485,13 +487,13 @@ class Gemma4Layer:
         )
         return ttnn.to_memory_config(y, mc)
 
-    def prefill(self, x, cos, sin, ple):
+    def prefill(self, x, cos, sin, ple, attn_mask=None):
         """x [1, 1, T, dim] from position 0 and the layer's per-layer input [1, 1, T, ple_dim] (None
         without per-layer inputs); fills the KV cache's first T rows (a layer with its own k and
         v)."""
         import ttnn
 
-        c, m = self.model.cfg, self.model
+        m = self.model
         h = self._norm(x, "input_layernorm")
         qkv = self._qkv(h)
         ttnn.deallocate(h)
@@ -518,16 +520,53 @@ class Gemma4Layer:
         ttnn.deallocate(qkv)
         q = self._head_norm(q, self.q_norm, False)
         q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, is_decode_mode=False)
-        a = ttnn.transformer.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            is_causal=True,
-            scale=1.0,
-            sliding_window_size=self.window,
-            compute_kernel_config=ops.compute_config("hifi4"),
-            program_config=ops.sdpa_config(self.model.device),
-        )
+        use_mask = attn_mask is not None and self.type == SLIDING
+        if use_mask:
+            seq = q.shape[-2]
+            pad_seq = -(-seq // TILE) * TILE - seq
+
+            def pad_t(t):
+                if not pad_seq:
+                    return t
+                rm = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
+                p = ttnn.pad(rm, [(0, 0), (0, 0), (0, pad_seq), (0, 0)], 0.0)
+                ttnn.deallocate(rm)
+                out = ttnn.to_layout(p, ttnn.TILE_LAYOUT)
+                ttnn.deallocate(p)
+                return out
+
+            qp, kp, vp = pad_t(q), pad_t(k), pad_t(v)
+            a = ttnn.transformer.scaled_dot_product_attention(
+                qp,
+                kp,
+                vp,
+                is_causal=False,
+                attn_mask=attn_mask,
+                scale=1.0,
+                compute_kernel_config=ops.compute_config("hifi4"),
+                program_config=ops.sdpa_config(self.model.device),
+            )
+            if qp is not q:
+                ttnn.deallocate(qp)
+            if kp is not k:
+                ttnn.deallocate(kp)
+            if vp is not v:
+                ttnn.deallocate(vp)
+            if pad_seq:
+                trimmed = a[:, :, :seq, :]
+                ttnn.deallocate(a)
+                a = trimmed
+        else:
+            a = ttnn.transformer.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                is_causal=True,
+                scale=1.0,
+                sliding_window_size=self.window,
+                compute_kernel_config=ops.compute_config("hifi4"),
+                program_config=ops.sdpa_config(self.model.device),
+            )
         ttnn.deallocate(q)
         if self.kv is not None and self.i not in m.kv_sources:
             ttnn.deallocate(k)
@@ -1155,6 +1194,27 @@ class Gemma4(Qwen3):
         self.moe_loaders = moe_loaders
         self.ring_rows = ring_rows
         self.cfg = c = Config(export.text_config)
+        self.vision_cfg = self.audio_cfg = None
+        self.vision_tower = self.audio_tower = None
+        raw_cfg = getattr(export, "config", None) or {}
+        vc = raw_cfg.get("vision_config")
+        if (
+            vc
+            and hasattr(export, "weight_map")
+            and "model.vision_tower.patch_embedder.input_proj.weight" in export.weight_map
+        ):
+            from .gemma4_vision import Gemma4VisionConfig
+
+            self.vision_cfg = Gemma4VisionConfig(vc, c.dim)
+        ac = raw_cfg.get("audio_config")
+        if (
+            ac
+            and hasattr(export, "weight_map")
+            and "model.audio_tower.subsample_conv_projection.layer0.conv.weight" in export.weight_map
+        ):
+            from .gemma4_audio import Gemma4AudioConfig
+
+            self.audio_cfg = Gemma4AudioConfig(ac, c.dim)
         assert max_seq % TILE == 0
         want = range(c.layers) if layers is None else layers
         ids = sorted(set(want) | {c.source(i) for i in want})
@@ -1399,16 +1459,145 @@ class Gemma4(Qwen3):
         ttnn.deallocate(x0)
         return out
 
-    # the layers ---------------------------------------------------------------------------------
+    # multimodal inputs & layers -----------------------------------------------------------------
 
-    def prefill_layers(self, x, n=None):
+    def _vision_sliding_mask(self, tokens):
+        """[1, 1, T_pad, T_pad] bf16 TILE mask: AND(sliding_window, OR(causal, blockwise_vision))."""
+        import ttnn
+
+        n = len(tokens)
+        n_pad = -(-n // TILE) * TILE
+        img_id = self.export.config.get("image_token_id")
+        vid_id = self.export.config.get("video_token_id")
+        groups = []
+        gid = -1
+        in_vis = False
+        for t in tokens:
+            vis = (img_id is not None and t == img_id) or (vid_id is not None and t == vid_id)
+            if vis and not in_vis:
+                gid += 1
+            groups.append(gid if vis else -1)
+            in_vis = vis
+        g = torch.tensor(groups, dtype=torch.int32)
+        q_idx = torch.arange(n)[:, None]
+        k_idx = torch.arange(n)[None, :]
+        causal = k_idx <= q_idx
+        blockwise = (g[:, None] >= 0) & (g[:, None] == g[None, :])
+        in_win = k_idx > (q_idx - self.cfg.window)
+        allowed = in_win & (causal | blockwise)
+        mask = torch.full((1, 1, n_pad, n_pad), -1e9, dtype=torch.bfloat16)
+        mask[0, 0, :n, :n] = torch.where(
+            allowed,
+            torch.tensor(0.0, dtype=torch.bfloat16),
+            torch.tensor(-1e9, dtype=torch.bfloat16),
+        )
+        if n_pad > n:
+            # Keep padded query rows finite in softmax without exposing padded keys to real queries.
+            idx = torch.arange(n, n_pad)
+            mask[0, 0, idx, idx] = 0.0
+        return ttnn.from_torch(
+            mask, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device
+        )
+
+    def multimodal_inputs(self, tokens, *, image=None, audio=None, observe=None):
+        """Run vision and/or audio towers on device, splice into scaled text embeddings, and build
+        per-layer inputs and optional sliding bidirectional vision mask."""
+        import ttnn
+
+        from .qwen3_vl import splice
+
+        if image is not None:
+            if self.vision_cfg is None:
+                raise NotImplementedError("this Gemma 4 export has no vision tower")
+            image.validate(self.export.config, tokens)
+            if self.vision_tower is None:
+                from .gemma4_vision import Gemma4VisionTower
+
+                self.vision_tower = Gemma4VisionTower(self.export, self.device, self.vision_cfg)
+        if audio is not None:
+            if self.audio_cfg is None:
+                raise NotImplementedError("this Gemma 4 export has no audio tower")
+            audio.validate(self.export.config, tokens)
+            if self.audio_tower is None:
+                from .gemma4_audio import Gemma4AudioTower
+
+                self.audio_tower = Gemma4AudioTower(self.export, self.device, self.audio_cfg)
+
+        mm_ids = {
+            self.export.config.get(k)
+            for k in ("image_token_id", "audio_token_id", "video_token_id")
+            if self.export.config.get(k) is not None
+        }
+        pad_id = self.cfg.pad_token_id
+        llm_tokens = [pad_id if t in mm_ids else t for t in tokens]
+        llm_ids = self.ids(llm_tokens)
+        base = Qwen3.embed(self, llm_ids)
+        x0 = ttnn.multiply(base, float(self.cfg.dim) ** 0.5)
+        ttnn.deallocate(base)
+
+        if image is not None:
+            vis = self.vision_tower(image, observe)
+            spliced = splice(x0, vis, image.start)
+            ttnn.deallocate(x0)
+            ttnn.deallocate(vis)
+            x0 = spliced
+        if audio is not None:
+            aud = self.audio_tower(audio, observe)
+            spliced = splice(x0, aud, audio.start)
+            ttnn.deallocate(x0)
+            ttnn.deallocate(aud)
+            x0 = spliced
+
+        if observe:
+            observe("merged embeddings", x0)
+        ple = self.per_layer_inputs(llm_ids, x0)
+        ttnn.deallocate(llm_ids)
+        sliding_mask = (
+            self._vision_sliding_mask(tokens)
+            if image is not None and self.cfg.bidirectional == "vision"
+            else None
+        )
+        return x0, ple, sliding_mask
+
+    def image_inputs(self, tokens, image, observe=None):
+        """Convenience alias matching tensix-runner's VLM interface."""
+        return self.multimodal_inputs(tokens, image=image, observe=observe)
+
+    def prefill(self, tokens, *, image=None, audio=None):
+        if image is None and audio is None:
+            return super().prefill(tokens)
+        import ttnn
+
+        self.release_trace()
+        x0, ple, sliding_mask = self.multimodal_inputs(tokens, image=image, audio=audio)
+        self._ple = ple
+        try:
+            x = self.prefill_layers(x0, sliding_mask=sliding_mask)
+        finally:
+            if sliding_mask is not None:
+                ttnn.deallocate(sliding_mask)
+        last = len(tokens) - 1
+        row = ttnn.slice(x, [0, 0, last, 0], [1, 1, last + 1, self.cfg.dim])
+        picked = self.greedy(row, 1)[0]
+        ttnn.deallocate(x)
+        return picked
+
+    def check_multimodal_prefill(self, i, x, ple, sliding_mask):
+        """Layer i's prefill on explicit multimodal inputs (for gemma4_pcc)."""
+        layer = self.layers[i]
+        cos, sin = self.ropes[layer.type].prefill(0, x.shape[-2])
+        mask = sliding_mask if layer.type == SLIDING else None
+        return layer.prefill(x, cos, sin, ple, attn_mask=mask)
+
+    def prefill_layers(self, x, n=None, *, sliding_mask=None):
         import ttnn
 
         T = x.shape[-2]
         rope = {k: r.prefill(0, T) for k, r in self.ropes.items()}
         for i in sorted(self.layers):
             layer = self.layers[i]
-            x = layer.prefill(x, *rope[layer.type], self._ple.pop(i, None))
+            mask = sliding_mask if layer.type == SLIDING else None
+            x = layer.prefill(x, *rope[layer.type], self._ple.pop(i, None), attn_mask=mask)
         for kv in self.prefill_kv.values():
             for t in kv:
                 ttnn.deallocate(t)

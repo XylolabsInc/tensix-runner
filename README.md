@@ -42,17 +42,17 @@ and the drafter of models with multi-token prediction run on the device; the hos
 | Qwen3 | Qwen3-32B | Blackhole | layers |
 | Qwen3-VL (text and image prompts) | Qwen3-VL-4B-Instruct (BFP4) | Blackhole | layers |
 | Qwen3-VL (text and image prompts) | Qwen3-VL-8B-Instruct (BFP4) | Blackhole | layers |
-| Qwen3.5 (with MTP drafting) | Qwen3.5-0.8B | Blackhole | full model |
-| Qwen3.5 (with MTP drafting) | Qwen3.5-2B | Blackhole | full model |
-| Qwen3.5 (with MTP drafting) | Qwen3.5-4B | Blackhole | full model |
-| Qwen3.5 (with MTP drafting) | Qwen3.5-9B | Blackhole | layers |
-| Qwen3.5 (with MTP drafting) | Qwen3.5-27B | Blackhole | layers |
-| Qwen3.5 MoE | Qwen3.6-35B-A3B (BFP4) | Blackhole | layers (0, 3) with `--kernels` |
-| Gemma 4 | gemma-4-E2B | Blackhole, Wormhole | full model |
-| Gemma 4 | gemma-4-E4B | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
+| Qwen3.5 (text, image prompts, MTP drafting) | Qwen3.5-0.8B | Blackhole | full model |
+| Qwen3.5 (text, image prompts, MTP drafting) | Qwen3.5-2B | Blackhole | full model |
+| Qwen3.5 (text, image prompts, MTP drafting) | Qwen3.5-4B | Blackhole | full model |
+| Qwen3.5 (text, image prompts, MTP drafting) | Qwen3.5-9B | Blackhole | layers |
+| Qwen3.5 (text, image prompts, MTP drafting) | Qwen3.5-27B | Blackhole | layers |
+| Qwen3.5 MoE (text and image prompts) | Qwen3.6-35B-A3B (BFP4) | Blackhole | layers (0, 3) with `--kernels` |
+| Gemma 4 (text, image and audio prompts) | gemma-4-E2B | Blackhole, Wormhole | full model |
+| Gemma 4 (text, image and audio prompts) | gemma-4-E4B | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
 | Gemma 4 | gemma-4-12B | Blackhole, Wormhole | layers |
-| Gemma 4 | gemma-4-31B (BFP4) | Blackhole | layers (0, 5) with stock TT-NN |
-| Gemma 4 | gemma-4-26B-A4B (BFP4) | Blackhole | layers (0, 5) with stock TT-NN |
+| Gemma 4 (text and image prompts) | gemma-4-31B (BFP4) | Blackhole | layers (0, 5) with stock TT-NN |
+| Gemma 4 (text and image prompts) | gemma-4-26B-A4B (BFP4) | Blackhole | layers (0, 5) with stock TT-NN |
 | Llama | Llama-3.1-8B-Instruct | Blackhole, Wormhole | layers |
 | Llama | Nanbeige4.3-33B (BFP4) | Blackhole | layers (0, 51) |
 | Nanbeige (looped Llama) | Nanbeige4.3-3B (BFP4, BFP8) | Blackhole | full model (traced, `--kernels`) |
@@ -177,6 +177,8 @@ LFM3 `pcc` requires Transformers 5.25.0 or later and checks both the mixer and t
 
 ```
 tensix-runner run exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 "What is the capital of France?"
+tensix-runner run exports/Qwen3.5-4B-Tenstorrent-Tensix/bfp4-packed "Describe this image." --image photo.png
+tensix-runner run exports/gemma-4-E2B-it-Tenstorrent-Tensix/bfp4-mlp-packed "Transcribe this clip." --audio clip.wav
 tensix-runner chat exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --system "You are concise."
 tensix-runner bench exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --pp 512 --tg 128 --depth 0
 ```
@@ -184,6 +186,9 @@ tensix-runner bench exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --pp 512 --tg 128 -
 `run` and `chat` render the checkpoint's chat template (`--think` turns on thinking where the template has it) and
 decode greedily. `run --raw` skips the chat template but prepends a BOS token when the template uses one; an export
 without a template gets one when its tokenizer adds BOS tokens. `--max-seq` must be a multiple of 32.
+`--image` runs the vision encoder on device for Qwen3-VL, Qwen3.5, Qwen3.6, Qwen4 MoE and Gemma 4 exports that carry
+vision weights; `--audio` runs the log-mel frontend and Conformer encoder on device for Gemma 4 exports that carry
+audio weights (combinable with `--image`).
 
 `bench` times prefill (`pp`) and decode (`tg`) in llama-bench's terms. Each `--pp` and each `--depth` must not exceed
 its prompt's tokens, and `--pp`, and `--depth` (at least 1) plus `--tg`, must fit `--max-seq`.
