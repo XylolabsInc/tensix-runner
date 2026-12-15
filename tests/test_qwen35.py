@@ -111,3 +111,59 @@ def test_greedy_norms_with_the_borrowed_final_norm(monkeypatch):
     m.final_norm, m.cfg = "w", types.SimpleNamespace(eps=1e-6)
     m.greedy_normed = lambda h, rows: [h, rows]
     assert m.greedy("x", 1) == [("normed", "x", "w", 1e-6), 1]
+
+
+def test_gdn_defaults_unquantized_in_proj_ab_to_bf16(monkeypatch):
+    """Exports that keep linear_attn.in_proj_a/b in BF16 omit them from quant4.json."""
+    from tensix_runner import kernels, ops
+    from tensix_runner.models.qwen35 import GatedDeltaNet
+
+    ttnn = types.SimpleNamespace(
+        bfloat16="bf16",
+        float32="fp32",
+        TILE_LAYOUT="tile",
+        DRAM_MEMORY_CONFIG="dram",
+        as_tensor=lambda t, **kw: (t, kw),
+        zeros=lambda *a, **kw: ("zeros", a, kw),
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", ttnn)
+    monkeypatch.setattr(kernels, "enabled", lambda: False)
+    monkeypatch.setattr(ops, "norm_weight", lambda dev, w: w)
+
+    dim, k_heads, v_heads, k_dim, v_dim, conv = 64, 2, 4, 32, 32, 4
+    conv_dim = 2 * k_heads * k_dim + v_heads * v_dim
+    tensors = {
+        "model.layers.0.linear_attn.in_proj_qkv.weight": torch.zeros(conv_dim, dim),
+        "model.layers.0.linear_attn.in_proj_z.weight": torch.zeros(v_heads * v_dim, dim),
+        "model.layers.0.linear_attn.in_proj_a.weight": torch.zeros(v_heads, dim),
+        "model.layers.0.linear_attn.in_proj_b.weight": torch.zeros(v_heads, dim),
+        "model.layers.0.linear_attn.out_proj.weight": torch.zeros(dim, v_heads * v_dim),
+        "model.layers.0.linear_attn.norm.weight": torch.ones(v_dim),
+        "model.layers.0.linear_attn.conv1d.weight": torch.zeros(conv_dim, 1, conv),
+        "model.layers.0.linear_attn.A_log": torch.zeros(v_heads),
+        "model.layers.0.linear_attn.dt_bias": torch.zeros(v_heads),
+    }
+    seen_fmts = []
+    ex = types.SimpleNamespace(
+        prefix="model.",
+        formats={
+            (0, "linear_attn.in_proj_qkv"): "bfp4",
+            (0, "linear_attn.in_proj_z"): "bfp4",
+            (0, "linear_attn.out_proj"): "bfp4",
+        },
+        get=tensors.__getitem__,
+    )
+    cfg = types.SimpleNamespace(
+        k_heads=k_heads, v_heads=v_heads, k_dim=k_dim, v_dim=v_dim, conv=conv, moe=False
+    )
+
+    def matrix(dev, w, fmt, **kw):
+        seen_fmts.append((tuple(w.shape), fmt))
+        return ("mat", tuple(w.shape), fmt)
+
+    model = types.SimpleNamespace(export=ex, device="dev", cfg=cfg, tp_chips=1, matrix=matrix)
+    gdn = GatedDeltaNet(model, 0)
+    assert gdn.ab_fmt == "bf16"
+    assert gdn.b_fmt == "bf16"
+    assert ((v_heads, dim), "bf16") in seen_fmts
+

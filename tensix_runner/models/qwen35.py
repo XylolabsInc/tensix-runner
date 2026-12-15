@@ -501,8 +501,8 @@ class GatedDeltaNet:
             f[(i, "linear_attn.in_proj_qkv")],
             f[(i, "linear_attn.in_proj_z")],
         )
-        self.ab_fmt = f[(i, "linear_attn.in_proj_a")]
-        b_fmt = f[(i, "linear_attn.in_proj_b")]
+        self.ab_fmt = f.get((i, "linear_attn.in_proj_a"), "bf16")
+        b_fmt = f.get((i, "linear_attn.in_proj_b"), "bf16")
         self.b_fmt = b_fmt
         self.out_fmt = f[(i, "linear_attn.out_proj")]
         tp_cand = getattr(model, "tp_chips", 1)
