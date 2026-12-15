@@ -369,6 +369,132 @@ def test_export_loading_and_host_check(tmp_path, with_manifest, nested):
     assert main(["check", str(root), "--layers", "0,1,2", "--host"]) == 0
 
 
+def test_qwen4_manifest_omits_bf16_in_proj_ab(tmp_path):
+    """Exports that keep GDN in_proj_a/b and routing/mHC/PLE projections in BF16 omit them."""
+    root = make_qwen4_export(tmp_path / "exp", nested=True, with_manifest=True)
+    man_path = root / "quant4.json"
+    man = json.loads(man_path.read_text())
+    for layer_entry in man["layers"].values():
+        for k in list(layer_entry):
+            if layer_entry[k]["format"] == "bf16":
+                del layer_entry[k]
+    man_path.write_text(json.dumps(man))
+
+    ex = Export(root)
+    c = qwen4_moe.Config(ex.text_config)
+    assert ex.formats[0, "linear_attn.in_proj_a"] == "bf16"
+    assert ex.formats[0, "linear_attn.in_proj_b"] == "bf16"
+    assert (2, "linear_attn.in_proj_a") not in ex.formats
+    assert ex.formats[1, "ple.key_proj"] == "bf16"
+    assert ex.formats[1, "ple.value_proj"] == "bf16"
+    qwen4_moe.validate_weights(ex, c, list(range(c.layers)), head=True, require_bfp4_experts=True)
+
+
+def test_qwen4_tensix_packed_summary_manifest(tmp_path):
+    """Summary quant4.json (`format: tensix-packed`, integer `layers`) reads formats from tensix_pack.json."""
+    import hashlib
+
+    from safetensors.torch import load_file
+
+    from tensix_runner.packed_export import FORMAT as PACK_FORMAT
+    from tensix_runner.packed_export import PACK, TILE_BYTES
+
+    root = make_qwen4_export(tmp_path / "packed", nested=True, with_manifest=True)
+    man = json.loads((root / "quant4.json").read_text())
+    index = json.loads((root / "model.safetensors.index.json").read_text())
+
+    records = {}
+    for shard_name in sorted(set(index["weight_map"].values())):
+        tensors = load_file(root / shard_name)
+        packed_tensors = dict(tensors)
+        for name, w in tensors.items():
+            if name == "lm_head.weight":
+                fmt = "bfp8"
+            elif ".layers." in name and not name.startswith("mtp."):
+                rest = name.split(".layers.", 1)[1]
+                _, proj = rest.split(".", 1)
+                proj_key = proj.removesuffix(".weight")
+                fmt = qwen4_moe.default_projection_format(proj_key)
+                if fmt == "bf16":
+                    continue
+            else:
+                continue
+            stored = list(w.shape)
+            rows, cols = stored[-2], stored[-1]
+            p_rows, p_cols = cols, rows
+            tiles = [p_rows // 32, p_cols // 32]
+            n_tiles = tiles[0] * tiles[1]
+            tb = TILE_BYTES[fmt]
+            if len(stored) == 3:
+                u8_shape = [stored[0], n_tiles, tb]
+                n_bytes = stored[0] * n_tiles * tb
+            else:
+                u8_shape = [n_tiles, tb]
+                n_bytes = n_tiles * tb
+            packed_tensors[name] = torch.zeros(u8_shape, dtype=torch.uint8)
+            zeros_bf16 = torch.zeros(stored, dtype=torch.bfloat16)
+            sha = hashlib.sha256(
+                zeros_bf16.reshape(-1).view(torch.uint8).numpy().tobytes()
+            ).hexdigest()
+            records[name] = {
+                "format": fmt,
+                "stored_shape": stored,
+                "orientation": "transposed",
+                "packed_shape": [p_rows, p_cols],
+                "tiles": tiles,
+                "bytes": n_bytes,
+                "bf16_sha256": sha,
+            }
+        save_file(packed_tensors, root / shard_name, metadata={"format": "pt"})
+    (root / PACK).write_text(
+        json.dumps(
+            {
+                "format": PACK_FORMAT,
+                "format_version": 1,
+                "tile": [32, 32],
+                "face": [16, 16],
+                "tensors": records,
+            }
+        )
+    )
+    summary = {
+        "format": "tensix-packed",
+        "variant": "bfp4",
+        "tile_format": PACK_FORMAT,
+        "tile_version": 1,
+        "layers": len(man["layers"]),
+        "dense_format": "bfloat8_b",
+        "expert_format": "bfloat4_b",
+        "lm_head_format": "bfloat8_b",
+    }
+    (root / "quant4.json").write_text(json.dumps(summary))
+
+    ex = Export(root)
+    c = qwen4_moe.Config(ex.text_config)
+    assert ex.head_format == "bfp8"
+    assert ex.formats[0, EXPERT_GATE_UP] == "bfp4"
+    assert ex.formats[0, "linear_attn.in_proj_qkv"] == "bfp8"
+    assert ex.formats[0, "linear_attn.in_proj_a"] == "bf16"
+    assert ex.formats[0, "linear_attn.in_proj_b"] == "bf16"
+    assert ex.formats[1, "ple.key_proj"] == "bf16"
+    assert ex.formats[2, "self_attn.q_proj"] == "bfp8"
+    qwen4_moe.validate_weights(ex, c, [0, 1, 2], head=True, require_bfp4_experts=True)
+    assert main(["check", str(root), "--layers", "0,1,2", "--host"]) == 0
+
+    (root / "quant4.json").write_text(json.dumps({**summary, "lm_head_format": "bfloat4_b"}))
+    with pytest.raises(ExportError, match="disagrees"):
+        _ = Export(root).head_format
+
+    (root / "quant4.json").write_text(json.dumps({**summary, "layers": 4}))
+    with pytest.raises(ExportError, match="config declares"):
+        Export(root)
+
+    (root / "quant4.json").write_text(json.dumps(summary))
+    (root / PACK).unlink()
+    with pytest.raises(ExportError, match="requires tensix_pack.json"):
+        Export(root)
+
+
 def test_corrupt_expert_caught_by_host_check(tmp_path, capsys):
     root = make_qwen4_export(tmp_path / "bad", corrupt_expert=True)
     assert main(["check", str(root), "--layers", "0", "--host"]) == 1

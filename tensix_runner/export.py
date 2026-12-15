@@ -19,6 +19,7 @@ from tempfile import NamedTemporaryFile
 from .models import FAMILIES
 
 FORMATS = ("bf16", "bfp8", "bfp4")
+_SUMMARY_FORMATS = {"bfloat16": "bf16", "bfloat8_b": "bfp8", "bfloat4_b": "bfp4"}
 EXPERT_GU = "mlp.experts.gate_up_proj"
 EXPERT_GATE_UP = EXPERT_GU
 EXPERT_DOWN = "mlp.experts.down_proj"
@@ -468,44 +469,84 @@ class Export:
         nemotron = self.model_type == "nemotron_h"
         seen_layers = set()
         layers = self.manifest.get("layers", {})
-        if not isinstance(layers, dict):
-            raise ExportError(f"{self.root}: expected layers in quant4.json to be an object")
-        for layer, projs in layers.items():
-            if not layer.isdecimal() or not isinstance(projs, dict):
-                raise ExportError(f"{self.root}: invalid manifest layer {layer!r}")
-            i = int(layer)
-            if nemotron:
-                if i in seen_layers:
-                    raise ExportError(f"invalid or duplicate manifest layer {layer!r}")
-                seen_layers.add(i)
-            for proj, info in projs.items():
-                if not nemotron and proj == "mlp.experts.routed_tokens":
-                    continue  # calibration counts, not a matrix
-                info = info if isinstance(info, dict) else {"format": info}
-                fmt = info.get("format")
+        if self.manifest.get("format") == "tensix-packed" and type(layers) is int:
+            if layers <= 0:
+                raise ExportError(f"{self.root}: quant4.json lists no layers")
+            num_layers = self.text_config.get("num_hidden_layers")
+            if type(num_layers) is int and layers != num_layers:
+                raise ExportError(
+                    f"{self.root}: quant4.json declares {layers} layers, "
+                    f"config declares {num_layers}"
+                )
+            if self.records is None:
+                raise ExportError(f"{self.root}: tensix-packed manifest requires tensix_pack.json")
+            layer_prefix = f"{self._qwen4_prefix()}layers."
+            for name, rec in self.records.items():
+                if not name.startswith(layer_prefix):
+                    continue
+                rest = name.removeprefix(layer_prefix)
+                if "." not in rest:
+                    continue
+                layer_str, proj = rest.split(".", 1)
+                if not layer_str.isdecimal():
+                    continue
+                i = int(layer_str)
+                if i >= layers:
+                    raise ExportError(f"{self.root}: packed tensor {name} exceeds layers={layers}")
+                fmt = rec["format"]
                 if fmt not in FORMATS:
                     raise ExportError(
-                        f"layer {layer} {proj}: format {fmt!r} is not one of {FORMATS}"
+                        f"layer {layer_str} {proj}: format {fmt!r} is not one of {FORMATS}"
                     )
-                if info.get("online") and self.speech:
-                    raise NotImplementedError(f"layer {layer} {proj}: online weight rotation")
-                if info.get("online"):
-                    if self.model_type == "glm4_moe_lite":
-                        raise NotImplementedError(f"layer {layer} {proj}: online rotation")
-                    raise ExportError(
-                        f"layer {layer} {proj}: an online rotation, which this runner does not apply"
-                    )
-                if self.speech:
-                    if (i, proj) in out:
-                        raise ExportError(f"duplicate speech projection {layer}/{proj}")
-                    out[(i, proj)] = fmt
-                else:
-                    key = (i, proj.removesuffix(".weight"))
-                    if key in out:
-                        raise ExportError(f"layer {layer}: duplicate format for {proj}")
-                    out[key] = fmt
-                    if glm4v:
-                        self.glm4v_projections[key] = info
+                key = (i, proj.removesuffix(".weight"))
+                if key in out:
+                    raise ExportError(f"layer {layer_str}: duplicate format for {proj}")
+                out[key] = fmt
+            if len({layer for layer, _ in out}) != layers:
+                raise ExportError(
+                    f"{self.root}: expected {layers} layers in tensix_pack.json, "
+                    f"found {len({layer for layer, _ in out})}"
+                )
+        else:
+            if not isinstance(layers, dict):
+                raise ExportError(f"{self.root}: expected layers in quant4.json to be an object")
+            for layer, projs in layers.items():
+                if not layer.isdecimal() or not isinstance(projs, dict):
+                    raise ExportError(f"{self.root}: invalid manifest layer {layer!r}")
+                i = int(layer)
+                if nemotron:
+                    if i in seen_layers:
+                        raise ExportError(f"invalid or duplicate manifest layer {layer!r}")
+                    seen_layers.add(i)
+                for proj, info in projs.items():
+                    if not nemotron and proj == "mlp.experts.routed_tokens":
+                        continue  # calibration counts, not a matrix
+                    info = info if isinstance(info, dict) else {"format": info}
+                    fmt = info.get("format")
+                    if fmt not in FORMATS:
+                        raise ExportError(
+                            f"layer {layer} {proj}: format {fmt!r} is not one of {FORMATS}"
+                        )
+                    if info.get("online") and self.speech:
+                        raise NotImplementedError(f"layer {layer} {proj}: online weight rotation")
+                    if info.get("online"):
+                        if self.model_type == "glm4_moe_lite":
+                            raise NotImplementedError(f"layer {layer} {proj}: online rotation")
+                        raise ExportError(
+                            f"layer {layer} {proj}: an online rotation, "
+                            "which this runner does not apply"
+                        )
+                    if self.speech:
+                        if (i, proj) in out:
+                            raise ExportError(f"duplicate speech projection {layer}/{proj}")
+                        out[(i, proj)] = fmt
+                    else:
+                        key = (i, proj.removesuffix(".weight"))
+                        if key in out:
+                            raise ExportError(f"layer {layer}: duplicate format for {proj}")
+                        out[key] = fmt
+                        if glm4v:
+                            self.glm4v_projections[key] = info
         if not out:
             raise ExportError(f"{self.root}: quant4.json lists no layers")
         if self.is_qwen35_moe or self.is_qwen4_moe:
@@ -517,6 +558,9 @@ class Export:
                     raise NotImplementedError(f"mlp.gate requires router=bf16, got {setting}")
             for layer in {layer for layer, _ in out}:
                 out.setdefault((layer, "mlp.gate"), "bf16")
+                if (layer, "linear_attn.in_proj_qkv") in out:
+                    out.setdefault((layer, "linear_attn.in_proj_a"), "bf16")
+                    out.setdefault((layer, "linear_attn.in_proj_b"), "bf16")
                 if self.is_qwen4_moe:
                     out.setdefault((layer, "mlp.shared_expert_gate"), "bf16")
                     for site in ("attn_hyper_connection", "mlp_hyper_connection"):
@@ -548,7 +592,23 @@ class Export:
 
             return matrix_format(self, self.head_name)
         default = getattr(self, "_default_head_format", "bf16")
-        fmt = self.manifest.get("lm_head", default)
+        if "lm_head" in self.manifest:
+            fmt = self.manifest["lm_head"]
+        elif self.manifest.get("format") == "tensix-packed":
+            raw_head = self.manifest.get("lm_head_format")
+            fmt = _SUMMARY_FORMATS.get(raw_head, raw_head) if raw_head is not None else None
+            if self.records is not None and self.head_name in self.records:
+                packed_fmt = self.records[self.head_name]["format"]
+                if fmt is not None and fmt != packed_fmt:
+                    raise ExportError(
+                        f"lm_head: quant4.json ({fmt}) disagrees with "
+                        f"tensix_pack.json ({packed_fmt})"
+                    )
+                fmt = packed_fmt
+            if fmt is None:
+                fmt = default
+        else:
+            fmt = default
         if fmt not in FORMATS:
             raise ExportError(f"lm_head: format {fmt!r} is not one of {FORMATS}")
         return fmt
