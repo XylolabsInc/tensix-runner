@@ -6,6 +6,7 @@ The chat template is the checkpoint's own (chat_template.jinja, or tokenizer_con
 chat_template), rendered with Jinja2 as transformers renders it. Token selection runs on the
 device and only the chosen token id comes back."""
 
+import base64
 import datetime
 import json
 import math
@@ -35,10 +36,126 @@ class _GenerationBlock(Extension):
         return nodes.Scope(content).set_lineno(tag.lineno)
 
 
+_DEFAULT_TIKTOKEN_REGEX = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+    r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
+    r"|\p{N}"
+    r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+
+
+def _bytes_to_unicode():
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = list(bs)
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return dict(zip(bs, map(chr, cs), strict=True))
+
+
+def _tiktoken_tokenizer(root: Path):
+    """Build a ByteLevel BPE `tokenizers.Tokenizer` from a tiktoken.model checkpoint."""
+    from tokenizers import (
+        AddedToken,
+        Regex,
+        Tokenizer,
+        decoders,
+        models,
+        pre_tokenizers,
+        processors,
+    )
+
+    b2u = _bytes_to_unicode()
+    ranks = {}
+    for line in (root / "tiktoken.model").read_text(encoding="utf-8").splitlines():
+        if not line:
+            continue
+        b64, rank = line.split()
+        ranks[base64.b64decode(b64)] = int(rank)
+
+    vocab = {}
+    merges = []
+    for token_bytes, rank in sorted(ranks.items(), key=lambda kv: kv[1]):
+        vocab["".join(b2u[b] for b in token_bytes)] = rank
+        if len(token_bytes) == 1:
+            continue
+        parts = [token_bytes[i : i + 1] for i in range(len(token_bytes))]
+        while len(parts) > 2:
+            best_i = -1
+            best_r = 1 << 60
+            for i in range(len(parts) - 1):
+                r = ranks.get(parts[i] + parts[i + 1])
+                if r is not None and r < best_r:
+                    best_r = r
+                    best_i = i
+            if best_i < 0:
+                break
+            parts[best_i : best_i + 2] = [parts[best_i] + parts[best_i + 1]]
+        if len(parts) == 2 and parts[0] in ranks and parts[1] in ranks:
+            merges.append(("".join(b2u[b] for b in parts[0]), "".join(b2u[b] for b in parts[1])))
+
+    cfg_path = root / "tokenizer_config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+    pat = cfg.get("pretokenize_regex") or _DEFAULT_TIKTOKEN_REGEX
+
+    tok = Tokenizer(models.BPE(vocab=vocab, merges=merges, byte_fallback=False, ignore_merges=True))
+    tok.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(pat), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, trim_offsets=False, use_regex=False),
+        ]
+    )
+    tok.decoder = decoders.ByteLevel(add_prefix_space=False, trim_offsets=False, use_regex=False)
+    tok.post_processor = processors.ByteLevel(
+        add_prefix_space=False, trim_offsets=False, use_regex=False
+    )
+
+    added_dec = cfg.get("added_tokens_decoder") or {}
+    if added_dec:
+        items = sorted(((int(i), v) for i, v in added_dec.items()), key=lambda kv: kv[0])
+        added = []
+        for _, info in items:
+            if isinstance(info, dict):
+                added.append(
+                    AddedToken(
+                        info["content"],
+                        single_word=bool(info.get("single_word", False)),
+                        lstrip=bool(info.get("lstrip", False)),
+                        rstrip=bool(info.get("rstrip", False)),
+                        normalized=bool(info.get("normalized", False)),
+                        special=bool(info.get("special", False)),
+                    )
+                )
+        tok.add_tokens(added)
+        for idx, info in items:
+            if isinstance(info, dict) and tok.token_to_id(info["content"]) != idx:
+                raise ValueError(
+                    f"{root}: added token {info['content']!r} expected id {idx}, "
+                    f"got {tok.token_to_id(info['content'])}"
+                )
+    return tok
+
+
 def tokenizer(export):
     from tokenizers import Tokenizer
 
-    return Tokenizer.from_file(str(export.root / "tokenizer.json"))
+    root = Path(export.root)
+    tok_json = root / "tokenizer.json"
+    if tok_json.is_file():
+        return Tokenizer.from_file(str(tok_json))
+    if (root / "tiktoken.model").is_file():
+        return _tiktoken_tokenizer(root)
+    return Tokenizer.from_file(str(tok_json))
 
 
 def chat_template(export):

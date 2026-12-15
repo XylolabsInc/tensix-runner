@@ -182,3 +182,33 @@ def test_ministral3_chat_matches_transformers(export_dir, multi_turn):
     assert ids.count(2) == int(multi_turn)
     assert g.template_bos(ex, tok) == pcc.prompt_tokens(ex, 1) == [1]
     assert g.stop_ids(ex) == {reference.eos_token_id} == {2}
+
+
+def test_tiktoken_model_fallback(tmp_path):
+    """Exports shipping tiktoken.model without tokenizer.json load as ByteLevel BPE."""
+    import base64
+    from types import SimpleNamespace
+
+    lines = [f"{base64.b64encode(bytes([b])).decode()} {b}" for b in range(256)]
+    # Add multi-byte merges: b"hi" (256), b"hi!" (257)
+    lines.append(f"{base64.b64encode(b'hi').decode()} 256")
+    lines.append(f"{base64.b64encode(b'hi!').decode()} 257")
+    (tmp_path / "tiktoken.model").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "added_tokens_decoder": {
+                    "258": {"content": "<|im_start|>", "special": True},
+                    "259": {"content": "<|im_end|>", "special": True},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tok = g.tokenizer(SimpleNamespace(root=tmp_path))
+    assert tok.token_to_id("<|im_start|>") == 258
+    assert tok.token_to_id("<|im_end|>") == 259
+    ids = tok.encode("<|im_start|>hi!<|im_end|>", add_special_tokens=False).ids
+    assert ids == [258, 256, ord("!"), 259]
+    assert tok.decode(ids, skip_special_tokens=True) == "hi!"
