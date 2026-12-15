@@ -298,7 +298,7 @@ def _nanbeige_reference(export, layers=None):
     return from_export(cls, export, str(export.root), config=cfg, dtype=torch.float32)
 
 
-def _hf_model(export, overrides=None, layers=None):
+def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
     """The export in transformers, float32 on the CPU; overrides: text config values to change."""
     model_type = getattr(export, "model_type", None)
     if model_type == "maxwell_moe":
@@ -356,7 +356,15 @@ def _hf_model(export, overrides=None, layers=None):
             setattr(tc, k, v)
         kw["config"] = cfg
     cls = AutoModelForCausalLM
-    if export.config.get("model_type") == "qwen3_5_moe":
+    if multimodal and export.config.get("model_type") == "qwen3_5":
+        from transformers import Qwen3_5ForConditionalGeneration
+
+        cls = Qwen3_5ForConditionalGeneration
+    elif multimodal and export.config.get("model_type") in ("gemma4", "gemma4_unified"):
+        from transformers import Gemma4ForConditionalGeneration
+
+        cls = Gemma4ForConditionalGeneration
+    elif export.config.get("model_type") == "qwen3_5_moe":
         from transformers import Qwen3_5MoeForConditionalGeneration
 
         cls = Qwen3_5MoeForConditionalGeneration

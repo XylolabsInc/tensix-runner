@@ -31,6 +31,8 @@ from ..device import chips, info
 from ..export import EXPERT_DOWN, EXPERT_GATE_UP, ExportError
 from . import qwen35, qwen35_moe
 from .qwen3 import TILE, Qwen3, head_for
+from .qwen3_vl import image_rope, splice, vision_storage
+from .qwen3_vl_vision import VisionConfig, VisionTower, aligned
 
 GDN, ATTN = qwen35.GDN, qwen35.ATTN
 TILE_BYTES = qwen35_moe.TILE_BYTES
@@ -88,10 +90,12 @@ class Config:
         self.heads = tc["num_attention_heads"]
         self.kv_heads = tc["num_key_value_heads"]
         self.head_dim = tc["head_dim"]
-        rp = tc.get("rope_parameters") or {}
+        rp = {**(tc.get("rope_scaling") or {}), **(tc.get("rope_parameters") or {})}
         self.theta = rp.get("rope_theta", tc.get("rope_theta", 1e7))
         partial = rp.get("partial_rotary_factor", tc.get("partial_rotary_factor", 1.0))
         self.rotary = int(self.head_dim * partial)
+        self.mrope_interleaved = bool(rp.get("mrope_interleaved", False))
+        self.sections = rp.get("mrope_section")
         self.eps = tc["rms_norm_eps"]
         self.vocab = tc["vocab_size"]
         self.k_heads = tc["linear_num_key_heads"]
@@ -2905,7 +2909,15 @@ class Qwen4Moe:
 
         self.export, self.device, self.max_seq = export, device, max_seq
         self.trace, self._trace = trace, None
+        self.tower, self.delta = None, 0
         self.cfg = c = Config(export.text_config)
+        vc = export.config.get("vision_config")
+        has_vision = (
+            isinstance(vc, dict)
+            and export.config.get("language_model_only") is not True
+            and "model.visual.patch_embed.proj.weight" in getattr(export, "weight_map", ())
+        )
+        self.vision_cfg = VisionConfig(vc, c.dim, require_deepstack=False) if has_vision else None
         if type(max_seq) is not int or max_seq <= 0 or max_seq % TILE:
             raise ValueError(f"max_seq {max_seq!r} must be a positive multiple of {TILE}")
         if max_seq > c.indexer_budget:
@@ -3024,11 +3036,113 @@ class Qwen4Moe:
             streams = self.layers[i].prefill(streams, cos, sin, tokens=tokens, real_n=real_n)
         return streams
 
-    def prefill(self, tokens):
-        """Prefill prompt tokens and return the greedy next token id."""
+    def _check_mrope(self):
+        c = self.cfg
+        half = c.rotary // 2
+        if (
+            not c.mrope_interleaved
+            or not isinstance(c.sections, (tuple, list))
+            or len(c.sections) != 3
+            or any(type(n) is not int or n < 0 for n in c.sections)
+            or sum(c.sections) != half
+            or any(n and 3 * (n - 1) + axis >= half for axis, n in enumerate(c.sections) if axis)
+        ):
+            raise NotImplementedError("unsupported mrope_section for Qwen4 MoE vision input")
+
+    def image_inputs(self, tokens, image, observe=None):
+        """Encode one still image, splice its visual tokens and build 3D M-RoPE tables."""
+        import ttnn
+
+        if self.vision_cfg is None:
+            raise NotImplementedError("this export has no vision tower")
+        self._check_mrope()
+        image.validate(self.export.config, tokens)
+        if len(tokens) > self.max_seq:
+            raise ValueError("expanded image prompt exceeds max_seq")
+        c = self.vision_cfg
+        needs_table = not hasattr(self, "embedding")
+        if getattr(self, "n_chips", 1) == 1:
+            resident = vision_storage(c, 1, self.export) if self.tower is None else 0
+            if needs_table:
+                resident += 2 * self.cfg.vocab * self.cfg.dim
+            patches = aligned(image.grid[1] * image.grid[2])
+            vision_peak = patches * max(32 * c.width, 8 * aligned(c.hidden), 4 * 1536)
+            feature_bytes = 2 * aligned(image.count) * c.output
+            view = ttnn.get_memory_view(self.device, ttnn.BufferType.DRAM)
+            free = view.num_banks * view.total_bytes_free_per_bank
+            need = resident + feature_bytes + vision_peak
+            if need > free:
+                raise MemoryError(
+                    f"Qwen4 MoE vision needs {need} bytes, {free} bytes of DRAM free on "
+                    f"{info(self.device)}"
+                )
+        if self.tower is None:
+            self.tower = VisionTower(self.export, self.device, c, kernel=False)
+        if needs_table:
+            self.embedding = ttnn.as_tensor(
+                self.export.get(self.export.embed_name).to(torch.bfloat16),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        final, taps = self.tower(image, observe)
+        x = splice(self.embed(self.ids(tokens)), final, image.start)
+        del final
+        if observe:
+            observe("text splice", x)
+        positions, delta = image.positions(len(tokens))
+        return x, taps, image_rope(self, positions), delta
+
+    def finish_image_prefill(self, tokens, image, x, taps, rotary, delta):
+        """Run all Qwen4 MoE layers on spliced image+text embeddings and pick the first token."""
+        import ttnn
+
+        n = len(tokens)
+        streams = (x, *(ttnn.clone(x) for _ in range(self.cfg.hc_count - 1)))
+        for i in sorted(self.layers):
+            streams = self.layers[i].prefill(streams, *rotary, tokens=tokens, real_n=n)
+        for t in rotary:
+            ttnn.deallocate(t)
+        mixed = self.hc_mixer.prefill(streams)
+        for s in streams:
+            ttnn.deallocate(s)
+        row = ttnn.slice(mixed, [0, 0, n - 1, 0], [1, 1, n, self.cfg.dim])
+        out = self.greedy_normed(row, 1)[0]
+        ttnn.deallocate(mixed)
+        self.delta = delta
+        return out
+
+    def check_image_prefill(self, i, x, rotary, tokens):
+        """Run layer `i` image prefill on `[1, 1, T, 4*H]` with 3D M-RoPE."""
+        import ttnn
+
+        streams = _split_streams_prefill(x, self.cfg.hc_count, self.cfg.dim)
+        out_streams = self.layers[i].prefill(streams, *rotary, tokens=tokens, real_n=len(tokens))
+        out = ttnn.concat(list(out_streams), dim=3)
+        for s in out_streams:
+            ttnn.deallocate(s)
+        return out
+
+    def prefill(self, tokens, *, image=None):
+        """Prefill prompt tokens (and an optional still image) and return the greedy next token."""
         import ttnn
 
         self.release_trace()
+        self.delta = 0
+        if not tokens or len(tokens) > self.max_seq:
+            raise ValueError("prompt must contain 1..max_seq tokens")
+        if image is not None:
+            return self.finish_image_prefill(tokens, image, *self.image_inputs(tokens, image))
+        if self.vision_cfg is not None:
+            cfg = self.export.config
+            if cfg.get("video_token_id") in tokens:
+                raise NotImplementedError("video is unsupported")
+            if any(
+                cfg.get(k) in tokens
+                for k in ("image_token_id", "vision_start_token_id", "vision_end_token_id")
+            ):
+                raise ValueError("vision placeholders require an image")
         n = len(tokens)
         e = self.embed(self.ids(tokens))
         streams = (e, *(ttnn.clone(e) for _ in range(self.cfg.hc_count - 1)))

@@ -17,9 +17,9 @@ def aligned(n, multiple=32):
 
 
 class VisionConfig:
-    """The patch layout, full-attention blocks, axial rotation and ordered DeepStack taps."""
+    """The patch layout, full-attention blocks, axial rotation and optional DeepStack taps."""
 
-    def __init__(self, vc, text_width):
+    def __init__(self, vc, text_width, *, require_deepstack=True):
         for key, expected in {
             "in_channels": 3,
             "temporal_patch_size": 2,
@@ -66,15 +66,17 @@ class VisionConfig:
         self.hidden, self.output = vc["intermediate_size"], text_width
         indexes = vc.get("deepstack_visual_indexes")
         self.taps = tuple(indexes) if isinstance(indexes, (list, tuple)) else ()
+        bad_taps = len(self.taps) != 3 if require_deepstack else len(self.taps) not in (0, 3)
         if (
-            len(self.taps) != 3
+            bad_taps
             or any(type(i) is not int for i in self.taps)
             or tuple(sorted(set(self.taps))) != self.taps
-            or self.taps[0] < 0
-            or self.taps[-1] >= self.depth
+            or (self.taps and (self.taps[0] < 0 or self.taps[-1] >= self.depth))
         ):
             raise NotImplementedError(
                 "vision requires three distinct increasing DeepStack taps within the tower"
+                if require_deepstack
+                else "vision DeepStack taps must be empty or three distinct increasing indexes"
             )
         self.positions = vc["num_position_embeddings"]
         self.side = math.isqrt(self.positions)
@@ -138,17 +140,27 @@ def parameter_layout(value, shape, kind):
     return value.reshape(target)
 
 
-def pack_parameter(device, value, shape, kind):
-    """The same bf16 conversion for loading and checking, including the flattened patch kernel."""
+def matrix_format(export, name):
+    """Return the packed BFP format of a visual matrix when listed in tensix_pack.json, else bf16."""
+    records = getattr(export, "records", None)
+    if isinstance(records, dict) and name in records:
+        fmt = records[name].get("format", "bf16")
+        if fmt in ("bf16", "bfp8", "bfp4"):
+            return fmt
+    return "bf16"
+
+
+def pack_parameter(device, value, shape, kind, fmt="bf16", *, kernel=True):
+    """The same format conversion for loading and checking, including the flattened patch kernel."""
     import ttnn
 
     layout = parameter_layout(value, shape, kind)
     if kind == "matrix":
-        return (
-            ops.matrix(device, layout, "bf16")
-            if device is not None
-            else weights.pack(layout, "bf16")
-        )
+        if device is None:
+            return weights.pack(layout, fmt)
+        if kernel:
+            return ops.matrix(device, layout, fmt)
+        return ops.matrix(device, layout, fmt, kernel=False)
     return ttnn.as_tensor(
         layout,
         dtype=ttnn.bfloat16,
@@ -251,14 +263,18 @@ def _rotate(x, cos, sin):
 
 
 class VisionTower:
-    """The bf16 patch projection, position table, numbered blocks and four independent mergers."""
+    """The patch projection, position table, numbered blocks and patch merger(s)."""
 
-    def __init__(self, export, device, config):
+    def __init__(self, export, device, config, *, kernel=True):
         self.device, self.cfg = device, config
         self.weights = {}
+        self.formats = {}
         for name, shape, kind in parameters(config):
-            value = checked_value(export, "model.visual." + name, shape)
-            self.weights[name] = pack_parameter(device, value, shape, kind)
+            full = "model.visual." + name
+            value = checked_value(export, full, shape)
+            fmt = matrix_format(export, full) if kind == "matrix" else "bf16"
+            self.formats[name] = fmt
+            self.weights[name] = pack_parameter(device, value, shape, kind, fmt, kernel=kernel)
 
     def linear(self, x, name):
         import ttnn

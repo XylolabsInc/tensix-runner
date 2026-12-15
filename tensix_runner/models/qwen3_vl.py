@@ -11,7 +11,14 @@ from .. import kernels
 from ..device import info
 from ..export import ExportError
 from .qwen3 import Config, Qwen3
-from .qwen3_vl_vision import VisionConfig, VisionTower, aligned, parameters, storage_shape
+from .qwen3_vl_vision import (
+    VisionConfig,
+    VisionTower,
+    aligned,
+    matrix_format,
+    parameters,
+    storage_shape,
+)
 
 
 class TextConfig(Config):
@@ -163,13 +170,15 @@ def text_storage(export, c, layers, max_seq, head, banks):
     return total
 
 
-def vision_storage(c, banks):
+def vision_storage(c, banks, export=None):
     """Resident bytes of the visual shard including padded MLP, tiled biases and bank padding."""
+    per_tile = {"bf16": 2048, "bfp8": 1088, "bfp4": 576}
     total = 0
-    for _, shape, kind in parameters(c):
+    for name, shape, kind in parameters(c):
         dims = storage_shape(shape, kind)
         if kind == "matrix":
-            total += 2 * aligned(dims[0], banks * 32) * dims[1]
+            fmt = matrix_format(export, "model.visual." + name) if export is not None else "bf16"
+            total += aligned(dims[0], banks * 32) * dims[1] // 1024 * per_tile[fmt]
         elif kind == "tiled_vector":
             total += 2 * 32 * dims[-1]
         else:

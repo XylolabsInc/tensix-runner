@@ -862,6 +862,8 @@ class Qwen3:
         dev = self.device if device else None
         p = torch.tensor([pos], dtype=torch.int32)
         cur = ttnn.from_torch(p, dtype=ttnn.int32, device=dev)
+        if rope_pos is None and getattr(self, "delta", 0):
+            rope_pos = pos + self.delta
         if rope_pos is not None:
             p = torch.tensor([rope_pos], dtype=torch.int32)
         idx = ttnn.from_torch(
@@ -1185,6 +1187,7 @@ class Qwen3:
             if (
                 os.environ.get("TENSIX_TRACED_AUTO_ADVANCE", "1") != "0"
                 and getattr(type(self), "position", None) is Qwen3.position
+                and not getattr(self, "delta", 0)
                 and self.khead is not None
                 and hasattr(self.khead, "pick_device")
                 and len(self._trace_in) == 3

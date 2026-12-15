@@ -20,9 +20,14 @@ def _rows(t):
     return t.detach().reshape(-1, t.shape[-1]).clone()
 
 
-def reference(export, tokens, image, layers, decode):
+def reference(export, tokens, image, layers, decode, *, truncated=False):
     """Record full tower outputs, decoder inputs before norms, block outputs and greedy choices."""
-    model = pcc._hf_model(export).eval()
+    if export.model_type in ("qwen3_vl", "qwen3_vl_text"):
+        model = pcc._hf_model(export).eval()
+    else:
+        model = pcc._hf_model(
+            export, layers=layers if truncated and layers else None, multimodal=True
+        ).eval()
     vision = model.model.visual
     blocks = model.model.language_model.layers
     stages, inputs, outputs, logits = {}, {}, {}, []
@@ -42,7 +47,8 @@ def reference(export, tokens, image, layers, decode):
         return module.register_forward_hook(hook)
 
     # Block 0's input checks the splice. A following block sees the DeepStack addition.
-    read_inputs = {0, *layers, *(i + 1 for i in layers if i < 3)}
+    deepstack = getattr(vision, "deepstack_merger_list", ())
+    read_inputs = {0, *layers, *(i + 1 for i in layers if i < len(deepstack))}
     steps = []
     with ExitStack() as stack, torch.inference_mode():
 
@@ -53,11 +59,14 @@ def reference(export, tokens, image, layers, decode):
         record(vision.blocks[0], stages, "positioned patches", before=True)
         for i, block in enumerate(vision.blocks):
             record(block, stages, f"vision block {i}")
-        for i, merger in enumerate(vision.deepstack_merger_list):
+        for i, merger in enumerate(deepstack):
             record(merger, stages, f"tap {i}")
         record(vision.merger, stages, "final merger")
+        tail = getattr(model.model.language_model, "norm", None) or getattr(
+            model.model.language_model, "hyper_connection_mixer", None
+        )
         for i in read_inputs:
-            next_block = blocks[i] if i < len(blocks) else model.model.language_model.norm
+            next_block = blocks[i] if i < len(blocks) else tail
             record(next_block, inputs, i, before=True)
         for i in layers:
             record(blocks[i], outputs, i)
@@ -73,8 +82,17 @@ def reference(export, tokens, image, layers, decode):
             logits.append(result.logits[0, -1].detach().clone())
             steps.append((dict(inputs), dict(outputs)))
             ids = logits[-1].argmax().reshape(1, 1)
-            extra = {"cache": result.cache}
-    stages["text splice"] = steps[0][0][0]
+            cache = getattr(result, "cache", None)
+            extra = (
+                {"cache": cache}
+                if cache is not None
+                else {"past_key_values": result.past_key_values}
+            )
+    splice_ref = steps[0][0][0]
+    text_dim = export.text_config["hidden_size"]
+    if splice_ref.shape[-1] != text_dim and splice_ref.shape[-1] % text_dim == 0:
+        splice_ref = splice_ref[:, :text_dim]
+    stages["text splice"] = splice_ref
     return stages, steps, logits
 
 
@@ -82,7 +100,13 @@ def check_image(model, tokens, image, layers, decode, greedy, log):
     """Compare tower outputs and selected decoder layers on reference inputs."""
     import ttnn
 
-    stages, steps, logits = reference(model.export, tokens, image, layers, max(decode, greedy - 1))
+    truncated = not greedy and (
+        getattr(model.export, "is_qwen35_moe", False) or getattr(model.export, "is_qwen4_moe", False)
+    )
+    ref_kw = {"truncated": True} if truncated else {}
+    stages, steps, logits = reference(
+        model.export, tokens, image, layers, max(decode, greedy - 1), **ref_kw
+    )
     length = len(tokens)
     mask = torch.tensor(image.token_types(length), dtype=torch.bool)
     scores = {}
@@ -122,7 +146,11 @@ def check_image(model, tokens, image, layers, decode, greedy, log):
     want_tokens = [int(row.argmax()) for row in logits]
     for i in layers:
         inp, out = steps[0]
-        got = model.layers[i].prefill(pcc.to_device(model.device, inp[i]), *rotary)
+        inp_dev = pcc.to_device(model.device, inp[i])
+        if hasattr(model, "check_image_prefill"):
+            got = model.check_image_prefill(i, inp_dev, rotary, tokens)
+        else:
+            got = model.layers[i].prefill(inp_dev, *rotary)
         before = actual(got, length)
         split(f"layer {i} prefill", before, out[i])
         if i < len(taps):
@@ -155,7 +183,17 @@ def image_pcc(args):
     with ExitStack() as stack:
         export = Export(args.export)
         stack.callback(export.close)
-        tokens, image = image_prompt(export, "Describe this image.", args.image)
+        try:
+            tokens, image = image_prompt(export, "Describe this image.", args.image)
+        except ValueError as err:
+            if "no chat template" not in str(err):
+                raise
+            tokens, image = image_prompt(
+                export,
+                "<|vision_start|><|image_pad|><|vision_end|>Describe this image.",
+                args.image,
+                raw=True,
+            )
         if args.prefill is not None:
             if args.prefill > len(tokens) or args.prefill <= image.start + image.count:
                 raise ValueError(
@@ -169,7 +207,7 @@ def image_pcc(args):
         needed = len(tokens) + max(args.decode, args.greedy - 1)
         max_seq = args.max_seq
         if max_seq is None:
-            max_seq = needed
+            max_seq = -(-needed // 32) * 32
         elif max_seq < needed or max_seq % 32:
             raise SystemExit(f"--max-seq {max_seq} must be a multiple of 32 and at least {needed}")
         import ttnn

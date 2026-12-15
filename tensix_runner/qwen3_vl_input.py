@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
-"""Prepare one still image and its logical prompt rows for Qwen3-VL."""
+"""Prepare one still image and its logical prompt rows for Qwen3-VL, Qwen3.5 and Qwen4."""
 
 import json
 import math
@@ -14,7 +14,16 @@ from PIL import Image
 
 from . import generate
 
-MODEL_TYPES = ("qwen3_vl", "qwen3_vl_text")
+MODEL_TYPES = (
+    "qwen3_vl",
+    "qwen3_vl_text",
+    "qwen3_5",
+    "qwen3_5_text",
+    "qwen3_5_moe",
+    "qwen3_5_moe_text",
+    "qwen4_moe",
+    "qwen4_moe_text",
+)
 VIDEO_SUFFIXES = {".mp4", ".webm", ".mov", ".avi", ".mkv", ".mpeg", ".m4v"}
 AUDIO_SUFFIXES = {".wav", ".flac", ".mp3", ".aac", ".ogg", ".m4a"}
 
@@ -113,8 +122,20 @@ def image_prompt(export, prompt, files, *, raw=False, thinking=False):
     """Render the export's template (or a raw wrapper) and expand its one image placeholder."""
     if export.model_type not in MODEL_TYPES:
         raise NotImplementedError(f"{export.model_type} does not support image input")
+    if (
+        export.model_type not in ("qwen3_vl", "qwen3_vl_text")
+        and (
+            not export.config.get("vision_config")
+            or export.config.get("language_model_only") is True
+            or (
+                hasattr(export, "weight_map")
+                and "model.visual.patch_embed.proj.weight" not in export.weight_map
+            )
+        )
+    ):
+        raise NotImplementedError(f"{export.model_type} export has no vision tower")
     if len(files) != 1:
-        raise NotImplementedError("Qwen3-VL supports exactly one image")
+        raise NotImplementedError("Qwen vision supports exactly one image")
     items = [{"type": "image"}, {"type": "text", "text": prompt}]
     text = (
         prompt

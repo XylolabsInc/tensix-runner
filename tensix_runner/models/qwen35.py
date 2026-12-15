@@ -32,6 +32,8 @@ from ..device import info
 from ..kv import PagedKV
 from ..rope import HfRope, inv_freq
 from .qwen3 import TILE, head_for
+from .qwen3_vl import image_rope, splice, vision_storage
+from .qwen3_vl_vision import VisionConfig, VisionTower, aligned
 from .qwen35_moe import (
     MoeConfig,
     ShardedWeight,
@@ -53,9 +55,11 @@ class Config:
         self.heads = tc["num_attention_heads"]
         self.kv_heads = tc["num_key_value_heads"]
         self.head_dim = tc["head_dim"]
-        rp = tc.get("rope_parameters") or {}
+        rp = {**(tc.get("rope_scaling") or {}), **(tc.get("rope_parameters") or {})}
         self.theta = rp.get("rope_theta", tc.get("rope_theta", 1e7))
         self.rotary = int(self.head_dim * rp.get("partial_rotary_factor", 1.0))
+        self.mrope_interleaved = bool(rp.get("mrope_interleaved", False))
+        self.sections = rp.get("mrope_section")
         self.eps = tc["rms_norm_eps"]
         self.vocab = tc["vocab_size"]
         self.k_heads = tc["linear_num_key_heads"]
@@ -1190,7 +1194,15 @@ class Qwen35:
         self.export, self.device, self.max_seq = export, device, max_seq
         self.n_chips = chips(device)
         self.trace, self._trace = trace, None
+        self.tower, self.delta = None, 0
         self.cfg = c = Config(export.text_config, moe=export.is_qwen35_moe)
+        vc = export.config.get("vision_config")
+        has_vision = (
+            isinstance(vc, dict)
+            and export.config.get("language_model_only") is not True
+            and "model.visual.patch_embed.proj.weight" in getattr(export, "weight_map", ())
+        )
+        self.vision_cfg = VisionConfig(vc, c.dim, require_deepstack=False) if has_vision else None
         self.tp_chips = (
             self.n_chips
             if (self.n_chips > 1 and kernels.enabled() and os.environ.get("TENSIX_MESH_HEAD_SHARD", "1") != "0")
@@ -1267,6 +1279,121 @@ class Qwen35:
         for i in sorted(self.layers):
             x = self.layers[i].prefill(x, cos, sin, n)
         return x
+
+    def _check_mrope(self):
+        c = self.cfg
+        half = c.rotary // 2
+        if (
+            not c.mrope_interleaved
+            or not isinstance(c.sections, (tuple, list))
+            or len(c.sections) != 3
+            or any(type(n) is not int or n < 0 for n in c.sections)
+            or sum(c.sections) != half
+            or any(n and 3 * (n - 1) + axis >= half for axis, n in enumerate(c.sections) if axis)
+        ):
+            raise NotImplementedError("unsupported mrope_section for Qwen3.5 vision input")
+
+    def image_inputs(self, tokens, image, observe=None):
+        """Encode one still image, splice its visual tokens and build 3D M-RoPE tables."""
+        import ttnn
+
+        if self.vision_cfg is None:
+            raise NotImplementedError("this export has no vision tower")
+        self._check_mrope()
+        image.validate(self.export.config, tokens)
+        if len(tokens) > self.max_seq:
+            raise ValueError("expanded image prompt exceeds max_seq")
+        c = self.vision_cfg
+        needs_table = not hasattr(self, "embedding")
+        if getattr(self, "n_chips", 1) == 1:
+            resident = vision_storage(c, 1, self.export) if self.tower is None else 0
+            if needs_table:
+                resident += 2 * self.cfg.vocab * self.cfg.dim
+            patches = aligned(image.grid[1] * image.grid[2])
+            vision_peak = patches * max(32 * c.width, 8 * aligned(c.hidden), 4 * 1536)
+            feature_bytes = 2 * aligned(image.count) * c.output
+            view = ttnn.get_memory_view(self.device, ttnn.BufferType.DRAM)
+            free = view.num_banks * view.total_bytes_free_per_bank
+            need = resident + feature_bytes + vision_peak
+            if need > free:
+                raise MemoryError(
+                    f"Qwen3.5 vision needs {need} bytes, {free} bytes of DRAM free on "
+                    f"{info(self.device)}"
+                )
+        if self.tower is None:
+            self.tower = VisionTower(self.export, self.device, c, kernel=False)
+        if needs_table:
+            self.embedding = ttnn.as_tensor(
+                self.export.get(self.export.embed_name).to(torch.bfloat16),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        final, taps = self.tower(image, observe)
+        x = splice(self.embed(self.ids(tokens)), final, image.start)
+        del final
+        if observe:
+            observe("text splice", x)
+        positions, delta = image.positions(len(tokens))
+        return x, taps, image_rope(self, positions), delta
+
+    def finish_image_prefill(self, tokens, image, x, taps, rotary, delta):
+        """Run all Qwen3.5 layers on spliced image+text embeddings and pick the first token."""
+        import ttnn
+
+        n = len(tokens)
+        for i in sorted(self.layers):
+            x = self.layers[i].prefill(x, *rotary, n)
+            if i < len(taps):
+                x = splice(x, taps[i], image.start, add=True)
+                taps[i] = None
+        for t in rotary:
+            ttnn.deallocate(t)
+        last = n - 1
+        row = ttnn.slice(x, [0, 0, last, 0], [1, 1, last + 1, self.cfg.dim])
+        out = self.greedy(row, 1)[0]
+        ttnn.deallocate(x)
+        self.delta = delta
+        return out
+
+    def check_image_prefill(self, i, x, rotary, tokens):
+        """Run layer `i` image prefill with 3D M-RoPE and exact real-row count for GDN."""
+        return self.layers[i].prefill(x, *rotary, len(tokens))
+
+    def prefill_hidden(self, tokens):
+        """The prompt's KV rows and states, the greedy token after it, and the last layer's rows
+        [1, 1, T, dim] (before the final norm; the caller frees them)."""
+        import ttnn
+
+        self.release_trace()  # the prefill allocates: a live decode trace could overwrite it
+        self.delta = 0
+        x = self.prefill_layers(self.embed(self.ids(tokens)), len(tokens))
+        last = len(tokens) - 1
+        row = ttnn.slice(x, [0, 0, last, 0], [1, 1, last + 1, self.cfg.dim])
+        return self.greedy(row, 1)[0], x
+
+    def prefill(self, tokens, *, image=None):
+        import ttnn
+
+        self.release_trace()
+        self.delta = 0
+        if not tokens or len(tokens) > self.max_seq:
+            raise ValueError("prompt must contain 1..max_seq tokens")
+        if image is not None:
+            return self.finish_image_prefill(tokens, image, *self.image_inputs(tokens, image))
+        if self.vision_cfg is not None:
+            cfg = self.export.config
+            if cfg.get("video_token_id") in tokens:
+                raise NotImplementedError("video is unsupported")
+            if any(
+                cfg.get(k) in tokens
+                for k in ("image_token_id", "vision_start_token_id", "vision_end_token_id")
+            ):
+                raise ValueError("vision placeholders require an image")
+        out, x = self.prefill_hidden(tokens)
+        ttnn.deallocate(x)
+        return out
 
     def verify(self, tokens, pos):
         """Verify draft tokens using the dense family's recurrent state history."""
@@ -1388,27 +1515,6 @@ def _borrow():
         "check_decode",
     ):
         setattr(Qwen35, name, getattr(Qwen3, name))
-
-    def prefill_hidden(self, tokens):
-        """The prompt's KV rows and states, the greedy token after it, and the last layer's rows
-        [1, 1, T, dim] (before the final norm; the caller frees them)."""
-        import ttnn
-
-        self.release_trace()  # the prefill allocates: a live decode trace could overwrite it
-        x = self.prefill_layers(self.embed(self.ids(tokens)), len(tokens))
-        last = len(tokens) - 1
-        row = ttnn.slice(x, [0, 0, last, 0], [1, 1, last + 1, self.cfg.dim])
-        return self.greedy(row, 1)[0], x
-
-    def prefill(self, tokens):
-        import ttnn
-
-        out, x = self.prefill_hidden(tokens)
-        ttnn.deallocate(x)
-        return out
-
-    Qwen35.prefill_hidden = prefill_hidden
-    Qwen35.prefill = prefill
 
     def commit(self, a):
         """Keep the first a rows of the last verify (the attention layers' rows past them are
