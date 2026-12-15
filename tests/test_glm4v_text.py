@@ -466,3 +466,33 @@ def test_text_cli_and_worker_share_sampling(tmp_path, monkeypatch, capsys):
             assert reply["type"] == "done" and reply["n_new"] == 2
         worker.queued_ids["gen"] = 1
         assert worker._generate(bad)["type"] == "error"
+
+
+def test_glm4v_layer_rest_accepts_next_norm(monkeypatch):
+    """Qwen3Layer.decode forwards next_norm= to _rest; Glm4vLayer must accept it."""
+    import types
+
+    from tensix_runner import ops
+
+    ttnn = types.SimpleNamespace(
+        deallocate=lambda t: None,
+        add=lambda a, b: a + b,
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", ttnn)
+    monkeypatch.setattr(ops, "linear", lambda x, w, fid: x)
+    monkeypatch.setattr(ops, "rows", lambda x, n: x)
+    monkeypatch.setattr(ops, "fidelity_for", lambda fmt: fmt)
+    monkeypatch.setattr(glm4v_text, "rms_norm", lambda x, w, eps: x)
+
+    layer = glm4v_text.Glm4vLayer.__new__(glm4v_text.Glm4vLayer)
+    layer.model = types.SimpleNamespace(cfg=types.SimpleNamespace(eps=1e-5))
+    layer.wo = "wo"
+    layer.o_fmt = "bfp8"
+    layer.attn_out_norm = "an"
+    layer._mlp_rows = lambda m: m + 1.0
+
+    x = torch.ones(1, 1, 1, 4)
+    o = torch.ones(1, 1, 1, 4)
+    out = layer._rest(x, o, next_norm="unused")
+    assert torch.equal(out, torch.full((1, 1, 1, 4), 3.0))
+

@@ -320,7 +320,7 @@ class Glm4vLayer(Qwen2Layer):
     def _input_norm(self, x):
         return rms_norm(x, self.attn_norm, self.model.cfg.eps)
 
-    def _rest(self, x, o):
+    def _rest(self, x, o, *, next_norm=None):
         import ttnn
 
         c = self.model.cfg
