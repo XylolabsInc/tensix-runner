@@ -390,17 +390,23 @@ def from_export(cls, export, path, **kw):
     for remote code and fails on None."""
     if getattr(export, "records", None) is None:
         return cls.from_pretrained(path, **kw)
+    trust_remote_code = bool(kw.get("trust_remote_code", False))
     if "config" not in kw:
         from transformers import AutoConfig
 
-        kw["config"] = AutoConfig.from_pretrained(path, local_files_only=True)
+        cfg_kw = {"local_files_only": True}
+        if "trust_remote_code" in kw:
+            cfg_kw["trust_remote_code"] = kw["trust_remote_code"]
+        kw["config"] = AutoConfig.from_pretrained(path, **cfg_kw)
     kw.setdefault("local_files_only", True)
-    cls, kw["config"] = model_class(cls, kw["config"])
+    cls, kw["config"] = model_class(
+        cls, kw["config"], path=path, trust_remote_code=trust_remote_code
+    )
     state = {name: export.get(name) for name in export.weight_map}
     return cls.from_pretrained(None, state_dict=state, **kw)
 
 
-def model_class(cls, config):
+def model_class(cls, config, *, path=None, trust_remote_code=False):
     """(model class, config) for loading without a path, as Auto*.from_pretrained resolves them:
     an Auto class gives way to the config's own model class, and a text-only class takes the text
     part of a composite config (Qwen3.5's Qwen3_5Config keeps vocab_size in text_config)."""
@@ -408,10 +414,18 @@ def model_class(cls, config):
     if mapping is None:
         return cls, config
     if type(config) not in mapping:
-        raise NotImplementedError(
-            f"{type(config).__name__}: a packed export needs a transformers model class"
-        )
-    cls = mapping[type(config)]
+        auto_map = getattr(config, "auto_map", None) or {}
+        class_ref = auto_map.get(cls.__name__)
+        if class_ref and path is not None and trust_remote_code:
+            from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+            cls = get_class_from_dynamic_module(class_ref, str(path), local_files_only=True)
+        else:
+            raise NotImplementedError(
+                f"{type(config).__name__}: a packed export needs a transformers model class"
+            )
+    else:
+        cls = mapping[type(config)]
     text = getattr(config, "sub_configs", {}).get("text_config")
     if text is not None and getattr(cls, "config_class", None) is text:
         config = config.get_text_config()

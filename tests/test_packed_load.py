@@ -100,6 +100,67 @@ def test_packed_reference_takes_the_text_config_of_a_composite_config():
     )
 
 
+def test_packed_reference_loads_local_auto_map_with_trust_remote_code(tmp_path):
+    """Packed exports with custom `auto_map` modules (e.g. Flung) forward `trust_remote_code`
+    when building the CPU reference model, and refuse when `trust_remote_code` is false."""
+    transformers = pytest.importorskip("transformers")
+    from tensix_runner import pcc
+
+    src = tmp_path / "custom_packed"
+    src.mkdir()
+    (src / "configuration_dummy.py").write_text(
+        "from transformers import PretrainedConfig\n"
+        "class DummyConfig(PretrainedConfig):\n"
+        "    model_type = 'dummy_custom'\n"
+        "    def __init__(self, hidden_size=4, **kw):\n"
+        "        super().__init__(**kw)\n"
+        "        self.hidden_size = hidden_size\n"
+    )
+    (src / "modeling_dummy.py").write_text(
+        "import torch\n"
+        "from transformers import PreTrainedModel\n"
+        "from .configuration_dummy import DummyConfig\n"
+        "class DummyModel(PreTrainedModel):\n"
+        "    config_class = DummyConfig\n"
+        "    def __init__(self, config):\n"
+        "        super().__init__(config)\n"
+        "        self.proj = torch.nn.Linear(config.hidden_size, config.hidden_size, bias=False)\n"
+        "        self.post_init()\n"
+        "    def forward(self, x):\n"
+        "        return self.proj(x)\n"
+    )
+    (src / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "dummy_custom",
+                "hidden_size": 4,
+                "auto_map": {
+                    "AutoConfig": "configuration_dummy.DummyConfig",
+                    "AutoModel": "modeling_dummy.DummyModel",
+                },
+            }
+        )
+    )
+    weight = torch.eye(4, dtype=torch.bfloat16)
+
+    class FakePackedExport:
+        records = {"proj.weight": {"format": "bfp8"}}
+        weight_map = {"proj.weight": "model.safetensors"}
+
+        def get(self, name):
+            return weight
+
+    ex = FakePackedExport()
+    model = pcc.from_export(
+        transformers.AutoModel, ex, str(src), dtype=torch.float32, trust_remote_code=True
+    )
+    assert type(model).__name__ == "DummyModel"
+    x = torch.arange(4, dtype=torch.float32).unsqueeze(0)
+    assert torch.allclose(model(x), x)
+    with pytest.raises(NotImplementedError):
+        pcc.model_class(transformers.AutoModel, model.config, path=src, trust_remote_code=False)
+
+
 def test_qwen3_vl(vl_export, tmp_path):  # noqa: F811
     assert_twin(vl_export.root, tmp_path, at_pack=AT_PACK, at_least=4)
 
