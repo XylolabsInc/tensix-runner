@@ -16,7 +16,7 @@ from tensix_runner import cli, generate, ops, pcc, rope, serve_worker
 from tensix_runner.bfp import bfp, on_grid
 from tensix_runner.export import Export
 from tensix_runner.kv import SlidingKV
-from tensix_runner.models import FAMILIES, lfm3, load
+from tensix_runner.models import FAMILIES, check_modes, lfm3, load
 
 
 @pytest.fixture(params=[False, True], ids=["text", "omni"])
@@ -105,8 +105,92 @@ def test_text_export(tiny_lfm3):
         assert cfg.rope[lfm3.FULL] == (1e6, 8)
         assert cfg.rope[lfm3.SLIDING] == (1e4, 16)
         assert lfm3.suppressed_ids(ex.config) == ((62,) if prefix != "model." else ())
+        check_modes(ex, trace=True)
+        with pytest.raises(NotImplementedError, match="speculative"):
+            check_modes(ex, speculative=True)
     finally:
         ex.close()
+
+
+def test_lfm3_sliding_position_plan_and_trace_replay(monkeypatch):
+    # blocks=2 (64 positions): no rotation through pos 63, then rotates every 32 positions.
+    assert lfm3.Lfm3._sliding_position_plan(0, 2) == (0, 0, [0, 1])
+    assert lfm3.Lfm3._sliding_position_plan(63, 2) == (63, 0, [0, 1])
+    assert lfm3.Lfm3._sliding_position_plan(64, 2) == (32, 1, [1, 0])
+    assert lfm3.Lfm3._sliding_position_plan(95, 2) == (63, 1, [1, 0])
+    assert lfm3.Lfm3._sliding_position_plan(96, 2) == (32, 0, [0, 1])
+
+    copies = []
+    events = []
+
+    class FakeTensor:
+        def __init__(self, data, tag="h"):
+            self.data = data
+            self.tag = tag
+
+    fake_ttnn = SimpleNamespace(
+        int32="int32",
+        uint32="uint32",
+        ROW_MAJOR_LAYOUT="rm",
+        from_torch=lambda t, **kw: FakeTensor(t.clone(), "h"),
+        to_device=lambda t, dev: FakeTensor(t.data.clone(), "d"),
+        copy_host_to_device_tensor=lambda h, d: copies.append((h.data.tolist(), d)),
+        begin_trace_capture=lambda dev, cq_id=0: (events.append("begin"), 7)[1],
+        end_trace_capture=lambda dev, tid, cq_id=0: events.append(("end", tid)),
+        execute_trace=lambda dev, tid, cq_id=0, blocking=False: events.append(("exec", tid)),
+        release_trace=lambda dev, tid: events.append(("release", tid)),
+        deallocate=lambda t: None,
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
+
+    prepared = []
+    model = object.__new__(lfm3.Lfm3)
+    model.device = object()
+    model.max_seq = 128
+    model.trace = True
+    model._trace = None
+    model._trace_slide_phase = None
+    model.khead = None
+    model.seen = None
+    model.ropes = {lfm3.FULL: SimpleNamespace(prepare_table=prepared.append)}
+    model.layers = {0: SimpleNamespace(kind=lfm3.SLIDING, mixer=SimpleNamespace(kv=SimpleNamespace(blocks=2)))}
+    model.ids = lambda toks, device=True: FakeTensor(torch.tensor([toks], dtype=torch.int32))
+    model.position = lambda pos, device=True: (
+        FakeTensor(torch.tensor([pos], dtype=torch.int32)),
+        FakeTensor(torch.tensor([[pos]], dtype=torch.int32)),
+    )
+    step_calls = []
+
+    def fake_step(*args):
+        step_calls.append(len(args))
+        return FakeTensor(torch.tensor([10 + len(step_calls)]), "out")
+
+    model._decode_step_traced = fake_step
+    model._read_top1 = lambda t: int(t.data.reshape(-1)[0])
+
+    # Call 1 (pos 63, phase 0): warm eager step + trace capture.
+    assert model.decode(5, 63) == 11
+    assert prepared == [128]
+    assert step_calls == [5, 5]
+    assert events == ["begin", ("end", 7)]
+    assert copies == []
+
+    # Call 2 (pos 64, phase 1): phase changes -> copies 5 inputs (including slide_table).
+    assert model.decode(11, 64) == 12
+    assert len(copies) == 5
+    assert copies[4][0] == [[1, 0]]
+    assert events[-1] == ("exec", 7)
+
+    # Call 3 (pos 65, phase 1): same phase -> copies only 4 inputs (skips slide_table).
+    copies.clear()
+    assert model.decode(12, 65) == 12
+    assert len(copies) == 4
+    assert model._trace_slide_phase == 1
+
+    # release_trace resets both trace handle and cached sliding phase.
+    model.release_trace()
+    assert model._trace is None and model._trace_slide_phase is None
+    assert events[-1] == ("release", 7)
 
 
 def test_transformers_reference(tiny_lfm3):

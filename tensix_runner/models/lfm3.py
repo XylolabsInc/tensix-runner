@@ -6,11 +6,11 @@ import math
 
 import torch
 
-from .. import ops
+from .. import kernels, ops
 from ..device import info
 from ..export import ExportError
-from ..kv import PagedKV, SlidingKV
-from .qwen3 import Qwen3, Qwen3Layer, head_logits
+from ..kv import BLOCK, PagedKV, SlidingKV
+from .qwen3 import Qwen3, Qwen3Layer, head_for, head_logits
 
 CONV, FULL, SLIDING = "conv", "full_attention", "sliding_attention"
 TILE = ops.TILE
@@ -75,6 +75,8 @@ class Rotary:
         columns = ttnn.to_layout(ttnn.reshape(columns, (1, 1, 1, self.half)), ttnn.TILE_LAYOUT)
         freq = ttnn.reciprocal(ttnn.pow(float(theta), columns * (1.0 / head_dim)))
         self.freq = ttnn.where(ttnn.lt(columns, 2 * rotated), freq, 0.0)
+        self._cos_rows = self._sin_rows = None
+        self._table_len = 0
 
     def rows(self, start, n):
         import ttnn
@@ -87,16 +89,63 @@ class Rotary:
         sin = ttnn.typecast(ttnn.sin(angles), ttnn.bfloat16)
         return ttnn.concat([cos, cos], dim=-1), ttnn.concat([sin, sin], dim=-1)
 
+    def prepare_table(self, max_seq):
+        """Materialize [max_seq, head_dim] row-major cos/sin tables on the device for tracing."""
+        import ttnn
+
+        if self._table_len >= max_seq:
+            return
+        if self._cos_rows is not None:
+            ttnn.deallocate(self._cos_rows)
+            ttnn.deallocate(self._sin_rows)
+        cos, sin = self.rows(0, max_seq)
+        self._cos_rows = ttnn.to_layout(
+            ttnn.reshape(cos, (max_seq, 2 * self.half)), ttnn.ROW_MAJOR_LAYOUT
+        )
+        self._sin_rows = ttnn.to_layout(
+            ttnn.reshape(sin, (max_seq, 2 * self.half)), ttnn.ROW_MAJOR_LAYOUT
+        )
+        ttnn.deallocate(cos)
+        ttnn.deallocate(sin)
+        self._table_len = max_seq
+
+    def lookup(self, idx):
+        """Trace-safe row gather for a single device position index [1, 1] uint32."""
+        import ttnn
+
+        cos_e = ttnn.embedding(idx, self._cos_rows, layout=ttnn.TILE_LAYOUT)
+        sin_e = ttnn.embedding(idx, self._sin_rows, layout=ttnn.TILE_LAYOUT)
+        cos = ttnn.unsqueeze_to_4D(cos_e)
+        sin = ttnn.unsqueeze_to_4D(sin_e)
+        return cos, sin
+
 
 def _rotate(x, cos, sin):
     import ttnn
 
     half = x.shape[-1] // 2
-    x = ttnn.typecast(x, ttnn.float32)
-    turned = ttnn.concat([ttnn.neg(x[..., half:]), x[..., :half]], dim=-1)
-    straight = ttnn.multiply(x, ttnn.typecast(cos, ttnn.float32))
-    cross = ttnn.multiply(turned, ttnn.typecast(sin, ttnn.float32))
-    return ttnn.typecast(ttnn.add(straight, cross), ttnn.bfloat16)
+    xf = ttnn.typecast(x, ttnn.float32)
+    hi = xf[..., half:]
+    lo = xf[..., :half]
+    neg_hi = ttnn.neg(hi)
+    ttnn.deallocate(hi)
+    turned = ttnn.concat([neg_hi, lo], dim=-1)
+    ttnn.deallocate(neg_hi)
+    ttnn.deallocate(lo)
+    cf = ttnn.typecast(cos, ttnn.float32)
+    sf = ttnn.typecast(sin, ttnn.float32)
+    straight = ttnn.multiply(xf, cf)
+    ttnn.deallocate(xf)
+    ttnn.deallocate(cf)
+    cross = ttnn.multiply(turned, sf)
+    ttnn.deallocate(turned)
+    ttnn.deallocate(sf)
+    added = ttnn.add(straight, cross)
+    ttnn.deallocate(straight)
+    ttnn.deallocate(cross)
+    out = ttnn.typecast(added, ttnn.bfloat16)
+    ttnn.deallocate(added)
+    return out
 
 
 def _norm_weight(device, w):
@@ -115,7 +164,10 @@ def _norm(x, gamma, eps, mc=None):
     import ttnn
 
     # The normalized activation rounds to BF16 before it is multiplied by gamma.
-    return ttnn.multiply(ops.rms_norm(x, None, eps, mc), gamma, memory_config=mc)
+    normed = ops.rms_norm(x, None, eps, mc)
+    out = ttnn.multiply(normed, gamma, memory_config=mc)
+    ttnn.deallocate(normed)
+    return out
 
 
 def suppressed_ids(config):
@@ -157,7 +209,17 @@ class ShortConv:
             )
             for tap in taps.to(torch.bfloat16)
         ]
-        self.history = None
+        self._hist_tiles = [
+            ttnn.zeros(
+                (1, 1, 1, cfg.dim),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for _ in range(cfg.taps - 1)
+        ]
+        self._has_history = False
         self.pad = (
             ttnn.zeros(
                 (1, 1, cfg.taps - 1, cfg.dim),
@@ -169,30 +231,115 @@ class ShortConv:
             else None
         )
 
-    def _step(self, h, real_rows, history):
+    @property
+    def history(self):
         import ttnn
 
-        n, d = h.shape[-2], self.dim
-        projected = ops.linear(h, self.in_proj, ops.fidelity_for(self.fmt_in))
-        b, c, x = (projected[..., start : start + d] for start in (0, d, 2 * d))
-        u = ttnn.to_layout(ttnn.multiply(b, x), ttnn.ROW_MAJOR_LAYOUT)
-        source = u if history is None else ttnn.concat([history, u], dim=2)
-        acc = None
-        for j, tap in enumerate(self.taps):
-            rows = ttnn.to_layout(source[..., j : j + n, :], ttnn.TILE_LAYOUT)
-            term = ttnn.multiply(ttnn.typecast(rows, ttnn.float32), tap)
-            acc = term if acc is None else ttnn.add(acc, term)
-        # Store the last K-1 projected B*x rows, excluding right padding from the prompt.
-        if self.pad is not None:
-            self.history = source[..., real_rows : real_rows + len(self.taps) - 1, :]
-        mixed = ttnn.multiply(c, ttnn.typecast(acc, ttnn.bfloat16))
-        return ops.linear(mixed, self.out_proj, ops.fidelity_for(self.fmt_out))
+        if not self._has_history or not self._hist_tiles:
+            return None
+        rows = [ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT) for t in self._hist_tiles]
+        if len(rows) == 1:
+            return rows[0]
+        out = ttnn.concat(rows, dim=2)
+        for r in rows:
+            ttnn.deallocate(r)
+        return out
 
     def prefill(self, h, n, rotary):
-        return self._step(h, n, self.pad)
+        import ttnn
 
-    def decode(self, h, pos, rotary, mcs):
-        return self._step(h, 1, self.history if self.history is not None else self.pad)
+        rows, d = h.shape[-2], self.dim
+        projected = ops.linear(h, self.in_proj, ops.fidelity_for(self.fmt_in))
+        b, c, x = (projected[..., start : start + d] for start in (0, d, 2 * d))
+        ttnn.deallocate(projected)
+        bx = ttnn.multiply(b, x)
+        ttnn.deallocate(b)
+        ttnn.deallocate(x)
+        u = ttnn.to_layout(bx, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(bx)
+        source = u if self.pad is None else ttnn.concat([self.pad, u], dim=2)
+        if source is not u:
+            ttnn.deallocate(u)
+        acc = None
+        for j, tap in enumerate(self.taps):
+            sl = source[..., j : j + rows, :]
+            tile_rows = ttnn.to_layout(sl, ttnn.TILE_LAYOUT)
+            ttnn.deallocate(sl)
+            rf = ttnn.typecast(tile_rows, ttnn.float32)
+            ttnn.deallocate(tile_rows)
+            term = ttnn.multiply(rf, tap)
+            ttnn.deallocate(rf)
+            if acc is None:
+                acc = term
+            else:
+                nxt = ttnn.add(acc, term)
+                ttnn.deallocate(acc)
+                ttnn.deallocate(term)
+                acc = nxt
+        # Store the last K-1 projected B*x rows, excluding right padding from the prompt.
+        for j, dst in enumerate(self._hist_tiles):
+            row = source[..., n + j : n + j + 1, :]
+            tile_row = ttnn.to_layout(row, ttnn.TILE_LAYOUT)
+            ttnn.deallocate(row)
+            ttnn.copy(tile_row, dst)
+            ttnn.deallocate(tile_row)
+        self._has_history = bool(self._hist_tiles)
+        ttnn.deallocate(source)
+        acc_bf16 = ttnn.typecast(acc, ttnn.bfloat16)
+        ttnn.deallocate(acc)
+        mixed = ttnn.multiply(c, acc_bf16)
+        ttnn.deallocate(c)
+        ttnn.deallocate(acc_bf16)
+        out = ops.linear(mixed, self.out_proj, ops.fidelity_for(self.fmt_out))
+        ttnn.deallocate(mixed)
+        return out
+
+    def decode(self, h, pos, rotary, mcs, *, page_table=None):
+        import ttnn
+
+        d = self.dim
+        projected = ops.rows(ops.linear(h, self.in_proj, ops.fidelity_for(self.fmt_in)), 1)
+        b, c, x = (projected[..., start : start + d] for start in (0, d, 2 * d))
+        ttnn.deallocate(projected)
+        u = ttnn.multiply(b, x)
+        ttnn.deallocate(b)
+        ttnn.deallocate(x)
+        acc = None
+        for j, hist in enumerate(self._hist_tiles):
+            hf = ttnn.typecast(hist, ttnn.float32)
+            term = ttnn.multiply(hf, self.taps[j])
+            ttnn.deallocate(hf)
+            if acc is None:
+                acc = term
+            else:
+                nxt = ttnn.add(acc, term)
+                ttnn.deallocate(acc)
+                ttnn.deallocate(term)
+                acc = nxt
+        uf = ttnn.typecast(u, ttnn.float32)
+        last = ttnn.multiply(uf, self.taps[-1])
+        ttnn.deallocate(uf)
+        if acc is None:
+            acc = last
+        else:
+            nxt = ttnn.add(acc, last)
+            ttnn.deallocate(acc)
+            ttnn.deallocate(last)
+            acc = nxt
+        if self._hist_tiles:
+            for j in range(len(self._hist_tiles) - 1):
+                ttnn.copy(self._hist_tiles[j + 1], self._hist_tiles[j])
+            ttnn.copy(u, self._hist_tiles[-1])
+            self._has_history = True
+        ttnn.deallocate(u)
+        acc_bf16 = ttnn.typecast(acc, ttnn.bfloat16)
+        ttnn.deallocate(acc)
+        mixed = ttnn.multiply(c, acc_bf16)
+        ttnn.deallocate(c)
+        ttnn.deallocate(acc_bf16)
+        out = ops.rows(ops.linear(mixed, self.out_proj, ops.fidelity_for(self.fmt_out)), 1)
+        ttnn.deallocate(mixed)
+        return out
 
 
 class Attention(Qwen3Layer):
@@ -225,50 +372,99 @@ class Attention(Qwen3Layer):
     def _project_out(self, h, joined):
         import ttnn
 
-        gate = ttnn.sigmoid(ops.linear(h, self.gate))
-        gate = ttnn.repeat_interleave(gate, self.model.cfg.head_dim, dim=-1)
-        return ops.linear(ttnn.multiply(joined, gate), self.wo, ops.fidelity_for(self.o_fmt))
+        g_lin = ops.linear(h, self.gate)
+        gate = ttnn.sigmoid(g_lin)
+        ttnn.deallocate(g_lin)
+        gate_exp = ttnn.repeat_interleave(gate, self.model.cfg.head_dim, dim=-1)
+        ttnn.deallocate(gate)
+        scaled = ttnn.multiply(joined, gate_exp)
+        ttnn.deallocate(gate_exp)
+        out = ops.rows(ops.linear(scaled, self.wo, ops.fidelity_for(self.o_fmt)), h.shape[-2])
+        ttnn.deallocate(scaled)
+        return out
 
     def _head_norm(self, x, w, decode):
         import ttnn
 
-        mc = ttnn.L1_MEMORY_CONFIG if decode else ttnn.DRAM_MEMORY_CONFIG
-        return _norm(ttnn.to_memory_config(x, mc), w, self.model.cfg.eps, mc)
+        if not decode:
+            return _norm(x, w, self.model.cfg.eps, ttnn.DRAM_MEMORY_CONFIG)
+        x_mc = ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG)
+        out = _norm(x_mc, w, self.model.cfg.eps, ttnn.L1_MEMORY_CONFIG)
+        ttnn.deallocate(x_mc)
+        return out
 
     def _rotate(self, x, cos, sin, decode):
         # Explicit FP32 products and sum, rounded together as in Liquid's reference.
         return _rotate(x, cos, sin)
 
     def prefill(self, h, n, rotary):
+        import ttnn
+
         cfg = self.model.cfg
         qkv = self._project_qkv(h)
         q, k, v = ops.split_qkv(qkv, cfg.heads, cfg.kv_heads)
-        q, k = self._rotate_qk(q, k, *rotary, False)
+        ttnn.deallocate(qkv)
+        q_rot, k_rot = self._rotate_qk(q, k, *rotary, False)
+        ttnn.deallocate(q)
+        ttnn.deallocate(k)
         if self.window is None:
-            self.kv.fill(k, v)
+            self.kv.fill(k_rot, v)
         else:
-            self.kv.fill(k, v, n)
-        a = self._sdpa(q, k, v)
-        return self._project_out(h, ops.join_heads(a))
+            self.kv.fill(k_rot, v, n)
+        a = self._sdpa(q_rot, k_rot, v)
+        ttnn.deallocate(q_rot)
+        ttnn.deallocate(k_rot)
+        ttnn.deallocate(v)
+        joined = ops.join_heads(a)
+        ttnn.deallocate(a)
+        out = self._project_out(h, joined)
+        ttnn.deallocate(joined)
+        return out
 
-    def decode(self, h, pos, rotary, mcs):
+    def decode(self, h, pos, rotary, mcs, *, page_table=None):
         import ttnn
 
         cfg = self.model.cfg
         qkv = ops.rows(self._project_qkv(h, decode=True), 1)
         q, k, v = ops.split_qkv(qkv, cfg.heads, cfg.kv_heads, mcs["heads"])
-        q, k = self._rotate_qk(q, k, *rotary, True)
-        q = ttnn.to_memory_config(q, mcs["heads"])
-        k = ttnn.to_memory_config(k, mcs["heads"])
-        pos, pages = (pos, None) if self.window is None else self.kv.decode_position(pos)
-        cur = ttnn.from_torch(torch.tensor([pos], dtype=torch.int32), device=self.model.device)
-        self.kv.update(k, v, cur, page_table=pages)
+        ttnn.deallocate(qkv)
+        q_n = self._head_norm(q, self.q_norm, True)
+        k_n = self._head_norm(k, self.k_norm, True)
+        ttnn.deallocate(q)
+        ttnn.deallocate(k)
+        q_rot = self._rotate(q_n, *rotary, True)
+        k_rot = self._rotate(k_n, *rotary, True)
+        ttnn.deallocate(q_n)
+        ttnn.deallocate(k_n)
+        q_sh = ttnn.to_memory_config(q_rot, mcs["heads"])
+        k_sh = ttnn.to_memory_config(k_rot, mcs["heads"])
+        ttnn.deallocate(q_rot)
+        ttnn.deallocate(k_rot)
+        if isinstance(pos, int):
+            rel, pages = (pos, None) if self.window is None else self.kv.decode_position(pos)
+            cur = ttnn.from_torch(torch.tensor([rel], dtype=torch.int32), device=self.model.device)
+            own_cur = True
+        else:
+            cur, pages = pos, page_table
+            own_cur = False
+        self.kv.update(k_sh, v, cur, page_table=pages)
+        ttnn.deallocate(k_sh)
+        ttnn.deallocate(v)
         a = self.kv.attend(
-            q, cur, cfg.attention_scale, ops.compute_config(), window=self.window, page_table=pages
+            q_sh, cur, cfg.attention_scale, ops.compute_config(), window=self.window, page_table=pages
         )
-        joined = ops.join_heads(ttnn.to_memory_config(a, mcs["sdpa_out"]), cfg.heads)
-        joined = ops.rows(ttnn.to_memory_config(joined, ttnn.DRAM_MEMORY_CONFIG), 1)
-        return self._project_out(h, joined)
+        ttnn.deallocate(q_sh)
+        if own_cur:
+            ttnn.deallocate(cur)
+        a_sdpa = ttnn.to_memory_config(a, mcs["sdpa_out"])
+        ttnn.deallocate(a)
+        joined_sh = ops.join_heads(a_sdpa, cfg.heads)
+        ttnn.deallocate(a_sdpa)
+        joined = ops.rows(ttnn.to_memory_config(joined_sh, ttnn.DRAM_MEMORY_CONFIG), 1)
+        ttnn.deallocate(joined_sh)
+        out = self._project_out(h, joined)
+        ttnn.deallocate(joined)
+        return out
 
 
 class Layer:
@@ -291,25 +487,46 @@ class Layer:
             [ex.formats[i, name] for name in names],
         )
 
-    def _run(self, x, mix, *args, record_mixer=None):
+    def _run(self, x, mix, *args, record_mixer=None, **kw):
         import ttnn
 
-        a = mix(_norm(x, self.operator_norm, self.eps), *args)
+        n = x.shape[-2]
+        h_op = _norm(x, self.operator_norm, self.eps)
+        a = ops.rows(mix(h_op, *args, **kw), n)
+        ttnn.deallocate(h_op)
         if record_mixer is not None:
             record_mixer(a)
         if self.post_operator is not None:
-            a = _norm(a, self.post_operator, self.eps)
+            a_post = _norm(a, self.post_operator, self.eps)
+            ttnn.deallocate(a)
+            a = a_post
         mid = ttnn.add(x, a)
-        f = self.ffn(_norm(mid, self.ffn_norm, self.eps))
+        ttnn.deallocate(a)
+        h_ffn = _norm(mid, self.ffn_norm, self.eps)
+        f = ops.rows(self.ffn(h_ffn), n)
+        ttnn.deallocate(h_ffn)
         if self.post_ffn is not None:
-            f = _norm(f, self.post_ffn, self.eps)
-        return ttnn.add(mid, f)
+            f_post = _norm(f, self.post_ffn, self.eps)
+            ttnn.deallocate(f)
+            f = f_post
+        out = ttnn.add(mid, f)
+        ttnn.deallocate(mid)
+        ttnn.deallocate(f)
+        return out
 
     def prefill(self, x, n, rotary, *, record_mixer=None):
         return self._run(x, self.mixer.prefill, n, rotary, record_mixer=record_mixer)
 
-    def decode(self, x, pos, rotary, mcs, *, record_mixer=None):
-        return self._run(x, self.mixer.decode, pos, rotary, mcs, record_mixer=record_mixer)
+    def decode(self, x, pos, rotary, mcs, *, record_mixer=None, page_table=None):
+        return self._run(
+            x,
+            self.mixer.decode,
+            pos,
+            rotary,
+            mcs,
+            record_mixer=record_mixer,
+            page_table=page_table,
+        )
 
 
 class Lfm3(Qwen3):
@@ -318,8 +535,6 @@ class Lfm3(Qwen3):
     ):
         import ttnn
 
-        if trace:
-            raise NotImplementedError("LFM3 uses eager decode")
         self.cfg = cfg = Config(export.text_config)
         if window is not None:
             if type(window) is not int or window < 1:
@@ -330,7 +545,8 @@ class Lfm3(Qwen3):
                 f"LFM3 max_seq must be a multiple of {TILE} within {cfg.max_positions}"
             )
         self.export, self.device, self.max_seq = export, device, max_seq
-        self.trace, self._trace = False, None
+        self.trace, self._trace = trace, None
+        self._trace_slide_phase = None
         ids = range(cfg.layers) if layers is None else sorted(set(layers))
         self.layers = {i: Layer(self, i) for i in ids}
         self.ropes = {
@@ -338,6 +554,9 @@ class Lfm3(Qwen3):
             for kind, rope in cfg.rope.items()
             if any(layer.kind == kind for layer in self.layers.values())
         }
+        if trace:
+            for rope in self.ropes.values():
+                rope.prepare_table(max_seq)
         self._mcs = {}
         self.mcs = self.decode_configs()
         self.head = self.khead = self.allowed = None
@@ -353,9 +572,6 @@ class Lfm3(Qwen3):
             self.final_norm = _norm_weight(
                 device, export.get(f"{export.prefix}embedding_norm.weight")
             )
-            self.head = ops.matrix(
-                device, export.get(export.head_name), export.head_format, kernel=False
-            )
             banned = suppressed_ids(export.config)
             if banned:
                 allowed = torch.ones((1, 1, 1, cfg.vocab), dtype=torch.bfloat16)
@@ -366,6 +582,12 @@ class Lfm3(Qwen3):
                     layout=ttnn.TILE_LAYOUT,
                     device=device,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+            if kernels.enabled() and self.allowed is None:
+                self.head, self.khead = head_for(self, export, device)
+            else:
+                self.head = ops.matrix(
+                    device, export.get(export.head_name), export.head_format, kernel=False
                 )
 
     def check_context(self, positions):
@@ -418,7 +640,7 @@ class Lfm3(Qwen3):
                     *rope_rows,
                 )
             )
-        if self.head is not None:
+        if self.head is not None or getattr(self, "khead", None) is not None:
             phases.append((h, tile_bytes(cfg.vocab, length=1), tile_bytes(cfg.vocab, length=1)))
         view = ttnn.get_memory_view(self.device, ttnn.BufferType.DRAM)
         required = max(map(sum, phases))
@@ -459,22 +681,147 @@ class Lfm3(Qwen3):
         rotary = None if rope is None else rope.rows(p, 1)
         return layer.decode(x, p, rotary, self.mcs, record_mixer=record_mixer)
 
+    def _norm_final(self, x):
+        return _norm(x, self.final_norm, self.cfg.eps)
+
+    def _top1(self, x):
+        import ttnn
+
+        if self.allowed is None:
+            return super()._top1(x)
+        h = self._norm_final(x)
+        logits = head_logits(self, h)
+        ttnn.deallocate(h)
+        masked = ttnn.where(self.allowed, logits, float("-inf"))
+        ttnn.deallocate(logits)
+        rm = ttnn.to_layout(masked, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(masked)
+        top = ttnn.argmax(rm, dim=3)
+        ttnn.deallocate(rm)
+        return top
+
+    def _sliding_blocks(self):
+        for layer in self.layers.values():
+            if layer.kind == SLIDING:
+                return layer.mixer.kv.blocks
+        return None
+
+    @staticmethod
+    def _sliding_position_plan(pos, blocks):
+        first = max(0, pos // BLOCK + 1 - blocks)
+        rel = pos - first * BLOCK
+        phase = first % blocks
+        ids = [(phase + i) % blocks for i in range(blocks)]
+        return rel, phase, ids
+
+    def _decode_step_traced(self, ids, idx, full_cur, slide_cur=None, slide_table=None):
+        import ttnn
+
+        x = self.embed(ids, rows=1)
+        rotary = {kind: rope.lookup(idx) for kind, rope in self.ropes.items()}
+        for layer in self.layers.values():
+            if layer.kind == SLIDING:
+                pos_arg, pt_arg = slide_cur, slide_table
+            else:
+                pos_arg, pt_arg = full_cur, None
+            nxt = layer.decode(x, pos_arg, rotary.get(layer.kind), self.mcs, page_table=pt_arg)
+            ttnn.deallocate(x)
+            x = nxt
+        for cos, sin in rotary.values():
+            ttnn.deallocate(cos)
+            ttnn.deallocate(sin)
+        top = self._top1(x)
+        ttnn.deallocate(x)
+        return top
+
+    def decode_traced(self, token, pos):
+        """Trace-replayed greedy decode over ShortConv, full attention, and sliding attention."""
+        import ttnn
+
+        if self.khead is not None and not hasattr(self.khead, "pick_device"):
+            raise NotImplementedError("--trace with --kernels: this head does not support trace")
+        for rope in self.ropes.values():
+            rope.prepare_table(self.max_seq)
+        slide_blocks = self._sliding_blocks()
+        ids_h = self.ids([token], device=False)
+        full_cur_h, idx_h = self.position(pos, device=False)
+        if slide_blocks is not None:
+            rel, phase, page_ids = self._sliding_position_plan(pos, slide_blocks)
+            slide_cur_h = ttnn.from_torch(torch.tensor([rel], dtype=torch.int32))
+            slide_table_h = ttnn.from_torch(
+                torch.tensor([page_ids], dtype=torch.int32),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+            )
+        else:
+            phase = slide_cur_h = slide_table_h = None
+
+        if self._trace is None:
+            host = [ids_h, idx_h, full_cur_h]
+            if slide_blocks is not None:
+                host.extend([slide_cur_h, slide_table_h])
+            self._trace_in = [ttnn.to_device(h, self.device) for h in host]
+            self._trace_slide_phase = phase
+            top = self._decode_step_traced(*self._trace_in)
+            out = self._read_top1(top)
+            if self.khead is None:
+                ttnn.deallocate(top)
+            tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+            self._trace_out = self._decode_step_traced(*self._trace_in)
+            ttnn.end_trace_capture(self.device, tid, cq_id=0)
+            self._trace = tid
+            return out
+
+        ttnn.copy_host_to_device_tensor(ids_h, self._trace_in[0])
+        ttnn.copy_host_to_device_tensor(idx_h, self._trace_in[1])
+        ttnn.copy_host_to_device_tensor(full_cur_h, self._trace_in[2])
+        if slide_blocks is not None:
+            ttnn.copy_host_to_device_tensor(slide_cur_h, self._trace_in[3])
+            if phase != self._trace_slide_phase:
+                ttnn.copy_host_to_device_tensor(slide_table_h, self._trace_in[4])
+                self._trace_slide_phase = phase
+        ttnn.execute_trace(self.device, self._trace, cq_id=0, blocking=False)
+        return self._read_top1(self._trace_out)
+
+    def release_trace(self):
+        super().release_trace()
+        self._trace_slide_phase = None
+
     def _pick(self, x, sampling, position):
         import ttnn
 
-        logits = head_logits(self, _norm(x, self.final_norm, self.cfg.eps))
+        if sampling is None and self.allowed is None and self.khead is not None:
+            return self.greedy(x, 1)[0]
+        if self.head is None:
+            self.head = ops.matrix(
+                self.device,
+                self.export.get(self.export.head_name),
+                self.export.head_format,
+                kernel=False,
+            )
+        h = self._norm_final(x)
+        logits = head_logits(self, h)
+        ttnn.deallocate(h)
         if self.allowed is not None:
-            logits = ttnn.where(self.allowed, logits, float("-inf"))
+            masked = ttnn.where(self.allowed, logits, float("-inf"))
+            ttnn.deallocate(logits)
+            logits = masked
         if sampling is not None:
             from ..generate import sample_logits
 
             logits = sample_logits(logits, sampling, position, seen=self.seen)
-        top = ttnn.argmax(ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT), dim=3)
-        return int(ttnn.to_torch(top).reshape(-1)[0])
+        rm = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(logits)
+        top = ttnn.argmax(rm, dim=3)
+        ttnn.deallocate(rm)
+        out = int(ttnn.to_torch(top).reshape(-1)[0])
+        ttnn.deallocate(top)
+        return out
 
     def prefill(self, tokens, *, sampling=None):
         import ttnn
 
+        self.release_trace()
         n = len(tokens)
         self._check_prefill(n, {layer.kind for layer in self.layers.values()})
         self.seen = None
@@ -489,12 +836,25 @@ class Lfm3(Qwen3):
             )
             self.seen = mark_seen(mask, tokens)
         x = self.prefill_layers(self.embed(self.ids(tokens)), n)
-        return self._pick(x[..., n - 1 : n, :], sampling, n - 1)
+        row = x[..., n - 1 : n, :]
+        out = self._pick(row, sampling, n - 1)
+        if row is not x:
+            ttnn.deallocate(row)
+        ttnn.deallocate(x)
+        return out
 
     def decode(self, token, pos, *, sampling=None):
+        import ttnn
+
+        if self.trace and sampling is None and self.seen is None:
+            return self.decode_traced(token, pos)
+        if self._trace is not None:
+            self.release_trace()
         if self.seen is not None:
             from ..generate import mark_seen
 
             self.seen = mark_seen(self.seen, [token])
         x = self.decode_layers(self.embed(self.ids([token]), rows=1), pos)
-        return self._pick(x, sampling, pos)
+        out = self._pick(x, sampling, pos)
+        ttnn.deallocate(x)
+        return out

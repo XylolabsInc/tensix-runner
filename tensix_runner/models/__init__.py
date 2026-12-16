@@ -64,7 +64,12 @@ def check_modes(export, *, trace=False, speculative=False):
     """Check requested execution modes before opening a device or rendering a prompt."""
     if (trace or speculative) and getattr(export, "model_type", None) == "z_image_turbo":
         raise NotImplementedError("Z-Image-Turbo supports eager caption prefill")
-    if speculative and getattr(export, "model_type", None) in ("gpt_oss", "minicpm5_moe", "flung"):
+    if speculative and getattr(export, "model_type", None) in (
+        "gpt_oss",
+        "minicpm5_moe",
+        "flung",
+        "lfm3",
+    ):
         raise NotImplementedError(f"{export.model_type}: speculative decode and MTP")
     if (trace or speculative) and getattr(export, "model_type", None) == "chronos3":
         raise NotImplementedError("Chronos-3 supports raw singleton forecasting")
@@ -91,7 +96,6 @@ def check_modes(export, *, trace=False, speculative=False):
         raise NotImplementedError(f"granite_speech: {mode}")
     if (trace or speculative) and getattr(export, "model_type", None) in (
         "gigachat4",
-        "lfm3",
         "glm4v",
         "glm4v_text",
         "inkling2_loop",
