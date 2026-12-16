@@ -27,7 +27,7 @@ def reference(export, waveform, language, stack, layers, decode, greedy=0):
     ).eval()
     extractor = WhisperFeatureExtractor.from_pretrained(export.root, local_files_only=True)
     features = extractor(waveform.mean(1), sampling_rate=RATE, return_tensors="pt").input_features
-    g = Generation(settings(export.root, "generation_config.json"))
+    g = Generation(settings(export.root, "generation_config.json"), export.speech_config.vocab)
     blocks = getattr(model.model, stack).layers
     captured = {i: [] for i in layers}
 

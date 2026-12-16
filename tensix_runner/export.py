@@ -299,7 +299,7 @@ class Export:
             from .models.whisper_config import Config, declarations, frontend
 
             self.speech_config = Config.read(self.config)
-            frontend(self.root)
+            frontend(self.root, self.speech_config.mel_bins)
             self.speech_formats = declarations(self, self.speech_config)
         if model_type == "granite_speech":
             from .models.granite_speech import layer_formats

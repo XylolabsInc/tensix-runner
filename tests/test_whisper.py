@@ -311,8 +311,9 @@ def host_ops(monkeypatch):
     return backend
 
 
+@pytest.mark.parametrize("mel_bins", [80, 128])
 @pytest.mark.parametrize("signal", ["silence", "edges", "tone"])
-def test_features_match_fft(host_ops, signal):
+def test_features_match_fft(host_ops, mel_bins, signal):
     tf = pytest.importorskip("transformers")
 
     def gather_frames(source, dim, indices):
@@ -329,20 +330,51 @@ def test_features_match_fft(host_ops, signal):
     if signal == "tone":
         x[:, 1] = np.sin(2 * np.pi * 437 * np.arange(audio.WINDOW) / audio.RATE)
     expected = (
-        tf.WhisperFeatureExtractor(feature_size=128)(
+        tf.WhisperFeatureExtractor(feature_size=mel_bins)(
             x.mean(1), sampling_rate=16000, return_tensors="pt"
         )
         .input_features[0]
         .T
     )
-    got = audio.Features(None, 384)(x)
-    assert got.shape == expected.shape == (3000, 128)
+    got = audio.Features(None, 384, mel_bins=mel_bins)(x)
+    assert got.shape == expected.shape == (3000, mel_bins)
     if signal == "silence":
         torch.testing.assert_close(got, torch.full_like(got, -1.5))
     else:
         assert pcc(got, expected) > 0.9999
         boundary = [0, 1, 3, 4, 383, 384, 2998, 2999]
         torch.testing.assert_close(got[boundary], expected[boundary], atol=0.002, rtol=0.001)
+
+
+@pytest.mark.parametrize(
+    "dim,heads,enc,dec,mel,vocab",
+    [
+        (384, 6, 4, 4, 80, 51865),
+        (512, 8, 6, 6, 80, 51865),
+        (768, 12, 12, 12, 80, 51865),
+        (1024, 16, 24, 24, 80, 51865),
+    ],
+)
+def test_small_whisper_configs(tmp_path, monkeypatch, dim, heads, enc, dec, mel, vocab):
+    fields = {
+        **FIELDS,
+        "d_model": dim,
+        "encoder_attention_heads": heads,
+        "decoder_attention_heads": heads,
+        "encoder_ffn_dim": 4 * dim,
+        "decoder_ffn_dim": 4 * dim,
+        "encoder_layers": enc,
+        "decoder_layers": dec,
+        "num_mel_bins": mel,
+        "vocab_size": vocab,
+    }
+    fields.pop("tie_word_embeddings")
+    fields.pop("apply_spec_augment")
+    cfg = Config.read(fields)
+    assert cfg.dim == dim and cfg.heads == heads and cfg.mel_bins == mel and cfg.vocab == vocab
+    shapes = {n: s for n, s, _ in parameters(cfg)}
+    assert shapes["model.encoder.conv1.weight"] == (dim, mel, 3)
+    assert shapes[TOKEN_TABLE] == (vocab, dim)
 
 
 @pytest.mark.parametrize("stride", [1, 2])

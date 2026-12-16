@@ -1260,7 +1260,9 @@ def cmd_transcribe(a):
             return 0
         if ex.model_type != "whisper":
             raise NotImplementedError("transcribe requires a Whisper or Parakeet TDT export")
-        generation = Generation(settings(ex.root, "generation_config.json"))
+        generation = Generation(
+            settings(ex.root, "generation_config.json"), ex.speech_config.vocab
+        )
         transcribe(generation, a.wav, a.language, load_model, show)
     finally:
         try:

@@ -235,7 +235,7 @@ class Whisper:
             s: c.select(s, layers) if stack in (None, s) else () for s in ("encoder", "decoder")
         }
         self.chunk = _capacity(export, device, selected, stack is None)
-        self.generation = Generation(settings(export.root, "generation_config.json"))
+        self.generation = Generation(settings(export.root, "generation_config.json"), c.vocab)
         self.sdpa = ops.sdpa_config(device)
         self.masks = {}
         self.head_shard = ttnn.create_sharded_memory_config(

@@ -184,10 +184,10 @@ def indices(device, start, stop, step=1):
 class Features:
     """Periodic Hann DFT and Slaney triangles built on device and used for every window."""
 
-    def __init__(self, device, chunk):
+    def __init__(self, device, chunk, mel_bins=128):
         import ttnn
 
-        self.device, self.chunk = device, chunk
+        self.device, self.chunk, self.mel_bins = device, chunk, mel_bins
         self.taps = indices(device, 0, 400)
         n = ttnn.reshape(ttnn.typecast(self.taps, ttnn.float32), (400, 1))
         k = ttnn.reshape(ttnn.typecast(indices(device, 0, 201), ttnn.float32), (1, 201))
@@ -196,20 +196,26 @@ class Features:
         self.real = window * ttnn.cos(phase)
         self.imag = ttnn.neg(window) * ttnn.sin(phase)
         mel_max = 15 + 27 * math.log(8) / math.log(6.4)
-        m = ttnn.typecast(indices(device, 0, 130), ttnn.float32) * (mel_max / 129)
+        m = ttnn.typecast(indices(device, 0, mel_bins + 2), ttnn.float32) * (
+            mel_max / (mel_bins + 1)
+        )
         edges = ttnn.reshape(
             ttnn.where(
                 ttnn.le(m, 15), m * (200 / 3), ttnn.exp((m - 15) * (math.log(6.4) / 27)) * 1000
             ),
-            (1, 130),
+            (1, mel_bins + 2),
         )
-        left, center, right = edges[:, :128], edges[:, 1:129], edges[:, 2:]
+        left, center, right = (
+            edges[:, :mel_bins],
+            edges[:, 1 : mel_bins + 1],
+            edges[:, 2:],
+        )
         hz = ttnn.reshape(k, (201, 1)) * 40
         triangle = ttnn.minimum((hz - left) / (center - left), (right - hz) / (right - center))
         self.filters = ttnn.maximum(triangle, 0.0) * (ttnn.reciprocal(right - left) * 2)
 
     def __call__(self, waveform):
-        """Return [3000,128] normalized log-mel, reducing the maximum over logical cells only."""
+        """Return [3000,mel_bins] normalized log-mel, reducing the maximum over logical cells only."""
         import ttnn
 
         # Keep the waveform in time order across the small physical tiles during channel averaging.
@@ -264,7 +270,7 @@ class AudioEncoderInput:
         import ttnn
 
         self.device, self.chunk = device, chunk
-        self.features = Features(device, chunk)
+        self.features = Features(device, chunk, export.speech_config.mel_bins)
         self.convs = []
         for name in ("conv1", "conv2"):
             prefix = "model.encoder." + name

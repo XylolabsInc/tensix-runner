@@ -34,7 +34,7 @@ def _require(fields, expected):
 
 @dataclass(frozen=True)
 class Config:
-    """The two supported towers share head and MLP widths and differ in decoder depth."""
+    """Supported Whisper checkpoints: tiny, base, small, medium, large-v3-turbo and large-v3."""
 
     decoder_layers: int
     heads: int = 20
@@ -44,34 +44,63 @@ class Config:
     source: int = 1500
     target: int = 448
     vocab: int = 51866
+    mel_bins: int = 128
 
     @classmethod
     def read(cls, fields):
+        normalized = {
+            "tie_word_embeddings": True,
+            "apply_spec_augment": False,
+            **{k: v for k, v in fields.items() if v is not None},
+        }
         _require(
-            fields,
+            normalized,
             {
                 "architectures": ["WhisperForConditionalGeneration"],
                 "is_encoder_decoder": True,
-                "d_model": 1280,
-                "encoder_layers": 32,
-                "encoder_attention_heads": 20,
-                "decoder_attention_heads": 20,
-                "encoder_ffn_dim": 5120,
-                "decoder_ffn_dim": 5120,
-                "num_mel_bins": 128,
                 "max_source_positions": 1500,
                 "max_target_positions": 448,
                 "activation_function": "gelu",
-                "vocab_size": 51866,
                 "tie_word_embeddings": True,
                 "scale_embedding": False,
                 "use_cache": True,
                 "apply_spec_augment": False,
             },
         )
-        if fields.get("decoder_layers") not in (4, 32):
-            raise NotImplementedError(f"Whisper decoder_layers={fields.get('decoder_layers')!r}")
-        return cls(fields["decoder_layers"])
+        dim = normalized.get("d_model")
+        if dim not in (384, 512, 768, 1024, 1280):
+            raise NotImplementedError(f"Whisper requires d_model in (384..1280), got {dim!r}")
+        heads = dim // 64
+        _require(
+            normalized,
+            {
+                "encoder_attention_heads": heads,
+                "decoder_attention_heads": heads,
+                "encoder_ffn_dim": 4 * dim,
+                "decoder_ffn_dim": 4 * dim,
+            },
+        )
+        mel_bins = normalized.get("num_mel_bins")
+        if mel_bins not in (80, 128):
+            raise NotImplementedError(f"Whisper requires num_mel_bins in (80, 128), got {mel_bins!r}")
+        vocab = normalized.get("vocab_size")
+        if vocab not in (51865, 51866):
+            raise NotImplementedError(f"Whisper requires vocab_size in (51865, 51866), got {vocab!r}")
+        enc_layers = normalized.get("encoder_layers")
+        dec_layers = normalized.get("decoder_layers")
+        if not isinstance(enc_layers, int) or enc_layers <= 0:
+            raise NotImplementedError(f"Whisper encoder_layers={enc_layers!r}")
+        if not isinstance(dec_layers, int) or dec_layers <= 0:
+            raise NotImplementedError(f"Whisper decoder_layers={dec_layers!r}")
+        return cls(
+            decoder_layers=dec_layers,
+            heads=heads,
+            head_dim=64,
+            dim=dim,
+            encoder_layers=enc_layers,
+            vocab=vocab,
+            mel_bins=mel_bins,
+        )
 
     def layers(self, stack):
         return self.encoder_layers if stack == "encoder" else self.decoder_layers
@@ -95,9 +124,9 @@ def settings(root, filename):
     return json.loads(path.read_text())
 
 
-def frontend(root):
+def frontend(root, mel_bins=128):
     fields = settings(root, "preprocessor_config.json")
-    _require(fields, FRONTEND)
+    _require(fields, {**FRONTEND, "feature_size": mel_bins})
     _require(
         {"dither": 0.0, "do_normalize": False, **fields}, {"dither": 0.0, "do_normalize": False}
     )
@@ -128,7 +157,7 @@ def parameters(config):
                 yield block + fc + ".weight", shape, fc
                 yield block + fc + ".bias", (shape[0],), None
     yield TOKEN_TABLE, (config.vocab, d), None
-    for conv, channels in (("conv1", 128), ("conv2", d)):
+    for conv, channels in (("conv1", config.mel_bins), ("conv2", d)):
         yield f"model.encoder.{conv}.weight", (d, channels, 3), None
         yield f"model.encoder.{conv}.bias", (d,), None
 
