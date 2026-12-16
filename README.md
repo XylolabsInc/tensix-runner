@@ -384,8 +384,7 @@ first and last manifest layers.
 
 ## License
 
-Apache 2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)). Files adapted from other projects are listed in
-[ORIGINS.md](ORIGINS.md). Each export carries its base model's license.
+Apache 2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)). Each export carries its base model's license.
 
 ## Trademarks
 

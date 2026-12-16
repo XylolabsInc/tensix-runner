@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 # The grid search, the short-query rule and its templates are adapted from
 # processing_modernvbert_granite_naflex_qformer.py of ibm-granite/granite-embedding-748m-vision-r2
-# (revision 7998c8b, Apache-2.0); see ORIGINS.md.
+# (revision 7998c8b, Apache-2.0).
 """Host input preparation for Granite-Embedding-748M-Vision-R2: the NaFlex patch grid of an image,
 its normalized patches, the image prompt's tokens, and the expansion of one- and two-word queries.
 """

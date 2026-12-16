@@ -51,8 +51,8 @@ Without ttnn, `pytest` runs the host tests and skips the rest.
 - **A new model** passes `tensix-runner pcc` (each layer at PCC 0.99 or better against transformers, prefill
   and decode) on ttsim's Blackhole and Wormhole before it is listed as working.
 - **Upstream only.** Use the public ttnn API and public sources (tt-metal, ttnn, ttsim and
-  Tenstorrent's docs). A file adapted from elsewhere keeps its copyright line and gets a row in
-  `ORIGINS.md`. Nothing you can't publish under Apache-2.0.
+  Tenstorrent's docs). A file adapted from elsewhere keeps its upstream copyright and license
+  notices. Nothing you can't publish under Apache-2.0.
 - **Claims match what ran.** Say what ran where: ttsim (which simulator) or a named card. Never
   write a speed or accuracy figure that nobody measured.
 - **Pinned stack.** ttnn 0.83.0, Python 3.12, ttsim v1.16.0, SFPI 7.96.0. Changing a pin means

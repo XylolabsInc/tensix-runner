@@ -6,8 +6,7 @@ A block is 16 consecutive values along the last dimension of the [in, out] layou
 reads (16 output channels of one input channel). The block shares the largest exponent among its
 values; each value keeps a sign and a mantissa with an explicit leading one: 7 bits for bfloat8_b,
 3 bits for bfloat4_b. bfp() rounds as tt-metal's host packer does (round to nearest even, the
-mantissa clamped at its maximum, a zero exponent field flushed to zero). From tensix-bfp-gptq
-(ORIGINS.md)."""
+mantissa clamped at its maximum, a zero exponent field flushed to zero). From tensix-bfp-gptq."""
 
 import torch
 
