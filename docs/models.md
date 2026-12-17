@@ -1,0 +1,78 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
+# Supported models
+
+All model families supported by `tensix-runner` across Blackhole, Wormhole, and `ttsim`.
+
+| Family | Export | Chips | Run on ttsim |
+|---|---|---|---|
+| Qwen3 | Qwen3-0.6B | Blackhole, Wormhole | full model |
+| Qwen3 | Qwen3-1.7B | Blackhole, Wormhole | full model |
+| Qwen3 | Qwen3-4B | Blackhole, Wormhole | full model |
+| Qwen3 | Qwen3-8B | Blackhole, Wormhole | layers |
+| Qwen3 | Qwen3-14B | Blackhole, Wormhole | layers on Blackhole, layers (0, 39) on Wormhole |
+| Qwen3 | Qwen3-32B | Blackhole | layers |
+| Qwen3-VL (text and image prompts) | Qwen3-VL-4B-Instruct (BFP4) | Blackhole | layers |
+| Qwen3-VL (text and image prompts) | Qwen3-VL-8B-Instruct (BFP4) | Blackhole | layers |
+| Qwen3.5 (text, image prompts, MTP drafting) | Qwen3.5-0.8B | Blackhole | full model |
+| Qwen3.5 (text, image prompts, MTP drafting) | Qwen3.5-2B | Blackhole | full model |
+| Qwen3.5 (text, image prompts, MTP drafting) | Qwen3.5-4B | Blackhole | full model |
+| Qwen3.5 (text, image prompts, MTP drafting) | Qwen3.5-9B | Blackhole | layers |
+| Qwen3.5 (text, image prompts, MTP drafting) | Qwen3.5-27B | Blackhole | layers |
+| Qwen3.5 MoE (text and image prompts) | Qwen3.6-35B-A3B (BFP4) | Blackhole | layers (0, 3) with `--kernels` |
+| Gemma 4 (text, image and audio prompts) | gemma-4-E2B | Blackhole, Wormhole | full model |
+| Gemma 4 (text, image and audio prompts) | gemma-4-E4B | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
+| Gemma 4 | gemma-4-12B | Blackhole, Wormhole | layers |
+| Gemma 4 (text and image prompts) | gemma-4-31B (BFP4) | Blackhole | layers (0, 5) with stock TT-NN |
+| Gemma 4 (text and image prompts) | gemma-4-26B-A4B (BFP4) | Blackhole | layers (0, 5) with stock TT-NN |
+| Llama | Llama-3.1-8B-Instruct | Blackhole, Wormhole | layers |
+| Llama | Nanbeige4.3-33B (BFP4) | Blackhole | layers (0, 51) |
+| Nanbeige (looped Llama) | Nanbeige4.3-3B (BFP4, BFP8) | Blackhole | full model (traced, `--kernels`) |
+| Mistral | Mistral-7B-Instruct-v0.3 | Blackhole, Wormhole | layers |
+| Phi-4 | Phi-4-mini-instruct (BFP4) | Blackhole | layers (0, 31) with `--max-seq 4128` |
+| Qwen2.5 | Qwen2.5-7B-Instruct | Blackhole | layers |
+| GLM-4.7-Flash | GLM-4.7-Flash (BFP4) | Blackhole | layers |
+| MiniCPM5 MoE | MiniCPM5-15B-A2.5B (BFP8; BFP4 experts run on layers 0 and 1) | Blackhole, Wormhole | full model on Blackhole, layers (0, 1) on Wormhole |
+| Granite | granite-3.3-8b-instruct (BFP8) | Blackhole | layers |
+| Ministral 3 | Ministral-3-14B-Instruct-2512 (text BFP4) | Blackhole | layers (0, 39) |
+| gpt-oss | gpt-oss-20b (BFP4) | Blackhole | layers (0, 1) |
+| Nemotron-H | NVIDIA-Nemotron-3-Nano-30B-A3B (BFP4) | Blackhole | layers |
+| Nemotron-H | NVIDIA-Nemotron-3-Nano-4B (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
+| Maxwell MoE | Maxwell-V1-Flash (BFP4 experts) | Blackhole | full model: greedy 8 equal on a Blackhole chip; context up to 2048 |
+| Hunyuan dense | Hy-MT3-7B (BFP4) | Blackhole | layers |
+| Chronos-3 | chronos-3-tiny (BFP4) | Blackhole | layers |
+| Chronos-3 | chronos-3-tiny (BFP8) | Blackhole | layers |
+| Chronos-3 | chronos-3-mini (BFP4) | Blackhole | layers |
+| Chronos-3 | chronos-3-small (BFP4) | Blackhole | layers |
+| Chronos-3 | chronos-3-base (BFP4) | Blackhole | layers |
+| Chronos-3 | chronos-3-large (BFP4) | Blackhole | layers |
+| Whisper | whisper-large-v3 (BFP4) | Blackhole | full model (transcription) |
+| Whisper | whisper-large-v3-turbo (BFP4) | Blackhole | layers |
+| Granite Speech | granite-speech-4.1-2b (BFP8) | Blackhole, Wormhole | full model (transcription) on Blackhole, layers on Wormhole |
+| Cohere Transcribe 2.0 | Cohere-Transcribe-2.0 / 2.0-Nano (BFP8) | Blackhole | tiny end-to-end |
+| Parakeet TDT | parakeet-tdt-0.6b-v3 (FP32, RNE9 matrices) | Blackhole, Wormhole | full model (transcription) on Blackhole, layers on Wormhole |
+| GR00T | GR00T-N1.7 / N1.6 / N1.5 / N1-2B (BFP8, BFP4) | Blackhole | tiny end-to-end |
+| Kandinsky ImageSR 2.0 | Kandinsky-ImageSR-2.0 (BFP8, BFP4) | Blackhole | tiny end-to-end |
+| LemonDecider | LemonDecider-4B-preview (BFP8, BFP4) | Blackhole | tiny end-to-end |
+| Qwen3-TTS | Qwen3-TTS-12Hz-0.6B-CustomVoice (BFP4) | Blackhole | full model (speech) |
+| Qwen3-TTS | Qwen3-TTS-12Hz-0.6B-CustomVoice (BFP8) | Blackhole | layers |
+| LFM3 | LFM3-1.7B (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
+| LFM3 | LFM3-Omni-2B text decoder (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
+| Granite Embedding Vision (`embed`: texts, images, `--multi-vector`) | granite-embedding-748m-vision-r2 (BFP8) | Blackhole | full model for texts; images with 4 of 27 vision layers (on Wormhole ttsim one token of a 208-token document drifts in text layers 10-21, PCC 0.964; unexplained) |
+| Z-Image-Turbo (`image`, worker `image_generate`) | Z-Image-Turbo (BFP8) | Blackhole | full pipeline at 256x256 with 2 steps: latent PCC 0.9997 and RGB PSNR 43.4 dB against the CPU reference; on a reduced bundle the worker and `image` give identical pixels; on silicon 256x256 runs, and at 1024x1024 the VAE matches its reference at every stage while the image has a PSNR of 24.8 dB to BF16, below this case's 27.7 dB bar (0.5 dB under the 28.2 dB the same BFP8 weights reach on the host), a gap that comes from the DiT latent |
+| GigaChat4 | GigaChat4-37B-A4B (BFP4 routed experts) | Blackhole | full model: greedy 8 equal on 5 of 8 prompts, the other 3 split at ties |
+| GLM-4.6V | GLM-4.6V-Flash text decoder (BFP8, BFP4) | Blackhole | full model (BFP8) |
+| Ming-Image (text-to-image, `tensix-runner image`) | Ming-Image-0.2-Design (BFP8) | Blackhole, Wormhole | layers; staged end-to-end on a reduced copy on Blackhole (RGBA PSNR 49.7 dB against the reference); on Blackhole silicon 256x256 reaches RGBA PSNR 36.6 dB against the CPU reference; larger sizes share Z-Image's VAE, which matches its reference at every stage at 1024x1024 |
+
+## Experimental loaders
+
+**GigaChat4.** GigaChat4-37B-A4B and its base share the `gigachat4` loader for BFP8 and mixed BFP4 exports, with greedy decoding and device sampling (`--temperature` or `--do-sample`; the worker's `temperature` or `do_sample`). An export that does not fit one chip's DRAM streams layers per step on the eager path, which is slow. The all-BFP8 export is a control for selected layers or larger DRAM setups. On Blackhole ttsim the mixed BFP4 export's full-model greedy 8 matches transformers on 5 of 8 prompts; prompts 1 and 3 split at near-ties one bf16 step apart, and prompt 7 splits at an exact reference tie. The checkpoint uses Noncommercial License 1.0, so its exports are noncommercial only.
+
+For GigaChat4 `pcc`, `--prompt-ids @ids.json` loads a JSON array of token IDs. With `--layers`, `--attention-keys` compares the last prefill query and each decode query on the selected MLA layers (for example, 2,049 IDs with `--layers 3 --prefill 2048 --decode 1 --attention-keys` crosses the first sparse-attention boundary). Add `--free-running` to `--greedy` to let each model generate from its own prefix.
+
+**GLM-4.6V-Flash.** Text-only support is experimental. It accepts BFP4 and BFP8 exports, decodes greedily by default, and samples on device with `--temperature` or `--do-sample` (`--top-k` 1 to 32). On Blackhole ttsim the BFP8 export's full-model greedy 8 matches transformers; Wormhole has not run yet.
+
+**LFM3.** LFM3-1.7B and LFM3-Omni-2B text paths run eager decode in `run` and `chat`. LFM3, MiniCPM5 MoE, GigaChat4, and GLM-4.6V sample on device (`--temperature`, `--top-k`, `--seed`, `--top-p` except LFM3, and `--do-sample` for `generation_config.json` defaults); LFM3 also applies the checkpoint's repetition penalty. LFM3 `pcc` needs Transformers 5.25.0 or later and compares both the mixer and the full layer.
+
+**FLUNG-8B.** FLUNG-8B denoises 128-token blocks, so `pcc --greedy N` runs N denoising steps of its first reply block instead. Transformers runs the export's own model and sampler in float32, the device runs the same steps on the recorded inputs, and each step's argmax at the 128 positions (counting ties within one bfloat16 step) and logits PCC are compared. With `--greedy 64`, the device sampler's committed block is compared as well, passing when the block matches and every step's logits PCC meets `--bar`. Because this imports the export's own Python (`FlungModel` and `generation_flung.py`, like `trust_remote_code`), run it only on exports you trust.
