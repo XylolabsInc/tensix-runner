@@ -151,6 +151,8 @@ class Export:
                         "chronos3",
                         "whisper",
                         "flung",
+                        "minimax_h3_image_pruned_dit",
+                        "minimax_h3_image",
                         GRANITE_VISION,
                         "minicpm5_moe",
                         "gigachat4",
@@ -294,6 +296,17 @@ class Export:
                     rest = name.removeprefix("blocks.").removesuffix(".weight")
                     layer_str, proj = rest.split(".", 1)
                     self.formats[(int(layer_str), proj)] = fmt
+            return
+        if model_type in ("minimax_h3_image_pruned_dit", "minimax_h3_image"):
+            from .models.minimax_h3_image import parse_manifest_formats
+
+            self.prefix = ""
+            self.minimax_formats = parse_manifest_formats(self.manifest, self.records)
+            self.formats = {
+                (idx, proj): fmt
+                for (kind, idx, proj), fmt in self.minimax_formats.items()
+                if kind == "blocks"
+            }
             return
         if whisper:
             from .models.whisper_config import Config, declarations, frontend
@@ -585,6 +598,8 @@ class Export:
             raise NotImplementedError("Ming-Image conditions a DiT and has no LM head")
         if self.model_type == "chronos3":
             raise NotImplementedError("Chronos-3 has a forecast head")
+        if self.model_type in ("minimax_h3_image_pruned_dit", "minimax_h3_image"):
+            raise NotImplementedError("MiniMax-H3-Image is a diffusion model and has no LM head")
         if self.inkling is not None:
             return self.inkling.precision_of("unembed.weight")
         if self.model_type == "granite_speech" and "lm_head" not in self.manifest:
@@ -746,6 +761,8 @@ class Export:
     def embed_name(self):
         if self.model_type == "chronos3":
             raise NotImplementedError("Chronos-3 takes series values")
+        if self.model_type in ("minimax_h3_image_pruned_dit", "minimax_h3_image"):
+            raise NotImplementedError("MiniMax-H3-Image takes text embeddings")
         if self.model_type == "nemotron_h":
             return f"{self.prefix}embeddings.weight"
         if self.model_type == "flung":
@@ -774,6 +791,8 @@ class Export:
             raise NotImplementedError("Ming-Image conditions a DiT and has no LM head")
         if self.model_type == "chronos3":
             raise NotImplementedError("Chronos-3 has a forecast head")
+        if self.model_type in ("minimax_h3_image_pruned_dit", "minimax_h3_image"):
+            raise NotImplementedError("MiniMax-H3-Image is a diffusion model and has no LM head")
         if self.model_type == "flung":
             if "output_head.proj.weight" not in self.weight_map:
                 raise ExportError(f"{self.root}: missing output_head.proj.weight")
@@ -844,6 +863,16 @@ class Export:
                         yield layer, proj, fmt, name
                 elif layers is None:
                     yield 0, name.removesuffix(".weight"), fmt, name
+            return
+        if self.model_type in ("minimax_h3_image_pruned_dit", "minimax_h3_image"):
+            from .models.minimax_h3_image import tensor_name_for
+
+            for (kind, idx, proj), fmt in sorted(self.minimax_formats.items()):
+                if kind == "token_refiner.blocks":
+                    if layers is None:
+                        yield idx, f"token_refiner.{proj}", fmt, tensor_name_for(kind, idx, proj)
+                elif layers is None or idx in layers:
+                    yield idx, proj, fmt, tensor_name_for(kind, idx, proj)
             return
         nemotron = self.model_type == "nemotron_h"
         maxwell = self.model_type == "maxwell_moe"

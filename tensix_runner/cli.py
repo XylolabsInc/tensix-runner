@@ -17,6 +17,8 @@ tensix-runner embed EXPORT TEXT... [--max-seq 4096] [--dimensions N] [--truncate
     normalized embeddings as a JSON array (images and token vectors: granite_vision)
 tensix-runner image EXPORT_DIR PROMPT --out FILE.png
     generate one PNG with Z-Image-Turbo or Ming-Image (RGBA)
+tensix-runner minimax-h3-image EXPORT [--taps FILE] [--vae DIR] [--out FILE.png]
+    run pruned MiniMax-H3-Image DiT (rank-8 AdaLN + 6-step PDD) and optional 24L ViT VAE
 tensix-runner run EXPORT PROMPT [--max-new 256] [--raw] [--think]   one prompt, greedy
 tensix-runner chat EXPORT [--system TEXT]                           a conversation on the terminal
 tensix-runner transcribe EXPORT FILE.wav [--language CODE]   text from consecutive audio windows
@@ -64,6 +66,8 @@ def _check_layers(ex, layers):
         count = ex.config.get("select_layer", 16)
     elif getattr(ex, "model_type", None) == "flung":
         count = ex.config["depth"]
+    elif getattr(ex, "model_type", None) in ("minimax_h3_image_pruned_dit", "minimax_h3_image"):
+        count = ex.config["num_layers"]
     elif ex.text_config.get("model_type") == "RLDX-1":
         count = ex.text_config["select_layer"]
     else:
@@ -599,6 +603,43 @@ def cmd_check(a):
             )
             print(f"{ex.root.name}: {n} of {n} matrices exact ({how})", flush=True)
             return 0
+        if getattr(ex, "model_type", None) in ("minimax_h3_image_pruned_dit", "minimax_h3_image"):
+            from .models.minimax_h3_image import validate_export_layout
+
+            validate_export_layout(ex)
+            if a.host:
+                from .bfp import on_grid
+
+                def check_mmx(w, fmt):
+                    return on_grid(w, fmt)
+            else:
+                from . import weights
+
+                if a.device:
+                    from .device import info, open_device
+
+                    dev = open_device(a.device_id, **_mesh(a))
+                    print(f"device: {info(dev)}", flush=True)
+
+                def check_mmx(w, fmt):
+                    return weights.check(w, fmt, dev)
+
+            t0 = time.monotonic()
+            for layer, proj, fmt, name in ex.matrices(layers):
+                n += 1
+                if not check_mmx(ex.get(name), fmt):
+                    bad.append(f"layer {layer} {proj} ({fmt})")
+                    print(f"MOVED layer {layer} {proj} ({fmt})", flush=True)
+            how = (
+                "torch's grid check"
+                if a.host
+                else ("ttnn through DRAM" if a.device else "ttnn's packer")
+            )
+            print(
+                f"{ex.root.name}: {n - len(bad)} of {n} matrices exact ({how}) "
+                f"in {time.monotonic() - t0:.0f} s"
+            )
+            return int(bool(bad))
         head = ex.head_name
         if ex.is_qwen35_moe:
             from .models.qwen35 import Config
@@ -1131,6 +1172,8 @@ def _text_only(ex):
         raise NotImplementedError("use speak for Qwen3-TTS")
     if getattr(ex, "model_type", None) == "Gr00tN1d7":
         raise NotImplementedError("use act or check for GR00T-N1.7-3B")
+    if getattr(ex, "model_type", None) in ("minimax_h3_image_pruned_dit", "minimax_h3_image"):
+        raise NotImplementedError("use minimax-h3-image or check for MiniMax-H3-Image")
 
 
 def _generation_export(a):
@@ -1631,6 +1674,12 @@ def cmd_embed(a):
     return command(a)
 
 
+def cmd_minimax_h3_image(a):
+    from .models.minimax_h3_image import run_cli
+
+    return run_cli(a)
+
+
 def cmd_image(a):
     interrupted = False
 
@@ -1943,6 +1992,47 @@ def main(argv=None):
     p.add_argument("--seed", type=int, metavar="U32", help="unsigned 32-bit seed")
     p.add_argument("--device-id", type=int, default=0, metavar="N", help="device index")
     p.set_defaults(fn=cmd_image)
+    p = sub.add_parser(
+        "minimax-h3-image",
+        help="run MiniMax-H3-Image pruned DiT and optional 24L ViT VAE",
+        allow_abbrev=False,
+    )
+    p.add_argument("export", metavar="EXPORT_DIR", help="the bfp8 or bfp4-mixed DiT folder")
+    p.add_argument(
+        "--taps", metavar="FILE", help="precomputed layer-50 text taps (.safetensors/.pt/.npy)"
+    )
+    p.add_argument("--prompt", help="text prompt (requires --text-encoder)")
+    p.add_argument(
+        "--text-encoder", metavar="DIR", help="local Qwen3-VL-32B text_encoder directory"
+    )
+    p.add_argument(
+        "--vae", metavar="DIR", help="local 24-layer ViT Image VAE directory or safetensors"
+    )
+    p.add_argument("--out", metavar="FILE.png", help="destination RGB8 PNG path (requires --vae)")
+    p.add_argument(
+        "--out-latent", metavar="FILE.safetensors", help="optional denoised latent output"
+    )
+    p.add_argument("--width", type=int, default=1024, help="image width (multiple of 32)")
+    p.add_argument("--height", type=int, default=1024, help="image height (multiple of 32)")
+    p.add_argument("--steps", type=int, default=None, help="PDD denoising steps (1..6, default 6)")
+    p.add_argument("--seed", type=int, default=42, help="unsigned 32-bit noise seed")
+    p.add_argument(
+        "--text-len", type=int, default=128, help="text token count for --budget estimates"
+    )
+    p.add_argument(
+        "--backend",
+        choices=("device", "torch"),
+        default="device",
+        help="execution backend: Tensix device (ttnn) or host PyTorch reference",
+    )
+    p.add_argument(
+        "--dry-run", action="store_true", help="validate export and print DRAM budget only"
+    )
+    p.add_argument(
+        "--budget", action="store_true", help="print Blackhole p300c DRAM budget and exit"
+    )
+    p.add_argument("--device-id", type=int, default=0, metavar="N", help="device index")
+    p.set_defaults(fn=cmd_minimax_h3_image)
     p = sub.add_parser("transcribe", help="transcribe consecutive 30-second WAV windows")
     p.add_argument("export")
     p.add_argument("wav")

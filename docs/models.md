@@ -54,6 +54,7 @@ All model families supported by `tensix-runner` across Blackhole, Wormhole, and 
 | Parakeet TDT | parakeet-tdt-0.6b-v3 (FP32, RNE9 matrices) | Blackhole, Wormhole | full model (transcription) on Blackhole, layers on Wormhole |
 | GR00T | GR00T-N1.7 / N1.6 / N1.5 / N1-2B (BFP8, BFP4) | Blackhole | tiny end-to-end |
 | Kandinsky ImageSR 2.0 | Kandinsky-ImageSR-2.0 (BFP8, BFP4) | Blackhole | tiny end-to-end |
+| MiniMax-H3-Image (`minimax-h3-image`, experimental) | MiniMax-H3-Image (pruned DiT: BFP8, BFP4-mixed) | Blackhole (budgeted) | host and mock-TTNN parity only (not run on silicon or ttsim yet) |
 | LemonDecider | LemonDecider-4B-preview (BFP8, BFP4) | Blackhole | tiny end-to-end |
 | Qwen3-TTS | Qwen3-TTS-12Hz-0.6B-CustomVoice (BFP4) | Blackhole | full model (speech) |
 | Qwen3-TTS | Qwen3-TTS-12Hz-0.6B-CustomVoice (BFP8) | Blackhole | layers |
@@ -76,3 +77,5 @@ For GigaChat4 `pcc`, `--prompt-ids @ids.json` loads a JSON array of token IDs. W
 **LFM3.** LFM3-1.7B and LFM3-Omni-2B text paths run eager decode in `run` and `chat`. LFM3, MiniCPM5 MoE, GigaChat4, and GLM-4.6V sample on device (`--temperature`, `--top-k`, `--seed`, `--top-p` except LFM3, and `--do-sample` for `generation_config.json` defaults); LFM3 also applies the checkpoint's repetition penalty. LFM3 `pcc` needs Transformers 5.25.0 or later and compares both the mixer and the full layer.
 
 **FLUNG-8B.** FLUNG-8B denoises 128-token blocks, so `pcc --greedy N` runs N denoising steps of its first reply block instead. Transformers runs the export's own model and sampler in float32, the device runs the same steps on the recorded inputs, and each step's argmax at the 128 positions (counting ties within one bfloat16 step) and logits PCC are compared. With `--greedy 64`, the device sampler's committed block is compared as well, passing when the block matches and every step's logits PCC meets `--bar`. Because this imports the export's own Python (`FlungModel` and `generation_flung.py`, like `trust_remote_code`), run it only on exports you trust.
+
+**MiniMax-H3-Image.** `tensix-runner minimax-h3-image` loads pruned `tensix-bfp-tiles` v1 exports (`bfp8` and `bfp4-mixed`: rank-8 curve AdaLN, 2 token-refiner blocks, 50 DiT blocks, 6-step PDD output head) with precomputed Qwen3-VL-32B layer-50 text embeddings (`--taps`) or a local text encoder (`--text-encoder`), plus an optional 24-layer ViT Image VAE (`--vae`). Single-chip Blackhole DRAM estimates are 20.58 GiB (`bfp8`, 19.98 GiB weights) and 18.78 GiB (`bfp4-mixed`, 18.18 GiB weights) at `1024x1024`. The loader, packed manifest checks, and mock-TTNN vs PyTorch reference parity have passed on the host; Blackhole silicon and `ttsim` runs are pending.

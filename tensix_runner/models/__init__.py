@@ -54,6 +54,8 @@ FAMILIES = {
     "lemondecider": "lemondecider",
     "lemon_decider": "lemondecider",
     "flung": "flung",
+    "minimax_h3_image_pruned_dit": "minimax_h3_image",
+    "minimax_h3_image": "minimax_h3_image",
     "inkling2_loop": "inkling2_loop",
     "inkling2_loop_text": "inkling2_loop",
     "modernvbertr2_granite_naflex_qformer": "granite_vision",
@@ -102,6 +104,8 @@ def check_modes(export, *, trace=False, speculative=False):
         "inkling2_loop_text",
         "kandinsky_sr2",
         "kandinsky_imagesr_2",
+        "minimax_h3_image_pruned_dit",
+        "minimax_h3_image",
         "lemondecider",
         "lemon_decider",
         "parakeet_tdt",
@@ -251,6 +255,10 @@ def load(export, device, **kw):
         from .kandinsky_sr2 import KandinskySR2DiT
 
         return KandinskySR2DiT(export, device, **kw)
+    if family == "minimax_h3_image":
+        from .minimax_h3_image import MiniMaxH3ImageDiT
+
+        return MiniMaxH3ImageDiT(export, device, **kw)
     if family == "lemondecider":
         from .lemondecider import LemonDecider
 

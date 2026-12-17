@@ -145,5 +145,6 @@ All commands accept `-h`. `EXPORT` is an export directory; `NAME` identifies a d
 | `embed EXPORT TEXT...` | `--device-id 0`, `--max-seq 4096`, `--dimensions N`, `--truncate` |
 | `transcribe EXPORT FILE.wav` | `--language CODE` (Whisper), `--device-id 0`; Granite Speech adds `--prompt`, `--max-new`, `--do-sample`, `--temperature`, `--top-k`, `--seed` |
 | `speak EXPORT TEXT --out FILE.wav` | `--speaker NAME` (default `Ryan`), `--language NAME`, `--instruct TEXT`, `--ref-audio FILE.wav` with `--ref-text TEXT`, `--greedy` or `--seed N`, `--device-id 0` |
+| `minimax-h3-image EXPORT` | `--taps FILE` or `--prompt TEXT --text-encoder DIR`, `--vae DIR`, `--out FILE.png`, `--out-latent FILE.safetensors`, `--width 1024`, `--height 1024`, `--steps 6`, `--seed 42`, `--backend device\|torch`, `--dry-run`, `--budget`, `--device-id 0` |
 
 For `pcc`, `--greedy`, `--spec`, and `--window` are nonnegative; `--verify` is 0 or 2..32 (2..8 with kernels); `--mtp` needs `--prefill` 2..32 (2..8 with kernels). For `bench`, `--pp`, `--tg`, and `--repeat` are positive, `--depth` is nonnegative, and `--pp`/`--depth` take comma-separated lists.
