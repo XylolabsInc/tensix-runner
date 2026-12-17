@@ -926,19 +926,16 @@ class Gemma4Layer:
                         r_part = self.experts(s, z, router_x=rx, reduce=False)
                         ttnn.deallocate(z)
                         ttnn.deallocate(rx)
-                        both = ttnn.concat([m_part, r_part], dim=1, memory_config=ttnn.L1_MEMORY_CONFIG)
+                        both = ttnn.concat([m_part, r_part], dim=3, memory_config=ttnn.L1_MEMORY_CONFIG)
                         ttnn.deallocate(m_part)
                         ttnn.deallocate(r_part)
-                        both_sum = ttnn.all_reduce(
-                            both, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
-                        )
-                        ttnn.deallocate(both)
+                        both_sum = ops.all_reduce_fast(both, mc=ttnn.L1_MEMORY_CONFIG)
                         dim = self.model.cfg.dim
                         m = ttnn.slice(
                             both_sum, [0, 0, 0, 0], [1, 1, 1, dim], memory_config=ttnn.L1_MEMORY_CONFIG
                         )
                         routed = ttnn.slice(
-                            both_sum, [0, 1, 0, 0], [1, 2, 1, dim], memory_config=ttnn.L1_MEMORY_CONFIG
+                            both_sum, [0, 0, 0, dim], [1, 1, 1, 2 * dim], memory_config=ttnn.L1_MEMORY_CONFIG
                         )
                         ttnn.deallocate(both_sum)
                         dense = fr.rms_norm(

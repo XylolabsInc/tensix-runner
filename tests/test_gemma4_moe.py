@@ -913,3 +913,23 @@ def test_residual_stream_is_float32(torch_ops):
     assert m._narrow(x).dtype == torch.bfloat16
     y = torch.tensor([1.0, 2.0], dtype=torch.bfloat16)
     assert m._narrow(y) is y
+
+
+def test_tp4_ring_uses_all_reduce_fast_not_bare_all_reduce():
+    """4-chip FABRIC_1D_RING rejects bare ttnn.all_reduce on multi-row / L1 tensors; route via all_reduce_fast."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "tensix_runner" / "models"
+    for fn in ("gemma4.py", "nemotron_h.py"):
+        src = (root / fn).read_text(encoding="utf-8")
+        assert "ttnn.all_reduce(" not in src, f"bare ttnn.all_reduce in {fn}"
+        assert "ops.all_reduce_fast(" in src, f"missing ops.all_reduce_fast in {fn}"
+
+    # Verify dim=3 concat -> 4-chip all_gather(dim=3) -> 4-quarter sum -> slice recovers (sum m, sum r).
+    dim = 64
+    ms = [torch.randn(1, 1, 1, dim) for _ in range(4)]
+    rs = [torch.randn(1, 1, 1, dim) for _ in range(4)]
+    gathered = torch.cat([torch.cat([m, r], dim=3) for m, r in zip(ms, rs)], dim=3)
+    reduced = gathered.reshape(1, 1, 1, 4, 2 * dim).sum(dim=3)
+    assert torch.allclose(reduced[..., :dim], sum(ms), atol=1e-5)
+    assert torch.allclose(reduced[..., dim:], sum(rs), atol=1e-5)

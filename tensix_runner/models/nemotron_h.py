@@ -1229,8 +1229,7 @@ class MoE:
             out_part = ttnn.add(_rows(routed, 0, rows), ops.rows(shared, rows), dtype=ttnn.bfloat16)
             ttnn.deallocate(routed)
             ttnn.deallocate(shared)
-            out = ttnn.all_reduce(out_part, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn))
-            ttnn.deallocate(out_part)
+            out = ops.all_reduce_fast(out_part, mc=ttnn.DRAM_MEMORY_CONFIG)
             return out
         sh_up = _linear(h, self.shared_up)
         sh_act = self._activate(sh_up)
@@ -1302,8 +1301,7 @@ class MoE:
             out_part = ttnn.add(routed, ops.rows(shared, h.shape[-2]), dtype=ttnn.bfloat16)
             ttnn.deallocate(routed)
             ttnn.deallocate(shared)
-            out = ttnn.all_reduce(out_part, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn))
-            ttnn.deallocate(out_part)
+            out = ops.all_reduce_fast(out_part, mc=ttnn.DRAM_MEMORY_CONFIG)
         else:
             sh_up = _linear(h, self.shared_up)
             sh_act = self._activate(sh_up)
