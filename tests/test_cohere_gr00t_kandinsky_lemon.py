@@ -121,6 +121,21 @@ def test_cohere_v2_timestamps_prompt_and_single_bucket_lifecycle():
     assert ct2.build_prompt_ids(vocab, language="auto", mode="verbatim") == [2, 10, 20, 30]
     assert ct2.build_prompt_ids(vocab, language="en", mode="clean") == [2, 11, 21, 30]
 
+    v2_vocab = {
+        "\u2581": 13764,
+        "<|startofcontext|>": 7,
+        "<|startoftranscript|>": 4,
+        "<|pnc|>": 5,
+        "<|verbatim|>": 221,
+        "<|clean|>": 222,
+        "<|unklang|>": 21,
+        "<|en|>": 62,
+        "<|ko|>": 110,
+    }
+    assert ct2.build_prompt_ids(v2_vocab, language="en", mode="verbatim") == [13764, 7, 4, 5, 221, 62]
+    assert ct2.build_prompt_ids(v2_vocab, language="auto", mode="clean") == [13764, 7, 4, 5, 222, 21]
+    assert hasattr(ct2.CohereTranscribeV2, "subsample")
+
     freed = []
     fake_model = SimpleNamespace(
         ttnn=SimpleNamespace(deallocate=lambda t: freed.append(t)),

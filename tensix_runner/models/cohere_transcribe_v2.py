@@ -235,9 +235,16 @@ def extract_word_timestamps_10ms(boundary_logits, n_frames, *, start_threshold=0
 
 def build_prompt_ids(vocab_map, *, language="auto", mode="verbatim"):
     """Construct decoder prompt IDs supporting explicit languages and auto-LID (`language='auto'`)."""
-    bos = int(vocab_map.get("<|startoftranscript|>", 2))
-    lang_tok = "<|autolang|>" if language == "auto" else f"<|{language}|>"
     mode_tok = "<|clean|>" if mode == "clean" else "<|verbatim|>"
+    if "<|startofcontext|>" in vocab_map and "<|pnc|>" in vocab_map:
+        lang_tok = "<|unklang|>" if language in (None, "auto") else f"<|{language}|>"
+        ids = []
+        for tok in ("\u2581", "<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", mode_tok, lang_tok):
+            if tok in vocab_map:
+                ids.append(int(vocab_map[tok]))
+        return ids
+    bos = int(vocab_map.get("<|startoftranscript|>", 2))
+    lang_tok = "<|autolang|>" if language in (None, "auto") else f"<|{language}|>"
     ids = [bos]
     for tok in (lang_tok, mode_tok, "<|transcribe|>"):
         if tok in vocab_map:
@@ -331,6 +338,24 @@ class CohereTranscribeV2:
 
         # Subsampling weights are strictly native bfloat16 (preserves residual_stream_scale).
         self.sub = self._load_comp("sub")
+        sub_rec = self._comp_doc["components"]["sub"]
+        with safe_open(str(self.root / sub_rec["file"]), framework="pt", device="cpu") as sf:
+            sub_keys = {k.rsplit(".", 2)[0]: k for k in sub_rec["tensors"]}
+            dw2_raw = sf.get_tensor(sub_keys["sub.dw2"]).to(torch.bfloat16)
+            db2_raw = sf.get_tensor(sub_keys["sub.db2"]).to(torch.bfloat16).reshape(-1)
+            dw3_raw = sf.get_tensor(sub_keys["sub.dw3"]).to(torch.bfloat16)
+            db3_raw = sf.get_tensor(sub_keys["sub.db3"]).to(torch.bfloat16).reshape(-1)
+        self.w2rows = [
+            [self._up(dw2_raw[:, a, b].repeat(16)[None, :]) for b in range(3)]
+            for a in range(3)
+        ]
+        self.b2row = self._up(db2_raw.repeat(16)[None, :])
+        self.w3rows = [
+            [self._up(dw3_raw[:, a, b].repeat(16)[None, :]) for b in range(3)]
+            for a in range(3)
+        ]
+        self.b3row = self._up(db3_raw.repeat(16)[None, :])
+        self._lrot = {}
 
         self.enc_layers = []
         for i in range(self.nl):
@@ -363,7 +388,7 @@ class CohereTranscribeV2:
                 "tail": self._up(tail, self.ttnn.float32),
                 "t3": bcomp[f"b{lp}.t3_0"],
                 "t3row": self._up((HOP * (8 * t3 + 1))[None, :], self.ttnn.float32),
-                "shift": self._up(shift_matrix(lp, self.cfg.kconv)),
+                "shift": self._up(shift_matrix(lp, self.cfg.kconv)[None]),
                 "down": self._up(torch.eye(lp, dtype=torch.bfloat16).roll(1, dims=0).index_fill(0, torch.tensor([0]), 0.0)),
                 "zeros_sub": self._up(torch.zeros(lp, self.cfg.sub_channels)),
             }
@@ -371,10 +396,13 @@ class CohereTranscribeV2:
                 t1 = 4 * t3 + r
                 thr = torch.where(t1 >= 0, HOP * (2 * t1 + 1), torch.full_like(t1, 1e9))
                 b[f"t1_{r}"] = self._up(thr[:, None], self.ttnn.float32)
+            t2_list = []
             for s in (-1, 0, 1):
                 t2 = 2 * t3 + s
                 thr = torch.where(t2 >= 0, HOP * (4 * t2 + 1), torch.full_like(t2, 1e9))
                 b[f"t2_{s}"] = self._up(thr[:, None], self.ttnn.float32)
+                t2_list.extend([thr, thr])
+            b["t2stack"] = self._up(torch.cat(t2_list)[:, None], self.ttnn.float32)
             self._buckets[lp] = b
         return self._buckets[lp]
 
@@ -395,10 +423,28 @@ class CohereTranscribeV2:
             x, epsilon=eps, weight=w, compute_kernel_config=self.ck_hi, memory_config=self.dram
         )
 
+    def _llama_rot_mat(self, dk):
+        if dk not in self._lrot:
+            t = torch.zeros(dk, dk, dtype=torch.float32)
+            t[torch.arange(0, dk, 2), torch.arange(1, dk, 2)] = 1.0
+            t[torch.arange(1, dk, 2), torch.arange(0, dk, 2)] = -1.0
+            self._lrot[dk] = self._up(t)
+        return self._lrot[dk]
+
     def _apply_rope(self, x, cos, sin):
-        return self.ttnn.experimental.rotary_embedding_llama(
-            x, cos, sin, self.trans, is_decode_mode=False, compute_kernel_config=self.ck_hi
-        )
+        ttnn = self.ttnn
+        if x.shape[-2] >= TILE:
+            kw = {"compute_kernel_config": self.ck_hi} if x.shape[-1] <= 128 else {}
+            return ttnn.experimental.rotary_embedding_llama(
+                x, cos, sin, self.trans, is_decode_mode=False, memory_config=self.dram, **kw
+            )
+        xr = self._mm(x, self._llama_rot_mat(x.shape[-1]), ck=self.ck_hi)
+        return ttnn.add(ttnn.multiply(x, cos), ttnn.multiply(xr, sin))
+
+    def _as_sample_count(self, n_t):
+        if isinstance(n_t, (int, float)):
+            return self._up(torch.tensor([[float(n_t)]], dtype=torch.float32), self.ttnn.float32)
+        return n_t
 
     def _mask(self, thr, n_t, dtype=None):
         ttnn = self.ttnn
@@ -417,6 +463,9 @@ class CohereTranscribeV2:
     def frontend(self, rows, n_t, lp):
         """Compute normalized `[8*lp, 128]` log-mel spectrogram on device."""
         ttnn = self.ttnn
+        if isinstance(rows, torch.Tensor):
+            rows = self._up(rows.to(torch.float32), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
+        n_t = self._as_sample_count(n_t)
         k = self.bucket(lp)
         t = 8 * lp
         parts = [ttnn.slice(rows, [d, 0], [d + t, HOP]) for d in range(4)]
@@ -444,9 +493,72 @@ class CohereTranscribeV2:
         inv = ttnn.reciprocal(ttnn.add(ttnn.sqrt(var), 1e-5))
         return ttnn.typecast(ttnn.multiply(dev, inv), ttnn.bfloat16)
 
+    def subsample(self, feat, n_t, lp):
+        """Run native BF16 x8 depthwise/pointwise subsampling from `[8*lp, 128]` to `[1, lp, d]`."""
+        ttnn, pc = self.ttnn, self.cfg
+        n_t = self._as_sample_count(n_t)
+        k = self.bucket(lp)
+        ch = pc.sub_channels
+        w16 = 16 * ch
+        f8 = ttnn.reshape(feat, [lp, 8 * NMEL])
+        f8p = self._mm(k["down"], f8, ck=self.ck_hi)
+        f2 = ttnn.concat([f8p, f8], dim=-1)
+        h1 = {}
+        for r in range(-3, 4):
+            a = ttnn.slice(f2, [0, (2 * r + 7) * NMEL], [lp, (2 * r + 10) * NMEL])
+            y = ttnn.silu(self._mm(a, self.sub["sub.m1"], self.sub["sub.b1"]))
+            h1[r] = ttnn.multiply(y, self._mask(k[f"t1_{r}"], n_t))
+
+        def fblock(plane, q):
+            if q >= 0:
+                return ttnn.slice(plane, [0, q * w16], [lp, (q + 1) * w16])
+            b = ttnn.slice(plane, [0, 3 * w16], [lp, 4 * w16 - ch])
+            return ttnn.concat([k["zeros_sub"], b], dim=-1)
+
+        def dw(blocks, rows, bias):
+            acc = None
+            for dt in range(3):
+                for df in range(3):
+                    term = ttnn.multiply(blocks(dt, df), rows[dt][df])
+                    acc = term if acc is None else ttnn.add(acc, term)
+            return ttnn.add(acc, bias)
+
+        planes = []
+        for s in (-1, 0, 1):
+            m = self._mask(k[f"t2_{s}"], n_t)
+            for pf in (0, 1):
+                acc = dw(
+                    lambda dt, df, s=s, pf=pf: fblock(h1[2 * s + dt - 1], 2 * pf + df - 1),
+                    self.w2rows,
+                    self.b2row,
+                )
+                planes.append(ttnn.multiply(acc, m))
+        st = ttnn.reshape(ttnn.concat(planes, dim=0), [6 * lp * 16, ch])
+        y = ttnn.silu(self._mm(st, self.sub["sub.pw2"], self.sub["sub.pb2"]))
+        y = ttnn.multiply(ttnn.reshape(y, [6 * lp, w16]), self._mask(k["t2stack"], n_t))
+        h2 = {}
+        for j, key in enumerate((s, pf) for s in (-1, 0, 1) for pf in (0, 1)):
+            h2[key] = ttnn.slice(y, [j * lp, 0], [(j + 1) * lp, w16])
+
+        def f2block(dt, df):
+            s = dt - 1
+            if df == 1:
+                return h2[(s, 0)]
+            b = h2[(s, 1)]
+            if df == 2:
+                return b
+            return ttnn.concat([k["zeros_sub"], ttnn.slice(b, [0, 0], [lp, w16 - ch])], dim=-1)
+
+        m3 = self._mask(k["t3"], n_t)
+        acc = ttnn.multiply(dw(f2block, self.w3rows, self.b3row), m3)
+        y = ttnn.silu(self._mm(ttnn.reshape(acc, [lp * 16, ch]), self.sub["sub.pw3"], self.sub["sub.pb3"]))
+        h3 = ttnn.multiply(ttnn.reshape(y, [lp, w16]), m3)
+        return ttnn.reshape(self._mm(h3, self.sub["sub.wo"], self.sub["sub.bo"]), [1, lp, pc.d])
+
     def encode_features(self, x_sub, n_t, lp, *, keep_align=False):
         """Run Conformer encoder stack over `[1, lp, d]` subsampled frames."""
         ttnn, pc = self.ttnn, self.cfg
+        n_t = self._as_sample_count(n_t)
         k = self.bucket(lp)
         valid_row = self._mask(k["t3row"], n_t)
         keymask = ttnn.reshape(ttnn.multiply(ttnn.rsub(valid_row, 1.0), -1e9), [1, 1, 1, lp])
@@ -564,8 +676,13 @@ class CohereTranscribeV2:
             kh = self._apply_rope(self._rmsnorm(kr, layer[p + "skn"], pc.dec_eps), cos_p, sin_p)
             st["kc"][i] = ttnn.add(st["kc"][i], ttnn.multiply(oh, kh))
             st["vc"][i] = ttnn.add(st["vc"][i], ttnn.multiply(oh, vh))
-            k_full = ttnn.repeat_interleave(st["kc"][i], rep, dim=1) if rep > 1 else st["kc"][i]
-            v_full = ttnn.repeat_interleave(st["vc"][i], rep, dim=1) if rep > 1 else st["vc"][i]
+            if rep > 1:
+                kc_r = ttnn.reshape(st["kc"][i], [pc.dkv, 1, TMAX, pc.ddk])
+                vc_r = ttnn.reshape(st["vc"][i], [pc.dkv, 1, TMAX, pc.ddk])
+                k_full = ttnn.reshape(ttnn.concat([kc_r] * rep, dim=1), [1, pc.dh, TMAX, pc.ddk])
+                v_full = ttnn.reshape(ttnn.concat([vc_r] * rep, dim=1), [1, pc.dh, TMAX, pc.ddk])
+            else:
+                k_full, v_full = st["kc"][i], st["vc"][i]
             sc = ttnn.matmul(qh, k_full, transpose_b=True, compute_kernel_config=self.ck_hi, memory_config=self.dram)
             att = ttnn.softmax(ttnn.add(ttnn.multiply(sc, scale), smask), dim=-1, numeric_stable=True, compute_kernel_config=self.ck_hi)
             o = ttnn.reshape(ttnn.permute(self._mm(att, v_full, ck=self.ck_hi), (0, 2, 1, 3)), [1, 1, pc.dd])
