@@ -212,8 +212,8 @@ Use Python 3.12.3, CPU PyTorch 2.9.1+cpu, torchvision 0.24.1+cpu, Diffusers 0.36
 Transformers 4.57.1, and Accelerate 1.11.0. The fixture publication includes
 `reference-versions.txt`, the checkpoint download verification receipt, and the inventory of
 checkpoint tensor dtypes and counts. The reference runs used the CPU wheel with three PyTorch
-intra-op threads, and with `LD_LIBRARY_PATH` and `LD_PRELOAD` unset. The tool reads a verified
-local checkpoint and writes one new case directory. Run it from the worktree root.
+intra-op threads, and with `LD_LIBRARY_PATH` and `LD_PRELOAD` unset. The tool reads a local
+checkpoint and writes one new case directory. Run it from the worktree root.
 
 ```sh
 python -m tools.zimage.reference --model-dir "$MODEL_DIR" --output-dir "$CASE_DIR/steps-2" --steps 2
@@ -230,7 +230,7 @@ have 14 valid caption positions, 32 projected caption rows, 256 image rows, and 
 `step.NN.velocity` is the BF16 NCHW output before the scheduler negates it.
 `step.NN.euler_latent` is the FP32 NCHW state after
 the update. `vae.*` stores BF16 NCHW activations and `rgb` stores the HWC uint8 pixels.
-The fixture root's `SHA256SUMS` covers both cases and their provenance files.
+The fixture root's `SHA256SUMS` covers both cases and their metadata files.
 
 [checkpoint]: https://huggingface.co/Tongyi-MAI/Z-Image-Turbo/tree/f332072aa78be7aecdf3ee76d5c247082da564a6
 [model-index]: https://huggingface.co/Tongyi-MAI/Z-Image-Turbo/blob/f332072aa78be7aecdf3ee76d5c247082da564a6/model_index.json

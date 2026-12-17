@@ -56,7 +56,7 @@
   more on layers 0, 30 and 59) and in full-model greedy 32 (32 of 32 steps).
 - Ming-Image-0.2-Design (`bailingmm_moe_v2_lite`): the multimodal conditioner, connector, DiT and VAE on the device
   through `image` and the worker's `image_generate` frames (RGBA PNG, guidance 0 to 1, 12 steps by default), sharing
-  Z-Image's Philox noise, schedule and pixel packing; checked per layer on Blackhole and Wormhole ttsim and end to end
+  Z-Image's Philox noise, schedule and pixel packing; compared per layer on Blackhole and Wormhole ttsim and end to end
   on a reduced copy on Blackhole ttsim (final latent PCC 0.99998, RGBA PCC 0.99995, PSNR 49.7 dB).
 - GLM-4.6V-Flash text decoder (`glm4v_text`): BFP8 and BFP4 exports with device sampling (`top_k` 1 to 32); the BFP8
   export's full-model greedy 8 equals transformers on Blackhole ttsim.
@@ -66,14 +66,14 @@
   step apart, and prompt 7 at an exact tie in the reference. The checkpoint is under the Noncommercial License 1.0.
 - Chat templates render with Jinja loop controls, as transformers renders them.
 - MiniCPM5 MoE (`minicpm5_moe`): MiniCPM5-15B-A2.5B with sigmoid routing and expert bias, BFP8 and BFP4 experts, and
-  device sampling; checked on layers 0, 1 and 27 on Blackhole and 0 and 1 on Wormhole ttsim, and with full-model greedy 8
+  device sampling; compared on layers 0, 1 and 27 on Blackhole and 0 and 1 on Wormhole ttsim, and with full-model greedy 8
   equal to transformers on Blackhole ttsim (BFP8 export).
 - One text-sampling interface for `run`, `chat` and the worker's `generate`: the flat `temperature`, `top_k` and `seed`
   fields gain `top_p` and `do_sample` (the export's `generation_config.json` values for fields left out), and each
   family draws on the device with its own sampler. LFM3 requests behave as before.
 - Z-Image-Turbo (`z_image_turbo`): caption encoder, DiT denoiser with Philox noise and the flow-matching schedule, and
   VAE decoder on the device, through `image` and the worker's `image_generate` frames with queued-job cancellation;
-  checked on Blackhole ttsim with a full 256x256, 2-step image against the CPU reference (latent PCC 0.9997, RGB PSNR
+  compared on Blackhole ttsim with a full 256x256, 2-step image against the CPU reference (latent PCC 0.9997, RGB PSNR
   43.4 dB) and, on a reduced bundle, with identical pixels from the worker and `image`.
 - `pcc FLUNG-EXPORT --greedy N` compares N denoising steps of the first reply block with the export's own
   FlungModel and sampler in float32 (teacher-forced: the device runs transformers' recorded inputs), counting argmax
@@ -83,27 +83,27 @@
   only on exports you trust.
 - NVIDIA-Nemotron-3-Nano-4B (`nemotron_h` dense blocks): the ReLU-squared MLP mixer (`-` in the schedule) and Mamba-2
   geometry read from the config (96 heads of 80 channels, chunk 256); heads that are not tile-wide use the stock
-  on-device scan under `--kernels`, and the stock convolution keeps fp32 taps on Wormhole. Checked per layer on
+  on-device scan under `--kernels`, and the stock convolution keeps fp32 taps on Wormhole. Compared per layer on
   Blackhole and Wormhole ttsim and with full-model greedy 8 equal to transformers on Blackhole ttsim (BFP8 export).
 - Granite Speech 4.1 2B (`granite_speech`): Conformer encoder with its CTC branch, Q-Former projector and Granite
   decoder on the device, transcribing 30-second windows greedily or sampled through `transcribe` and the worker's
-  `transcribe` frames; checked per layer on Blackhole and Wormhole ttsim and with a full-model transcription of one clip
+  `transcribe` frames; compared per layer on Blackhole and Wormhole ttsim and with a full-model transcription of one clip
   equal to transformers on Blackhole ttsim (BFP8 export).
 - granite-embedding-748m-vision-r2 (`granite_vision`): bidirectional ModernBERT text encoder, SigLIP2 NaFlex vision tower
-  with its Q-Former, and single- or multi-vector embeddings through `embed` and the worker's `embed` frames; checked on
+  with its Q-Former, and single- or multi-vector embeddings through `embed` and the worker's `embed` frames; compared on
   Blackhole ttsim (full model for texts, 4 of 27 vision layers for images). On Wormhole ttsim one token of a 208-token
   document drifts in text layers 10-21 (PCC 0.964); the cause is not known.
 - Parakeet TDT 0.6B v3 (`parakeet_tdt`): FastConformer encoder and greedy token-and-duration decoding on the device for
   exports whose matrices are FP32 rounded to 9 mantissa bits, through `transcribe` and the worker's `transcribe` frames;
-  checked per layer on Blackhole and Wormhole ttsim and with full-model transcriptions equal to transformers on two clips
+  compared per layer on Blackhole and Wormhole ttsim and with full-model transcriptions equal to transformers on two clips
   on Blackhole ttsim.
 - Packed exports (`tensix_pack.json` from `tensix_bfp.packed`) load for every family except inkling2_loop, Cohere
   Transcribe and Kandinsky-ImageSR (which refuse them): `Export.get` and `part` decode the BFP4/BFP8 tile records band
   by band to the unpacked export's bf16 grid, `shape` and `dtype` read the record, and `pcc` builds its reference from
-  the decoded tensors (Chronos-3's reference refuses a packed export); records and shards are strictly validated.
+  the decoded tensors (Chronos-3's reference refuses a packed export); records and shards are strictly enforced.
 - LFM3 (`lfm3`): LFM3-1.7B and the text decoder of LFM3-Omni-2B, with the gated short convolution and its decode
   state, full and sliding-window attention with device RoPE, and greedy and seeded sampling in `run`, `chat` and the
-  worker; checked per layer on Blackhole and Wormhole ttsim and with full-model greedy 8 against transformers on
+  worker; compared per layer on Blackhole and Wormhole ttsim and with full-model greedy 8 against transformers on
   Blackhole ttsim (BFP8 exports).
 - Worker `transcribe` (Whisper) and `speak` (Qwen3-TTS) requests that share the CLI's inference paths, with an
   optional `audio_start` frame that marks when the work began.
