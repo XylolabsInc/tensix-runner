@@ -240,7 +240,7 @@ class Weight:
             dtype = {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}[fmt]
             fl = fast_linear_mod() if fast else None
             if fl is not None and w.ndim == 2 and w.shape[1] % 32 == 0:
-                n_chips = chips(device)
+                n_chips = 1 if mesh_axis == "none" else chips(device)
                 kw = {"mesh_chips": n_chips, **({"mesh_axis": mesh_axis} if mesh_axis != "col" else {})} if n_chips > 1 else {}
                 self._fast = fl.pack_weight(device, w, dtype, **kw)
                 self.t = self._fast["w"]

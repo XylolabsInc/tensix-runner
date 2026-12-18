@@ -274,7 +274,7 @@ class SparseMLP:
         self.cfg = c = model.cfg
         self.device = model.device
         ex, dev = model.export, model.device
-        self.router = specs["mlp.gate.weight"].matrix(ex, dev)
+        self.router = specs["mlp.gate.weight"].matrix(ex, dev, mesh_axis="none")
         self.bias = ttnn.as_tensor(
             ex.get(specs["mlp.gate.e_score_correction_bias"].name).reshape(1, 1, 1, c.experts),
             dtype=ttnn.float32,

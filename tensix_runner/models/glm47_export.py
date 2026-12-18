@@ -155,7 +155,7 @@ class TensorSpec:
             raise ExportError(f"{self.name}: the {self.fmt} pack moved a stored value")
         return packed
 
-    def matrix(self, export, device):
+    def matrix(self, export, device, *, mesh_axis="col"):
         """Upload the checked pack, with fast_linear / dense_reader bank layout when enabled."""
         import ttnn
 
@@ -163,7 +163,7 @@ class TensorSpec:
         w = self.packed(raw)
         if kernels.enabled():
             if kernels.fast_linear_mod() is not None and self.shape[1] % TILE == 0:
-                return kernels.Weight(device, self.order(raw), self.fmt)
+                return kernels.Weight(device, self.order(raw), self.fmt, mesh_axis=mesh_axis)
             return kernels.Weight.from_packed(device, w)
         return ttnn.to_device(w, device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 

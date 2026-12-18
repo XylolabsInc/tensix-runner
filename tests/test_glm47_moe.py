@@ -245,3 +245,59 @@ def test_stock_and_kernel_experts_on_device(device, export_dir, moe8):
         if prev:
             kernels.enable(prev)
         ex.close()
+
+
+def test_router_stays_replicated_on_mesh(monkeypatch):
+    """MoE router weights must replicate across TP chips (mesh_axis='none'), not column-shard."""
+    import sys
+
+    from tensix_runner import device as dev_mod, kernels
+    from tensix_runner.models import glm47_moe
+
+    calls = []
+
+    class FakeFastLinear:
+        def pack_weight(self, device, w, dtype, **kw):
+            calls.append((tuple(w.shape), kw))
+            return {"w": w, "mesh_split": False, "mesh_axis": "none"}
+
+    fake_ttnn = SimpleNamespace(
+        bfloat16="bf16",
+        bfloat8_b="bfp8",
+        bfloat4_b="bfp4",
+        float32="fp32",
+        TILE_LAYOUT="tile",
+        DRAM_MEMORY_CONFIG="dram",
+        as_tensor=lambda t, **kw: t,
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
+    monkeypatch.setattr(dev_mod, "chips", lambda dev: 2)
+    monkeypatch.setattr(kernels, "fast_linear_mod", lambda: FakeFastLinear())
+    w = kernels.Weight(object(), torch.zeros(64, 128), "bf16", mesh_axis="none")
+    assert w.mesh_split is False
+    assert calls == [((64, 128), {})]
+
+    seen_axis = []
+
+    class FakeSpec:
+        def __init__(self, name):
+            self.name = name
+
+        def matrix(self, ex, dev, *, mesh_axis="col"):
+            seen_axis.append((self.name, mesh_axis))
+            return "router"
+
+    fake_ex = SimpleNamespace(get=lambda name: torch.zeros(64))
+    fake_model = SimpleNamespace(
+        cfg=SimpleNamespace(experts=64), device=object(), export=fake_ex
+    )
+    specs = {
+        "mlp.gate.weight": FakeSpec("mlp.gate.weight"),
+        "mlp.gate.e_score_correction_bias": FakeSpec("mlp.gate.e_score_correction_bias"),
+    }
+    monkeypatch.setattr(glm47_moe, "load_glu", lambda *a, **kw: "shared")
+    monkeypatch.setattr(kernels, "enabled", lambda: True)
+    monkeypatch.setattr(glm47_moe, "pack_experts", lambda *a, **kw: {"ok": True})
+    mlp = SparseMLP(fake_model, specs, layer=1)
+    assert mlp.router == "router"
+    assert seen_axis == [("mlp.gate.weight", "none")]
