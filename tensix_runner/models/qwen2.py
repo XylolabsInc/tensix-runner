@@ -148,6 +148,7 @@ class Qwen2Layer(Qwen3Layer):
 
     def _load_qkv(self, prefix, fmt):
         import ttnn
+        from ..device import chips
 
         ex, dev, c = self.model.export, self.model.device, self.model.cfg
         weights, biases = [], []
@@ -155,28 +156,65 @@ class Qwen2Layer(Qwen3Layer):
             shape = c.projection_shapes[proj]
             weights.append(_tensor(ex, prefix + proj + ".weight", shape))
             biases.append(_tensor(ex, prefix + proj + ".bias", (shape[0],), torch.bfloat16))
+        n_chips = chips(dev)
+        if getattr(self, "head_sharded", False) and n_chips > 1:
+            hd = c.head_dim
+            q_w, k_w, v_w = weights
+            q_b, k_b, v_b = biases
+            qs = q_w.chunk(n_chips, dim=0)
+            ks = [k_w[s0 * hd : s1 * hd] for s0, s1 in self._kv_slices]
+            vs = [v_w[s0 * hd : s1 * hd] for s0, s1 in self._kv_slices]
+            wqkv = torch.cat(
+                [torch.cat((qs[r], ks[r], vs[r]), dim=0) for r in range(n_chips)], dim=0
+            )
+            qbs = q_b.chunk(n_chips, dim=0)
+            kbs = [k_b[s0 * hd : s1 * hd] for s0, s1 in self._kv_slices]
+            vbs = [v_b[s0 * hd : s1 * hd] for s0, s1 in self._kv_slices]
+            bqkv = torch.cat(
+                [torch.cat((qbs[r], kbs[r], vbs[r]), dim=0) for r in range(n_chips)], dim=0
+            )
+        else:
+            wqkv = torch.cat(weights)
+            bqkv = torch.cat(biases)
+        w_dev = ops.matrix(dev, wqkv, fmt(_QKV[0]), kernel=False)
+        bias_kw = {}
+        if n_chips > 1:
+            bias_kw["mesh_mapper"] = (
+                ttnn.ShardTensorToMesh(dev, dim=-1)
+                if id(w_dev) in ops._COLUMN_SPLIT
+                else ttnn.ReplicateTensorToMesh(dev)
+            )
         self.bqkv = ttnn.as_tensor(
-            torch.cat(biases).reshape(1, 1, 1, -1),
+            bqkv.reshape(1, 1, 1, -1).contiguous(),
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             device=dev,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            **bias_kw,
         )
-        return ops.matrix(dev, torch.cat(weights), fmt(_QKV[0]), kernel=False)
+        return w_dev
 
     def _project_qkv(self, x, decode=False):
         import ttnn
+        from ..device import chips
 
-        return ttnn.linear(
+        dev = self.model.device
+        y = ttnn.linear(
             x,
             self.wqkv,
             bias=self.bqkv,
             dtype=ttnn.bfloat16,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            compute_kernel_config=ops.compute_config(
-                "hifi4", matmul=True, device=self.model.device
-            ),
+            compute_kernel_config=ops.compute_config("hifi4", matmul=True, device=dev),
         )
+        if not getattr(self, "head_sharded", False) and id(self.wqkv) in ops._COLUMN_SPLIT:
+            y = ttnn.all_gather(
+                y,
+                dim=3,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                **ops._ccl_kwargs(ttnn, op="all_gather", n_chips=chips(dev), device=dev),
+            )
+        return y
 
 
 class Qwen2(Qwen3):

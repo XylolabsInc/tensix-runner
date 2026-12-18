@@ -418,6 +418,75 @@ def test_qwen2_rope_theta_reads_rope_scaling_and_rejects_conflicts():
         Qwen2Config(tc_conflict)
 
 
+def test_qwen2_multichip_qkv_bias_sharding(stub_export, monkeypatch):
+    """Multi-chip Qwen2 interleaves and shards QKV biases identically to QKV weights."""
+    ex, tensors = stub_export
+    c = Qwen2Config(ex.text_config)
+    seen = []
+
+    class FakeMesh:
+        def get_num_devices(self):
+            return 2
+
+    def fake_as_tensor(t, **kw):
+        seen.append((t.clone(), kw.get("mesh_mapper")))
+        return SimpleNamespace(tensor=t, mapper=kw.get("mesh_mapper"))
+
+    def fake_linear(x, w, bias=None, **kw):
+        seen.append(("linear", w.mapper, bias.mapper))
+        return SimpleNamespace(shape=(1, 1, 32, w.tensor.shape[-1]))
+
+    def fake_all_gather(y, **kw):
+        seen.append(("all_gather", kw.get("dim")))
+        return y
+
+    fake_ttnn = SimpleNamespace(
+        bfloat16="bf16",
+        bfloat8_b="bfp8",
+        bfloat4_b="bfp4",
+        TILE_LAYOUT="tile",
+        DRAM_MEMORY_CONFIG="dram",
+        ShardTensorToMesh=lambda dev, dim: ("shard", dim),
+        ReplicateTensorToMesh=lambda dev: ("replicate",),
+        as_tensor=fake_as_tensor,
+        linear=fake_linear,
+        all_gather=fake_all_gather,
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
+    monkeypatch.setattr(ops, "compute_config", lambda *a, **k: "cfg")
+    monkeypatch.setattr(ops, "_ccl_kwargs", lambda *a, **k: {})
+
+    dev = FakeMesh()
+    layer = object.__new__(qwen2.Qwen2Layer)
+    layer.model = SimpleNamespace(export=ex, device=dev, cfg=c)
+    layer.head_sharded = True
+    layer._kv_slices = [(0, 1), (0, 1)]  # kv_heads=1 replicates K,V across both ranks
+    layer.wqkv = layer._load_qkv(LAYER, lambda _: "bfp8")
+
+    w_sent, w_map = seen[0]
+    b_sent, b_map = seen[1]
+    assert w_map == ("shard", -1)
+    assert b_map == ("shard", -1)
+    qb, kb, vb = [tensors[LAYER + p + ".bias"] for p in PROJECTIONS[:3]]
+    hd = c.head_dim
+    expected_b = torch.cat([qb[:hd], kb, vb, qb[hd:], kb, vb])
+    assert torch.equal(b_sent.flatten().view(torch.int16), expected_b.view(torch.int16))
+    assert w_sent.shape[-1] == expected_b.numel()
+
+    layer._project_qkv("x")
+    assert seen[2] == ("linear", ("shard", -1), ("shard", -1))
+    assert len(seen) == 3  # head_sharded keeps local shard without all_gather
+
+    seen.clear()
+    layer.head_sharded = False
+    layer.wqkv = layer._load_qkv(LAYER, lambda _: "bfp8")
+    _, b_map2 = seen[1]
+    assert b_map2 == ("shard", -1)
+    layer._project_qkv("x")
+    assert seen[2] == ("linear", ("shard", -1), ("shard", -1))
+    assert seen[3] == ("all_gather", 3)
+
+
 @pytest.mark.device
 @pytest.mark.export
 def test_qwen2_fused_projection_round_trip(device, export_dir):
