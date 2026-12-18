@@ -1,7 +1,9 @@
 # Changelog
 
 ## Unreleased
+
 ### Added
+
 - `tensix_runner.strata`: added `FABRIC_1D_RING` support, fused hardware-FPU KDA recurrence (`bh_kda_fast`), dual-NOC `reduce_add_rmsnorm_v2` / `reduce4` mesh reductions, `mhc_inject_reduce4`, MLA Q/KV prep/pack, fused clamped SwiGLU and `gated_add`, per-chip vocabulary argmax (`local_max16`), direct-logits group routing, and `gu_ps` gate-up split prepacking across `bh_tp4_ops`, `bh_kda_mla`, `qwen38_runner`, `ling32_runner`, `glm53_runner`, and `prepack_bfp4_bh_ep4`.
 - `gpt_oss`, `nemotron_h`, `qwen4_moe`, `gemma4`, `qwen3`, `chronos3`: wired fused `down_fast` residual and weighted `down_bias`, 1D program-configured FP32 routers, hoisted decode RoPE embeddings, fused QKV/O biases into `fast_linear`, removed redundant routing group guards in `nemotron_h`, added multi-chip `FastHead` and head-sharded `Qwen3Layer` attention, smart `L1` residual routing for `gemma4`, and `chronos3` batched SiLU and intermediate deallocation.
 - `tensix_runner.strata`: added four-chip Blackhole `TP4+EP4` (plus `TP2+PP2` and `PP4`) Strata runners, ops, and weight packers for Qwen3.8-Flash-Next (`qwen38_runner`), Ling-3.2-air (`ling32_runner`), and GLM-5.3-Flash (`glm53_runner`), backed by configurable path helpers (`paths.py`), Megatron `TP4+EP4` ops (`bh_tp4_ops`), KDA/MLA/mHC blocks (`bh_kda_mla`), and store packers (`pack_qwen38_full`, `transcode_ling32_strata`, `pack_glm53_mckp`, `prepack_bfp4_bh_ep4`, `prepack_glm53_bh_ep4`).
@@ -160,6 +162,7 @@
   the packed weights and policy stages.
 
 ### Changed
+
 - Decode matmul programs are on by default on Blackhole in a bit-exact mode: `TENSIX_DECODE_PROGRAM` unset or `exact`
   takes K in blocks of 2 tiles, the blocking of TT-NN's own program for these matrices, so the outputs equal TT-NN's bit
   for bit (largest difference 0 over 12 matrix shapes in both formats, 24 cases, on Blackhole; Qwen3-4B's greedy tokens,
@@ -190,6 +193,7 @@
   moves these two logits to the tie.
 
 ### Fixed
+
 - Z-Image-Turbo's VAE (shared by Ming-Image) decodes 1024x1024 correctly on Blackhole silicon. With 32-row height
   slices and the activation block height left to TT-NN, the decoder's first convolution (16 to 512 channels on a
   128x128 map) gave wrong output (PCC 0.48 against PyTorch; 0.99999 with a block height of 32 or 8-row slices), so
@@ -275,7 +279,9 @@
 - RMSNorm handles rows that exceed a core's L1 on Blackhole and Wormhole, keeping the native call when it fits.
 
 ## 0.1.3
+
 ### Fixed
+
 - The greedy reference steps transformers' model on its KV cache and takes each token from its own logits row, so an
   end-of-sequence token that is the raw argmax is no longer masked; a tie needs a finite, non-negative gap.
 - `pcc` fails a layer, drift or MTP check whose PCC is NaN or infinite, and refuses a non-finite `--bar`.
@@ -285,12 +291,16 @@
 - The matmul accumulation mode follows the device that runs the matmul, not the last model loaded.
 
 ## 0.1.2
+
 ### Fixed
+
 - Qwen3.5 prefill normalizes Q and K per head, as decode and verify do.
 - Speculation commits only the rows it returns, reports the kept drafts correctly and drafts nothing for a request
   that prefill already completed.
 - Decode rows are sharded over the device's compute grid, not a single row of cores.
 - `pcc` refuses combinations of primary checks, sizes its cache without an unused `--k`; `bench` warms every prompt
   length and a decode step before timing; `max_new` must be a non-negative integer.
+
 ### Changed
+
 - Streamed text is decoded incrementally; compute configs are built once.

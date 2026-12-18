@@ -4,9 +4,9 @@
 
 December 5 and 6, 2026
 
-**Both selected exports pass the action gate on all 16 fixed GR-1 cases in GPU emulation.** The bfp8 recipe promotes one matrix. The bfp4 recipe keeps every decoder matrix at bfloat4_b and every other matrix at bfloat8_b. A fresh calibration reproduced all 126 selected decoder tile records and payloads byte for byte. Independent NumPy measurements of all 32 packed-export action chunks agree with the gate.
+Both selected exports pass the action gate on all 16 fixed GR-1 cases in GPU emulation. The bfp8 recipe promotes one matrix. The bfp4 recipe keeps every decoder matrix at bfloat4_b and every other matrix at bfloat8_b. A fresh calibration reproduced all 126 selected decoder tile records and payloads byte for byte. Independent NumPy measurements of all 32 packed-export action chunks agree with the gate.
 
-**On `03-1`, changing the original checkpoint to BF16 compute fails all three action limits.** The BF16 floor has nMSE 0.10954790, cosine 0.94527108 and nRMSE 0.33098021. Both packed exports pass that case in float32 GPU emulation.
+On `03-1`, changing the original checkpoint to BF16 compute fails all three action limits. The BF16 floor has nMSE 0.10954790, cosine 0.94527108 and nRMSE 0.33098021. Both packed exports pass that case in float32 GPU emulation.
 
 Licensed under the RLWRLD Model License v2.0. Both folders contain the full upstream license and NOTICE. [Upstream license](https://huggingface.co/RLWRLD/RLDX-1.1-FT-GR1/blob/f239edbf3330573660af136295a5476c0db6df6c/LICENSE.md)
 
@@ -505,7 +505,7 @@ The simulator suite adds `scripts/rldx_window_inputs.py` and independent windows
 
 The results, folder names and checksums below describe the preceding baseline. The selected exports are documented above.
 
-**Both original all-RTN exports failed the action gate.** On the 16 fixed cases in GPU emulation, `bfp8/` passed 15 and `bfp4/` passed 11. Every reference, BF16 floor and export replay produced finite outputs of the expected shapes through S6. The worst errors were 0.22590067 nRMSE on `03-1` for bfp8 and 0.23966523 on `03-2` for bfp4. The block 24 DeepStack feature carries a measurable quantization error. Replacing just that feature with the reference value left every failing chunk above threshold.
+Both original all-RTN exports failed the action gate. On the 16 fixed cases in GPU emulation, `bfp8/` passed 15 and `bfp4/` passed 11. Every reference, BF16 floor and export replay produced finite outputs of the expected shapes through S6. The worst errors were 0.22590067 nRMSE on `03-1` for bfp8 and 0.23966523 on `03-2` for bfp4. The block 24 DeepStack feature carries a measurable quantization error. Replacing just that feature with the reference value left every failing chunk above threshold.
 
 Licensed under the RLWRLD Model License v2.0. The policy weights were quantized to the two Tensix formats below. The full license and unchanged NOTICE ship in each folder. [Upstream license](https://huggingface.co/RLWRLD/RLDX-1.1-FT-GR1/blob/f239edbf3330573660af136295a5476c0db6df6c/LICENSE.md)
 

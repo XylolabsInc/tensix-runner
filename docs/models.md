@@ -60,22 +60,38 @@ All model families supported by `tensix-runner` across Blackhole, Wormhole, and 
 | Qwen3-TTS | Qwen3-TTS-12Hz-0.6B-CustomVoice (BFP8) | Blackhole | layers |
 | LFM3 | LFM3-1.7B (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
 | LFM3 | LFM3-Omni-2B text decoder (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
-| Granite Embedding Vision (`embed`: texts, images, `--multi-vector`) | granite-embedding-748m-vision-r2 (BFP8) | Blackhole | full model for texts; images with 4 of 27 vision layers (on Wormhole ttsim one token of a 208-token document drifts in text layers 10-21, PCC 0.964; unexplained) |
-| Z-Image-Turbo (`image`, worker `image_generate`) | Z-Image-Turbo (BFP8) | Blackhole | full pipeline at 256x256 with 2 steps: latent PCC 0.9997 and RGB PSNR 43.4 dB against the CPU reference; on a reduced bundle the worker and `image` give identical pixels; on silicon 256x256 runs, and at 1024x1024 the VAE matches its reference at every stage while the image has a PSNR of 24.8 dB to BF16, below this case's 27.7 dB bar (0.5 dB under the 28.2 dB the same BFP8 weights reach on the host), a gap that comes from the DiT latent |
+| Granite Embedding Vision (`embed`: texts, images, `--multi-vector`) | granite-embedding-748m-vision-r2 (BFP8) | Blackhole | full model for texts; images with 4 of 27 vision layers (see note 1) |
+| Z-Image-Turbo (`image`, worker `image_generate`) | Z-Image-Turbo (BFP8) | Blackhole | full pipeline at 256x256 with 2 steps; on silicon, 1024x1024 falls below the PSNR bar (see note 2) |
 | GigaChat4 | GigaChat4-37B-A4B (BFP4 routed experts) | Blackhole | full model: greedy 8 equal on 5 of 8 prompts, the other 3 split at ties |
 | GLM-4.6V | GLM-4.6V-Flash text decoder (BFP8, BFP4) | Blackhole | full model (BFP8) |
-| Ming-Image (text-to-image, `tensix-runner image`) | Ming-Image-0.2-Design (BFP8) | Blackhole, Wormhole | layers; staged end-to-end on a reduced copy on Blackhole (RGBA PSNR 49.7 dB against the reference); on Blackhole silicon 256x256 reaches RGBA PSNR 36.6 dB against the CPU reference; larger sizes share Z-Image's VAE, which matches its reference at every stage at 1024x1024 |
+| Ming-Image (text-to-image, `tensix-runner image`) | Ming-Image-0.2-Design (BFP8) | Blackhole, Wormhole | layers; staged end-to-end on a reduced copy on Blackhole (see note 3) |
+
+Notes on the table:
+
+1. On Wormhole ttsim, one token of a 208-token document drifts in text layers 10-21 (PCC 0.964). The cause is not known.
+2. On ttsim at 256x256 with 2 steps, the latent PCC is 0.9997 and the RGB PSNR is 43.4 dB against the CPU reference. On a reduced bundle the worker and `image` give identical pixels. On Blackhole silicon, 256x256 runs, and at 1024x1024 the VAE matches its reference at every stage, but the image has a PSNR of 24.8 dB to BF16, below this case's 27.7 dB bar (0.5 dB under the 28.2 dB the same BFP8 weights reach on the host). The gap comes from the DiT latent.
+3. The reduced-copy run reaches an RGBA PSNR of 49.7 dB against the reference. On Blackhole silicon 256x256 reaches an RGBA PSNR of 36.6 dB against the CPU reference. Larger sizes share Z-Image's VAE, which matches its reference at every stage at 1024x1024.
 
 ## Experimental loaders
 
-**GigaChat4.** GigaChat4-37B-A4B and its base share the `gigachat4` loader for BFP8 and mixed BFP4 exports, with greedy decoding and device sampling (`--temperature` or `--do-sample`; the worker's `temperature` or `do_sample`). An export that does not fit one chip's DRAM streams layers per step on the eager path, which is slow. The all-BFP8 export is a control for selected layers or larger DRAM setups. On Blackhole ttsim the mixed BFP4 export's full-model greedy 8 matches transformers on 5 of 8 prompts; prompts 1 and 3 split at near-ties one bf16 step apart, and prompt 7 splits at an exact reference tie. The checkpoint uses Noncommercial License 1.0, so its exports are noncommercial only.
+### GigaChat4
+
+GigaChat4-37B-A4B and its base share the `gigachat4` loader for BFP8 and mixed BFP4 exports, with greedy decoding and device sampling (`--temperature` or `--do-sample`; the worker's `temperature` or `do_sample`). An export that does not fit one chip's DRAM streams layers per step on the eager path, which is slow. The all-BFP8 export is a control for selected layers or larger DRAM setups. On Blackhole ttsim the mixed BFP4 export's full-model greedy 8 matches transformers on 5 of 8 prompts; prompts 1 and 3 split at near-ties one bf16 step apart, and prompt 7 splits at an exact reference tie. The checkpoint uses Noncommercial License 1.0, so its exports are noncommercial only.
 
 For GigaChat4 `pcc`, `--prompt-ids @ids.json` loads a JSON array of token IDs. With `--layers`, `--attention-keys` compares the last prefill query and each decode query on the selected MLA layers (for example, 2,049 IDs with `--layers 3 --prefill 2048 --decode 1 --attention-keys` crosses the first sparse-attention boundary). Add `--free-running` to `--greedy` to let each model generate from its own prefix.
 
-**GLM-4.6V-Flash.** Text-only support is experimental. It accepts BFP4 and BFP8 exports, decodes greedily by default, and samples on device with `--temperature` or `--do-sample` (`--top-k` 1 to 32). On Blackhole ttsim the BFP8 export's full-model greedy 8 matches transformers; Wormhole has not run yet.
+### GLM-4.6V-Flash
 
-**LFM3.** LFM3-1.7B and LFM3-Omni-2B text paths run eager decode in `run` and `chat`. LFM3, MiniCPM5 MoE, GigaChat4, and GLM-4.6V sample on device (`--temperature`, `--top-k`, `--seed`, `--top-p` except LFM3, and `--do-sample` for `generation_config.json` defaults); LFM3 also applies the checkpoint's repetition penalty. LFM3 `pcc` needs Transformers 5.25.0 or later and compares both the mixer and the full layer.
+Text-only support is experimental. It accepts BFP4 and BFP8 exports, decodes greedily by default, and samples on device with `--temperature` or `--do-sample` (`--top-k` 1 to 32). On Blackhole ttsim the BFP8 export's full-model greedy 8 matches transformers; Wormhole has not run yet.
 
-**FLUNG-8B.** FLUNG-8B denoises 128-token blocks, so `pcc --greedy N` runs N denoising steps of its first reply block instead. Transformers runs the export's own model and sampler in float32, the device runs the same steps on the recorded inputs, and each step's argmax at the 128 positions (counting ties within one bfloat16 step) and logits PCC are compared. With `--greedy 64`, the device sampler's committed block is compared as well, passing when the block matches and every step's logits PCC meets `--bar`. Because this imports the export's own Python (`FlungModel` and `generation_flung.py`, like `trust_remote_code`), run it only on exports you trust.
+### LFM3
 
-**MiniMax-H3-Image.** `tensix-runner minimax-h3-image` loads pruned `tensix-bfp-tiles` v1 exports (`bfp8` and `bfp4-mixed`: rank-8 curve AdaLN, 2 token-refiner blocks, 50 DiT blocks, 6-step PDD output head) with precomputed Qwen3-VL-32B layer-50 text embeddings (`--taps`) or a local text encoder (`--text-encoder`), plus an optional 24-layer ViT Image VAE (`--vae`). Single-chip Blackhole DRAM estimates are 20.58 GiB (`bfp8`, 19.98 GiB weights) and 18.78 GiB (`bfp4-mixed`, 18.18 GiB weights) at `1024x1024`. The loader, packed manifest checks, and mock-TTNN vs PyTorch reference parity have passed on the host; Blackhole silicon and `ttsim` runs are pending.
+LFM3-1.7B and LFM3-Omni-2B text paths run eager decode in `run` and `chat`. LFM3, MiniCPM5 MoE, GigaChat4, and GLM-4.6V sample on device (`--temperature`, `--top-k`, `--seed`, `--top-p` except LFM3, and `--do-sample` for `generation_config.json` defaults); LFM3 also applies the checkpoint's repetition penalty. LFM3 `pcc` needs Transformers 5.25.0 or later and compares both the mixer and the full layer.
+
+### FLUNG-8B
+
+FLUNG-8B denoises 128-token blocks, so `pcc --greedy N` runs N denoising steps of its first reply block instead. Transformers runs the export's own model and sampler in float32, the device runs the same steps on the recorded inputs, and each step's argmax at the 128 positions (counting ties within one bfloat16 step) and logits PCC are compared. With `--greedy 64`, the device sampler's committed block is compared as well, passing when the block matches and every step's logits PCC meets `--bar`. Because this imports the export's own Python (`FlungModel` and `generation_flung.py`, like `trust_remote_code`), run it only on exports you trust.
+
+### MiniMax-H3-Image
+
+`tensix-runner minimax-h3-image` loads pruned `tensix-bfp-tiles` v1 exports (`bfp8` and `bfp4-mixed`: rank-8 curve AdaLN, 2 token-refiner blocks, 50 DiT blocks, 6-step PDD output head) with precomputed Qwen3-VL-32B layer-50 text embeddings (`--taps`) or a local text encoder (`--text-encoder`), plus an optional 24-layer ViT Image VAE (`--vae`). Single-chip Blackhole DRAM estimates are 20.58 GiB (`bfp8`, 19.98 GiB weights) and 18.78 GiB (`bfp4-mixed`, 18.18 GiB weights) at `1024x1024`. The loader, packed manifest checks, and mock-TTNN vs PyTorch reference parity have passed on the host; Blackhole silicon and `ttsim` runs are pending.
