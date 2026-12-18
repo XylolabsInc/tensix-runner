@@ -1035,6 +1035,16 @@ def _permute_vae_qkv_to_contiguous(
     return w.contiguous(), b.contiguous()
 
 
+def _rotate_half_matrix(dim: int) -> torch.Tensor:
+    """Return `[dim, dim]` signed permutation matrix `R` with `x @ R == [-x2, x1]`."""
+    half = dim // 2
+    r = torch.zeros((dim, dim), dtype=torch.float32)
+    idx = torch.arange(half)
+    r[half + idx, idx] = -1.0
+    r[idx, half + idx] = 1.0
+    return r
+
+
 class MiniMaxH3VAEDecoderTT:
     """24-layer ViT Image VAE decoder executing transformer blocks on a Tensix device."""
 
@@ -1121,6 +1131,13 @@ class MiniMaxH3VAEDecoderTT:
         self.inv_freq = torch.exp(
             -math.log(100.0) * torch.arange(axis_freqs, dtype=torch.float32) / float(axis_freqs)
         )
+        self._rot_half_w = (
+            self._up(_rotate_half_matrix(cfg.rotary_dim))
+            if cfg.rotary_dim != TILE and cfg.rotary_dim % (TILE * 2) != 0
+            else None
+        )
+        if self._rot_half_w is not None:
+            self._allocated.append(self._rot_half_w)
 
     def _free(self, *tensors: Any) -> None:
         dealloc = getattr(self.ttnn, "deallocate", None)
@@ -1150,7 +1167,20 @@ class MiniMaxH3VAEDecoderTT:
         ttnn, c = self.ttnn, self.cfg
         x_rot = ttnn.slice(x, [0, 0, 0, 0], [1, c.heads, valid, c.rotary_dim])
         x_pass = ttnn.slice(x, [0, 0, 0, c.rotary_dim], [1, c.heads, valid, c.head_dim])
-        rot = ttnn.experimental.rotary_embedding_hf(x_rot, cos_full, sin_full, is_decode_mode=False)
+        if self._rot_half_w is not None:
+            x_rh = ttnn.linear(
+                x_rot,
+                self._rot_half_w,
+                compute_kernel_config=self.kc,
+                dtype=self.dtype,
+                memory_config=self.dram,
+            )
+            t1 = ttnn.multiply(x_rot, cos_full, memory_config=self.dram)
+            t2 = ttnn.multiply(x_rh, sin_full, memory_config=self.dram)
+            rot = ttnn.add(t1, t2, memory_config=self.dram)
+            self._free(x_rh, t1, t2)
+        else:
+            rot = ttnn.experimental.rotary_embedding_hf(x_rot, cos_full, sin_full, is_decode_mode=False)
         out = ttnn.concat([rot, x_pass], dim=-1)
         self._free(x_rot, x_pass, rot)
         return out
@@ -1640,6 +1670,11 @@ class MiniMaxH3ImageDiT:
         )
         self.rank_pad = pad_to_tile(self.cfg.adaln_rank)
         self._allocated: list[Any] = []
+        self._rot_half_w = (
+            self._up(_rotate_half_matrix(self.cfg.rotary_dim), fmt="bf16")
+            if self.cfg.rotary_dim != TILE and self.cfg.rotary_dim % (TILE * 2) != 0
+            else None
+        )
         self._load_weights()
 
     def _track(self, tensor: Any) -> Any:
@@ -1811,7 +1846,20 @@ class MiniMaxH3ImageDiT:
     ) -> Any:
         ttnn, c = self.ttnn, self.cfg
         x_rot = ttnn.slice(x, [0, 0, 0, 0], [1, heads, seq_pad, c.rotary_dim])
-        rot = ttnn.experimental.rotary_embedding_hf(x_rot, cos_full, sin_full, is_decode_mode=False)
+        if self._rot_half_w is not None:
+            x_rh = ttnn.linear(
+                x_rot,
+                self._rot_half_w,
+                compute_kernel_config=self.kc_exact,
+                dtype=ttnn.bfloat16,
+                memory_config=self.dram,
+            )
+            t1 = ttnn.multiply(x_rot, cos_full, memory_config=self.dram)
+            t2 = ttnn.multiply(x_rh, sin_full, memory_config=self.dram)
+            rot = ttnn.add(t1, t2, memory_config=self.dram)
+            self._free(x_rh, t1, t2)
+        else:
+            rot = ttnn.experimental.rotary_embedding_hf(x_rot, cos_full, sin_full, is_decode_mode=False)
         self._free(x_rot)
         if c.rotary_dim < c.head_dim:
             x_pass = ttnn.slice(x, [0, 0, 0, c.rotary_dim], [1, heads, seq_pad, c.head_dim])

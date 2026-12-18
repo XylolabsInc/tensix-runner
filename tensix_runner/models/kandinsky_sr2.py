@@ -63,14 +63,16 @@ class KandinskySR2Config:
         hd = sum(axes)
         if dim % hd != 0:
             raise ValueError(f"model_dim={dim} must be divisible by sum(axes_dims)={hd}")
+        raw_ps = cfg.get("patch_size", PATCH)
+        patch_size = int(raw_ps[-1] if isinstance(raw_ps, (list, tuple)) else raw_ps)
         return cls(
             model_dim=dim,
             ff_dim=int(cfg["ff_dim"]),
             num_visual_blocks=int(cfg["num_visual_blocks"]),
             axes_dims=axes,
             baked_timesteps=tuple(float(v) for v in cfg["baked_timesteps"]),
-            patch_size=int(cfg.get("patch_size", PATCH)),
-            latent_channels=int(cfg.get("latent_channels", LATENT_C)),
+            patch_size=patch_size,
+            latent_channels=int(cfg.get("latent_channels", cfg.get("in_visual_dim", LATENT_C))),
             vae_scale=float(cfg.get("vae_scale", SCALE_FACTOR_VAE)),
         )
 

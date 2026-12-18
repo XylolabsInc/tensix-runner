@@ -768,3 +768,21 @@ def test_cli_families_guards_dry_run_and_torch_end_to_end(tmp_path, capsys):
     assert out_png.is_file() and out_lat.is_file()
     with Image.open(out_png) as img:
         assert img.size == (64, 64) and img.mode == "RGB"
+
+
+def test_rotate_half_matrix_96_matches_reference():
+    r = mmx._rotate_half_matrix(96)
+    x = torch.randn(1, 4, 32, 96, dtype=torch.float32)
+    half = 48
+    expected = torch.cat([-x[..., half:], x[..., :half]], dim=-1)
+    assert torch.allclose(x @ r, expected, atol=1e-6)
+    cos_h = torch.randn(1, 1, 32, half)
+    sin_h = torch.randn(1, 1, 32, half)
+    cos_f = torch.cat([cos_h, cos_h], dim=-1)
+    sin_f = torch.cat([sin_h, sin_h], dim=-1)
+    rope_mat = x * cos_f + (x @ r) * sin_f
+    rope_ref = torch.cat(
+        [x[..., :half] * cos_h - x[..., half:] * sin_h, x[..., half:] * cos_h + x[..., :half] * sin_h],
+        dim=-1,
+    )
+    assert torch.allclose(rope_mat, rope_ref, atol=1e-5)

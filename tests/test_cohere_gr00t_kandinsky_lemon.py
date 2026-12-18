@@ -196,9 +196,11 @@ def test_kandinsky_sr2_config_rope_and_output_perm():
             "num_visual_blocks": 4,
             "axes_dims": [16, 24, 24],
             "baked_timesteps": [0.05, 0.15, 0.244],
+            "patch_size": [1, 2, 2],
+            "in_visual_dim": 16,
         }
     )
-    assert cfg.head_dim == 64 and cfg.num_heads == 4 and cfg.patch_dim == 64
+    assert cfg.head_dim == 64 and cfg.num_heads == 4 and cfg.patch_size == 2 and cfg.patch_dim == 64
 
     with pytest.raises(ValueError):
         kandinsky_sr2.KandinskySR2Config.from_dict(
