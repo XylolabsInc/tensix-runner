@@ -567,11 +567,38 @@ class MuseGlimmer(Qwen3):
         c = self.cfg
         return HfRope(self.device, c.head_dim, self.max_seq, c.theta)
 
+    def _load_head(self):
+        from ..device import chips
+
+        ex, dev = self.export, self.device
+        n_chips = chips(dev)
+        if (
+            kernels.enabled()
+            and n_chips > 1
+            and os.environ.get("TENSIX_MESH_FAST_HEAD", "1") != "0"
+        ):
+            w = ex.get(ex.head_name)
+            align = n_chips * TILE
+            if w.shape[-1] % TILE == 0 and w.shape[0] % TILE == 0:
+                rem = w.shape[0] % align
+                if rem:
+                    pad = align - rem
+                    # Repeat whole leading tiles so BFP4 scan blocks and BF16 rescore dot products
+                    # match real tokens 0..pad-1 bit-for-bit; merge_shard_picks / tok_merge_advance
+                    # break ties by lowest global ID, so padded IDs >= vocab can never win argmax.
+                    w = torch.cat([w, w[:pad]], dim=0).contiguous()
+                try:
+                    return None, kernels.FastHead(dev, w, None, fmt=ex.head_format)
+                except (ImportError, ValueError, RuntimeError):
+                    pass
+        return super()._load_head()
+
     def embed(self, ids, rows=None, *, multiplier=1.0):
         """MuseGlimmerTextNormedEmbedding: token lookup followed by weightless RMSNorm."""
         import ttnn
 
         x = super().embed(ids, rows=rows, multiplier=multiplier)
-        out = ops.rms_norm(x, None, self.cfg.eps)
+        mc = ttnn.L1_MEMORY_CONFIG if (rows == 1 and kernels.enabled()) else None
+        out = ops.rms_norm(x, None, self.cfg.eps, mc)
         ttnn.deallocate(x)
         return out

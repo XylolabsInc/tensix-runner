@@ -244,3 +244,40 @@ def test_pcc_greedy_reference_undoes_softcap_and_output_multiplier(monkeypatch):
     want, logits = pcc._greedy_reference(ex, [1, 2], 1)
     assert want == [2]
     assert torch.allclose(logits[0].float(), raw_logits, atol=1e-4)
+
+
+def test_tp4_fast_head_pads_non_multiple_vocab_with_leading_tiles(monkeypatch):
+    from tensix_runner.models.muse_glimmer import MuseGlimmer
+
+    # Mimic Muse-Glimmer's vocab % 128 == 64 (e.g. 192 = 6 * 32 -> pads to 256 = 4 * 64)
+    torch.manual_seed(7)
+    w = torch.randn(192, 64, dtype=torch.bfloat16)
+    seen = {}
+
+    class FakeFastHead:
+        def __init__(self, dev, weight, table, fmt):
+            seen["weight"] = weight.clone()
+            seen["fmt"] = fmt
+
+    monkeypatch.setattr("tensix_runner.device.chips", lambda dev: 4)
+    monkeypatch.setattr(kernels, "enabled", lambda: True)
+    monkeypatch.setattr(kernels, "FastHead", FakeFastHead)
+
+    ex = SimpleNamespace(head_name="lm_head.weight", head_format="bf16", get=lambda name: w)
+    m = object.__new__(MuseGlimmer)
+    m.export = ex
+    m.device = "fake-4chip"
+    head, khead = m._load_head()
+    assert head is None and isinstance(khead, FakeFastHead)
+    wp = seen["weight"]
+    assert wp.shape == (256, 64)
+    assert torch.equal(wp[:192], w)
+    assert torch.equal(wp[192:], w[:64])
+    # Verify tie-break invariant: lowest global ID wins, so padded rows >= 192 can never win argmax.
+    for h in (torch.randn(64), -w[0].float() * 10.0, w[0].float()):
+        scores = wp.float() @ h.float()
+        # Pick highest score, lowest index on exact tie (matches merge_shard_picks / tok_merge_advance)
+        best = max(range(wp.shape[0]), key=lambda i: (float(scores[i]), -i))
+        assert best < 192
+        ref = max(range(192), key=lambda i: (float(scores[i]), -i))
+        assert best == ref
