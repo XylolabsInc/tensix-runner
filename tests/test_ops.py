@@ -332,6 +332,29 @@ def test_block_schedule_and_effective_weight(torch_ops, allocator, width, offset
     torch.testing.assert_close(y.double(), ref, rtol=0.004, atol=1e-8)
 
 
+@pytest.mark.parametrize("offset", [None, 0.0, 1.0])
+@pytest.mark.parametrize("height", [1, 65, 513])
+@pytest.mark.parametrize("width", [256, 257])
+def test_blackhole_chunked_fp32_blocked_norm(torch_ops, allocator, height, width, offset):
+    allocator[3].arch = "blackhole"
+    g = torch.Generator().manual_seed(99)
+    x = torch.randn(2, 1, height, width, generator=g).bfloat16()
+    x[..., -1] *= 100
+    w, gamma = None, 1.0
+    if offset is not None:
+        raw = torch.randn(width, generator=g).bfloat16()
+        weight = ops.norm_weight(None, raw, offset)
+        w = weight.sticks if isinstance(weight, ops._PartialNormWeight) else weight
+        gamma = (raw.float() + offset).bfloat16().double()
+    y = ops._blocked_rms_norm(
+        x, w, 1e-5, torch_ops.DRAM_MEMORY_CONFIG, devices.program_l1(None), 128
+    )
+    ref = x.double() * torch.rsqrt(x.double().square().mean(-1, keepdim=True) + 1e-5) * gamma
+    assert x.shape == y.shape
+    assert y.dtype == torch.bfloat16
+    torch.testing.assert_close(y.double(), ref, rtol=0.004, atol=1e-8)
+
+
 def _fp32_weights():
     """Exact and adjacent BF16 midpoints, cancellation near one, and extreme FP32 values."""
     high = torch.arange(0, 0x10000, 37, dtype=torch.int32)

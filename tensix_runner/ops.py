@@ -474,6 +474,66 @@ def _wormhole_norm_blocks(read, w, eps, width, columns):
     return [scale(start) for start in starts]
 
 
+def _dealloc(ttnn, t):
+    fn = getattr(ttnn, "deallocate", None)
+    if fn is not None and t is not None:
+        fn(t)
+
+
+def _fp32_gamma(w, width, columns):
+    """Build a single FP32 tiled gamma row [1, 1, 1, W] in chunks of at most `columns`."""
+    import ttnn
+
+    pieces = [_gamma_block(w, start, min(start + columns, width)) for start in range(0, width, columns)]
+    joined = None
+    if len(pieces) == 1:
+        row = pieces.pop()
+    else:
+        tiled = [ttnn.reshape(p, p.padded_shape, p.padded_shape) for p in pieces]
+        joined = _pairwise(tiled, lambda a, b: ttnn.concat([a, b], dim=3))
+        row = ttnn.slice(joined, [0, 0, 0, 0], [1, 1, 1, width])
+    out = ttnn.typecast(row, ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    _dealloc(ttnn, row)
+    return out
+
+
+def _fp32_norm_chunk(chunk, gamma_f32, eps, width):
+    """Normalize a multi-row DRAM BF16 TILE chunk [B, 1, H, W] in FP32 without column slicing."""
+    import ttnn
+
+    bx = ttnn.typecast(chunk, ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    if width % TILE:
+        bx = ttnn.fill_implicit_tile_padding(bx, 0.0)
+    sq = ttnn.square(bx)
+    total = ttnn.sum(
+        sq,
+        dim=-1,
+        keepdim=True,
+        compute_kernel_config=compute_config("hifi4"),
+        fast_and_approximate_mode=False,
+    )
+    _dealloc(ttnn, sq)
+    mean = ttnn.divide(total, float(width))
+    _dealloc(ttnn, total)
+    var = ttnn.add(mean, eps)
+    _dealloc(ttnn, mean)
+    inv = ttnn.rsqrt(var, fast_and_approximate_mode=False)
+    _dealloc(ttnn, var)
+    values = ttnn.multiply(bx, inv)
+    _dealloc(ttnn, bx)
+    _dealloc(ttnn, inv)
+    if gamma_f32 is not None:
+        scaled = ttnn.multiply(values, gamma_f32)
+        _dealloc(ttnn, values)
+        values = scaled
+    out = ttnn.typecast(values, ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    _dealloc(ttnn, values)
+    return out
+
+
+_FP32_ROW_CHUNK = 512
+
+
 def _blocked_rms_norm(x, w, eps, mc, l1, columns):
     """Join physical tiles within each row band and leading index, then crop the logical edges."""
     import ttnn
@@ -490,6 +550,41 @@ def _blocked_rms_norm(x, w, eps, mc, l1, columns):
         logical = shape if len(shape) > 1 else (1, width)
         x = ttnn.slice(physical, [0] * len(padded), logical, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     flat = ttnn.reshape(x, (batches, 1, height, width))
+    if l1.arch != "wormhole_b0" and columns >= 4 * TILE:
+        # Whole-row FP32 reduction fits the 4-tile reduction scratch bound (45,056 B) for any width,
+        # while tilizing gamma in <= columns chunks preserves _block_scratch and eliminates the
+        # per-32-row slice/concat loop on wide models (e.g. hidden_size=6656..8192 prefill).
+        gamma_f32 = _fp32_gamma(w, width, columns) if w is not None else None
+        try:
+            if height <= _FP32_ROW_CHUNK:
+                cropped = _fp32_norm_chunk(flat, gamma_f32, eps, width)
+            else:
+                chunks = []
+                for row in range(0, height, _FP32_ROW_CHUNK):
+                    sub = ttnn.slice(
+                        flat,
+                        [0, 0, row, 0],
+                        [batches, 1, min(row + _FP32_ROW_CHUNK, height), width],
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    res = _fp32_norm_chunk(sub, gamma_f32, eps, width)
+                    _dealloc(ttnn, sub)
+                    chunks.append(ttnn.reshape(res, res.padded_shape, res.padded_shape))
+                joined = _pairwise(chunks, lambda a, b: ttnn.concat([a, b], dim=2))
+                if tuple(joined.shape) == (batches, 1, height, width):
+                    cropped = joined
+                else:
+                    cropped = ttnn.slice(joined, [0, 0, 0, 0], [batches, 1, height, width])
+        finally:
+            _dealloc(ttnn, gamma_f32)
+        if padded != tile_extent:
+            phys_in = ttnn.reshape(cropped, cropped.padded_shape, cropped.padded_shape)
+            physical = ttnn.reshape(phys_in, tile_extent, tile_extent)
+            physical = ttnn.pad(physical, padded, [0] * len(padded), 0.0)
+            return ttnn.to_memory_config(ttnn.reshape(physical, shape, padded), mc)
+        reshaped = ttnn.reshape(cropped, shape)
+        return reshaped if mc == ttnn.DRAM_MEMORY_CONFIG else ttnn.to_memory_config(reshaped, mc)
+
     normalize = _wormhole_norm_blocks if l1.arch == "wormhole_b0" else _fp32_norm_blocks
 
     def band(batch, row):
