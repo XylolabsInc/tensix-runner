@@ -59,6 +59,8 @@ FAMILIES = {
     "inkling2_loop": "inkling2_loop",
     "inkling2_loop_text": "inkling2_loop",
     "modernvbertr2_granite_naflex_qformer": "granite_vision",
+    "muse_glimmer": "muse_glimmer",
+    "muse_glimmer_text": "muse_glimmer",
 }
 
 
@@ -71,6 +73,8 @@ def check_modes(export, *, trace=False, speculative=False):
         "minicpm5_moe",
         "flung",
         "lfm3",
+        "muse_glimmer",
+        "muse_glimmer_text",
     ):
         raise NotImplementedError(f"{export.model_type}: speculative decode and MTP")
     if (trace or speculative) and getattr(export, "model_type", None) == "chronos3":
@@ -271,6 +275,10 @@ def load(export, device, **kw):
         from .granite_vision import GraniteVision
 
         return GraniteVision(export, device, **kw)
+    if family == "muse_glimmer":
+        from .muse_glimmer import MuseGlimmer
+
+        return MuseGlimmer(export, device, **kw)
     if family == "inkling2_loop":
         # The export loader, the matrix checks and the host building blocks exist; the device
         # forward (prefill and decode) does not yet.

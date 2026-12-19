@@ -335,13 +335,22 @@ def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
             dense = export.text_config.get("first_k_dense_replace", 1)
             types = ["dense" if i < dense else "sparse" for i in range(depth)]
         overrides = dict(overrides or {}, num_hidden_layers=depth, mlp_layer_types=types[:depth])
-    if layers and (gpt_oss or getattr(export, "is_qwen35_moe", False) or qwen4_moe):
+    if layers and (
+        gpt_oss
+        or getattr(export, "is_qwen35_moe", False)
+        or qwen4_moe
+        or model_type in ("muse_glimmer", "muse_glimmer_text")
+    ):
         # Later decoder blocks cannot affect the selected layers' inputs or outputs.
         depth = max(layers) + 1
         extra = {
             "num_hidden_layers": depth,
             "layer_types": export.text_config["layer_types"][:depth],
         }
+        if model_type in ("muse_glimmer", "muse_glimmer_text"):
+            thetas = export.text_config.get("layer_rope_theta")
+            if thetas is not None:
+                extra["layer_rope_theta"] = thetas[:depth]
         if qwen4_moe:
             extra["layer_types"] = [
                 "indexed_attention" if t == "full_attention" else t for t in extra["layer_types"]
@@ -380,6 +389,13 @@ def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
         from transformers import Qwen3VLForConditionalGeneration
 
         cls = Qwen3VLForConditionalGeneration
+    elif export.config.get("model_type") == "muse_glimmer" or model_type in (
+        "muse_glimmer",
+        "muse_glimmer_text",
+    ):
+        from transformers import MuseGlimmerForConditionalGeneration
+
+        cls = MuseGlimmerForConditionalGeneration
     return from_export(cls, export, str(export.root), dtype=torch.float32, **kw)
 
 
@@ -540,7 +556,7 @@ def reference(export, tokens, layers, overrides=None, *, mixers=None, attention=
             mixer = block.self_attn if block.is_attention_layer else block.conv
             hs.append(mixer.register_forward_hook(capture(i)))
     with torch.no_grad():
-        if model_type in ("nemotron_h", "lfm3"):
+        if model_type in ("nemotron_h", "lfm3", "muse_glimmer", "muse_glimmer_text"):
             m.model(input_ids=torch.tensor([tokens]), use_cache=False)
         else:
             m(input_ids=torch.tensor([tokens]))
@@ -601,7 +617,12 @@ def greedy_reference(export, tokens, n, overrides=None, cache=None):
 
 def _greedy_reference(export, tokens, n, overrides=None):
     m = _hf_model(export, overrides)
-    cache_name = getattr(export, "model_type", None) in ("nemotron_h", "lfm3")
+    cache_name = getattr(export, "model_type", None) in (
+        "nemotron_h",
+        "lfm3",
+        "muse_glimmer",
+        "muse_glimmer_text",
+    )
     suppressed = getattr(m, "_tensix_suppressed_ids", ())
     ids, past, want, rows = torch.tensor([tokens]), None, [], []
     with torch.no_grad():
@@ -618,10 +639,15 @@ def _greedy_reference(export, tokens, n, overrides=None):
             want.append(int(rows[-1].argmax()))
             ids = torch.tensor([[want[-1]]])
     cap = export.text_config.get("final_logit_softcapping")
+    mult = export.text_config.get("output_multiplier")
     logits = []
     for row in rows:
         x = row.double()
-        logits.append(cap * torch.atanh(x / cap) if cap else x)
+        if cap:
+            x = cap * torch.atanh(x / cap)
+        if mult:
+            x = x / float(mult)
+        logits.append(x)
     return want, logits
 
 
