@@ -79,6 +79,8 @@ def check_modes(export, *, trace=False, speculative=False):
         "muse_glimmer_text",
         "mixtral",
         "spark2_5",
+        "inkling2_loop",
+        "inkling2_loop_text",
     ):
         raise NotImplementedError(f"{export.model_type}: speculative decode and MTP")
     if (trace or speculative) and getattr(export, "model_type", None) == "chronos3":
@@ -108,8 +110,6 @@ def check_modes(export, *, trace=False, speculative=False):
         "gigachat4",
         "glm4v",
         "glm4v_text",
-        "inkling2_loop",
-        "inkling2_loop_text",
         "kandinsky_sr2",
         "kandinsky_imagesr_2",
         "minimax_h3_image_pruned_dit",
@@ -121,6 +121,13 @@ def check_modes(export, *, trace=False, speculative=False):
     ):
         mode = "trace" if trace else "speculative decode and MTP"
         raise NotImplementedError(f"{export.model_type}: {mode}")
+
+
+def min_trace_mb(export):
+    """Minimum device trace region (MiB) required by multi-loop decode traces."""
+    if getattr(export, "model_type", None) in ("inkling2_loop", "inkling2_loop_text"):
+        return 256
+    return 0
 
 
 def load(export, device, **kw):
@@ -292,10 +299,7 @@ def load(export, device, **kw):
 
         return Mixtral(export, device, **kw)
     if family == "inkling2_loop":
-        # The export loader, the matrix checks and the host building blocks exist; the device
-        # forward (prefill and decode) does not yet.
-        raise NotImplementedError(
-            f"{mt}: no device forward yet; `tensix-runner check` validates the export, and run, "
-            "chat, bench, pcc and the worker refuse it"
-        )
+        from .inkling2_loop import Inkling2Loop
+
+        return Inkling2Loop(export, device, **kw)
     raise AssertionError(mt)

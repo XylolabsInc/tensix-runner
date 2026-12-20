@@ -113,9 +113,12 @@ def _download_layout(files, variant):
         _repo_segments(variant)
 
     def has_weights(prefix):
-        return f"{prefix}config.json" in files and any(
-            f"{prefix}{name}" in files
-            for name in ("model.safetensors", "model.safetensors.index.json")
+        if f"{prefix}config.json" not in files:
+            return False
+        return (
+            f"{prefix}model.safetensors" in files
+            or f"{prefix}model.safetensors.index.json" in files
+            or {f"{prefix}export.json", f"{prefix}top.safetensors"} <= files
         )
 
     image_roots = {
@@ -299,7 +302,7 @@ def _export_checks(ex, layers, head, check, device, host):
             for label, w in ex.projection_parts(layer, proj, name):
                 yield label, fmt, check(w, fmt)
 
-        if qwen_moe or ex.model_type == "gigachat4":
+        if qwen_moe or ex.model_type in ("gigachat4", "inkling2_loop", "inkling2_loop_text"):
             part = ex.part(head)
             # Whole output tiles preserve every exponent group while bounding memory use.
             exact = all(
@@ -682,7 +685,11 @@ def cmd_check(a):
             from .bfp import on_grid
 
             def check_matrix(w, fmt):
-                if (ex.is_qwen35_moe or ex.is_qwen4_moe) and fmt != "bf16" and w.shape[0] % 16:
+                partial = ex.is_qwen35_moe or ex.is_qwen4_moe or ex.model_type in (
+                    "inkling2_loop",
+                    "inkling2_loop_text",
+                )
+                if partial and fmt != "bf16" and w.shape[0] % 16:
                     # A partial final exponent group is zero-filled in the packed tile.
                     from torch.nn.functional import pad
 
@@ -1340,15 +1347,16 @@ def cmd_transcribe(a):
 
 def _open_model(a, ex=None):
     from .device import info, open_device
-    from .models import load
+    from .models import load, min_trace_mb
 
     ex = ex or _generation_export(a)
     trace = getattr(a, "trace", False)
     dev = None
     try:
         _text_only(ex)
+        trace_mb = max(a.trace_mb, min_trace_mb(ex)) if trace else 0
         dev = open_device(
-            a.device_id, trace_region_size=a.trace_mb << 20 if trace else 0, **_mesh(a)
+            a.device_id, trace_region_size=trace_mb << 20, **_mesh(a)
         )
         print(f"device: {info(dev)}", flush=True)
         t0 = time.monotonic()
@@ -1395,6 +1403,19 @@ def _text_sampling(ex, a):
         getattr(a, "do_sample", False),
     )
     return {"sampling": sampling} if sampling is not None else {}
+
+
+def _close_generation(ex, dev, model):
+    import ttnn
+
+    try:
+        if hasattr(model, "release_trace"):
+            model.release_trace()
+    finally:
+        try:
+            ttnn.close_device(dev)
+        finally:
+            ex.close()
 
 
 def cmd_run(a):
@@ -1445,7 +1466,6 @@ def cmd_run(a):
             ex.close()
             raise
     ex, dev, model = _open_model(a, ex)
-    import ttnn
 
     try:
         if image is not None or audio is not None:
@@ -1460,10 +1480,7 @@ def cmd_run(a):
         stream.finish()
         print("\n" + _summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
     finally:
-        try:
-            ttnn.close_device(dev)
-        finally:
-            ex.close()
+        _close_generation(ex, dev, model)
     return 0
 
 
@@ -1479,7 +1496,6 @@ def cmd_chat(a):
         raise
     ex, dev, model = _open_model(a, ex)
     msgs = [{"role": "system", "content": a.system}] if a.system else []
-    import ttnn
 
     try:
         tok = g.tokenizer(ex)
@@ -1505,10 +1521,7 @@ def cmd_chat(a):
                 content = model.chat_answer(tok, out) if hasattr(model, "chat_answer") else s.shown
                 msgs.append({"role": "assistant", "content": content})
     finally:
-        try:
-            ttnn.close_device(dev)
-        finally:
-            ex.close()
+        _close_generation(ex, dev, model)
     return 0
 
 
@@ -1532,7 +1545,6 @@ def cmd_bench(a):
             if value < minimum:
                 raise SystemExit(f"--{option} {value}: must be at least {minimum}")
     ex = _generation_export(a)
-    import ttnn
 
     tok = g.tokenizer(ex)
     # The sentence is about 10 tokens; repeat it past the longest requested pp or depth.
@@ -1579,10 +1591,7 @@ def cmd_bench(a):
             print(f"| tg{a.tg} | {d} | {statistics.mean(rates):.2f} | {a.repeat} |", flush=True)
         print(("traced decode" if a.trace else "eager (no trace)") + "; one user")
     finally:
-        try:
-            ttnn.close_device(dev)
-        finally:
-            ex.close()
+        _close_generation(ex, dev, model)
     return 0
 
 

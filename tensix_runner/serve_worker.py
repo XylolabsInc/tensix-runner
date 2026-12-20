@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 from . import __version__, embedding, image_api
 from .export import is_chronos3
-from .models import check_modes
+from .models import check_modes, min_trace_mb
 
 _LOG = logging.getLogger(__name__)
 _MAX_PAYLOAD = 16 * 2**20
@@ -581,6 +581,7 @@ class _Worker:
                 self.unique_ids.discard(request_id)
 
     def _unload(self):
+        model = self.model
         self.model = self.tokenizer = self.device_info = self.vocab_size = None
         export, device_handle = self.export, self.device_handle
         self.export = self.device_handle = None
@@ -588,7 +589,10 @@ class _Worker:
         try:
             if pipeline is not None:
                 pipeline.close()
+            if hasattr(model, "release_trace"):
+                model.release_trace()
         finally:
+            del model
             _close(export, device_handle)
 
     def _load_image(self, request):
@@ -660,7 +664,10 @@ class _Worker:
                 tok = generate.tokenizer(export)
             if not (chronos or speech):
                 vocab_size = export.text_config["vocab_size"]
-            trace_bytes = request["trace_mb"] * 2**20 if trace else 0
+                if model_type in ("inkling2_loop", "inkling2_loop_text"):
+                    vocab_size = export.text_config.get("unpadded_vocab_size", vocab_size)
+            trace_mb = max(request["trace_mb"], min_trace_mb(export)) if trace else 0
+            trace_bytes = trace_mb * 2**20
             device_handle = device.open_device(request["device_id"], trace_region_size=trace_bytes)
             info = device.info(device_handle)
             device_info = {

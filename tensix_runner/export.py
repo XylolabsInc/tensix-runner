@@ -931,12 +931,13 @@ class Export:
                 )
                 return
         if self.inkling is not None:
-            w = self.get(name)
-            if w.ndim == 3:
-                for expert in range(w.shape[0]):
-                    yield f"{label} expert {expert} {proj}", w[expert]
+            if proj in ("mlp.experts.gate_up", "mlp.experts.down"):
+                # These banks already store [expert, input, output] in upload order.
+                part = self.part(name)
+                for expert in range(part.get_shape()[0]):
+                    yield f"{label} expert {expert} {proj}", part[expert].mT
             else:
-                yield f"{label} {proj}", w
+                yield f"{label} {proj}", self.get(name)
             return
         if (self.is_qwen35_moe or self.is_qwen4_moe) and proj in (EXPERT_GATE_UP, EXPERT_DOWN):
             part = self.part(name)
@@ -1033,7 +1034,7 @@ class Export:
     def part(self, name):
         """A tensor to read in parts: indexing it (part(name)[:, a:b]) reads only those values."""
         if self.inkling is not None:
-            return self.inkling.get(name)
+            return self.inkling.part(name)
         if self.records is not None and name in self.records:
             if self.unpacks_records:
                 return self.get(name)

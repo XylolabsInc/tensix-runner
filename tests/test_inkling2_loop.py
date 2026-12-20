@@ -307,8 +307,7 @@ def test_family_dispatch_cli_and_worker_passes():
     assert FAMILIES["inkling2_loop"] == "inkling2_loop"
     assert FAMILIES["inkling2_loop_text"] == "inkling2_loop"
     for mt in ("inkling2_loop", "inkling2_loop_text"):
-        with pytest.raises(NotImplementedError):
-            check_modes(SimpleNamespace(model_type=mt), trace=True)
+        check_modes(SimpleNamespace(model_type=mt), trace=True)
         with pytest.raises(NotImplementedError):
             check_modes(SimpleNamespace(model_type=mt), speculative=True)
 
@@ -332,9 +331,12 @@ def test_family_dispatch_cli_and_worker_passes():
     assert kind_bool == "error"
 
 
-def test_load_refuses_until_a_device_forward_exists():
+@pytest.mark.parametrize("model_type", ["inkling2_loop", "inkling2_loop_text"])
+def test_load_forwards_trace_and_passes(monkeypatch, model_type):
     from tensix_runner.models import load
 
-    for mt in ("inkling2_loop", "inkling2_loop_text"):
-        with pytest.raises(NotImplementedError, match="no device forward"):
-            load(SimpleNamespace(model_type=mt, config={"model_type": mt}), None)
+    export = SimpleNamespace(model_type=model_type, config={"model_type": model_type})
+    device = object()
+    monkeypatch.setattr(ink, "Inkling2Loop", lambda ex, dev, **kw: (ex, dev, kw))
+    options = {"max_seq": 64, "trace": True, "passes": 3}
+    assert load(export, device, **options) == (export, device, options)

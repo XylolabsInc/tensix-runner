@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-"""Inkling-2-Mini / TML-d24-varloop-research / Tess-4.5-26B-A3B (inkling2_loop) on one Blackhole chip.
+"""Inkling-2-Mini / TML-d24-varloop-research / Tess-4.5-26B-A3B (inkling2_loop) on Blackhole.
 
 Implements unrolled recurrent loop execution (prelude 0..5, P passes of core 6..17, epilogue 18..23),
 block attention residuals (attn_res), cross-pass messages and low-rank controllers, static and
@@ -19,6 +19,9 @@ import torch.nn.functional as F
 from .. import ops
 from ..device import info
 from ..export import ExportError
+from . import inkling_ops as io
+from .glm47 import height_shard
+from .qwen3 import Qwen3
 
 TILE = 32
 UPLOAD_FORMATS = ("inkling-upload-grid-v1", "varloop-upload-grid-v1", "tess-upload-grid-v1")
@@ -85,6 +88,29 @@ class Inkling2Config:
         self.gate_rank = int(lc.get("gate_rank", 64))
         self.is_varloop = bool(lc.get("is_varloop", False))
         self.passes = self.resolve_passes(passes)
+        self.max_length = int(tc.get("model_max_length", 1048576))
+        # The shared sigmoid router applies its scale to the selected weights.
+        # Here the convolution taps already include route_scale.
+        self.k, self.scale = self.top_k, 1.0
+        if not 1 <= self.k <= self.experts <= 65535 or not 0 < self.unpadded_vocab <= self.vocab:
+            raise ExportError("invalid routing or vocabulary dimensions")
+        if min(self.attn_res_block, self.log_n_floor, self.sliding_window, self.rel_extent) < 1:
+            raise ExportError("invalid attention geometry")
+        if not 0 < self.core_start < self.core_end <= self.layers or (
+            self.core_start % self.attn_res_block or self.core_end % self.attn_res_block
+        ):
+            raise ExportError("invalid recurrent layer range or residual block alignment")
+        if not 0 < self.kv_heads <= TILE or self.heads <= 0 or self.heads % self.kv_heads:
+            raise ExportError("invalid grouped-query head counts")
+        if any(n <= 0 or n % TILE for n in (self.dim, self.intermediate, self.head_dim)):
+            raise ExportError("hidden, expert and head widths must be positive multiples of 32")
+        if not (self.attn_res_norm and self.use_value_norm_no_gamma and self.use_gate_bias):
+            raise ExportError("expected normalized residuals and values and a biased router")
+        if tc.get("q_bias") or tc.get("o_bias"):
+            raise ExportError("expected bias-free query and output projections")
+        for key in ("head_dim", "num_attention_heads", "num_key_value_heads"):
+            if tc.get("swa_" + key, tc[key]) != tc[key]:
+                raise ExportError(f"sliding and global {key} must match")
 
     def resolve_passes(self, passes):
         """Validate requested loop pass count against varloop capability and 1..5 range."""
@@ -171,7 +197,8 @@ class InklingExport:
 
     def attn_query_name(self, layer_idx):
         if self.query_placement() == "top":
-            key = f"attn_res.attn_queries.{layer_idx}"
+            # Layer zero consumes the embedding directly and has no attention query.
+            key = f"attn_res.attn_queries.{layer_idx - 1}"
             return key if key in self.weight_map else None
         key = f"layers.{layer_idx}.attn_q"
         return key if key in self.weight_map else None
@@ -181,7 +208,7 @@ class InklingExport:
             return f"attn_res.mlp_queries.{layer_idx}"
         return f"layers.{layer_idx}.mlp_q"
 
-    def get(self, qualified_name):
+    def _tensor(self, qualified_name):
         from safetensors import safe_open
 
         if qualified_name not in self.weight_map:
@@ -189,7 +216,15 @@ class InklingExport:
         shard, raw_name = self.weight_map[qualified_name]
         if shard not in self._handles:
             self._handles[shard] = safe_open(str(self.root / shard), "pt")
-        return self._handles[shard].get_tensor(raw_name)
+        return self._handles[shard], raw_name
+
+    def get(self, qualified_name):
+        handle, name = self._tensor(qualified_name)
+        return handle.get_tensor(name)
+
+    def part(self, qualified_name):
+        handle, name = self._tensor(qualified_name)
+        return handle.get_slice(name)
 
     def precision_of(self, qualified_name):
         raw = self.tensor_precisions.get(qualified_name, "bf16")
@@ -383,128 +418,393 @@ def check_inkling_matrices(export, layers=None):
         yield key, fmt, key
 
 
-# --- On-device Inkling2Loop model wrapper --------------------------------------------------------
-
-
 class Inkling2Layer:
-    """One physical inkling2_loop layer (local sliding or global) resident on Blackhole DRAM."""
+    """One copy of the physical weights, reused at each visit to this layer."""
 
     def __init__(self, model, i):
         ex, dev, c = model.export, model.device, model.cfg
-        self.model, self.i = model, i
-        self.is_local = c.is_local(i)
-        self.is_core = c.is_core(i)
+        self.i = i
+        self.local = c.is_local(i)
         p = f"layers.{i}."
 
-        def get_opt(name):
-            return ex.get(name) if name in ex.weight_map else None
+        def get(name):
+            return ex.get(p + name)
 
-        def mat_opt(suffix, default_fmt="bfp8"):
-            name = p + suffix
-            if name not in ex.weight_map:
-                return None, default_fmt
-            fmt = ex.precision_of(name)
-            return ops.matrix(dev, ex.get(name), fmt, kernel=False), fmt
+        def matrix(name):
+            return ops.matrix(dev, get(name), ex.precision_of(p + name), kernel=False)
 
-        attn_q_name = ex.attn_query_name(i)
-        mlp_q_name = ex.mlp_query_name(i)
-        self.attn_q = get_opt(attn_q_name) if attn_q_name else None
-        self.mlp_q = get_opt(mlp_q_name) if mlp_q_name else None
-        self.wq, self.wq_fmt = mat_opt("wq_du.weight")
-        self.wk, self.wk_fmt = mat_opt("wk_dv.weight")
-        self.wv, self.wv_fmt = mat_opt("wv_dv.weight")
-        self.wo, self.wo_fmt = mat_opt("wo_ud.weight")
-        self.gate_attn, _ = mat_opt("gate_attn.weight")
-        self.wr, _ = mat_opt("wr_du.weight")
-        self.sink_proj, _ = mat_opt("attn_sink_proj.weight")
+        def rows(w, n=1, width=c.dim):
+            return io.upload(dev, w.reshape(1, 1, n, width))
 
-        attn_sc = get_opt(p + "attn_sconv.weight")
-        mlp_sc = get_opt(p + "mlp_sconv.weight")
-        self.attn_sconv_w = fold_static_conv4(attn_sc) if attn_sc is not None else None
-        self.mlp_sconv_w = (
-            fold_static_conv4(mlp_sc, route_scale=c.route_scale) if mlp_sc is not None else None
-        )
-        if self.is_local:
-            k_sc = get_opt(p + "k_sconv.weight")
-            v_sc = get_opt(p + "v_sconv.weight")
-            self.k_sconv_w = fold_static_conv4(k_sc) if k_sc is not None else None
-            self.v_sconv_w = fold_static_conv4(v_sc) if v_sc is not None else None
+        def conv(name, scale=1.0, n=1, width=c.dim):
+            taps = fold_static_conv4(get(name + ".weight"), route_scale=scale)
+            return tuple(rows(tap, n, width) for tap in taps.T)
+
+        self.attn_q = None
+        if i:
+            name = ex.attn_query_name(i)
+            if not name:
+                raise ExportError(f"layer {i}: missing attention residual query")
+            self.attn_q = rows(ex.get(name), 1 if self.local else 3)
+        self.mlp_q = rows(ex.get(ex.mlp_query_name(i)))
+        if self.local:
+            self.norms = (rows(get("attn_norm.weight")),) * 3
         else:
-            self.k_dyn_static = get_opt(p + "k_sconv.static_w")
-            self.k_dyn_proj = get_opt(p + "k_sconv.weight_proj.weight")
-            self.v_dyn_static = get_opt(p + "v_sconv.static_w")
-            self.v_dyn_proj = get_opt(p + "v_sconv.weight_proj.weight")
+            self.norms = tuple(rows(get(f"{role}_input_norm.weight")) for role in "qkv")
+        self.mlp_norm = rows(get("mlp_norm.weight"))
+        self.q = matrix("attn.wq_du.weight")
+        self.o = matrix("attn.wo_ud.weight")
+        self.gate = matrix("attn.gate_attn.weight")
+        self.relative = matrix("attn.wr_du.weight")
+        self.sink = matrix("attn.attn_sink_proj.weight")
+        self.q_scale = rows(get("attn.q_l2_clip.scale"), c.heads, c.head_dim)
+        self.rel_scale = rows(get("attn.rel_l2_clip.scale"), c.heads, c.d_rel)
+        extent = c.sliding_window if self.local else c.rel_extent
+        self.bias_bank = rows(get("attn.rel_logits_proj.proj"), c.d_rel, extent)
+        self.attn_conv = conv("attn_sconv")
+        self.mlp_conv = conv("mlp_sconv", c.route_scale)
+        self.kv = {}
+        for role in "kv":
+            name = f"attn.{role}_sconv"
+            if self.local:
+                taps = conv(name, n=c.kv_heads, width=c.head_dim)
+                dynamic = None
+            else:
+                # The static part is stored current-first. Fold the residual into lag zero.
+                static = get(name + ".static_w").float().clone()
+                static[0] += 1.0
+                taps = tuple(rows(tap, c.kv_heads, c.head_dim) for tap in static.flip(0))
+                dynamic = matrix(name + ".weight_proj")
+            self.kv[role] = matrix(f"attn.w{role}_dv.weight"), taps, dynamic
 
-        self.controllers = {}
-        if self.is_core:
-            for role in ("attn", "k", "v", "mlp"):
-                cp = f"{p}controllers.{role}."
-                if (cp + "down_weight") in ex.weight_map:
-                    self.controllers[role] = (
-                        ex.get(cp + "down_weight"),
-                        ex.get(cp + "forget_weight"),
-                        ex.get(cp + "gain_weight"),
-                    )
+        if c.is_core(i) and c.passes > 1:
+            self.controllers = [
+                tuple(
+                    matrix(f"controllers.{role}.{key}_weight") for key in ("down", "forget", "gain")
+                )
+                for role in ("attn", "k", "v", "mlp")
+            ]
+            start = 2 * (i - c.core_start)
+            q_m = ex.get("middle_cycle_cross_pass_queries")[start : start + 2]
+            kv = ex.get("middle_cycle_cross_pass_kv_queries")[start : start + 2]
+            self.message_q = rows(torch.cat([q_m[:1], kv, q_m[1:]]), 4)
+        self.experts = io.Experts(dev, ex, c, p)
+
+    def attention(self, model, inputs, cache, states, position):
+        import ttnn
+
+        c = model.cfg
+        qh, kh, vh = inputs
+
+        def kv(role, h):
+            projection, taps, dynamic = self.kv[role]
+            raw = io.reshape(io.linear(h, projection), (1, 1, c.kv_heads, c.head_dim))
+            if dynamic is not None:
+                dynamic = io.reshape(io.fp32(io.linear(h, dynamic)), (1, 1, c.kv_heads, 4))
+            return io.convolve(raw, states[role], taps, dynamic)
+
+        k = io.clipped(kv("k", kh), c.qk_l2_clip)
+        v = io.rms(kv("v", vh), c.eps)
+
+        def query(weight, scale, threshold):
+            raw = io.reshape(io.fp32(io.linear(qh, weight)), tuple(scale.shape))
+            return io.clipped(ttnn.multiply(raw, scale), threshold)
+
+        q = query(self.q, self.q_scale, c.qk_l2_clip)
+        rel = query(self.relative, self.rel_scale, c.rel_l2_clip)
+        rel = ttnn.matmul(rel, self.bias_bank, compute_kernel_config=model.compute)
+        sink = io.linear(qh, self.sink)
+        context = io.attend(q, k, v, rel, sink, cache, position, model.shard, model.compute)
+        gated = ttnn.multiply(context, ttnn.sigmoid(io.fp32(io.linear(qh, self.gate))))
+        return io.convolve(io.linear(gated, self.o), states["attn"], self.attn_conv)
+
+    def __call__(self, model, app, x, blocks, previous, position):
+        import ttnn
+
+        c = model.cfg
+        state = model.conv_states[app]
+        messages = None
+        if previous is not None:
+            messages = io.reduce_blocks(self.message_q, previous, model.compute)
+
+        def norm(h, role, gamma):
+            if messages is not None:
+                h = io.mix_message(h, messages[role], self.controllers[role], c.eps)
+            return io.bf16(io.rms(h, c.eps, gamma))
+
+        partial = io.rms(x, c.eps)
+        if self.attn_q is None:
+            inputs = (x,)
+        else:
+            inputs = io.reduce_blocks(self.attn_q, [*blocks, partial], model.compute)
+        if len(inputs) == 1 and messages is None:
+            inputs = (norm(inputs[0], 0, self.norms[0]),) * 3
+        else:
+            if len(inputs) == 1:
+                inputs = inputs * 3
+            inputs = tuple(norm(h, j, self.norms[j]) for j, h in enumerate(inputs))
+        out = self.attention(model, inputs, model.kv_caches[app], state, position)
+        if self.i % c.attn_res_block == 0:
+            blocks.append(partial)
+        else:
+            out = ttnn.add(x, out)
+        (h,) = io.reduce_blocks(self.mlp_q, [*blocks, io.rms(out, c.eps)], model.compute)
+        y = self.experts(norm(h, 3, self.mlp_norm), model)
+        return ttnn.add(out, io.convolve(y, state["mlp"], self.mlp_conv))
 
 
 class Inkling2Loop:
-    """Inkling-2-Mini / Varloop / Tess text decoder on one Blackhole chip."""
+    """Streaming Inkling-2-Mini, Varloop and Tess text decoder.
+
+    Dense projections use the runner's column split on a mesh. Routing, expert
+    banks, cache rows and the residual stream are replicated on each chip.
+    """
 
     def __init__(
         self, export, device, max_seq=2048, layers=None, head=True, trace=False, *, passes=None
     ):
-        if trace:
-            raise NotImplementedError("inkling2_loop does not support traced decode yet")
-        dev_info = info(device)
-        if dev_info.arch == "wormhole_b0":
+        if info(device).arch == "wormhole_b0":
             raise NotImplementedError(
-                "inkling2_loop weights (~18.7 GiB) require Blackhole; Wormhole is unsupported"
+                "inkling2_loop weights require Blackhole; Wormhole is unsupported"
             )
-        self.export = getattr(export, "inkling", None) or export
-        self.device = device
-        self.max_seq = max_seq
-        self.trace = False
-        self.cfg = c = Inkling2Config(self.export.config, passes=passes)
-        self.schedule = unroll_schedule(c, passes=c.passes)
-        self._check_dram()
-        self.selected_layers = sorted(range(c.layers) if layers is None else layers)
-        self.layers = {}
-        if hasattr(self.export, "weight_map"):
-            for i in self.selected_layers:
-                if any(k.startswith(f"layers.{i}.") for k in self.export.weight_map):
-                    self.layers[i] = Inkling2Layer(self, i)
-        self.head = None
-        self.embedding = None
-        self.kv_caches = {}
-        self.conv_states = {}
-        for app in self.schedule:
-            layer_idx = app[0]
-            if layer_idx in self.selected_layers:
-                self.kv_caches[app] = None
-                self.conv_states[app] = {}
-        if head:
-            import ttnn
+        self.export = ex = getattr(export, "inkling", None) or export
+        self.cfg = c = Inkling2Config(ex.config, passes=passes)
+        if type(max_seq) is not int or not 0 < max_seq <= c.max_length:
+            raise ValueError(f"max_seq must be in 1..{c.max_length}")
+        self.device, self.max_seq, self.trace = device, max_seq, trace
+        self.length = 0
+        self._trace = self._trace_in = self._trace_out = None
+        self.selected_layers = sorted(range(c.layers) if layers is None else set(layers))
+        if not set(self.selected_layers).issubset(range(c.layers)):
+            raise ValueError("layer outside the model")
+        self.schedule = [app for app in unroll_schedule(c) if app[0] in self.selected_layers]
+        self.slots = {
+            local: TILE * math.ceil((min(max_seq, c.sliding_window) if local else max_seq) / TILE)
+            for local in (False, True)
+        }
+        self._check_dram(head)
 
+        import ttnn
+
+        self.compute = ops.compute_config("hifi4", matmul=True, device=device)
+        self.shard = height_shard(device, c.head_dim)
+        self.up_plan = io.sparse_plan(device, 2 * c.intermediate)
+        self.down_plan = io.sparse_plan(device, c.dim)
+        self.sparsity = ttnn.zeros(
+            (1, 1, 1, c.experts), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+        )
+        self.axes = {}
+        for local, n in self.slots.items():
+            self.axes[local] = [
+                (
+                    start,
+                    io.upload(
+                        device,
+                        torch.arange(start, min(n, start + 1024), dtype=torch.float32).reshape(
+                            1, 1, 1, -1
+                        ),
+                    ),
+                )
+                for start in range(0, n, 1024)
+            ]
+        self.layers = {i: Inkling2Layer(self, i) for i in self.selected_layers}
+
+        def zeros(rows, width, dtype, count=1, copies=3):
+            return [
+                ttnn.zeros(
+                    (1, count, rows, width),
+                    layout=ttnn.TILE_LAYOUT,
+                    dtype=dtype,
+                    device=device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                for _ in range(copies)
+            ]
+
+        self.kv_caches, self.conv_states = {}, {}
+        for app in self.schedule:
+            slots = self.slots[c.is_local(app[0])]
+            self.kv_caches[app] = tuple(
+                zeros(slots, c.head_dim, ttnn.bfloat16, c.kv_heads, copies=2)
+            )
+            self.conv_states[app] = {
+                "attn": zeros(1, c.dim, ttnn.float32),
+                "mlp": zeros(1, c.dim, ttnn.float32),
+                "k": zeros(c.kv_heads, c.head_dim, ttnn.float32),
+                "v": zeros(c.kv_heads, c.head_dim, ttnn.float32),
+            }
+        self.head = None
+        if head:
             self.embedding = ttnn.as_tensor(
-                self.export.get("embed.weight").to(torch.bfloat16).contiguous(),
+                ex.get("embed.weight")[: c.unpadded_vocab].contiguous(),
                 dtype=ttnn.bfloat16,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=device,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
-            self.embed_norm = ops.norm_weight(device, self.export.get("embed_norm.weight"))
-            self.final_norm = ops.norm_weight(device, self.export.get("norm.weight"))
+            self.embed_norm = io.upload(device, ex.get("embed_norm.weight").reshape(1, 1, 1, c.dim))
+            self.final_norm = io.upload(device, ex.get("norm.weight").reshape(1, 1, 1, c.dim))
+            self.output_query = io.upload(
+                device, ex.get("attn_res.output_query").reshape(1, 1, 1, c.dim)
+            )
             self.head = ops.matrix(
                 device,
-                self.export.get("unembed.weight")[: c.unpadded_vocab],
-                self.export.precision_of("unembed.weight"),
+                ex.get("unembed.weight")[: c.unpadded_vocab],
+                ex.precision_of("unembed.weight"),
                 kernel=False,
             )
 
-    def _check_dram(self):
+    def _check_dram(self, head):
+        """Check the weights and per-visit state before staging expert banks in DRAM."""
         import ttnn
 
         view = ttnn.get_memory_view(self.device, ttnn.BufferType.DRAM)
         free = view.num_banks * view.total_bytes_free_per_bank
-        if free <= 0:
-            raise MemoryError(f"inkling2_loop: no DRAM available on {info(self.device)}")
+        c = self.cfg
+        kv = sum(4 * self.slots[c.is_local(i)] * c.kv_heads * c.head_dim for i, _ in self.schedule)
+        histories = len(self.schedule) * 3 * 2 * TILE * (c.dim + c.head_dim) * 4
+        resident = 0
+        if head and len(self.selected_layers) == c.layers:
+            resident = int(self.export.manifest.get("packed_weight_bytes", 0))
+        if free <= resident + kv + histories * (2 if self.trace else 1):
+            raise MemoryError(
+                f"inkling2_loop: weights and history exceed {free} free bytes per chip"
+            )
+
+    def _inputs(self, token, pos, device=True):
+        """The host sends one token and scalar absolute and circular write positions."""
+        import ttnn
+
+        if not 0 <= token < self.cfg.unpadded_vocab:
+            raise ValueError(f"token {token} outside the unpadded vocabulary")
+
+        def index(n):
+            return ttnn.from_torch(
+                torch.tensor([n], dtype=torch.int32),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.device if device else None,
+            )
+
+        return Qwen3.ids(self, [token], device), index(pos), index(pos % self.cfg.sliding_window)
+
+    def _positions(self, absolute, circular):
+        import ttnn
+
+        def scalar(t):
+            return io.fp32(ttnn.to_layout(ttnn.reshape(t, (1, 1, 1, 1)), ttnn.TILE_LAYOUT))
+
+        c = self.cfg
+        pos = scalar(absolute)
+        ratio = ttnn.maximum(ttnn.multiply(ttnn.add(pos, 1.0), 1.0 / c.log_n_floor), 1.0)
+        scale = ttnn.add(ttnn.multiply(ttnn.log(ratio), c.log_alpha), 1.0)
+        positions = {}
+        for local, update in ((False, absolute), (True, circular)):
+            current = scalar(update) if local else pos
+            window = c.sliding_window if local else None
+            extent = window or c.rel_extent
+            blocks = [
+                (start, io.distances(pos, current, slots, extent, c.heads, window))
+                for start, slots in self.axes[local]
+            ]
+            positions[local] = update, blocks, None if local else scale
+        return positions
+
+    def _step(self, ids, absolute, circular, *, logits=False, cache_only=False):
+        import ttnn
+
+        c = self.cfg
+        x = io.rms(Qwen3.embed(self, ids, rows=1), c.eps, self.embed_norm)
+        positions = self._positions(absolute, circular)
+        blocks, previous = [], None
+        for app in self.schedule:
+            i, p = app
+            if i == c.core_start:
+                if not p:
+                    entry, prefix = x, blocks.copy()
+                else:
+                    # Discard the repeated core's entry block. The other completed
+                    # core blocks and final partial block supply this pass's messages.
+                    previous = [*blocks[len(prefix) + 1 :], io.rms(x, c.eps)]
+                    x, blocks = entry, prefix.copy()
+            layer = self.layers[i]
+            x = layer(self, app, x, blocks, previous if p else None, positions[layer.local])
+        if cache_only:
+            return None
+        (x,) = io.reduce_blocks(self.output_query, [*blocks, io.rms(x, c.eps)], self.compute)
+        scores = io.softcap(io.linear(io.rms(x, c.eps, self.final_norm), self.head), c.softcap)
+        if logits:
+            return scores
+        return ttnn.argmax(ttnn.to_layout(scores, ttnn.ROW_MAJOR_LAYOUT), dim=3)
+
+    def _history(self):
+        for states in self.conv_states.values():
+            for history in states.values():
+                yield from history
+
+    def prefill(self, tokens):
+        """Stream a prompt using the decode recurrence. Run the head only on its last row."""
+        import ttnn
+
+        if self.head is None or len(self.layers) != self.cfg.layers:
+            raise ValueError("generation requires all layers and the head")
+        if not 0 < len(tokens) <= self.max_seq:
+            raise ValueError(f"prompt length must be in 1..{self.max_seq}")
+        self.release_trace()
+        self.length = 0
+        for row in self._history():
+            ttnn.copy(ttnn.zeros_like(row), row)
+        for p, token in enumerate(tokens):
+            top = self._step(*self._inputs(token, p), cache_only=p < len(tokens) - 1)
+        result = int(ttnn.to_torch(top).reshape(-1)[0])
+        self.length = len(tokens)
+        return result
+
+    def decode(self, token, pos):
+        """Append exactly one token, invalidating the sequence after an interrupted step."""
+        import ttnn
+
+        if pos != self.length or not 0 < pos < self.max_seq:
+            raise ValueError(f"decode position {pos}, length {self.length}, max_seq {self.max_seq}")
+        inputs = self._inputs(token, pos, device=not self.trace)
+        self.length = 0
+        if self.trace:
+            try:
+                top = self._replay(inputs)
+            except BaseException:
+                self.release_trace()
+                raise
+        else:
+            top = self._step(*inputs)
+        result = int(ttnn.to_torch(top).reshape(-1)[0])
+        self.length = pos + 1
+        return result
+
+    def _replay(self, inputs):
+        import ttnn
+
+        if self._trace is None:
+            self._trace_in = [ttnn.to_device(t, self.device) for t in inputs]
+            # The warm-up shifts each convolution's history. Restore it before
+            # replaying the first real step. KV writes address the same slot.
+            saved = [(t, ttnn.clone(t)) for t in self._history()]
+            self._step(*self._trace_in)
+            self._trace = ttnn.begin_trace_capture(self.device, cq_id=0)
+            try:
+                self._trace_out = self._step(*self._trace_in)
+            finally:
+                ttnn.end_trace_capture(self.device, self._trace, cq_id=0)
+            for row, copy in saved:
+                ttnn.copy(copy, row)
+        else:
+            for host, persistent in zip(inputs, self._trace_in, strict=True):
+                ttnn.copy_host_to_device_tensor(host, persistent)
+        ttnn.execute_trace(self.device, self._trace, cq_id=0, blocking=False)
+        return self._trace_out
+
+    def release_trace(self):
+        import ttnn
+
+        if self._trace is not None:
+            ttnn.release_trace(self.device, self._trace)
+        self._trace = self._trace_in = self._trace_out = None
