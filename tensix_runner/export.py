@@ -780,6 +780,8 @@ class Export:
             raise NotImplementedError("MiniMax-H3-Image takes text embeddings")
         if self.model_type == "nemotron_h":
             return f"{self.prefix}embeddings.weight"
+        if self.model_type == "spark2_5":
+            return f"{self.prefix}embedding.weight"
         if self.model_type == "flung":
             return "embed_table.weight"
         if self.inkling is not None:
@@ -913,6 +915,11 @@ class Export:
     def projection_parts(self, layer, proj, name):
         """Labeled [out, in] matrices for a check, reading one expert at a time."""
         label = f"layer {layer}"
+        if self.model_type == "spark2_5" and proj == "self_attn.q_k_v_proj":
+            from .models.spark2_5 import qkv_weight
+
+            yield f"{label} {proj}", qkv_weight(self, layer)
+            return
         if self.model_type in ("glm4v", "glm4v_text"):
             from .models.glm4v_text import Glm4vConfig, legacy_qk, legacy_qk_order, permute_heads
 

@@ -9,6 +9,7 @@ FAMILIES = {
     "whisper": "whisper",
     "parakeet_tdt": "parakeet_tdt",
     "qwen2": "qwen2",
+    "spark2_5": "spark2_5",
     "nemotron_h": "nemotron_h",
     "qwen3": "qwen3",
     "qwen3_vl": "qwen3_vl",
@@ -77,6 +78,7 @@ def check_modes(export, *, trace=False, speculative=False):
         "muse_glimmer",
         "muse_glimmer_text",
         "mixtral",
+        "spark2_5",
     ):
         raise NotImplementedError(f"{export.model_type}: speculative decode and MTP")
     if (trace or speculative) and getattr(export, "model_type", None) == "chronos3":
@@ -165,6 +167,10 @@ def load(export, device, **kw):
         from .qwen2 import Qwen2
 
         return Qwen2(export, device, **kw)
+    if family == "spark2_5":
+        from .spark2_5 import Spark2_5
+
+        return Spark2_5(export, device, **kw)
     if mt == "ministral3":
         from .ministral3 import Ministral3
 
