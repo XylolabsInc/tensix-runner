@@ -184,7 +184,7 @@ class StockExperts:
 
 
 class KernelExperts:
-    """The routed experts in one moe8 pack (BFP4 only), routed by moe8 on the device."""
+    """The routed experts in one moe8 pack (BFP4 or BFP8), routed by moe8 on the device."""
 
     def __init__(self, model, layer, bias):
         from moe import moe8
@@ -195,15 +195,20 @@ class KernelExperts:
         c, ex = model.cfg, model.export
         self.cfg, self.bias, self.device, self.moe8 = c, bias, model.device, moe8
         specs = {}
+        seen_fmts = set()
         for e in range(c.experts):
             for proj in GLU:
                 key = f"mlp.experts.{e}.{proj}.weight"
                 fmt = ex.formats[(layer, key.removesuffix(".weight"))]
-                if fmt != "bfp4":
-                    raise NotImplementedError(f"layer {layer} {key}: moe8 packs bfp4, not {fmt}")
+                if fmt not in ("bfp4", "bfp8"):
+                    raise NotImplementedError(f"layer {layer} {key}: moe8 packs bfp4 or bfp8, not {fmt}")
+                seen_fmts.add(fmt)
                 name = f"{ex.prefix}layers.{layer}.{key}"
                 specs[key] = TensorSpec(name, tuple(ex.shape(name)), fmt)
-        self.pack = pack_experts(model, specs, layer=layer)
+        if len(seen_fmts) != 1:
+            raise NotImplementedError(f"layer {layer}: moe8 requires uniform expert format, got {seen_fmts}")
+        self.fmt = seen_fmts.pop()
+        self.pack = pack_experts(model, specs, layer=layer, dtype=self.fmt)
 
     def route(self, logits):
         """moe8's ids (uint16) and bf16 weights [1, 1, R, k] of float32 logits [1, 1, R, E]."""
@@ -264,6 +269,7 @@ class KernelExperts:
                 else:
                     cpb_gu = self.pack["cpb"]
                 g_cnt = self.moe8.gu_groups(it, self.pack["banks"])[0]
+                fast_fid = "hifi4" if getattr(self, "fmt", "bfp4") == "bfp8" else "hifi3"
                 h = mf.gate_up_fast(
                     x,
                     self.pack,
@@ -273,7 +279,7 @@ class KernelExperts:
                     cpb=cpb_gu,
                     kw=kw_gu,
                     ring=1,
-                    fidelity="hifi3",
+                    fidelity=fast_fid,
                     act="silu",
                     compact=(g_cnt == 1),
                     memory_config=ttnn.L1_MEMORY_CONFIG,
@@ -285,7 +291,7 @@ class KernelExperts:
                     c.k,
                     kw=kw_dn,
                     ring=2,
-                    fidelity="hifi3",
+                    fidelity=fast_fid,
                     compact=True,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
@@ -298,10 +304,11 @@ class KernelExperts:
 
 
 def uses_kernels(export, layer, cfg):
-    """Whether layer's routed experts run through moe8: --kernels on and BFP4 experts."""
+    """Whether layer's routed experts run through moe8: --kernels on and uniform BFP4 or BFP8 experts."""
     if not kernels.enabled():
         return False
-    return all(expert_format(export, layer, proj, cfg) == "bfp4" for proj in GLU)
+    fmts = {expert_format(export, layer, proj, cfg) for proj in GLU}
+    return len(fmts) == 1 and next(iter(fmts)) in ("bfp4", "bfp8")
 
 
 class SparseMLP:

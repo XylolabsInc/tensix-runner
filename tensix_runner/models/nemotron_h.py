@@ -1158,9 +1158,10 @@ class MoE:
             )
             dn_ring = int(os.environ.get("TENSIX_MOE_DN_RING", "2") or 2)
             mesh_tp = getattr(self, "mesh_tp", False)
-            use_dn_dense = bool(dense_out and ((mesh_tp and not reduce) or not mesh_tp))
+            use_dn_dense = bool(dense_out and n_sh > 0 and ((mesh_tp and not reduce) or not mesh_tp))
             use_res_in_dn = (
                 residual is not None
+                and n_sh > 0
                 and residual.dtype == ttnn.bfloat16
                 and residual.layout == ttnn.TILE_LAYOUT
                 and not mesh_tp
@@ -1197,14 +1198,44 @@ class MoE:
                     ttnn.deallocate(routed)
                     return out
                 return routed
-            if mesh_tp:
-                routed = ops.all_reduce_fast(ops.rows(routed, 1), mc=l1)
             if isinstance(self.shared_up, kernels.Weight) and self.shared_up.can_relu2(h):
                 sh_act = self.shared_up.call_relu2(h, ops.fidelity_for(self.sh_up_fmt), l1)
             else:
                 sh_up = _linear(h, self.shared_up, mc=l1)
                 sh_act = self._activate(sh_up, mc=l1)
                 ttnn.deallocate(sh_up)
+            sh_fast = isinstance(self.shared_down, kernels.Weight) and getattr(self.shared_down, "_fast", None) is not None
+            if mesh_tp and sh_fast and getattr(self.shared_down, "mesh_axis", "none") == "row":
+                use_sh_dense = bool(dense_out and not reduce)
+                partial = self.shared_down(
+                    sh_act,
+                    ops.fidelity_for(self.sh_dn_fmt),
+                    l1,
+                    residual=ops.rows(routed, 1),
+                    dense_out=use_sh_dense,
+                )
+                ttnn.deallocate(sh_act)
+                ttnn.deallocate(routed)
+                if not reduce:
+                    return partial
+                return ops.all_reduce_fast(
+                    ops.rows(partial, 1),
+                    residual=(ops.rows(residual, 1) if residual is not None else None),
+                    mc=l1,
+                )
+            if not mesh_tp and dense_out and residual is None and sh_fast:
+                out = self.shared_down(
+                    sh_act,
+                    ops.fidelity_for(self.sh_dn_fmt),
+                    l1,
+                    residual=ops.rows(routed, 1),
+                    dense_out=True,
+                )
+                ttnn.deallocate(sh_act)
+                ttnn.deallocate(routed)
+                return out
+            if mesh_tp:
+                routed = ops.all_reduce_fast(ops.rows(routed, 1), mc=l1)
             if residual is not None and not use_res_in_dn:
                 acc = ttnn.add(routed, residual, dtype=ttnn.bfloat16, memory_config=l1)
                 ttnn.deallocate(routed)
@@ -1612,9 +1643,90 @@ class NemotronH(Qwen3):
             and getattr(self, "final_norm", None) is not None
             and os.environ.get("TENSIX_1C_DENSE_NORM", "1") != "0"
             and all(
-                (l.kind != MOE or getattr(l.mixer, "shared_folded_n", 0) > 0)
+                (
+                    l.kind != MOE
+                    or getattr(l.mixer, "shared_folded_n", 0) > 0
+                    or (
+                        getattr(l.mixer, "pack", None) is not None
+                        and isinstance(getattr(l.mixer, "shared_down", None), kernels.Weight)
+                        and getattr(l.mixer.shared_down, "_fast", None) is not None
+                    )
+                )
                 and (l.kind != MLP or getattr(getattr(l.mixer, "down", None), "_fast", None) is not None)
                 and (l.kind not in (MAMBA, ATTENTION) or getattr(getattr(l.mixer, "out", None), "_fast", None) is not None)
+                for l in self.layers.values()
+            )
+        )
+
+    def _can_tp2_r2n(self):
+        return (
+            self.tp_chips == 2
+            and kernels.enabled()
+            and bool(self.layers)
+            and getattr(self, "final_norm", None) is not None
+            and os.environ.get("TENSIX_TP2_FUSE_R2N", "1") != "0"
+            and all(
+                (
+                    l.kind == MOE
+                    and getattr(l.mixer, "mesh_tp", False)
+                    and (
+                        getattr(l.mixer, "shared_folded_n", 0) > 0
+                        or (
+                            getattr(l.mixer, "pack", None) is not None
+                            and isinstance(getattr(l.mixer, "shared_down", None), kernels.Weight)
+                            and getattr(l.mixer.shared_down, "_fast", None) is not None
+                            and getattr(l.mixer.shared_down, "mesh_axis", "none") == "row"
+                        )
+                    )
+                )
+                or (
+                    l.kind in (MAMBA, ATTENTION)
+                    and getattr(getattr(l.mixer, "out", None), "mesh_split", False)
+                    and getattr(getattr(l.mixer, "out", None), "mesh_axis", "none") == "row"
+                )
+                or (
+                    l.kind == MLP
+                    and getattr(getattr(l.mixer, "down", None), "mesh_split", False)
+                    and getattr(getattr(l.mixer, "down", None), "mesh_axis", "none") == "row"
+                )
+                for l in self.layers.values()
+            )
+        )
+
+    def _can_tp4_rar(self):
+        fa = kernels.bh_fast_aux_mod() if kernels.enabled() else None
+        return (
+            self.tp_chips == 4
+            and kernels.enabled()
+            and bool(self.layers)
+            and getattr(self, "final_norm", None) is not None
+            and os.environ.get("TENSIX_CCL_RAR_V2", "1") != "0"
+            and fa is not None
+            and hasattr(fa, "reduce_add_rmsnorm_v2")
+            and all(
+                (
+                    l.kind == MOE
+                    and getattr(l.mixer, "mesh_tp", False)
+                    and (
+                        getattr(l.mixer, "shared_folded_n", 0) > 0
+                        or (
+                            getattr(l.mixer, "pack", None) is not None
+                            and isinstance(getattr(l.mixer, "shared_down", None), kernels.Weight)
+                            and getattr(l.mixer.shared_down, "_fast", None) is not None
+                            and getattr(l.mixer.shared_down, "mesh_axis", "none") == "row"
+                        )
+                    )
+                )
+                or (
+                    l.kind in (MAMBA, ATTENTION)
+                    and getattr(getattr(l.mixer, "out", None), "mesh_split", False)
+                    and getattr(getattr(l.mixer, "out", None), "mesh_axis", "none") == "row"
+                )
+                or (
+                    l.kind == MLP
+                    and getattr(getattr(l.mixer, "down", None), "mesh_split", False)
+                    and getattr(getattr(l.mixer, "down", None), "mesh_axis", "none") == "row"
+                )
                 for l in self.layers.values()
             )
         )
@@ -1628,17 +1740,7 @@ class NemotronH(Qwen3):
             x_l1 = ttnn.to_memory_config(x, l1)
             ttnn.deallocate(x)
             x = x_l1
-        if (
-            self.tp_chips == 2
-            and kernels.enabled()
-            and self.layers
-            and getattr(self, "final_norm", None) is not None
-            and os.environ.get("TENSIX_TP2_FUSE_R2N", "1") != "0"
-            and all(
-                l.kind != MOE or (getattr(l.mixer, "mesh_tp", False) and getattr(l.mixer, "shared_folded_n", 0) > 0)
-                for l in self.layers.values()
-            )
-        ):
+        if self._can_tp2_r2n():
             from dense_reader import fast_rmsnorm as _frn
 
             r2n_c = int(os.environ.get("TENSIX_R2N_CORES", "0") or 0) or None
@@ -1662,6 +1764,20 @@ class NemotronH(Qwen3):
                     dense_x_out=use_dccl,
                 )
                 ttnn.deallocate(y_all)
+                ttnn.deallocate(x)
+                x = x_new
+            ttnn.deallocate(x)
+            top = self._head_top1(h)
+            ttnn.deallocate(h)
+            return top
+        if self._can_tp4_rar():
+            layers_l = list(self.layers.values())
+            h = ops.rows(ops.rms_norm(x, layers_l[0].norm, self.cfg.eps, mc=l1), 1)
+            for idx_k, layer in enumerate(layers_l):
+                y_local = ops.rows(layer.mixer(h, cur, reduce=False), 1)
+                ttnn.deallocate(h)
+                next_w = layers_l[idx_k + 1].norm if idx_k + 1 < len(layers_l) else self.final_norm
+                x_new, h = ops.reduce_add_rmsnorm_fast(y_local, x, next_w, self.cfg.eps, mc=l1)
                 ttnn.deallocate(x)
                 x = x_new
             ttnn.deallocate(x)
@@ -1883,7 +1999,7 @@ class NemotronH(Qwen3):
         self.length = 0  # an interrupted step needs a new prefill
         if self.trace:
             result = self.decode_traced(token, pos)
-        elif self._can_1c_dense():
+        elif self._can_1c_dense() or self._can_tp2_r2n() or self._can_tp4_rar():
             import ttnn
 
             ids_t = self.ids([token])

@@ -1346,8 +1346,6 @@ def _open_model(a, ex=None):
     trace = getattr(a, "trace", False)
     dev = None
     try:
-        if trace and getattr(ex, "model_type", None) == "glm4_moe_lite":
-            raise NotImplementedError("glm4_moe_lite: traced decode is unsupported")
         _text_only(ex)
         dev = open_device(
             a.device_id, trace_region_size=a.trace_mb << 20 if trace else 0, **_mesh(a)

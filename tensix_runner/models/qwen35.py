@@ -1113,7 +1113,7 @@ class Qwen35Layer:
             ttnn.deallocate(h)
             ttnn.deallocate(s)
             return out
-        h_mc = ttnn.L1_MEMORY_CONFIG if (n == 1 and kernels.enabled() and not c.moe) else None
+        h_mc = ttnn.L1_MEMORY_CONFIG if (n == 1 and kernels.enabled() and (not c.moe or getattr(self.mlp, "fused_router", None) is not None)) else None
         h = ops.rms_norm(s, self.mlp_norm, c.eps, h_mc)
         m = ops.rows(self.mlp(h, real_rows) if c.moe else self.mlp(h), n)
         ttnn.deallocate(h)
@@ -1139,9 +1139,99 @@ class Qwen35Layer:
 
         c = self.model.cfg
         users = mcs["users"]
+        mlp_dense_ok = (
+            self.mlp.can_decode_local(dense_out=True)
+            if c.moe
+            else (
+                getattr(self.mlp, "_glu_weight", None) is not None
+                and isinstance(self.mlp.down, kernels.Weight)
+                and getattr(self.mlp.down, "_fast", None) is not None
+            )
+        )
         if (
             users == 1
-            and not c.moe
+            and kernels.enabled()
+            and h_in is not None
+            and next_norm is not None
+            and mlp_dense_ok
+        ):
+            _frn = kernels.fast_rmsnorm_mod()
+            l1 = ttnn.L1_MEMORY_CONFIG
+            n_ch = getattr(self.model, "n_chips", 1)
+            r2n_c = int(os.environ.get("TENSIX_R2N_CORES", "0") or 0) or None
+            mlp_tp2_ok = (
+                getattr(self.mlp, "mesh_tp", False)
+                if c.moe
+                else getattr(self.mlp.down, "mesh_axis", "col") == "row"
+            )
+            mlp_1c_ok = (
+                (not getattr(self.mlp, "mesh_tp", False))
+                if c.moe
+                else (not getattr(self.mlp.down, "mesh_split", False))
+            )
+            if (
+                _frn is not None
+                and n_ch == 2
+                and getattr(self.mix, "tp", 1) == 2
+                and mlp_tp2_ok
+                and hasattr(_frn, "reduce2_add_rmsnorm")
+                and os.environ.get("TENSIX_TP2_FUSE_R2N", "1") != "0"
+                and os.environ.get("TENSIX_TP2_DENSE_CCL", "1") != "0"
+            ):
+                y_all, br = self.mix.decode(h_in, cos, sin, pos, mcs, dense_branch=True)
+                if br == 2:
+                    s, hm = _frn.reduce2_add_rmsnorm(
+                        y_all, x, self.mlp_norm, c.eps, cores=r2n_c, memory_config=l1, dense_in=True, dense_x_out=True
+                    )
+                    ttnn.deallocate(y_all)
+                    ttnn.deallocate(x)
+                    m_part = (
+                        self.mlp.call_local(hm, mc=l1, dense_out=True)
+                        if c.moe
+                        else self.mlp(hm, mc=l1, reduce=False, dense_out=True)
+                    )
+                    ttnn.deallocate(hm)
+                    m_all = ttnn.all_gather(m_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
+                    ttnn.deallocate(m_part)
+                    x_new, h_next = _frn.reduce2_add_rmsnorm(
+                        m_all, s, next_norm, c.eps, cores=r2n_c, memory_config=l1, dense_in=True, dense_x_out=True
+                    )
+                    ttnn.deallocate(m_all)
+                    ttnn.deallocate(s)
+                    return x_new, h_next
+                out = self._rest(x, y_all, 1)
+                return out, None
+            if (
+                _frn is not None
+                and n_ch == 1
+                and getattr(self.mix, "tp", 1) == 1
+                and mlp_1c_ok
+                and hasattr(_frn, "dense_add_rmsnorm")
+                and os.environ.get("TENSIX_1C_DENSE_NORM", "1") != "0"
+            ):
+                y_d, br = self.mix.decode(h_in, cos, sin, pos, mcs, dense_branch=True)
+                if br == 1:
+                    s, hm = _frn.dense_add_rmsnorm(
+                        y_d, x, self.mlp_norm, c.eps, cores=r2n_c, memory_config=l1, dense_x_out=True
+                    )
+                    ttnn.deallocate(y_d)
+                    ttnn.deallocate(x)
+                    m_d = (
+                        self.mlp.call_local(hm, mc=l1, dense_out=True)
+                        if c.moe
+                        else self.mlp(hm, mc=l1, dense_out=True)
+                    )
+                    ttnn.deallocate(hm)
+                    x_new, h_next = _frn.dense_add_rmsnorm(
+                        m_d, s, next_norm, c.eps, cores=r2n_c, memory_config=l1, dense_x_out=True
+                    )
+                    ttnn.deallocate(m_d)
+                    ttnn.deallocate(s)
+                    return x_new, h_next
+                out = self._rest(x, y_d, 1)
+                return out, None
+        if (
+            users == 1
             and chips(x.device()) == 4
             and getattr(self.mix, "tp", 1) == 4
             and getattr(self.mlp, "can_call_local_row", lambda: False)()
@@ -1395,6 +1485,117 @@ class Qwen35:
         ttnn.deallocate(x)
         return out
 
+    def _can_dense_norm_step(self):
+        n_ch = getattr(self, "n_chips", 1)
+        if (
+            not kernels.enabled()
+            or not self.layers
+            or getattr(self, "final_norm", None) is None
+            or not isinstance(self.rope, HfRope)
+            or getattr(self.rope, "fp32", False)
+        ):
+            return False
+        if n_ch == 2:
+            if (
+                os.environ.get("TENSIX_TP2_FUSE_R2N", "1") == "0"
+                or os.environ.get("TENSIX_TP2_DENSE_CCL", "1") == "0"
+            ):
+                return False
+        elif n_ch == 1:
+            if os.environ.get("TENSIX_1C_DENSE_NORM", "1") == "0":
+                return False
+        else:
+            return False
+        _frn = kernels.fast_rmsnorm_mod()
+        if _frn is None:
+            return False
+        if n_ch == 2 and not hasattr(_frn, "reduce2_add_rmsnorm"):
+            return False
+        if n_ch == 1 and not hasattr(_frn, "dense_add_rmsnorm"):
+            return False
+        for l in self.layers.values():
+            if type(l) is not Qwen35Layer:
+                return False
+            if self.cfg.moe:
+                if not hasattr(l.mlp, "can_decode_local") or not l.mlp.can_decode_local(dense_out=True):
+                    return False
+                if n_ch == 2 and not getattr(l.mlp, "mesh_tp", False):
+                    return False
+                if n_ch == 1 and getattr(l.mlp, "mesh_tp", False):
+                    return False
+            else:
+                if getattr(l.mlp, "_glu_weight", None) is None:
+                    return False
+                if not isinstance(l.mlp.down, kernels.Weight) or getattr(l.mlp.down, "_fast", None) is None:
+                    return False
+                if n_ch == 2 and getattr(l.mlp.down, "mesh_axis", "col") != "row":
+                    return False
+                if n_ch == 1 and getattr(l.mlp.down, "mesh_split", False):
+                    return False
+            mix = l.mix
+            if isinstance(mix, GatedAttention):
+                if (
+                    mix.attn_prep_k is None
+                    or not isinstance(mix.wo, kernels.Weight)
+                    or getattr(mix.wo, "_fast", None) is None
+                ):
+                    return False
+                out_w = mix.wo
+            elif isinstance(mix, GatedDeltaNet):
+                if (
+                    mix.gdn_decode_k is None
+                    or not isinstance(mix.wout, kernels.Weight)
+                    or getattr(mix.wout, "_fast", None) is None
+                ):
+                    return False
+                out_w = mix.wout
+            else:
+                return False
+            if n_ch == 2:
+                if getattr(mix, "tp", 1) != 2 or getattr(out_w, "mesh_axis", "col") != "row":
+                    return False
+            else:
+                if getattr(mix, "tp", 1) != 1 or getattr(out_w, "mesh_split", False):
+                    return False
+        return True
+
+    def _decode_step(self, ids, cur, idx):
+        """One decode step with fused 1-chip dense_add_rmsnorm or TP2 reduce2_add_rmsnorm."""
+        import ttnn
+        from .qwen3 import Qwen3
+
+        if not self._can_dense_norm_step():
+            return Qwen3._decode_step(self, ids, cur, idx)
+        l1 = ttnn.L1_MEMORY_CONFIG
+        x = self.embed(ids, rows=1)
+        x_l1 = ttnn.to_memory_config(x, l1)
+        ttnn.deallocate(x)
+        x = x_l1
+        mcs = self.decode_configs(1)
+        cos = ttnn.unsqueeze_to_4D(
+            ttnn.embedding(idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT, memory_config=l1)
+        )
+        sin = ttnn.unsqueeze_to_4D(
+            ttnn.embedding(idx, self.rope.sin_rows, layout=ttnn.TILE_LAYOUT, memory_config=l1)
+        )
+        ids_l = sorted(self.layers)
+        h = ops.rows(ops.rms_norm(x, self.layers[ids_l[0]].attn_norm, self.cfg.eps, mc=l1), 1)
+        for k, i in enumerate(ids_l):
+            next_w = self.layers[ids_l[k + 1]].attn_norm if k + 1 < len(ids_l) else self.final_norm
+            res = self.layers[i].decode(x, cos, sin, cur, mcs, h_in=h, next_norm=next_w)
+            ttnn.deallocate(h)
+            if isinstance(res, tuple) and res[1] is not None:
+                x, h = res
+            else:
+                x = res[0] if isinstance(res, tuple) else res
+                h = ops.rows(ops.rms_norm(x, next_w, self.cfg.eps, mc=l1), 1)
+        ttnn.deallocate(cos)
+        ttnn.deallocate(sin)
+        ttnn.deallocate(x)
+        top = self._head_top1(h)
+        ttnn.deallocate(h)
+        return top
+
     def verify(self, tokens, pos):
         """Verify draft tokens using the dense family's recurrent state history."""
         from .qwen3 import Qwen3
@@ -1505,7 +1706,6 @@ def _borrow():
         "_norm_final",
         "greedy",
         "greedy_normed",
-        "_decode_step",
         "decode",
         "decode_traced",
         "release_trace",

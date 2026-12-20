@@ -123,7 +123,7 @@ def unstripe(host):
     it, ht = host["I"] // TILE, host["H"] // TILE
     banks = host["banks"]
     _, group_width = moe8.gu_groups(it, banks)
-    tile_bytes = moe8.TB
+    tile_bytes = int(host.get("tb", moe8.DTYPE_TB.get(host.get("dtype"), moe8.TB)))
     for e in range(host["E"]):
         pairs = np.empty((ht, it, 2, tile_bytes), dtype=np.uint8)
         downs = np.empty((it, ht, tile_bytes), dtype=np.uint8)
@@ -146,8 +146,9 @@ def unstripe(host):
                     it, count, tile_bytes
                 )
 
+        unpack_fn = moe8.bfp8_values if tile_bytes == moe8.TB8 else moe8.bfp4_values
         for proj, packed in zip(GLU, (pairs[:, :, 0], pairs[:, :, 1], downs), strict=True):
-            tiles = torch.from_numpy(moe8.bfp4_values(packed))
+            tiles = torch.from_numpy(unpack_fn(packed))
             nr, nc = tiles.shape[:2]
             yield e, proj, tiles.transpose(1, 2).reshape(nr * TILE, nc * TILE)
 
@@ -162,11 +163,12 @@ def verify_stripes(host, gu, down, specs):
         spec = specs[f"mlp.experts.{e}.{proj}.weight"]
         canonical = weights.unpack(weights.pack(value.T, spec.fmt))
         if not torch.equal(canonical, value) or not torch.equal(actual, canonical):
-            raise ExportError(f"{spec.name}: striped BFP4 tiles differ from the TT-NN pack")
+            raise ExportError(f"{spec.name}: striped {spec.fmt.upper()} tiles differ from the TT-NN pack")
 
 
-def pack_experts(model, specs, layer=None):
+def pack_experts(model, specs, layer=None, dtype=None):
     """Verify moe8's host half of pack before uploading its resident expert pack (1 or N chips)."""
+    import ttnn
     from common.device import dram_banks
     from moe import moe8
     from ..device import chips
@@ -176,6 +178,8 @@ def pack_experts(model, specs, layer=None):
     banks = dram_banks(dev)
     grid = dev.compute_with_storage_grid_size()
     cpb = min(3, max(1, grid.x * grid.y // banks))
+    dt = ttnn.bfloat8_b if dtype in ("bfp8", ttnn.bfloat8_b) else ttnn.bfloat4_b
+    dt_name = "bfp8" if dt == ttnn.bfloat8_b else "bfp4"
     base = os.environ.get("TENSIX_MOE_CACHE_DIR") or os.environ.get("TENSIX_MOE_CACHE")
     cdir = Path(base) / f"layer_{layer:02d}" if (base and layer is not None) else None
     if (
@@ -192,14 +196,20 @@ def pack_experts(model, specs, layer=None):
             hosts = []
             for d in shard_dirs:
                 hp = _json.loads((d / "meta.json").read_text())
+                if hp.get("dtype", "bfp4") != dt_name:
+                    hosts = []
+                    break
+                hp["dtype"] = dt
+                hp["tb"] = moe8.DTYPE_TB[dt]
                 for _k in ("gu_data", "dn_data", "table"):
                     hp[_k] = _np.load(d / f"{_k}.npy", mmap_mode="r")
                 hosts.append(hp)
-            pack = moe8.pack_upload_mesh(dev, hosts)
-            if not isinstance(pack, dict):
+            if len(hosts) == n_chips:
+                pack = moe8.pack_upload_mesh(dev, hosts)
+                if not isinstance(pack, dict):
+                    return pack
+                pack["mesh_tp"] = True
                 return pack
-            pack["mesh_tp"] = True
-            return pack
         gu, down = expert_values(model.export, specs, model.cfg)
         i_full = model.cfg.expert
         i_pad = ((i_full + n_chips * TILE - 1) // (n_chips * TILE)) * (n_chips * TILE)
@@ -220,7 +230,7 @@ def pack_experts(model, specs, layer=None):
             kw_s = {"cache": sdir} if sdir is not None else {}
             if sdir is not None:
                 sdir.mkdir(parents=True, exist_ok=True)
-            hp = moe8.pack_host(gu_r, dn_r, banks, cores_per_bank=cpb, kblock=False)
+            hp = moe8.pack_host(gu_r, dn_r, banks, cores_per_bank=cpb, kblock=False, dtype=dt)
             if sdir is not None:
                 import json as _json
                 import numpy as _np
@@ -238,7 +248,9 @@ def pack_experts(model, specs, layer=None):
         return pack
     if cdir is not None and (cdir / "meta.json").is_file():
         try:
-            return moe8.pack_cached(dev, cdir, cores_per_bank=cpb, banks=banks, kblock=False, verify=True)
+            cand = moe8.pack_cached(dev, cdir, cores_per_bank=cpb, banks=banks, kblock=False, verify=True, dtype=dt)
+            if cand.get("dtype", ttnn.bfloat4_b) == dt:
+                return cand
         except Exception:
             pass
     gu, down = expert_values(model.export, specs, model.cfg)
@@ -246,7 +258,7 @@ def pack_experts(model, specs, layer=None):
     if cdir is not None:
         cdir.mkdir(parents=True, exist_ok=True)
         kw["cache"] = cdir
-    host = moe8.pack_host(gu, down, banks, cores_per_bank=cpb, kblock=False, **kw)
+    host = moe8.pack_host(gu, down, banks, cores_per_bank=cpb, kblock=False, dtype=dt, **kw)
     verify_stripes(host, gu, down, specs)
     return moe8.pack_upload(dev, host)
 

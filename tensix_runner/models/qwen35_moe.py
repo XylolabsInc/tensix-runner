@@ -577,6 +577,21 @@ class SparseMLP:
             s_gu = torch.cat([s_up, s_gate], dim=1).contiguous()
             s_down = ex.get(ex.name(i, down)).T.contiguous()
             host_pack = append_shared(host_pack, s_gu, s_down)
+            if cached_dir is not None:
+                import json as _json
+                import numpy as _np
+
+                cached_dir.mkdir(parents=True, exist_ok=True)
+                meta = {
+                    k: ("bfp8" if "BFLOAT8" in str(v) else "bfp4") if k == "dtype" else v
+                    for k, v in host_pack.items()
+                    if k not in ("gu_data", "dn_data", "table")
+                }
+                for _k in ("gu_data", "dn_data", "table"):
+                    _np.save(cached_dir / f"{_k}.npy", _np.ascontiguousarray(host_pack[_k]))
+                tmp_meta = cached_dir / f"meta.json.tmp.{os.getpid()}"
+                tmp_meta.write_text(_json.dumps(meta))
+                os.replace(tmp_meta, cached_dir / "meta.json")
             self.pack = self.moe8.pack_upload(dev, host_pack)
             self.shared_folded = True
         elif cached_dir is not None and (cached_dir / "meta.json").is_file():
@@ -600,14 +615,34 @@ class SparseMLP:
             self.pack = self.moe8.pack_upload(dev, host_pack)
         else:
             gu_exp, down_exp = expert_matrices(ex, i)
-            self.pack = self.moe8.pack(
-                dev,
-                gu_exp,
-                down_exp,
-                banks=banks,
-                cores_per_bank=min(3, tiles // banks),
-                kblock=False,
-            )
+            if cached_dir is not None and hasattr(self.moe8, "pack_host"):
+                import json as _json
+                import numpy as _np
+
+                host_pack = self.moe8.pack_host(
+                    gu_exp, down_exp, banks, cores_per_bank=min(3, tiles // banks), kblock=False
+                )
+                cached_dir.mkdir(parents=True, exist_ok=True)
+                meta = {
+                    k: ("bfp8" if "BFLOAT8" in str(v) else "bfp4") if k == "dtype" else v
+                    for k, v in host_pack.items()
+                    if k not in ("gu_data", "dn_data", "table")
+                }
+                for _k in ("gu_data", "dn_data", "table"):
+                    _np.save(cached_dir / f"{_k}.npy", _np.ascontiguousarray(host_pack[_k]))
+                tmp_meta = cached_dir / f"meta.json.tmp.{os.getpid()}"
+                tmp_meta.write_text(_json.dumps(meta))
+                os.replace(tmp_meta, cached_dir / "meta.json")
+                self.pack = self.moe8.pack_upload(dev, host_pack)
+            else:
+                self.pack = self.moe8.pack(
+                    dev,
+                    gu_exp,
+                    down_exp,
+                    banks=banks,
+                    cores_per_bank=min(3, tiles // banks),
+                    kblock=False,
+                )
         self.router = ShardedWeight(dev, router_matrix(ex, i), "bf16", fast=False).t
 
         def shared(proj):
@@ -701,19 +736,73 @@ class SparseMLP:
         )
         return ttnn.multiply(g, u, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
 
-    def _run_decode_pack(self, x, ids, coeff, k_run, *, mc=None, reduce=True):
+    def _can_use_fast_pack(self, k_run):
+        mf = self.moe_fast
+        if mf is None or self.pack.get("gu_bias", False) or self.pack.get("kblock", False):
+            return False
+        g_cnt, ncmax = self.moe8.gu_groups(self.pack["I"] // TILE, self.pack["banks"])
+        return g_cnt == 1 and ncmax <= 8 and not self.pack.get("dn8", False) and 1 <= k_run <= 16
+
+    def can_decode_local(self, *, dense_out=False):
+        if getattr(self, "fused_router", None) is None:
+            return False
+        if getattr(self, "shared_folded", False):
+            return (not dense_out) or self._can_use_fast_pack(self.cfg.k + 1)
+        if getattr(self, "shared_glu_fast", None) is None:
+            return False
+        if not isinstance(self.down, kernels.Weight) or getattr(self.down, "_fast", None) is None:
+            return False
+        if getattr(self, "mesh_tp", False):
+            return bool(getattr(self.down, "mesh_split", False) and getattr(self.down, "mesh_axis", "col") == "row")
+        return not getattr(self.down, "mesh_split", False)
+
+    def can_call_local_row(self):
+        return bool(getattr(self, "mesh_tp", False) and self.can_decode_local(dense_out=False))
+
+    def call_local(self, x, *, mc=None, dense_out=False):
+        """Run fused MoE + shared expert locally in L1 without all-reduce (optionally dense-packed)."""
+        import ttnn
+
+        l1 = mc or ttnn.L1_MEMORY_CONFIG
+        k_eff = self.cfg.k + 1
+        ids = _alloc(x.device(), 1, k_eff, ttnn.uint16)
+        coeff = _alloc(x.device(), 1, k_eff, ttnn.bfloat16)
+        self.fused_router.moe_router_fused(
+            x,
+            self.router_sk,
+            ids,
+            coeff,
+            e=self.cfg.experts,
+            k=self.cfg.k,
+            slot_id=self.cfg.experts,
+            banks=self.router_banks,
+            cores_per_bank=self.router_cpb,
+        )
+        if self.shared_folded:
+            out = self._run_decode_pack(x, ids, coeff, k_eff, mc=l1, reduce=False, dense_out=dense_out)
+            ttnn.deallocate(ids)
+            ttnn.deallocate(coeff)
+            return out
+        routed_p = self._run_decode_pack(x, ids, coeff, self.cfg.k, mc=l1, reduce=False)
+        ttnn.deallocate(ids)
+        sh_mid = self._shared_glu(x, scale_tensor=coeff, scale_col=self.cfg.k)
+        ttnn.deallocate(coeff)
+        y_part = self.down(
+            sh_mid,
+            ops.fidelity_for(self.shared_glu_fmt),
+            l1,
+            residual=routed_p,
+            dense_out=dense_out,
+        )
+        ttnn.deallocate(sh_mid)
+        ttnn.deallocate(routed_p)
+        return y_part if dense_out else ops.rows(y_part, 1)
+
+    def _run_decode_pack(self, x, ids, coeff, k_run, *, mc=None, reduce=True, dense_out=False):
         import ttnn
 
         mf = self.moe_fast
-        use_fast = False
-        if (
-            mf is not None
-            and not self.pack.get("gu_bias", False)
-            and not self.pack.get("kblock", False)
-        ):
-            g_cnt, ncmax = self.moe8.gu_groups(self.pack["I"] // TILE, self.pack["banks"])
-            if g_cnt == 1 and ncmax <= 8 and not self.pack.get("dn8", False) and 1 <= k_run <= 16:
-                use_fast = True
+        use_fast = self._can_use_fast_pack(k_run)
         if use_fast:
             kt = self.pack["H"] // TILE
             it = self.pack["I"] // TILE
@@ -755,8 +844,11 @@ class SparseMLP:
                 fidelity=fid,
                 compact=True,
                 memory_config=mc or ttnn.DRAM_MEMORY_CONFIG,
+                dense_out=bool(dense_out),
             )
             ttnn.deallocate(h)
+            if dense_out:
+                return out
             out1 = ops.rows(out, 1)
             if reduce and getattr(self, "mesh_tp", False):
                 return ops.all_reduce_fast(out1, mc=mc or ttnn.L1_MEMORY_CONFIG)

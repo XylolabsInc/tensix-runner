@@ -649,8 +649,6 @@ class _Worker:
                 raise NotImplementedError("Chronos-3 does not support kernels")
             if request["kernels"] and not kernels.enable(os.environ.get("TENSIX_KERNELS")):
                 raise FileNotFoundError("TENSIX_KERNELS names no checkout")
-            if trace and model_type == "glm4_moe_lite":
-                raise NotImplementedError("glm4_moe_lite: traced decode is unsupported")
             check_modes(export, trace=trace)
             if model_type == "qwen3_tts":
                 from .models.qwen3_tts import SynthesisModel
