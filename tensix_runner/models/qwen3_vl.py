@@ -251,6 +251,8 @@ def splice(x, features, start, *, add=False):
 class Qwen3VL(Qwen3):
     """The shared Qwen3 decoder, with a lazily loaded vision tower and request-local RoPE offset."""
 
+    _dense_l1_decode = True
+
     def __init__(self, export, device, max_seq=1024, layers=None, head=True, trace=False):
         c = TextConfig(export.text_config)
         self.vision_cfg = VisionConfig(export.config["vision_config"], c.dim)

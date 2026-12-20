@@ -719,6 +719,7 @@ class Qwen3:
     final norm and the head load with head=True. Embedding-only prefill needs no head or KV cache."""
 
     _layer_type = Qwen3Layer
+    _dense_l1_decode = True
     _memory = None
     _embedding_only = False
 
@@ -901,8 +902,9 @@ class Qwen3:
                 for i in self.layers
             )
         ):
-            cos = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT))
-            sin = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.sin_rows, layout=ttnn.TILE_LAYOUT))
+            l1_opt = {"memory_config": ttnn.L1_MEMORY_CONFIG} if kernels.enabled() else {}
+            cos = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT, **l1_opt))
+            sin = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.sin_rows, layout=ttnn.TILE_LAYOUT, **l1_opt))
             scale = ()
         else:
             cos, sin, *scale = self._decode_position(idx, mcs["rope"])
@@ -1044,7 +1046,7 @@ class Qwen3:
 
         n_ch = getattr(self, "n_chips", 1)
         if (
-            type(self) is Qwen3
+            type(self).__dict__.get("_dense_l1_decode", False)
             and kernels.enabled()
             and self.layers
             and getattr(self, "final_norm", None) is not None
@@ -1186,7 +1188,10 @@ class Qwen3:
             tok_ring = None
             if (
                 os.environ.get("TENSIX_TRACED_AUTO_ADVANCE", "1") != "0"
-                and getattr(type(self), "position", None) is Qwen3.position
+                and (
+                    getattr(type(self), "position", None) is Qwen3.position
+                    or type(self).__dict__.get("_dense_l1_decode", False)
+                )
                 and not getattr(self, "delta", 0)
                 and self.khead is not None
                 and hasattr(self.khead, "pick_device")

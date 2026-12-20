@@ -420,3 +420,90 @@ def test_opt5_qwen35_moe_fused_1c_tp2_tp4(monkeypatch, n_ch):
         assert ("smlp_local", "h_d1n(mn0)", True) in calls
         assert ("d1n", "smlp_out_1_d1", "an1") in calls
         assert x1.tag == "x_d1n(an1)" and h1.tag == "h_d1n(an1)"
+
+
+def test_opt8_qwen3vl_dense_l1_and_tok_ring(monkeypatch):
+    from tensix_runner.models.qwen3 import HfRope, Qwen3, Qwen3Layer
+    from tensix_runner.models.qwen3_vl import Qwen3VL
+
+    calls = []
+    ttnn = _install_fake_ttnn(monkeypatch, calls)
+    ttnn.uint32 = "u32"
+    ttnn.int32 = "i32"
+    ttnn.to_device = lambda h, dev: h
+    ttnn.begin_trace_capture = lambda dev, cq_id=0: 99
+    ttnn.end_trace_capture = lambda dev, tid, cq_id=0: None
+    monkeypatch.setattr(kernels, "enabled", lambda: True)
+    monkeypatch.setattr(ops, "rows", lambda t, n: t)
+    monkeypatch.setattr(ops, "rms_norm", lambda x, w, eps, mc=None: _FakeTensor(f"rms({x.tag},{w})", mc=mc))
+
+    # 1. Qwen3VL opts into Qwen3._decode_step fused L1 dense-norm path (works for both delta==0 and delta!=0)
+    m = object.__new__(Qwen3VL)
+    m.n_chips = 1
+    m.device = "dev"
+    m.max_seq = 128
+    m.delta = 0
+    m.final_norm = "fn"
+    m.cfg = SimpleNamespace(residual_multiplier=1.0, eps=1e-6)
+    rope = object.__new__(HfRope)
+    rope.fp32 = False
+    rope.cos_rows = "cos_tbl"
+    rope.sin_rows = "sin_tbl"
+    m.rope = rope
+
+    layer = object.__new__(Qwen3Layer)
+    layer.attn_scale = None
+    layer.mlp_scale = None
+    layer.attn_norm = "an0"
+    layer.attn_prep_k = object()
+    layer.wo = _FakeWeight("wo", fast=True)
+    layer.mlp = SimpleNamespace(_glu_weight=object(), down=_FakeWeight("down", fast=True))
+    layer.decode = lambda x, cos, sin, cur, mcs, *, h_in=None, next_norm=None: (
+        calls.append(("layer_decode", x.tag, h_in.tag, next_norm, cos._mc, sin._mc))
+        or (_FakeTensor("x1"), _FakeTensor("h1"))
+    )
+    m.layers = {0: layer}
+    m.embed = lambda ids, rows=1: _FakeTensor("emb_tok", mc="DRAM")
+    m.decode_configs = lambda users: {"users": users}
+    m._head_top1 = lambda h: calls.append(("head_top1", h.tag)) or _FakeTensor("top1")
+
+    top = m._decode_step(_FakeTensor("ids"), _FakeTensor("cur"), _FakeTensor("idx"))
+    assert top.tag == "top1"
+    assert ("to_mc", "emb_tok", "L1") in calls
+    assert ("layer_decode", "mc(emb_tok,L1)", "rms(mc(emb_tok,L1),an0)", "fn", "L1", "L1") in calls
+    assert ("head_top1", "h1") in calls
+
+    # 2. decode_traced enables tok_ring auto-advance when delta == 0, and disables it when delta != 0
+    import tensix_runner.device as dev_mod
+    monkeypatch.setattr(dev_mod, "chips", lambda dev: 1)
+    tr_mod = types.ModuleType("ple.tok_ring")
+    tr_mod.history = lambda dev, n: _FakeTensor("hist")
+    tr_mod.advance = lambda cur, idx, ids, hist, max_seq, pick=None: calls.append(("tok_ring_advance", max_seq))
+    ple_pkg = types.ModuleType("ple")
+    ple_pkg.tok_ring = tr_mod
+    monkeypatch.setitem(sys.modules, "ple", ple_pkg)
+    monkeypatch.setitem(sys.modules, "ple.tok_ring", tr_mod)
+
+    def _mk_traced(delta):
+        q = object.__new__(Qwen3VL)
+        q.device = "dev"
+        q.max_seq = 128
+        q.delta = delta
+        q._trace = None
+        q.khead = SimpleNamespace(pick_device=True, n_chips=1)
+        q.ids = lambda toks, device=True: SimpleNamespace(dtype="u32")
+        q.position = lambda pos, device=True: (SimpleNamespace(dtype="i32"), SimpleNamespace(dtype="u32"))
+        q._decode_step = lambda *a: SimpleNamespace(dtype="u32")
+        q._read_top1 = lambda t: 7
+        return q
+
+    q_text = _mk_traced(0)
+    assert q_text.decode_traced(5, 10) == 7
+    assert q_text._trace_aa == "single"
+
+    q_img = _mk_traced(-72)
+    assert q_img.decode_traced(5, 10) == 7
+    assert q_img._trace_aa is None
+    assert Qwen3._dense_l1_decode is True
+    assert Qwen3VL._dense_l1_decode is True
+
