@@ -17,6 +17,9 @@ from tensix_runner import kernels, ops
 
 
 def test_weight_can_relu2_and_mesh_split_disables_fused_residual(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules, "ttnn", SimpleNamespace(bfloat4_b="bfp4", bfloat8_b="bfp8", bfloat16="bf16")
+    )
     fl = MagicMock(name="fast_linear")
     fl.pack_weight.return_value = {"w": MagicMock(name="w_dev"), "glu": False, "mesh_split": True}
     fl.matmul.return_value = MagicMock(name="out")

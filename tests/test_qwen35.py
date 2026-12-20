@@ -86,7 +86,8 @@ def test_decode_rope_gathers_users_in_dram(monkeypatch):
 
 
 def test_traced_decode_is_accepted_before_device_setup(monkeypatch):
-    with pytest.raises(AttributeError):
+    monkeypatch.setitem(sys.modules, "ttnn", types.ModuleType("ttnn"))
+    with pytest.raises(AttributeError, match="arch"):
         Qwen35(None, None, trace=True)
 
 

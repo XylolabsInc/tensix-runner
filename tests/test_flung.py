@@ -4,6 +4,7 @@
 
 import json
 import math
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -249,9 +250,10 @@ def test_flung_pcc_counts_ties_and_differences():
     assert flung_pcc.pcc(want, want) == pytest.approx(1.0)
 
 
-def test_flung_pcc_refuses_layers():
+def test_flung_pcc_refuses_layers(monkeypatch):
     from tensix_runner import flung_pcc
 
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace())
     with pytest.raises(NotImplementedError, match="denoising steps"):
         flung_pcc.check(
             SimpleNamespace(config={}), SimpleNamespace(layers="0,1", greedy=0, prefill=32)

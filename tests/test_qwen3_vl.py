@@ -527,7 +527,7 @@ def test_splice_across_tile(torch_ops, add):
     assert torch.equal(got[:, :, 31:115], x[:, :, 31:115] + visual if add else visual)
 
 
-def test_next_text_request_resets_image_offset(monkeypatch):
+def test_next_text_request_resets_image_offset(monkeypatch, torch_ops):
     model = Qwen3VL.__new__(Qwen3VL)
     model.export = SimpleNamespace(config=IDS)
     model.max_seq, model.delta, model.device, model.cfg = 64, -72, None, TextConfig(TEXT)
