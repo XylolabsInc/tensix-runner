@@ -1083,3 +1083,26 @@ def test_dense_packed_layouts(device, dense_export, device_backend):
     else:
         got = matrix(model.head)
     assert torch.equal(got[: len(want)], want)
+
+
+def test_bfp8_experts_layout(tmp_path, monkeypatch):
+    cfg = config(True)
+    tensors, formats = export_metadata(cfg, True, PATTERN)
+    for entries in formats.values():
+        for proj in ("mixer.experts.up_proj", "mixer.experts.down_proj"):
+            if proj in entries:
+                entries[proj]["format"] = "bfp8"
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    (tmp_path / "quant4.json").write_text(json.dumps({"layers": formats, "lm_head": "bf16"}))
+    mapping = {name: "shard" for name in tensors}
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": mapping}))
+
+    def part(ex, name):
+        shape, dtype = tensors[name]
+        return SimpleNamespace(get_shape=lambda: shape, get_dtype=lambda: dtype)
+
+    monkeypatch.setattr(Export, "part", part)
+    ex = Export(tmp_path)
+    assert ex.formats[1, "mixer.experts.up_proj"] == "bfp8"
+    assert ex.formats[1, "mixer.experts.down_proj"] == "bfp8"
+    assert ex.layout.weight_bytes(range(52), True) > 30_000_000_000

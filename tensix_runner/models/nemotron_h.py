@@ -818,11 +818,14 @@ class MoE:
         self.mesh_tp = False
         self.up = self.down = None
         self.shared_folded_n = 0
+        exp_up_fmt = w.ex.formats[w.i, "mixer.experts.up_proj"]
+        exp_dn_fmt = w.ex.formats[w.i, "mixer.experts.down_proj"]
+        self.exp_fmt = exp_up_fmt
         use_banked = (
             kernels.enabled()
             and os.environ.get("TENSIX_MOE_RELU2", "1") != "0"
-            and w.ex.formats[w.i, "mixer.experts.up_proj"] == "bfp4"
-            and w.ex.formats[w.i, "mixer.experts.down_proj"] == "bfp4"
+            and exp_up_fmt in ("bfp4", "bfp8")
+            and exp_dn_fmt == exp_up_fmt
         )
         fold_shared = (
             use_banked
@@ -831,8 +834,8 @@ class MoE:
             and c.shared > 0
             and c.shared % c.routed == 0
             and c.picks + (c.shared // c.routed) <= 16
-            and w.ex.formats.get((w.i, "mixer.shared_experts.up_proj")) == "bfp4"
-            and w.ex.formats.get((w.i, "mixer.shared_experts.down_proj")) == "bfp4"
+            and w.ex.formats.get((w.i, "mixer.shared_experts.up_proj")) == exp_up_fmt
+            and w.ex.formats.get((w.i, "mixer.shared_experts.down_proj")) == exp_up_fmt
         )
         shared_folded_n = (c.shared // c.routed) if fold_shared else 0
         e_pack = c.experts + shared_folded_n
@@ -852,6 +855,8 @@ class MoE:
                 cdir = Path(base) / f"layer_{w.i:02d}" if base else None
                 from ..device import chips
 
+                exp_dt = ttnn.bfloat8_b if exp_up_fmt == "bfp8" else ttnn.bfloat4_b
+                exp_tb = moe8.DTYPE_TB[exp_dt]
                 n_chips = chips(model.device)
                 if self.mesh_tp and n_chips > 1:
                     import json as _json
@@ -871,7 +876,13 @@ class MoE:
                         hosts = []
                         for d in shard_dirs:
                             meta = _json.loads((d / "meta.json").read_text())
-                            if meta.get("banks") != banks or meta.get("cpb") != cpb or meta.get("E") != e_pack or int(meta.get("I", 0)) != i_loc:
+                            if (
+                                meta.get("banks") != banks
+                                or meta.get("cpb") != cpb
+                                or meta.get("E") != e_pack
+                                or int(meta.get("I", 0)) != i_loc
+                                or meta.get("dtype", "bfp4") != exp_up_fmt
+                            ):
                                 hosts = []
                                 break
                             hosts.append({
@@ -881,6 +892,8 @@ class MoE:
                                 "I": meta["I"],
                                 "banks": banks,
                                 "cpb": cpb,
+                                "dtype": exp_dt,
+                                "tb": exp_tb,
                                 "up_data": _np.load(d / "up.npy", mmap_mode="r"),
                                 "dn_data": _np.load(d / "dn.npy", mmap_mode="r"),
                                 "table": _np.array(_np.load(d / "table.npy", mmap_mode="r")),
@@ -914,6 +927,7 @@ class MoE:
                                     banks,
                                     cpb=cpb,
                                     cache=sdir,
+                                    dtype=exp_dt,
                                 )
                             )
                         self.pack = moe_relu2.pack_relu2_upload_mesh(model.device, hosts)
@@ -923,7 +937,7 @@ class MoE:
                             cand = moe_relu2.pack_relu2_cached(
                                 model.device, cdir, cores_per_bank=cpb, banks=banks, verify=True
                             )
-                            if cand.get("E") == e_pack:
+                            if cand.get("E") == e_pack and cand.get("dtype", ttnn.bfloat4_b) == exp_dt:
                                 self.pack = cand
                         except Exception:
                             self.pack = None
@@ -943,7 +957,13 @@ class MoE:
                         if cdir is not None:
                             cdir.mkdir(parents=True, exist_ok=True)
                         self.pack = moe_relu2.pack_relu2(
-                            model.device, up_t, dn_t, cores_per_bank=cpb, banks=banks, cache=cdir
+                            model.device,
+                            up_t,
+                            dn_t,
+                            cores_per_bank=cpb,
+                            banks=banks,
+                            cache=cdir,
+                            dtype=exp_dt,
                         )
                 if self.pack is not None:
                     self.shared_folded_n = shared_folded_n
@@ -1060,6 +1080,7 @@ class MoE:
         up_kw = up_kw_env if (up_kw_env > 0 and kt_up % up_kw_env == 0) else self._best_kw(kt_up)
         it_dn = self.pack["I"] // TILE
         dn_kw = self._best_kw(it_dn)
+        exp_fid = "hifi4" if self.pack.get("dtype", ttnn.bfloat4_b) == ttnn.bfloat8_b else "hifi3"
         if rows == 1:
             l1 = ttnn.L1_MEMORY_CONFIG
             n_sh = getattr(self, "shared_folded_n", 0) if getattr(self, "gate_sk", None) is not None else 0
@@ -1125,7 +1146,7 @@ class MoE:
                 cpb=up_cpb,
                 kw=up_kw,
                 xrows=2,
-                fidelity="hifi3",
+                fidelity=exp_fid,
                 memory_config=l1,
             )
             ttnn.deallocate(scores)
@@ -1155,7 +1176,7 @@ class MoE:
                 share=0.50,
                 xrows=2,
                 compact=True,
-                fidelity="hifi3",
+                fidelity=exp_fid,
                 memory_config=l1,
                 residual=residual if use_res_in_dn else None,
                 dense_out=use_dn_dense,
@@ -1179,7 +1200,7 @@ class MoE:
             if mesh_tp:
                 routed = ops.all_reduce_fast(ops.rows(routed, 1), mc=l1)
             if isinstance(self.shared_up, kernels.Weight) and self.shared_up.can_relu2(h):
-                sh_act = self.shared_up.call_relu2(h, "hifi3", l1)
+                sh_act = self.shared_up.call_relu2(h, ops.fidelity_for(self.sh_up_fmt), l1)
             else:
                 sh_up = _linear(h, self.shared_up, mc=l1)
                 sh_act = self._activate(sh_up, mc=l1)
@@ -1213,11 +1234,11 @@ class MoE:
             scale=c.scale,
         )
         ttnn.deallocate(logits)
-        act = moe_relu2.up_relu2_rows(h_pad, self.pack, ids, scores, c.picks, rows, kw=up_kw, fidelity="hifi3")
+        act = moe_relu2.up_relu2_rows(h_pad, self.pack, ids, scores, c.picks, rows, kw=up_kw, fidelity=exp_fid)
         if h_pad is not h:
             ttnn.deallocate(h_pad)
         ttnn.deallocate(scores)
-        routed = moe8.down_rows(act, self.pack, ids, c.picks, rows, kw=dn_kw, fidelity="hifi3")
+        routed = moe8.down_rows(act, self.pack, ids, c.picks, rows, kw=dn_kw, fidelity=exp_fid)
         ttnn.deallocate(act)
         ttnn.deallocate(ids)
         if getattr(self, "mesh_tp", False):

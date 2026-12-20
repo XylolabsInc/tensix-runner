@@ -261,7 +261,7 @@ class Layout:
                 if kind == ATTENTION or proj == "mixer.out_proj":
                     allowed = ("bfp8",)
                 elif count > 1:
-                    allowed = ("bfp4",)
+                    allowed = ("bfp4", "bfp8")
                 else:
                     allowed = ("bfp4", "bfp8")
                 if fmt not in allowed:
