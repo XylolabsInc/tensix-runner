@@ -189,18 +189,22 @@ def _check_dram(device, bank_count, tiled, rows):
         )
 
 
-def _widen(x):
+def _widen(x, mc=None):
     """Promote a residual tensor to float32, releasing the input when converted."""
     import ttnn
 
     if x.dtype == ttnn.float32:
         return x
-    out = ttnn.typecast(x, ttnn.float32)
+    out = (
+        ttnn.typecast(x, ttnn.float32, memory_config=mc)
+        if mc is not None
+        else ttnn.typecast(x, ttnn.float32)
+    )
     ttnn.deallocate(x)
     return out
 
 
-def _norm(x, weight, eps):
+def _norm(x, weight, eps, *, mc=None):
     """Apply RMSNorm to a float32 or bfloat16 residual stream, returning bfloat16."""
     import ttnn
 
@@ -214,24 +218,31 @@ def _norm(x, weight, eps):
     ):
         fr = kernels.fast_rmsnorm_mod()
         if fr is not None:
-            return fr.rms_norm(x, weight, eps, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            return fr.rms_norm(x, weight, eps, memory_config=mc or ttnn.DRAM_MEMORY_CONFIG)
     if x.dtype == ttnn.float32:
-        narrow = ttnn.typecast(x, ttnn.bfloat16)
-        out = ops.rms_norm(narrow, weight, eps)
+        narrow = (
+            ttnn.typecast(x, ttnn.bfloat16, memory_config=mc)
+            if mc is not None
+            else ttnn.typecast(x, ttnn.bfloat16)
+        )
+        out = ops.rms_norm(narrow, weight, eps, mc) if mc is not None else ops.rms_norm(narrow, weight, eps)
         ttnn.deallocate(narrow)
         return out
-    return ops.rms_norm(x, weight, eps)
+    return ops.rms_norm(x, weight, eps, mc) if mc is not None else ops.rms_norm(x, weight, eps)
 
 
 class HunyuanLayer(Qwen3Layer):
-    """Interleaved projection weights, Q/K normalization after rotation, and FP32 residuals."""
+    """Q/K normalization after rotation and FP32 residuals on the shared Qwen3 decoder."""
 
-    _pack_options = MappingProxyType({"interleaved": True})
+    _pack_options = MappingProxyType({})
     _qk_norm_names = _QK_NORMS
     _norm_after_rope = True
 
     def _input_norm(self, x):
-        return _norm(x, self.attn_norm, self.model.cfg.eps)
+        import ttnn
+
+        mc = ttnn.L1_MEMORY_CONFIG if (x.shape[-2] == 1 and kernels.enabled()) else None
+        return _norm(x, self.attn_norm, self.model.cfg.eps, mc=mc)
 
     def _rest(self, x, o, *, next_norm=None):
         """Accumulate the attention and MLP residual updates in float32."""
@@ -239,22 +250,29 @@ class HunyuanLayer(Qwen3Layer):
 
         c = self.model.cfg
         n = x.shape[-2]
-        y = ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt))
+        use_l1 = n == 1 and kernels.enabled()
+        mc = ttnn.L1_MEMORY_CONFIG if use_l1 else None
+        y = (
+            ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt), mc)
+            if use_l1
+            else ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt))
+        )
         y = ops.rows(ops.scale(y, c.residual_multiplier), n)
         ttnn.deallocate(o)
         if self.attn_scale is not None:
-            y = ttnn.multiply(y, self.attn_scale)
-        x32, y32 = _widen(x), _widen(y)
-        s = ttnn.add(x32, y32)
+            y = ttnn.multiply(y, self.attn_scale, memory_config=mc) if use_l1 else ttnn.multiply(y, self.attn_scale)
+        x32, y32 = _widen(x, mc), _widen(y, mc)
+        s = ttnn.add(x32, y32, memory_config=mc) if use_l1 else ttnn.add(x32, y32)
         ttnn.deallocate(y32)
         ttnn.deallocate(x32)
-        h = _norm(s, self.mlp_norm, c.eps)
-        m = ops.rows(ops.scale(self.mlp(h), c.residual_multiplier), n)
+        h = _norm(s, self.mlp_norm, c.eps, mc=mc)
+        m_raw = self.mlp(h, mc=mc) if use_l1 else self.mlp(h)
+        m = ops.rows(ops.scale(m_raw, c.residual_multiplier), n)
         ttnn.deallocate(h)
         if self.mlp_scale is not None:
-            m = ttnn.multiply(m, self.mlp_scale)
-        m32 = _widen(m)
-        out = ttnn.add(s, m32)
+            m = ttnn.multiply(m, self.mlp_scale, memory_config=mc) if use_l1 else ttnn.multiply(m, self.mlp_scale)
+        m32 = _widen(m, mc)
+        out = ttnn.add(s, m32, memory_config=mc) if use_l1 else ttnn.add(s, m32)
         ttnn.deallocate(m32)
         ttnn.deallocate(s)
         return out

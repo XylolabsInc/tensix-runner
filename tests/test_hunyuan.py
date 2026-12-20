@@ -229,7 +229,7 @@ def test_load_hunyuan_selected_weights(tmp_path, monkeypatch, fake_device, head)
         assert ops.matrix.call_args.kwargs == {"kernel": False}
     assert names == want
     assert ops.matrix.call_count == 5 + head
-    assert all(call.kwargs == {"interleaved": True} for call in ops.matrix.call_args_list[:5])
+    assert all(call.kwargs == {} for call in ops.matrix.call_args_list[:5])
     w, fmt = model.layers[1].wqkv
     assert fmt == "bfp8"
     assert torch.equal(
@@ -398,11 +398,11 @@ def test_hunyuan_fp32_residual_accumulation_and_norm(monkeypatch):
         def is_sharded(self):
             return self._sharded
 
-    def typecast(t, dtype):
+    def typecast(t, dtype, *, memory_config=None):
         assert not t.freed
         return FakeTensor(t.data, dtype, layout=t.layout, sharded=t._sharded)
 
-    def add(a, b):
+    def add(a, b, *, memory_config=None):
         assert not a.freed and not b.freed
         assert a.dtype == b.dtype == "fp32"
         return FakeTensor(a.data + b.data, "fp32")
@@ -415,6 +415,7 @@ def test_hunyuan_fp32_residual_accumulation_and_norm(monkeypatch):
         bfloat16="bf16",
         TILE_LAYOUT="TILE",
         DRAM_MEMORY_CONFIG="DRAM",
+        L1_MEMORY_CONFIG="L1",
         typecast=typecast,
         add=add,
         deallocate=deallocate,
@@ -480,6 +481,28 @@ def test_hunyuan_fp32_residual_accumulation_and_norm(monkeypatch):
     h_fast = model._norm_final(out0)
     assert h_fast.dtype == "bf16" and not out0.freed
     assert fast_calls == [("fp32", "final_w", 1e-5, "DRAM")]
+
+    # With kernels enabled, single-row decode layer norms and residuals stay in L1.
+    h_in_l1 = layer._input_norm(out0)
+    assert h_in_l1.dtype == "bf16" and not out0.freed
+    assert fast_calls[-1] == ("fp32", "attn_w", 1e-5, "L1")
+    lin_mcs = []
+    mlp_mcs = []
+    monkeypatch.setattr(
+        ops,
+        "linear",
+        lambda o, w, fid, mc=None: (lin_mcs.append(mc) or FakeTensor(o.data, "bf16")),
+    )
+    layer.mlp = lambda h, mc=None: (
+        mlp_mcs.append(mc) or FakeTensor(torch.full_like(h.data, 2**-10), "bf16")
+    )
+    x1 = FakeTensor(torch.ones((1, 1, 1, 32)), "bf16")
+    o1 = FakeTensor(torch.full((1, 1, 1, 32), 2**-10), "bf16")
+    out1 = layer._rest(x1, o1, next_norm="ignored")
+    assert out1.dtype == "fp32" and not out1.freed
+    assert lin_mcs == ["L1"] and mlp_mcs == ["L1"]
+    assert fast_calls[-1] == ("fp32", "mlp_w", 1e-5, "L1")
+    torch.testing.assert_close(out1.data, torch.full((1, 1, 1, 32), 1.0 + 2**-9), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("small", [True, False], ids=["1.8B", "7B"])
