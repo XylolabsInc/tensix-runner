@@ -10,16 +10,15 @@
 
 <h1 align="center">tensix-runner</h1>
 
-<p align="center"><b>BFP4 and BFP8 inference on Tenstorrent chips through stock ttnn</b></p>
+Run BFP4 and BFP8 models on Tenstorrent Blackhole or Wormhole through TT-NN. After [downloading a model](#quick-start), pass its export directory to the runner.
 
-<p align="center">
-  <a href="https://huggingface.co/Xylolabs">Hugging Face</a> ·
-  <a href="docs/models.md">Supported models</a> ·
-  <a href="docs/usage.md">Usage &amp; CLI</a> ·
-  <a href="docs/worker-protocol.md">Worker protocol</a>
-</p>
+```sh
+tensix-runner run exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 "What causes tides?"
+```
 
-Runs Xylolabs' Hugging Face BFP4 and BFP8 exports on Tenstorrent Wormhole and Blackhole chips (or `ttsim`) using the stock `ttnn` API of [tt-metal](https://github.com/tenstorrent/tt-metal) v0.83.0. Exports are quantized by [tensix-bfp-gptq](https://github.com/XylolabsInc/tensix-bfp-gptq) to `ttnn.bfloat4_b` and `ttnn.bfloat8_b`. Embedding lookups, LM head argmax, and MTP drafters run on device; the host tokenizes and schedules.
+Qwen3-4B with packed BFP4 MLP weights decoded [44.9 tokens/s](#results-on-a-tt-quietbox-2-blackhole) on one Blackhole chip, traced at batch 1 with MTP off. The figure is the mean of three runs.
+
+[Hugging Face collection](https://huggingface.co/collections/Xylolabs/tenstorrent-tensix-bfp4-bfp8-6b043e4d8a67f2e9f58155cb) · [Xylolabs](https://xylolabs.com)
 
 ## Results on a TT-QuietBox 2 (Blackhole)
 
