@@ -437,22 +437,35 @@ def test_orientations_and_expert_matrices(tmp_path, fmt, orientation, shape):
 
 @pytest.mark.parametrize("which", ["gr00t_eagle", "lemondecider"])
 def test_standalone_readers(tmp_path, which):
-    """The Eagle GR00T store and LemonDecider's reader decode packed tensors too."""
-    from tensix_runner.models import gr00t_eagle, lemondecider
+    """Exercise the readers used by GR00T and LemonDecider on packed tensors."""
+    from tensix_runner.models import lemondecider
 
     root = tmp_path / "src"
     root.mkdir()
-    (root / "config.json").write_text("{}")
+    if which == "gr00t_eagle":
+        cls = Export
+        config = {"model_type": "Gr00tN1d6"}
+        name = "action_head.model.transformer_blocks.0.attn1.to_v.weight"
+    else:
+        cls = lemondecider._SafeReader
+        config, name = {}, "w.weight"
+    (root / "config.json").write_text(json.dumps(config))
     (root / "quant4.json").write_text("{}")
     save_file(
-        {"w.weight": torch.full((32, 64), 0.5, dtype=torch.bfloat16), "b": torch.ones(2)},
+        {name: torch.full((32, 64), 0.5, dtype=torch.bfloat16), "b": torch.ones(2)},
         root / "model.safetensors",
     )
     out = tmp_path / "packed"
     pack_twin(root, out, AT_PACK)
-    cls = gr00t_eagle._SafetensorsStore if which == "gr00t_eagle" else lemondecider._SafeReader
-    assert torch.equal(bits(cls(out).get("w.weight")), bits(cls(root).get("w.weight")))
-    assert cls(out).get("b").dtype == torch.float32
+    packed, original = cls(out), cls(root)
+    try:
+        assert packed.records[name]["format"] == "bfp8"
+        assert torch.equal(bits(packed.get(name)), bits(original.get(name)))
+        assert packed.get("b").dtype == torch.float32
+    finally:
+        if which == "gr00t_eagle":
+            packed.close()
+            original.close()
 
 
 def test_inkling_refuses_tile_records(tmp_path):
