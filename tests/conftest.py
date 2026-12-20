@@ -18,9 +18,12 @@ def apply_simulator_env(env):
 
 
 def apply_device_env(env):
-    """Map TENSIX_DEVICE_ID to TT_VISIBLE_DEVICES before ttnn initializes UMD HAL."""
-    if not env.get("TT_VISIBLE_DEVICES") and env.get("TENSIX_DEVICE_ID"):
-        env["TT_VISIBLE_DEVICES"] = env["TENSIX_DEVICE_ID"]
+    """Limit HAL discovery before import, even for host-side TT-NN weight packing."""
+    if env.get("TT_METAL_SIMULATOR") or env.get("TT_VISIBLE_DEVICES"):
+        return
+    # The single-device tests open logical device 0. Respect a physical assignment
+    # from the launcher, including jobs that only use the native host packer.
+    env["TT_VISIBLE_DEVICES"] = env.get("TENSIX_DEVICE_ID") or "0"
 
 
 apply_simulator_env(os.environ)  # at import, before any test opens a device
@@ -65,8 +68,8 @@ def write_export(root, tensors, layers, config, lm_head="bf16", index=True, **ma
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     (root / "config.json").write_text(json.dumps(config))
-    quant4 = {"layers": layers, "lm_head": lm_head, **manifest}
-    (root / "quant4.json").write_text(json.dumps(quant4))
+    metadata = {"layers": layers, "lm_head": lm_head, **manifest}
+    (root / "quant4.json").write_text(json.dumps(metadata))
     names = sorted(tensors)
     if not index:
         save_file({n: tensors[n] for n in names}, root / "model.safetensors")

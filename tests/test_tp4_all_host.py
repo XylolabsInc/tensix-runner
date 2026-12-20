@@ -49,10 +49,18 @@ def test_ccl_kwargs_4chip_defaults_and_ring_guard():
             "topology": "LINEAR",
         }
         assert ops._ccl_kwargs(fake, op="all_gather", n_chips=2) == {}
-    with patch.dict(os.environ, {"TENSIX_CCL_LINKS": "2", "TENSIX_CCL_TOPOLOGY": "ring"}, clear=False):
+    with patch.dict(
+        os.environ, {"TENSIX_CCL_LINKS": "2", "TENSIX_CCL_TOPOLOGY": "ring"}, clear=False
+    ):
         # all_gather allows Ring if requested, all_reduce clamps Ring -> Linear
-        assert ops._ccl_kwargs(fake, op="all_gather", n_chips=4) == {"num_links": 2, "topology": "RING"}
-        assert ops._ccl_kwargs(fake, op="all_reduce", n_chips=4) == {"num_links": 2, "topology": "LINEAR"}
+        assert ops._ccl_kwargs(fake, op="all_gather", n_chips=4) == {
+            "num_links": 2,
+            "topology": "RING",
+        }
+        assert ops._ccl_kwargs(fake, op="all_reduce", n_chips=4) == {
+            "num_links": 2,
+            "topology": "LINEAR",
+        }
 
 
 def test_open_device_4chip_ring_with_kernels():
@@ -68,11 +76,12 @@ def test_open_device_4chip_ring_with_kernels():
         os.environ.pop("TENSIX_FABRIC_PKT", None)
         device.open_device(chips=4, trace_region_size=4096)
     assert rcfg_inst.max_packet_payload_size_bytes == 8192
-    t.set_fabric_config.assert_called_once_with(t.FabricConfig.FABRIC_1D_RING, router_config=rcfg_inst)
+    t.set_fabric_config.assert_called_once_with(
+        t.FabricConfig.FABRIC_1D_RING, router_config=rcfg_inst
+    )
 
 
 def test_glm47_export_require_capacity_scales_with_mesh():
-    import types
     from tensix_runner.models import glm47_export
 
     fake_view = SimpleNamespace(
@@ -85,7 +94,12 @@ def test_glm47_export_require_capacity_scales_with_mesh():
     )
     fake_dev = SimpleNamespace(get_num_devices=lambda: 4)
     fake_info = SimpleNamespace(dram_banks=12)
-    with patch.dict(sys.modules, {"ttnn": fake_ttnn}),          patch("tensix_runner.device.info", return_value=fake_info),          patch("tensix_runner.device.chips", return_value=4),          patch("tensix_runner.models.glm47_export.dram_budget", return_value=(2_500_000, 1_200_000)):
+    with (
+        patch.dict(sys.modules, {"ttnn": fake_ttnn}),
+        patch("tensix_runner.device.info", return_value=fake_info),
+        patch("tensix_runner.device.chips", return_value=4),
+        patch("tensix_runner.models.glm47_export.dram_budget", return_value=(2_500_000, 1_200_000)),
+    ):
         # 2.5M / 4 * 1.25 = 781,250 <= 1,000,000 and 1.2M / 4 * 1.25 = 375,000 <= 500,000 -> fits!
         glm47_export.require_capacity(fake_dev, None, (0,), True, 1024)
 
@@ -109,8 +123,10 @@ def test_reduce_add_rmsnorm_fast_invokes_ring_all_gather_and_v2():
             self._dev = dev
             self.dtype = "BF16"
             self.layout = "TILE"
+
         def device(self):
             return self._dev
+
         def memory_config(self):
             return _MC(_Buf.L1)
 
@@ -125,7 +141,8 @@ def test_reduce_add_rmsnorm_fast_invokes_ring_all_gather_and_v2():
 
     fake_ttnn = SimpleNamespace(
         bfloat16="BF16",
-        TILE_LAYOUT="TILE", ROW_MAJOR_LAYOUT="RM",
+        TILE_LAYOUT="TILE",
+        ROW_MAJOR_LAYOUT="RM",
         BufferType=_Buf,
         L1_MEMORY_CONFIG=_MC(_Buf.L1),
         Topology=SimpleNamespace(Linear="LINEAR", Ring="RING"),
@@ -136,7 +153,11 @@ def test_reduce_add_rmsnorm_fast_invokes_ring_all_gather_and_v2():
     fake_fa = SimpleNamespace(
         reduce_add_rmsnorm_v2=lambda y_all, x_l1, w, eps, memory_config=None: ("S_OUT", "H_OUT")
     )
-    with patch.dict(sys.modules, {"ttnn": fake_ttnn}),          patch.dict(os.environ, {"TENSIX_CCL_LINKS": "", "TENSIX_CCL_TOPOLOGY": ""}, clear=False),          patch.object(kernels, "bh_fast_aux_mod", return_value=fake_fa):
+    with (
+        patch.dict(sys.modules, {"ttnn": fake_ttnn}),
+        patch.dict(os.environ, {"TENSIX_CCL_LINKS": "", "TENSIX_CCL_TOPOLOGY": ""}, clear=False),
+        patch.object(kernels, "bh_fast_aux_mod", return_value=fake_fa),
+    ):
         s, h = ops.reduce_add_rmsnorm_fast(y_loc, x_res, w_norm, 1e-6)
     assert (s, h) == ("S_OUT", "H_OUT")
     assert calls["ag_kw"] == {"num_links": 2, "topology": "RING"}
@@ -148,8 +169,10 @@ def test_strata_separate_eager_and_capture_try_blocks():
     class _FakeTTNN:
         def begin_trace_capture(self, dev, cq_id=0):
             return 77
+
         def end_trace_capture(self, dev, tid, cq_id=0):
             pass
+
         def deallocate(self, t):
             pass
 
@@ -174,11 +197,13 @@ def test_strata_separate_eager_and_capture_try_blocks():
         s.max_seq = 128
         calls = {"body": 0, "rel": 0}
         s._decode_inputs = lambda *a, **kw: [object()]
-        def _boom(*a, **kw):
+
+        def _boom(*a, calls=calls, **kw):
             calls["body"] += 1
             raise RuntimeError("eager boom")
+
         s._decode_body = _boom
-        s.release_trace = lambda: calls.__setitem__("rel", calls["rel"] + 1)
+        s.release_trace = lambda calls=calls: calls.__setitem__("rel", calls["rel"] + 1)
         with patch.dict(sys.modules, {"ttnn": fake_ttnn}):
             try:
                 getattr(s, fn_name)(1, 0, None)
@@ -209,14 +234,16 @@ def test_strata_separate_eager_and_capture_try_blocks():
             s.max_seq = 128
             calls = {"body": 0}
             s._decode_inputs = lambda *a, **kw: [object()]
-            def _cap_boom(*a, **kw):
+
+            def _cap_boom(*a, calls=calls, **kw):
                 calls["body"] += 1
                 if calls["body"] == 2:
                     raise RuntimeError("capture boom")
                 return object()
+
             s._decode_body = _cap_boom
             setattr(s, read_name, lambda o: 42)
-            s.release_trace = lambda: setattr(s, "_trace", None)
+            s.release_trace = lambda s=s: setattr(s, "_trace", None)
             with patch.dict(sys.modules, {"ttnn": fake_ttnn}):
                 if strict:
                     try:
@@ -289,5 +316,10 @@ def test_tp4_merge_and_moe_mixer_guards():
     cb_src = nem_src.split("def _chunk_banked(")[1].split("def _chunk(")[0]
     assert cb_src.index("if mesh_tp and not reduce:") < cb_src.index("ops.all_reduce_fast(")
     after_down = cb_src.split("moe8.down_rows(")[1]
-    assert "ops.all_reduce_fast(" not in after_down
-    assert after_down.count("ttnn.all_reduce(") == 1
+    # Add the routed and shared partials locally. The common helper owns the one reduction.
+    assert "ttnn.all_reduce(" not in after_down
+    assert after_down.count("ops.all_reduce_fast(") == 1
+    assert after_down.index("reduce=False") < after_down.index("out_part = ttnn.add(")
+    assert after_down.index("out_part = ttnn.add(") < after_down.index(
+        "ops.all_reduce_fast(out_part,"
+    )

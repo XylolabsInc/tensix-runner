@@ -1,31 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-"""GR00T-N1.6-3B, GR00T-N1.5-3B, and GR00T-N1-2B Eagle-backbone VLA policies on Tensix.
+"""Single-observation GR00T policies with NVIDIA Eagle backbones.
 
-Parameterized pure-TILE runner covering all three Eagle-backbone NVIDIA GR00T policies alongside
-`gr00t_n17.py`:
-  - `n1.6-3b` (`nvidia/GR00T-N1.6-3B`): SigLIP2-SO400M 27L + pixel_unshuffle + 2L mlp1 + Qwen3 16L
-    + vlln + 32L AlternateVLDiT (4 Euler steps).
-  - `n1.5-3b` (`nvidia/GR00T-N1.5-3B`): SigLIP2-SO400M 27L + 1L mlp1 + Qwen3 12L + vlln + 4L VL-SA
-    + 32 future_tokens + 16L DiT (4 Euler steps).
-  - `n1-2b` (`nvidia/GR00T-N1-2B`): SigLIP-SO400M 27L + pixel_shuffle + 2L mlp1 + Llama 12L
-    + backbone.linear + 16L DiT (16 Euler steps).
-
-Load-time head zero-padding (`72 -> 96` in SigLIP, `48 -> 64` in DiT) preserves exact `1/sqrt(d)`
-scaling while enabling pure-TILE `nlp_create_qkv_heads` / `nlp_concat_heads` with fused QKV,
-precomputed Euler AdaLN modulation, and hoisted cross-attention K/V projections.
+Inputs are normalized patches and token IDs, or stored backbone features. N1.6 alternates
+text and image attention, N1.5 inserts learned future tokens, and N1 projects its Llama
+features to the action width. All three share the device flow solver with N1.7.
 """
 
-import json
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from safetensors import safe_open
 
-from .. import ops, weights
+from ..export import FORMATS, Export, ExportError
+from .gr00t_n17 import ACTION_HEAD, Gr00tPolicy, _resolve_matrix_fmt, is_quantized_matrix
 
 TILE = 32
 
@@ -270,12 +261,49 @@ MODEL_TYPE_TO_VARIANT = {
 
 def resolve_spec(cfg):
     """Resolve a `Gr00tEagleSpec` from `config.json` (preset variant or explicit test overrides)."""
-    variant = cfg.get("gr00t_variant") or MODEL_TYPE_TO_VARIANT.get(cfg.get("model_type"))
+    inferred = MODEL_TYPE_TO_VARIANT.get(cfg.get("model_type"))
+    variant = cfg.get("gr00t_variant") or inferred
+    if inferred and variant != inferred:
+        raise ExportError(f"GR00T variant {variant!r} disagrees with {inferred!r}")
     if variant not in VARIANT_SPECS:
         raise ValueError(
             f"Unsupported GR00T Eagle variant {variant!r}; expected one of {sorted(VARIANT_SPECS)}"
         )
     base = VARIANT_SPECS[variant]
+    head = cfg.get("action_head_cfg", cfg)
+    dit = head.get("diffusion_model_cfg", {})
+    for section, expected in (
+        (cfg, {"action_horizon": base.action_horizon}),
+        (cfg.get("backbone_cfg", cfg), {"select_layer": base.lm_layers}),
+        (
+            head,
+            {
+                "action_horizon": base.action_horizon,
+                "max_action_dim": base.action_dim,
+                "max_state_dim": base.state_dim,
+                "input_embedding_dim": base.dit_hidden,
+                "num_target_vision_tokens": base.future_tokens,
+                "add_pos_embed": True,
+                "use_vlln": base.use_vlln,
+                "use_alternate_vl_dit": base.dit_alternate_vl,
+            },
+        ),
+        (
+            dit,
+            {
+                "num_layers": base.dit_layers,
+                "num_attention_heads": base.dit_heads,
+                "attention_head_dim": base.dit_head_dim,
+                "cross_attention_dim": base.dit_cross_dim,
+                "output_dim": base.dit_out_dim,
+                "interleave_self_attention": True,
+                "norm_type": "ada_norm",
+            },
+        ),
+    ):
+        for key, value in expected.items():
+            if section.get(key, value) != value:
+                raise ExportError(f"{variant} requires {key}={value!r}, got {section[key]!r}")
     overrides = cfg.get("eagle_overrides") or {}
     if not overrides:
         return base
@@ -291,9 +319,7 @@ def resolve_spec(cfg):
 def sinusoidal_timestep_embedding(t_val, dim=256, max_period=10000.0):
     """Sinusoidal Euler timestep projection `[1, 1, dim]` float32 matching diffusers Timesteps."""
     half = dim // 2
-    freqs = torch.exp(
-        -math.log(max_period) * torch.arange(0, half, dtype=torch.float32) / half
-    )
+    freqs = torch.exp(-math.log(max_period) * torch.arange(0, half, dtype=torch.float32) / half)
     args = float(t_val) * freqs
     return torch.cat([torch.cos(args), torch.sin(args)], dim=-1).reshape(1, 1, dim)
 
@@ -303,7 +329,11 @@ def pad_head_out_weight(w, n_heads, d_orig, d_pad):
     pad = d_pad - d_orig
     if pad == 0:
         return w.contiguous()
-    return F.pad(w.reshape(n_heads, d_orig, -1), (0, 0, 0, pad)).reshape(n_heads * d_pad, -1).contiguous()
+    return (
+        F.pad(w.reshape(n_heads, d_orig, -1), (0, 0, 0, pad))
+        .reshape(n_heads * d_pad, -1)
+        .contiguous()
+    )
 
 
 def pad_head_in_weight(w, n_heads, d_orig, d_pad):
@@ -311,237 +341,287 @@ def pad_head_in_weight(w, n_heads, d_orig, d_pad):
     pad = d_pad - d_orig
     if pad == 0:
         return w.contiguous()
-    return F.pad(w.reshape(w.shape[0], n_heads, d_orig), (0, pad)).reshape(w.shape[0], n_heads * d_pad).contiguous()
+    return (
+        F.pad(w.reshape(w.shape[0], n_heads, d_orig), (0, pad))
+        .reshape(w.shape[0], n_heads * d_pad)
+        .contiguous()
+    )
 
 
-class _SafetensorsStore:
-    def __init__(self, root):
-        self.root = Path(root)
-        idx = self.root / "model.safetensors.index.json"
-        if idx.is_file():
-            self.weight_map = json.loads(idx.read_text(encoding="utf-8"))["weight_map"]
-        else:
-            sf = self.root / "model.safetensors"
-            with safe_open(str(sf), framework="pt", device="cpu") as f:
-                self.weight_map = dict.fromkeys(f.keys(), "model.safetensors")
-        self._handles = {}
-        from ..packed_export import read_records
-
-        self.records = read_records(self.root, self.weight_map)
-
-    def get(self, key):
-        shard = self.weight_map[key]
-        if shard not in self._handles:
-            self._handles[shard] = safe_open(str(self.root / shard), framework="pt", device="cpu")
-        tensor = self._handles[shard].get_tensor(key)
-        if self.records is not None and key in self.records:
-            from ..packed_export import decode
-
-            return decode(key, tensor, self.records[key])
-        return tensor
+_EAGLE_MATRIX = re.compile(
+    r"(?:language_model\.model\.layers\.\d+\.(?:self_attn\.[qkvo]_proj|mlp\.(?:up|gate|down)_proj)"
+    r"|vision_model\.vision_model\.(?:encoder\.layers\.\d+\.(?:self_attn\.(?:[qkv]|out)_proj"
+    r"|mlp\.fc[12])|head\.(?:attention\.out_proj|mlp\.fc[12])))\.weight"
+)
 
 
-class Gr00tEagleDiT:
-    """Pure-TILE Eagle-backbone GR00T DiT action head (N1.6, N1.5, N1-2B) on Wormhole / Blackhole."""
+def matrix_formats(export, spec):
+    """Choose the exact device layout for transformer and connector matrices."""
+    # The original bfp8 folders group 16 input channels. Repacking their transpose
+    # as output-channel BFP8 would round a second time. Preserve those values in BF16.
+    default = export.manifest.get("variant")
+    if default is None:
+        default = "bfp4" if export.root.name in ("bfp4", "bfp4-packed") else "bf16"
+    if not isinstance(default, str):
+        raise ExportError("expected a GR00T variant name")
+    default = default.removesuffix("-packed")
+    layers = export.manifest.get("layers")
+    per_layer = export._formats() if isinstance(layers, dict) and layers else {}
+    lm_prefix = export.prefix + "layers."
+    connectors = ("0",) if spec.mlp1_kind == "lin" else ("1", "3")
+    extra = {spec.backbone_prefix + f"mlp1.{i}.weight" for i in connectors}
+    if spec.backbone_linear_out:
+        extra.add("backbone.linear.weight")
+    formats = {}
+    for name in sorted(export.weight_map):
+        if not (
+            is_quantized_matrix(name)
+            or name in extra
+            or _EAGLE_MATRIX.fullmatch(name.removeprefix(spec.backbone_prefix))
+        ):
+            continue
+        declared = None
+        if name.startswith(lm_prefix):
+            layer, projection = name.removeprefix(lm_prefix).removesuffix(".weight").split(".", 1)
+            declared = per_layer.get((int(layer), projection))
+        fmt = _resolve_matrix_fmt(export, name, declared or default)
+        if export.records and name in export.records:
+            fmt = export.records[name]["format"]
+        if declared and fmt != declared:
+            raise ExportError(f"{name}: conflicting GR00T formats {fmt!r} and {declared!r}")
+        if fmt not in FORMATS:
+            raise ExportError(f"{name}: unknown GR00T format {fmt!r}")
+        formats[name] = fmt
+    if not formats:
+        raise ExportError(f"{export.root}: no GR00T projection weights")
+    return formats
 
-    def __init__(self, root, device, *, wfmt="bfp8", fidelity="hifi2"):
-        import ttnn
 
-        self.ttnn = ttnn
-        self.device = device
-        self.root = Path(root if isinstance(root, (str, Path)) else root.root)
-        cfg = json.loads((self.root / "config.json").read_text(encoding="utf-8"))
-        self.spec = resolve_spec(cfg)
-        self.wdt = weights.dtype(wfmt)
-        self.dram = ttnn.DRAM_MEMORY_CONFIG
-        self.grid = device.compute_with_storage_grid_size()
-        self.cg = ttnn.CoreGrid(y=self.grid.y, x=self.grid.x)
-        self.kc = ops.compute_config(fidelity)
-        self.kc_exact = ops.compute_config("hifi4")
-        self._load(_SafetensorsStore(self.root))
+class EagleConfig:
+    def __init__(self, config):
+        self.spec = s = resolve_spec(config)
+        head = config.get("action_head_cfg", config)
+        self.num_inference_timesteps = head.get("num_inference_timesteps", s.num_steps)
+        self.num_timestep_buckets = head.get("num_timestep_buckets", 1000)
+        self.max_num_embodiments = head.get("max_num_embodiments", 32)
+        for n in (
+            self.num_inference_timesteps,
+            self.num_timestep_buckets,
+            self.max_num_embodiments,
+        ):
+            if type(n) is not int or n < 1:
+                raise ExportError("expected positive integer steps, buckets and embodiment count")
+        self.action_horizon = s.action_horizon
+        self.future_tokens = s.future_tokens
+        self.max_action_dim = s.action_dim
+        self.dit_layers = s.dit_layers
+        self.dit_width = s.dit_hidden
+        self.dit_heads = s.dit_heads
+        self.dit_head_dim = s.dit_head_dim
+        self.dit_padded_head_dim = s.dit_head_dim_pad
+        self.dit_padded_width = s.dit_heads * s.dit_head_dim_pad
+        self.vl_layers = s.vl_sa_layers
+        self.vl_heads = s.vl_sa_heads
+        self.vl_head_dim = s.vl_sa_head_dim
+        self.vl_width = s.dit_cross_dim
+        self.backbone_dim = s.lm_hidden
+        self.select_layer = s.lm_layers
+        self.lm_heads = s.lm_heads
+        self.lm_kv_heads = s.lm_kv_heads
+        self.lm_head_dim = s.lm_head_dim
+        self.lm_eps = s.lm_rms_eps
+        self.lm_rope_theta = s.lm_rope_theta
 
-    def _up(self, t, dtype=None, layout=None):
-        ttnn = self.ttnn
-        return ttnn.from_torch(
-            t.contiguous(),
-            dtype=dtype or ttnn.bfloat16,
-            layout=layout or ttnn.TILE_LAYOUT,
-            device=self.device,
-            memory_config=self.dram,
+    def validate_eid(self, eid):
+        if type(eid) is not int or not 0 <= eid < self.max_num_embodiments:
+            raise ExportError(f"embodiment id {eid!r} is outside 0..{self.max_num_embodiments - 1}")
+
+    def bucket(self, step):
+        return step * self.num_timestep_buckets // self.num_inference_timesteps
+
+
+def time_table(config, dim, *, action):
+    """Action encoders use sin then cos. DiT uses cos then sin and frequency shift 1."""
+    steps = torch.tensor([config.bucket(i) for i in range(config.num_inference_timesteps)])
+    half = dim // 2
+    freq = torch.exp(-math.log(10000) * torch.arange(half) / (half if action else half - 1))
+    phase = steps[:, None] * freq
+    return torch.cat((phase.sin(), phase.cos()) if action else (phase.cos(), phase.sin()), -1)
+
+
+class Gr00tEagleDiT(Gr00tPolicy):
+    """Run one preprocessed observation or replay stored [1, tokens, width] backbone features."""
+
+    config_cls = EagleConfig
+
+    def __init__(
+        self,
+        root,
+        device,
+        *,
+        eid=0,
+        profile="safe",
+        seq_len_vl=None,
+        image_token_mask=None,
+        backbone_features_only=False,
+        wfmt=None,
+        fidelity=None,
+    ):
+        ex = Export(root) if isinstance(root, (str, Path)) else root
+        self.spec = s = resolve_spec(ex.config)
+        self.features_only = backbone_features_only
+        if wfmt is not None and wfmt not in FORMATS:
+            raise ExportError(f"unsupported weight format {wfmt!r}")
+        if wfmt is not None and any(fmt != wfmt for fmt in ex.gr00t_formats.values()):
+            raise ExportError(f"wfmt={wfmt!r} would override the GR00T checkpoint formats")
+        if fidelity is not None:
+            if fidelity not in ("hifi2", "lofi"):
+                raise ExportError(f"unsupported DiT fidelity {fidelity!r}")
+            profile = "lofi" if fidelity == "lofi" else "safe"
+        length = s.seq_len if seq_len_vl is None else seq_len_vl
+        if type(length) is not int or length < 1:
+            raise ExportError("expected a positive observation sequence length")
+        if image_token_mask is None:
+            if length != s.seq_len and (s.dit_alternate_vl or not self.features_only):
+                raise ExportError("supply image_token_mask for a nonstandard token sequence")
+            image_token_mask = [
+                int(s.vis_start <= i < s.vis_start + s.vis_tokens) for i in range(length)
+            ]
+        if len(image_token_mask) != length or any(v not in (0, 1) for v in image_token_mask):
+            raise ExportError("expected one binary image_token_mask entry per token")
+        images = sum(image_token_mask)
+        if s.dit_alternate_vl and not 0 < images < length:
+            raise ExportError("N1.6 needs both image and text tokens")
+        if not self.features_only and images != s.vis_tokens:
+            raise ExportError(f"{s.variant} needs {s.vis_tokens} image tokens")
+        super().__init__(
+            ex,
+            device,
+            eid=eid,
+            profile=profile,
+            seq_len_vl=length,
+            image_token_mask=image_token_mask,
         )
 
-    def _up_lin(self, w_out_in, dtype=None):
-        dt = dtype or self.wdt
-        wt = w_out_in.t().contiguous()
-        src = wt.float() if dt != self.ttnn.bfloat16 else wt.bfloat16()
-        return self._up(src, dtype=dt)
+    def _fmt(self, name):
+        return self.export.gr00t_formats.get(name, "bf16")
 
-    def _up_bias(self, b):
-        return self._up(b.float().reshape(1, 1, 1, -1).bfloat16())
+    def _install_static_masks(self, image_token_mask):
+        super()._install_static_masks(image_token_mask)
+        if not self.spec.dit_alternate_vl:
+            both = self.tt.add(self.dit_non_img_keep, self.dit_img_keep)
+            self.dit_non_img_keep = self.dit_img_keep = both
 
-    def _lin(self, x, w, b=None, kc=None):
-        ttnn = self.ttnn
-        return ttnn.linear(
-            x,
-            w,
-            bias=b,
-            compute_kernel_config=kc or self.kc,
-            core_grid=self.cg,
-            dtype=ttnn.bfloat16,
-            memory_config=self.dram,
-        )
+    def _load_vision(self):
+        if not self.features_only:
+            from .gr00t_vision import Vision
 
-    def _load(self, sf):
-        ttnn, s = self.ttnn, self.spec
-        ap = "action_head."
+            self.vision = Vision(self)
 
-        # Precompute per-step AdaLN modulation tensors on device at load time.
-        ts1_w = sf.get(ap + "model.timestep_encoder.timestep_embedder.linear_1.weight").float()
-        ts1_b = sf.get(ap + "model.timestep_encoder.timestep_embedder.linear_1.bias").float()
-        ts2_w = sf.get(ap + "model.timestep_encoder.timestep_embedder.linear_2.weight").float()
-        ts2_b = sf.get(ap + "model.timestep_encoder.timestep_embedder.linear_2.bias").float()
-        po1_w = sf.get(ap + "model.proj_out_1.weight").float()
-        po1_b = sf.get(ap + "model.proj_out_1.bias").float()
+    def _run_vision(self, pixel_values, collect=None):
+        if self.features_only or pixel_values is None:
+            raise ValueError("provide backbone_features or load the vision and language backbone")
+        expected = (1, self.spec.vis_patches, self.spec.vis_patch_dim)
+        if tuple(pixel_values.shape) != expected:
+            raise ValueError(f"expected pixel_values {expected}")
+        image = self.vision(pixel_values)
+        if collect is not None:
+            collect["image_embeds"] = image
+        return image, ()
 
-        temb_silu = []
-        self.out_ada = []
-        for step in range(s.num_steps):
-            t_val = 1000.0 * (step / float(s.num_steps))
-            tp = sinusoidal_timestep_embedding(t_val, ts1_w.shape[1]).reshape(-1)
-            h1 = F.silu(tp @ ts1_w.t() + ts1_b)
-            ts = F.silu(h1 @ ts2_w.t() + ts2_b)
-            temb_silu.append(ts)
-            po1 = ts @ po1_w.t() + po1_b
-            self.out_ada.append(
-                (
-                    self._up((po1[s.dit_hidden :] + 1.0).reshape(1, 1, 1, s.dit_hidden).bfloat16()),
-                    self._up(po1[: s.dit_hidden].reshape(1, 1, 1, s.dit_hidden).bfloat16()),
+    def _load_language_backbone(self):
+        if self.features_only:
+            return
+        super()._load_language_backbone(self.export.prefix, qk_norm=self.spec.lm_has_qk_norm)
+        if self.spec.backbone_linear_out:
+            name = "backbone.linear.weight"
+            self.proj = self._put_matrix(self.export.get(name).T, self._fmt(name))
+            self.proj_bias = self._put(
+                self.export.get("backbone.linear.bias").view(1, 1, -1), self.tt.float32
+            )
+
+    def _run_language_backbone(self, input_ids, image_embeds, deepstack, collect=None):
+        if input_ids is None or tuple(input_ids.shape) != (1, self.seq_len_vl):
+            raise ValueError(f"expected input_ids [1, {self.seq_len_vl}]")
+        h = super()._run_language_backbone(input_ids, image_embeds, deepstack, collect)
+        if self.spec.backbone_linear_out:
+            h = self._matmul(h, self.proj, self.proj_bias, hi_lo=True)
+            if collect is not None:
+                collect["backbone_features"] = h
+        return h
+
+    def _load_vl_self_attention(self):
+        if self.spec.use_vlln:
+            super()._load_vl_self_attention()
+
+    def _run_vl_self_attention(self, backbone_features, collect=None):
+        shape = (1, self.seq_len_vl, self.spec.dit_cross_dim)
+        if tuple(backbone_features.shape) != shape:
+            raise ValueError(f"expected backbone_features {shape}")
+        if self.spec.use_vlln:
+            return super()._run_vl_self_attention(backbone_features, collect)
+        return backbone_features
+
+    def _load_embodiments_and_precompute(self):
+        ex, t, c = self.export, self.tt, self.cfg
+        eid = self.default_eid
+        pos = ex.part(ACTION_HEAD + "position_embedding.weight")[: c.action_horizon]
+        self.act_pos_embed = self._put(pos.unsqueeze(0), t.float32)
+        if c.future_tokens:
+            future = ex.get(ACTION_HEAD + "future_tokens.weight")
+            if tuple(future.shape) != (c.future_tokens, c.dit_width):
+                raise ExportError("unexpected GR00T future token dimensions")
+            self.future_tokens = self._put(future.unsqueeze(0), t.float32)
+        emb = {}
+        for short, path in (
+            ("se1", "state_encoder.layer1"),
+            ("se2", "state_encoder.layer2"),
+            ("ae1", "action_encoder.W1"),
+            ("ae2", "action_encoder.W2"),
+            ("ae3", "action_encoder.W3"),
+            ("ad1", "action_decoder.layer1"),
+            ("ad2", "action_decoder.layer2"),
+        ):
+            # Category-specific projections are stored [embodiment, in, out].
+            w = ex.part(ACTION_HEAD + path + ".W")[eid]
+            b = ex.part(ACTION_HEAD + path + ".b")[eid].reshape(1, 1, -1)
+            if short == "ae2":
+                if tuple(w.shape) != (2 * c.dit_width, c.dit_width):
+                    raise ExportError(f"unexpected action encoder W2 shape {tuple(w.shape)}")
+                wa, wt = w.chunk(2, 0)
+                emb["ae2_a_w"] = self._put_matrix(wa, "bf16")
+                tau = self._put(time_table(c, c.dit_width, action=True).unsqueeze(0), t.float32)
+                offsets = self._matmul(
+                    tau, self._put_matrix(wt, "bf16"), self._put(b, t.float32), hi_lo=True
                 )
-            )
-
-        self.proj_out_2_w = self._up_lin(sf.get(ap + "model.proj_out_2.weight"), ttnn.bfloat16)
-        self.proj_out_2_b = self._up_bias(sf.get(ap + "model.proj_out_2.bias"))
-
-        self.blocks = []
-        for bi in range(s.dit_layers):
-            bp = f"{ap}model.transformer_blocks.{bi}."
-            ada_w = sf.get(bp + "norm1.linear.weight").float()
-            ada_b = sf.get(bp + "norm1.linear.bias").float()
-            ada_steps = []
-            for ts in temb_silu:
-                ada = ts @ ada_w.t() + ada_b
-                ada_steps.append(
-                    (
-                        self._up((ada[: s.dit_hidden] + 1.0).reshape(1, 1, 1, s.dit_hidden).bfloat16()),
-                        self._up(ada[s.dit_hidden :].reshape(1, 1, 1, s.dit_hidden).bfloat16()),
-                    )
-                )
-            ow = pad_head_in_weight(
-                sf.get(bp + "attn1.to_out.0.weight"), s.dit_heads, s.dit_head_dim, s.dit_head_dim_pad
-            )
-            blk = {
-                "ada_steps": ada_steps,
-                "o_w": self._up_lin(ow),
-                "o_b": self._up_bias(sf.get(bp + "attn1.to_out.0.bias")),
-                "fc1_w": self._up_lin(sf.get(bp + "ff.net.0.proj.weight")),
-                "fc1_b": self._up_bias(sf.get(bp + "ff.net.0.proj.bias")),
-                "fc2_w": self._up_lin(sf.get(bp + "ff.net.2.weight")),
-                "fc2_b": self._up_bias(sf.get(bp + "ff.net.2.bias")),
-            }
-            qw = pad_head_out_weight(
-                sf.get(bp + "attn1.to_q.weight"), s.dit_heads, s.dit_head_dim, s.dit_head_dim_pad
-            )
-            kw = pad_head_out_weight(
-                sf.get(bp + "attn1.to_k.weight"), s.dit_heads, s.dit_head_dim, s.dit_head_dim_pad
-            )
-            vw = pad_head_out_weight(
-                sf.get(bp + "attn1.to_v.weight"), s.dit_heads, s.dit_head_dim, s.dit_head_dim_pad
-            )
-            qb = F.pad(
-                sf.get(bp + "attn1.to_q.bias").float().reshape(s.dit_heads, s.dit_head_dim),
-                (0, s.dit_head_dim_pad - s.dit_head_dim),
-            ).reshape(-1)
-            kb = F.pad(
-                sf.get(bp + "attn1.to_k.bias").float().reshape(s.dit_heads, s.dit_head_dim),
-                (0, s.dit_head_dim_pad - s.dit_head_dim),
-            ).reshape(-1)
-            vb = F.pad(
-                sf.get(bp + "attn1.to_v.bias").float().reshape(s.dit_heads, s.dit_head_dim),
-                (0, s.dit_head_dim_pad - s.dit_head_dim),
-            ).reshape(-1)
-            if bi % 2 == 1:
-                blk["qkv_w"] = self._up_lin(torch.cat([qw, kw, vw], dim=0))
-                blk["qkv_b"] = self._up_bias(torch.cat([qb, kb, vb], dim=0))
+                emb["ae2_tau_b"] = [
+                    offsets[:, i : i + 1, :] for i in range(c.num_inference_timesteps)
+                ]
             else:
-                blk["q_w"] = self._up_lin(qw)
-                blk["q_b"] = self._up_bias(qb)
-                blk["kv_w"] = self._up_lin(torch.cat([kw, vw], dim=0))
-                blk["kv_b"] = self._up_bias(torch.cat([kb, vb], dim=0))
-            self.blocks.append(blk)
+                emb[short + "_w"] = self._put_matrix(w, "bf16")
+                emb[short + "_b"] = self._put(b, t.float32)
+        self.embodiments = {eid: emb}
+        self._times = time_table(c, 256, action=False)
 
-        sa_mask = torch.zeros((1, 1, s.sa_pad, s.sa_pad), dtype=torch.bfloat16)
-        if s.sa_len < s.sa_pad:
-            sa_mask[:, :, :, s.sa_len :] = -1e4
-        self.sa_mask = self._up(sa_mask)
+    def _dit_time(self, step):
+        return self._put(self._times[step].view(1, 1, 256), self.tt.float32)
 
     def hoist_cross_kv(self, vl_hidden):
-        """Hoist fused cross-attention `(K, V)` projections out of the Euler loop once per call."""
-        ttnn, s = self.ttnn, self.spec
-        vl_len = int(vl_hidden.shape[-2])
-        hoisted = {}
-        for bi, blk in enumerate(self.blocks):
-            if bi % 2 == 0:
-                kv = self._lin(vl_hidden, blk["kv_w"], blk["kv_b"])
-                k = ttnn.slice(kv, [0, 0, 0, 0], [1, 1, vl_len, s.dit_heads * s.dit_head_dim_pad])
-                v = ttnn.slice(
-                    kv,
-                    [0, 0, 0, s.dit_heads * s.dit_head_dim_pad],
-                    [1, 1, vl_len, 2 * s.dit_heads * s.dit_head_dim_pad],
-                )
-                kh = ttnn.permute(ttnn.reshape(k, [1, vl_len, s.dit_heads, s.dit_head_dim_pad]), (0, 2, 1, 3))
-                vh = ttnn.permute(ttnn.reshape(v, [1, vl_len, s.dit_heads, s.dit_head_dim_pad]), (0, 2, 1, 3))
-                hoisted[bi] = (kh, vh)
-        return hoisted
+        """Project a single [1, 1, sequence, width] feature tensor once for all steps."""
+        return self._hoist_dit_cross_kv(
+            self.tt.reshape(vl_hidden, (1, self.seq_len_vl, self.cfg.vl_width))
+        )
 
     def forward_step(self, sa_tokens, hoisted_kv, step_idx):
-        """Run one pure-TILE DiT Euler step on `[1, 1, sa_pad, dit_hidden]` returning `[1, 1, sa_pad, dit_out_dim]`."""
-        ttnn, s = self.ttnn, self.spec
-        scale = 1.0 / math.sqrt(float(s.dit_head_dim))
-        x = sa_tokens
-        for bi, blk in enumerate(self.blocks):
-            sc_p1, sh = blk["ada_steps"][step_idx]
-            h = ttnn.layer_norm(
-                x, epsilon=1e-5, weight=sc_p1, bias=sh, compute_kernel_config=self.kc_exact, memory_config=self.dram
-            )
-            if bi % 2 == 1:
-                qkv = self._lin(h, blk["qkv_w"], blk["qkv_b"])
-                q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-                    qkv, num_heads=s.dit_heads, num_kv_heads=s.dit_heads, transpose_k_heads=False, memory_config=self.dram
-                )
-                scores = ttnn.add(
-                    ttnn.multiply(ttnn.matmul(q, k, transpose_b=True, compute_kernel_config=self.kc_exact), scale),
-                    self.sa_mask,
-                )
-                att = ttnn.softmax(scores, dim=-1, numeric_stable=True, compute_kernel_config=self.kc_exact)
-                a_out = ttnn.experimental.nlp_concat_heads(
-                    ttnn.matmul(att, v, compute_kernel_config=self.kc_exact), memory_config=self.dram
-                )
-            else:
-                q_lin = self._lin(h, blk["q_w"], blk["q_b"])
-                q = ttnn.permute(ttnn.reshape(q_lin, [1, s.sa_pad, s.dit_heads, s.dit_head_dim_pad]), (0, 2, 1, 3))
-                k, v = hoisted_kv[bi]
-                scores = ttnn.multiply(ttnn.matmul(q, k, transpose_b=True, compute_kernel_config=self.kc_exact), scale)
-                att = ttnn.softmax(scores, dim=-1, numeric_stable=True, compute_kernel_config=self.kc_exact)
-                a_out = ttnn.experimental.nlp_concat_heads(
-                    ttnn.matmul(att, v, compute_kernel_config=self.kc_exact), memory_config=self.dram
-                )
-            x = ttnn.add(x, self._lin(a_out, blk["o_w"], blk["o_b"]), memory_config=self.dram)
-            h2 = ttnn.layer_norm(x, epsilon=1e-5, compute_kernel_config=self.kc_exact, memory_config=self.dram)
-            ff = ttnn.gelu(self._lin(h2, blk["fc1_w"], blk["fc1_b"]), fast_and_approximate_mode=True)
-            x = ttnn.add(x, self._lin(ff, blk["fc2_w"], blk["fc2_b"]), memory_config=self.dram)
+        """Run a DiT step on the padded state and action rows."""
+        sa = self.tt.reshape(sa_tokens, (1, self.sa_pad, self.cfg.dit_width))
+        out = self._dit_step(sa, hoisted_kv, step_idx)
+        return self.tt.reshape(out, (1, 1, self.sa_pad, self.spec.dit_out_dim))
 
-        out_sc, out_sh = self.out_ada[step_idx]
-        x_out = ttnn.layer_norm(
-            x, epsilon=1e-5, weight=out_sc, bias=out_sh, compute_kernel_config=self.kc_exact, memory_config=self.dram
-        )
-        return self._lin(x_out, self.proj_out_2_w, self.proj_out_2_b, kc=self.kc_exact)
+    def forward(self, pixel_values, input_ids, state, init_noise, **kwargs):
+        s = self.spec
+        if tuple(state.shape) != (1, 1, s.state_dim):
+            raise ValueError(f"expected state [1, 1, {s.state_dim}]")
+        if tuple(init_noise.shape) != (1, s.action_horizon, s.action_dim):
+            raise ValueError(f"expected init_noise [1, {s.action_horizon}, {s.action_dim}]")
+        return super().forward(pixel_values, input_ids, state, init_noise, **kwargs)

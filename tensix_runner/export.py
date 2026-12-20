@@ -239,9 +239,7 @@ class Export:
                     layer, proj = name.removeprefix("text_model.layers.").split(".", 1)
                     self.formats[(int(layer), proj.removesuffix(".weight"))] = fmt
             return
-        if model_type == "Gr00tN1d7":
-            from .models.gr00t_n17 import LANGUAGE, quantized_matrices
-
+        if FAMILIES.get(model_type) in ("gr00t_n17", "gr00t_eagle"):
             self._shards = sorted(set(self.weight_map.values()))
             for shard in self._shards:
                 path = Path(shard)
@@ -249,9 +247,18 @@ class Export:
                     raise ExportError(f"{self.root}: invalid weight index")
                 if not (self.root / path).is_file():
                     raise ExportError(f"{self.root}: missing weight shard {shard}")
-            self.prefix = LANGUAGE
-            self.gr00t_formats = {name: fmt for _, fmt, name in quantized_matrices(self)}
-            lm_prefix = LANGUAGE + "layers."
+            if model_type == "Gr00tN1d7":
+                from .models.gr00t_n17 import LANGUAGE, quantized_matrices
+
+                self.prefix = LANGUAGE
+                self.gr00t_formats = {name: fmt for _, fmt, name in quantized_matrices(self)}
+            else:
+                from .models.gr00t_eagle import matrix_formats, resolve_spec
+
+                self.gr00t_spec = resolve_spec(self.config)
+                self.prefix = self.gr00t_spec.backbone_prefix + "language_model.model."
+                self.gr00t_formats = matrix_formats(self, self.gr00t_spec)
+            lm_prefix = self.prefix + "layers."
             self.formats = {}
             for name, fmt in self.gr00t_formats.items():
                 if name.startswith(lm_prefix):

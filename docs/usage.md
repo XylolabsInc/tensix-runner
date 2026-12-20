@@ -127,6 +127,35 @@ tensix-runner check exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --device   # throug
 
 `check` passes when every matrix (including the LM head) round-trips bit-for-bit at its format. Only `--host` covers bf16 matrices; `--layers 0,1` filters layers only. Exports packed by `tensix_bfp.packed` (`tensix_pack.json` with U8 tile records; a packed Qwen3-0.6B BFP4 export is 58% of its bf16-grid size) load for every family except `inkling2_loop`, Cohere Transcribe, and Kandinsky-ImageSR. Each record is hash-matched and decoded band-by-band (`-0.0` loads as `+0.0`); Chronos-3's `pcc` reference refuses packed exports.
 
+## GR00T action chunks
+
+For N1, N1.5 and N1.6, `act` reads a single preprocessed observation from a safetensors file.
+Pass the embodiment ID that matches your state and action coordinates.
+
+```sh
+tensix-runner check "$EXPORT" --device
+tensix-runner act "$EXPORT" observation.safetensors actions.safetensors --eid 1
+```
+
+Supply `state`, `init_noise`, `input_ids` and `pixel_values`. To replay the action head,
+replace the last two inputs with `backbone_features`. The output key is `actions`.
+
+| Model | State | Noise and actions | Default token count | Image tokens | Backbone width |
+| --- | --- | --- | ---: | ---: | ---: |
+| GR00T-N1.6-3B | 1 × 1 × 128 | 1 × 50 × 128 | 96 | 64 | 2048 |
+| GR00T-N1.5-3B | 1 × 1 × 64 | 1 × 16 × 32 | 288 | 256 | 2048 |
+| GR00T-N1-2B | 1 × 1 × 64 | 1 × 16 × 32 | 96 | 64 | 1536 |
+
+Use a 16 × 16 grid of normalized RGB patches in raster order for `pixel_values`, with
+shape `[1, 256, 588]`. Flatten each 14 × 14 patch in HWC order for N1.6 and CHW order for
+N1.5 and N1. The default sequence has 16 text tokens on each side of the image tokens.
+For a different prompt, include a binary `image_token_mask` with one entry per token and
+a 1 at each image position. Use valid vocabulary IDs even at image positions.
+Stored features have shape `[1, tokens, backbone_width]`.
+
+The original BFP8 exports group values along input channels. The loader preserves these
+values in BF16 when transposing for TT-NN. BFP4 exports use native BFP4 packing.
+
 ## Command options
 
 All commands accept `-h`. `EXPORT` is an export directory; `NAME` identifies a download.
@@ -140,7 +169,7 @@ All commands accept `-h`. `EXPORT` is an export directory; `NAME` identifies a d
 | `run EXPORT PROMPT` | `--image FILE`, `--raw`, `--think`, `--trace`, `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
 | `chat EXPORT` | `--system TEXT`, `--think`, `--trace`, `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
 | `bench EXPORT` | `--pp 512`, `--tg 128`, `--depth 0`, `--repeat 3`, `--max-seq 4096`, `--trace`, `--trace-mb 64`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
-| `act EXPORT OBSERVATION OUTPUT` | `--eid 0`, `--profile safe\|lofi\|turbo` (default `safe`), `--trace`, `--trace-mb 64`, `--device-id 0` (GR00T-N1.7-3B action chunk) |
+| `act EXPORT OBSERVATION OUTPUT` | `--eid 0`, `--profile safe\|lofi\|turbo` (default `safe`), `--device-id 0`. N1.7 also accepts `--trace` and `--trace-mb 64`. |
 | `forecast EXPORT --input FILE.csv --horizon H` | `--device-id 0` (CSV with `value` and optional `series_id`) |
 | `embed EXPORT TEXT...` | `--device-id 0`, `--max-seq 4096`, `--dimensions N`, `--truncate` |
 | `transcribe EXPORT FILE.wav` | `--language CODE` (Whisper), `--device-id 0`; Granite Speech adds `--prompt`, `--max-new`, `--do-sample`, `--temperature`, `--top-k`, `--seed` |

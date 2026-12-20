@@ -64,6 +64,8 @@ def _check_layers(ex, layers):
         count = ex.chronos3.cfg.layers
     elif getattr(ex, "model_type", None) == "Gr00tN1d7":
         count = ex.config.get("select_layer", 16)
+    elif hasattr(ex, "gr00t_spec"):
+        count = ex.gr00t_spec.lm_layers
     elif getattr(ex, "model_type", None) == "flung":
         count = ex.config["depth"]
     elif getattr(ex, "model_type", None) in ("minimax_h3_image_pruned_dit", "minimax_h3_image"):
@@ -374,21 +376,22 @@ def _validate_policy_assets(ex, processor, instruction):
 
 
 def cmd_act(a):
-    """Run GR00T-N1.7-3B on a stored safetensors observation and write the action chunk."""
+    """Run a GR00T policy on a stored safetensors observation and write the action chunk."""
     import torch
     from safetensors import safe_open
     from safetensors.torch import save_file
 
     from .device import info, open_device
     from .export import Export
-    from .models.gr00t_n17 import Gr00tN1d7, resolve_profile
+    from .models import load
+    from .models.gr00t_n17 import resolve_profile
 
     resolve_profile(a.profile)
     ex = Export(a.export)
     dev = None
     try:
-        if ex.model_type != "Gr00tN1d7":
-            raise NotImplementedError("act requires a GR00T-N1.7-3B (Gr00tN1d7) export")
+        if not hasattr(ex, "gr00t_formats"):
+            raise NotImplementedError("act requires a GR00T export")
         with safe_open(a.observation, framework="pt") as f:
             keys = set(f.keys())
             state = f.get_tensor("state")
@@ -399,7 +402,7 @@ def cmd_act(a):
                 f.get_tensor("backbone_features") if "backbone_features" in keys else None
             )
             image_mask = (
-                f.get_tensor("image_token_mask").reshape(-1).to(torch.int64).tolist()
+                f.get_tensor("image_token_mask").reshape(-1).tolist()
                 if "image_token_mask" in keys
                 else None
             )
@@ -412,6 +415,24 @@ def cmd_act(a):
                 else (input_ids.shape[-1] if input_ids is not None else 96)
             )
         )
+        options = {}
+        if hasattr(ex, "gr00t_spec"):
+            if a.trace:
+                raise NotImplementedError("GR00T Eagle policies require eager execution")
+            if backbone_features is None and (pixel_values is None or input_ids is None):
+                raise ValueError("provide backbone_features or both pixel_values and input_ids")
+            if backbone_features is not None and (
+                pixel_values is not None or input_ids is not None
+            ):
+                raise ValueError("choose either backbone_features or pixel_values and input_ids")
+            if input_ids is not None:
+                if input_ids.dtype not in (torch.int32, torch.int64) or tuple(
+                    input_ids.shape
+                ) not in ((seq_len_vl,), (1, seq_len_vl)):
+                    raise ValueError("expected a single sequence of integer input_ids")
+                if torch.any((input_ids < 0) | (input_ids >= ex.gr00t_spec.vocab_size)):
+                    raise ValueError("GR00T input_ids outside the embedding vocabulary")
+            options["backbone_features_only"] = backbone_features is not None
         import ttnn
 
         dev = open_device(
@@ -420,13 +441,14 @@ def cmd_act(a):
             **_mesh(a),
         )
         print(f"device: {info(dev)}", flush=True)
-        model = Gr00tN1d7(
+        model = load(
             ex,
             dev,
             eid=a.eid,
             profile=a.profile,
             seq_len_vl=seq_len_vl,
             image_token_mask=image_mask,
+            **options,
         )
         try:
             d_state = model._put(state.float(), ttnn.float32)
@@ -536,9 +558,7 @@ def cmd_check(a):
                 f"in {time.monotonic() - t0:.0f} s"
             )
             return int(bool(moved))
-        if getattr(ex, "model_type", None) == "Gr00tN1d7":
-            from .models.gr00t_n17 import LANGUAGE, quantized_matrices
-
+        if hasattr(ex, "gr00t_formats"):
             if a.host:
                 from .bfp import on_grid
 
@@ -557,8 +577,8 @@ def cmd_check(a):
                     return weights.check(w, fmt, dev)
 
             t0 = time.monotonic()
-            lm_prefix = LANGUAGE + "layers."
-            for label, fmt, name in quantized_matrices(ex):
+            lm_prefix = ex.prefix + "layers."
+            for name, fmt in ex.gr00t_formats.items():
                 if layers is not None:
                     if not name.startswith(lm_prefix):
                         continue
@@ -567,8 +587,8 @@ def cmd_check(a):
                         continue
                 n += 1
                 if not check_g(ex.get(name), fmt):
-                    bad.append(f"{label} ({fmt})")
-                    print(f"MOVED {label} ({fmt})", flush=True)
+                    bad.append(f"{name} ({fmt})")
+                    print(f"MOVED {name} ({fmt})", flush=True)
             how = (
                 "torch's grid check"
                 if a.host
@@ -1170,8 +1190,8 @@ def _text_only(ex):
         raise NotImplementedError("Granite Speech requires transcribe or pcc --audio")
     if getattr(ex, "model_type", None) == "qwen3_tts":
         raise NotImplementedError("use speak for Qwen3-TTS")
-    if getattr(ex, "model_type", None) == "Gr00tN1d7":
-        raise NotImplementedError("use act or check for GR00T-N1.7-3B")
+    if hasattr(ex, "gr00t_formats"):
+        raise NotImplementedError("use act or check for GR00T policies")
     if getattr(ex, "model_type", None) in ("minimax_h3_image_pruned_dit", "minimax_h3_image"):
         raise NotImplementedError("use minimax-h3-image or check for MiniMax-H3-Image")
 
@@ -1303,9 +1323,7 @@ def cmd_transcribe(a):
             return 0
         if ex.model_type != "whisper":
             raise NotImplementedError("transcribe requires a Whisper or Parakeet TDT export")
-        generation = Generation(
-            settings(ex.root, "generation_config.json"), ex.speech_config.vocab
-        )
+        generation = Generation(settings(ex.root, "generation_config.json"), ex.speech_config.vocab)
         transcribe(generation, a.wav, a.language, load_model, show)
     finally:
         try:
@@ -1787,9 +1805,14 @@ def main(argv=None):
     p.add_argument("--device-id", type=int, default=0)
     _kernel_args(p)
     p.set_defaults(fn=cmd_speak)
-    p = sub.add_parser("act", help="run a GR00T-N1.7-3B observation on one chip")
+    p = sub.add_parser("act", help="run a GR00T N1, N1.5, N1.6 or N1.7 observation on one chip")
     p.add_argument("export", help="the bfp8 or bfp4 folder")
-    p.add_argument("observation", help="safetensors with state, init_noise, and visual/text inputs")
+    p.add_argument(
+        "observation",
+        help="safetensors with state, init_noise, pixel_values and input_ids (or backbone_features), "
+        "and optional image_token_mask. For N1 through N1.6, supply one 16x16 grid of normalized "
+        "RGB patches [1, 256, 588], flattened HWC for N1.6 or CHW for N1 and N1.5.",
+    )
     p.add_argument("output", help="output safetensors for the predicted action chunk")
     p.add_argument("--eid", type=int, default=0, help="embodiment id (0..31)")
     p.add_argument(

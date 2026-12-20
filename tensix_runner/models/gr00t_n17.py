@@ -420,8 +420,10 @@ def _resolve_matrix_fmt(export, name, default_fmt):
 # --- On-device Gr00tN1d7 execution graph ---------------------------------------------------------
 
 
-class Gr00tN1d7:
-    """Zero-RM pure-TILE GR00T-N1.7-3B policy on one Blackhole or Wormhole chip."""
+class Gr00tPolicy:
+    """Device graph shared by the GR00T vision-language backbones and flow heads."""
+
+    config_cls = Gr00tConfig
 
     def __init__(
         self,
@@ -440,7 +442,7 @@ class Gr00tN1d7:
         self.tt = ttnn
         self.export = export
         self.device = device
-        self.cfg = c = Gr00tConfig(export.config)
+        self.cfg = c = self.config_cls(export.config)
         self.profile = resolve_profile(profile)
         eids = sorted(set(embodiments if embodiments is not None else [eid]))
         for e in eids:
@@ -449,7 +451,7 @@ class Gr00tN1d7:
         self.loaded_eids = tuple(eids)
         self.seq_len_vl = int(seq_len_vl)
         self.vl_pad = aligned(self.seq_len_vl, TILE)
-        self.sa_len = 1 + c.action_horizon
+        self.sa_len = 1 + c.action_horizon + getattr(c, "future_tokens", 0)
         self.sa_pad = aligned(self.sa_len, TILE)
         self.vis_grid_hw = int(vis_grid_hw)
         self._trace_id = None
@@ -498,7 +500,7 @@ class Gr00tN1d7:
         view = self.tt.get_memory_view(self.device, self.tt.BufferType.DRAM)
         free = view.num_banks * view.total_bytes_free_per_bank
         if free <= 0:
-            raise MemoryError(f"GR00T-N1.7-3B: no DRAM available on {info(self.device)}")
+            raise MemoryError(f"GR00T: no DRAM available on {info(self.device)}")
 
     def _put(self, tensor, dtype=None, *, row_major=False):
         t = self.tt
@@ -525,8 +527,15 @@ class Gr00tN1d7:
     def _fmt(self, name):
         return _resolve_matrix_fmt(self.export, name, self.default_fmt)
 
+    def _fused_fmt(self, pattern, projections):
+        """A single packed tensor cannot represent two declared weight formats."""
+        formats = {self._fmt(pattern.format(p)) for p in projections}
+        if len(formats) != 1:
+            raise ExportError(f"cannot fuse {pattern} with mixed formats {sorted(formats)}")
+        return formats.pop()
+
     def _install_static_masks(self, image_token_mask):
-        masks = build_dit_masks(self.seq_len_vl, image_token_mask, self.cfg.action_horizon)
+        masks = build_dit_masks(self.seq_len_vl, image_token_mask, self.sa_len - 1)
         self.lm_causal_keep = self._put(masks["lm_causal_keep"], self.tt.float32)
         self.dit_sa_keep = self._put(masks["dit_sa_keep"], self.tt.float32)
         self.dit_img_keep = self._put(masks["dit_img_keep"], self.tt.float32)
@@ -708,19 +717,17 @@ class Gr00tN1d7:
             "fc2_b": self._put(ex.get(prefix + "linear_fc2.bias").reshape(1, 1, -1)),
         }
 
-    def _load_language_backbone(self):
+    def _load_language_backbone(self, prefix=LANGUAGE, *, qk_norm=True):
         ex, c = self.export, self.cfg
         self.lm_embed = self._put(
-            ex.get(LANGUAGE + "embed_tokens.weight").to(torch.bfloat16),
+            ex.get(prefix + "embed_tokens.weight").to(torch.bfloat16),
             self.tt.bfloat16,
             row_major=True,
         )
-        self.lm_norm = self._put(
-            ex.get(LANGUAGE + "norm.weight").reshape(1, 1, -1), self.tt.float32
-        )
+        self.lm_norm = self._put(ex.get(prefix + "norm.weight").reshape(1, 1, -1), self.tt.float32)
         self.lm_layers = []
         for i in range(c.select_layer):
-            p = f"{LANGUAGE}layers.{i}."
+            p = f"{prefix}layers.{i}."
             q_w = ex.get(p + "self_attn.q_proj.weight")
             k_w = ex.get(p + "self_attn.k_proj.weight")
             v_w = ex.get(p + "self_attn.v_proj.weight")
@@ -736,10 +743,10 @@ class Gr00tN1d7:
                     .repeat_interleave(rep, dim=0)
                     .reshape(c.lm_heads * c.lm_head_dim, -1)
                 )
-            qkv_fmt = self._fmt(p + "self_attn.q_proj.weight")
+            qkv_fmt = self._fused_fmt(p + "self_attn.{}_proj.weight", "qkv")
             gate_w = ex.get(p + "mlp.gate_proj.weight")
             up_w = ex.get(p + "mlp.up_proj.weight")
-            gu_fmt = self._fmt(p + "mlp.gate_proj.weight")
+            gu_fmt = self._fused_fmt(p + "mlp.{}_proj.weight", ("gate", "up"))
             self.lm_layers.append(
                 {
                     "in_norm": self._put(
@@ -751,10 +758,14 @@ class Gr00tN1d7:
                     ),
                     "q_norm": self._put(
                         ex.get(p + "self_attn.q_norm.weight").reshape(1, 1, 1, -1), self.tt.float32
-                    ),
+                    )
+                    if qk_norm
+                    else None,
                     "k_norm": self._put(
                         ex.get(p + "self_attn.k_norm.weight").reshape(1, 1, 1, -1), self.tt.float32
-                    ),
+                    )
+                    if qk_norm
+                    else None,
                     "qkv_w": self._put_matrix(torch.cat([q_w, k_w, v_w], dim=0).T, qkv_fmt),
                     "o_w": self._put_matrix(
                         ex.get(p + "self_attn.o_proj.weight").T,
@@ -803,7 +814,9 @@ class Gr00tN1d7:
                         ex.get(p + "norm3.weight").reshape(1, 1, -1), self.tt.float32
                     ),
                     "n3_b": self._put(ex.get(p + "norm3.bias").reshape(1, 1, -1), self.tt.float32),
-                    "qkv_w": self._put_matrix(qkv_w, self._fmt(p + "attn1.to_q.weight")),
+                    "qkv_w": self._put_matrix(
+                        qkv_w, self._fused_fmt(p + "attn1.to_{}.weight", "qkv")
+                    ),
                     "qkv_b": self._put(qkv_b, self.tt.float32),
                     "o_w": self._put_matrix(
                         ex.get(p + "attn1.to_out.0.weight").T,
@@ -877,6 +890,10 @@ class Gr00tN1d7:
                 "ad2_b": self._put(ad2_b[eid].float().reshape(1, 1, -1), self.tt.float32),
             }
 
+    def _dit_time(self, step):
+        bucket = (step / self.cfg.num_inference_timesteps) * self.cfg.num_timestep_buckets
+        return self._put(sinusoidal_embedding(bucket, 256).reshape(1, 1, 256), self.tt.float32)
+
     def _load_dit_and_precompute_adaln(self):
         ex, c, t = self.export, self.cfg, self.tt
         # Evaluate timestep_encoder on device in FP32 HiFi4, then deallocate its weights
@@ -887,8 +904,7 @@ class Gr00tN1d7:
         ts2_b = self._put(ex.get(ts_p + "linear_2.bias").float().reshape(1, 1, -1), t.float32)
         temb_silus = []
         for step in range(c.num_inference_timesteps):
-            bucket = (step / c.num_inference_timesteps) * c.num_timestep_buckets
-            s_in = self._put(sinusoidal_embedding(bucket, 256).reshape(1, 1, 256), t.float32)
+            s_in = self._dit_time(step)
             h = t.silu(self._matmul(s_in, ts1_w, ts1_b, fidelity="hifi4", hi_lo=True))
             temb = self._matmul(h, ts2_w, ts2_b, fidelity="hifi4", hi_lo=True)
             temb_silus.append(t.silu(temb))
@@ -942,8 +958,7 @@ class Gr00tN1d7:
             wk, bk = ex.get(p + "attn1.to_k.weight"), ex.get(p + "attn1.to_k.bias")
             wv, bv = ex.get(p + "attn1.to_v.weight"), ex.get(p + "attn1.to_v.bias")
             wo, bo = ex.get(p + "attn1.to_out.0.weight"), ex.get(p + "attn1.to_out.0.bias")
-            q_fmt = self._fmt(p + "attn1.to_q.weight")
-            k_fmt = self._fmt(p + "attn1.to_k.weight")
+            attn_fmt = self._fused_fmt(p + "attn1.to_{}.weight", "qkv" if bi % 2 else "kv")
             o_fmt = self._fmt(p + "attn1.to_out.0.weight")
             blk = {
                 "index": bi,
@@ -970,12 +985,12 @@ class Gr00tN1d7:
                 qkv_w, qkv_b = fuse_dit_self_qkv(
                     wq, bq, wk, bk, wv, bv, c.dit_heads, c.dit_head_dim, c.dit_padded_head_dim
                 )
-                blk["qkv_w"] = self._put_matrix(qkv_w, q_fmt)
+                blk["qkv_w"] = self._put_matrix(qkv_w, attn_fmt)
                 blk["qkv_b"] = self._put(qkv_b, self.dit_inter_dt)
             else:
                 blk["q_w"] = self._put_matrix(
                     pad_dit_qkv_weight(wq, c.dit_heads, c.dit_head_dim, c.dit_padded_head_dim),
-                    q_fmt,
+                    self._fmt(p + "attn1.to_q.weight"),
                 )
                 blk["q_b"] = self._put(
                     pad_dit_qkv_bias(bq, c.dit_heads, c.dit_head_dim, c.dit_padded_head_dim),
@@ -984,7 +999,7 @@ class Gr00tN1d7:
                 kv_w, kv_b = fuse_dit_cross_kv(
                     wk, bk, wv, bv, c.dit_heads, c.dit_head_dim, c.dit_padded_head_dim
                 )
-                blk["kv_w"] = self._put_matrix(kv_w, k_fmt)
+                blk["kv_w"] = self._put_matrix(kv_w, attn_fmt)
                 blk["kv_b"] = self._put(kv_b, t.bfloat16)
             self.dit_blocks.append(blk)
         for temb_silu in temb_silus:
@@ -1075,7 +1090,7 @@ class Gr00tN1d7:
         return image_embeds, deepstack
 
     def _run_language_backbone(self, input_ids, image_embeds, deepstack, collect=None):
-        """Stage 2: 16-layer causal Qwen3-VL LM backbone with deepstack visual injection."""
+        """Causal language backbone with optional visual injection at intermediate layers."""
         t, c, fid = self.tt, self.cfg, self.profile.backbone_fidelity
         h = t.embedding(input_ids, self.lm_embed, layout=t.TILE_LAYOUT)
         h = t.reshape(t.typecast(h, t.float32), (1, self.seq_len_vl, c.backbone_dim))
@@ -1095,12 +1110,11 @@ class Gr00tN1d7:
                 transpose_k_heads=False,
                 memory_config=t.DRAM_MEMORY_CONFIG,
             )
-            q = self._apply_rope_presliced(
-                self._rms_norm_exact(q, layer["q_norm"], c.lm_eps), self.lm_rope_halves
-            )
-            k = self._apply_rope_presliced(
-                self._rms_norm_exact(k, layer["k_norm"], c.lm_eps), self.lm_rope_halves
-            )
+            if layer["q_norm"] is not None:
+                q = self._rms_norm_exact(q, layer["q_norm"], c.lm_eps)
+                k = self._rms_norm_exact(k, layer["k_norm"], c.lm_eps)
+            q = self._apply_rope_presliced(q, self.lm_rope_halves)
+            k = self._apply_rope_presliced(k, self.lm_rope_halves)
             a = self._sdpa_exact(
                 q, t.transpose(k, -2, -1), v, scale, self.lm_causal_keep, fidelity=fid
             )
@@ -1129,7 +1143,7 @@ class Gr00tN1d7:
                 collect[f"lm_hs_{i:02d}"] = h
         out = self._rms_norm_exact(h, self.lm_norm, c.lm_eps)
         if collect is not None:
-            collect["lm_hs_16"] = out
+            collect[f"lm_hs_{c.select_layer:02d}"] = out
             collect["backbone_features"] = out
         return out
 
@@ -1168,12 +1182,12 @@ class Gr00tN1d7:
         return vl
 
     def _hoist_dit_cross_kv(self, vl):
-        """Compute and cache (k_T, v) for all 16 even DiT blocks once before the Euler loop."""
+        """Compute and cache (k_T, v) for the even DiT blocks before the Euler loop."""
         t, c = self.tt, self.cfg
         vl_bf = t.typecast(vl, t.bfloat16)
         if self.vl_pad != self.seq_len_vl:
             pad_z = self._put(
-                torch.zeros((1, self.vl_pad - self.seq_len_vl, c.vl_width), dtype=torch.bfloat16),
+                torch.zeros((1, self.vl_pad - self.seq_len_vl, vl.shape[-1]), dtype=torch.bfloat16),
                 t.bfloat16,
             )
             vl_bf = t.concat([vl_bf, pad_z], dim=1)
@@ -1197,12 +1211,120 @@ class Gr00tN1d7:
             hoisted[bi] = (k_t, v)
         return hoisted
 
+    def _dit_step(self, sa, hoisted_kv, step, collect=None):
+        t, c = self.tt, self.cfg
+        attn_scale = c.dit_head_dim**-0.5
+        for blk in self.dit_blocks:
+            bi = blk["index"]
+            scale_p1, shift = blk["adaln"][step]
+            sn = t.add(
+                t.multiply(
+                    self._layer_norm_exact(sa, eps=1e-5),
+                    t.typecast(scale_p1, t.float32) if scale_p1.dtype != t.float32 else scale_p1,
+                ),
+                t.typecast(shift, t.float32) if shift.dtype != t.float32 else shift,
+            )
+            sn_in = sn if sn.dtype == self.dit_inter_dt else t.typecast(sn, self.dit_inter_dt)
+            if bi % 2 == 1:
+                qkv = self._matmul(
+                    sn_in,
+                    blk["qkv_w"],
+                    blk["qkv_b"],
+                    fidelity=self.profile.dit_fidelity,
+                    hi_lo=False,
+                    out_dtype=t.bfloat16,
+                )
+                qkv4 = t.reshape(qkv, (1, 1, self.sa_pad, 3 * c.dit_padded_width))
+                q64, k64_t, v64 = t.experimental.nlp_create_qkv_heads(
+                    qkv4,
+                    num_heads=c.dit_heads,
+                    num_kv_heads=c.dit_heads,
+                    transpose_k_heads=True,
+                    memory_config=t.DRAM_MEMORY_CONFIG,
+                )
+                a64 = self._sdpa_fast(
+                    q64, k64_t, v64, attn_scale, self.dit_sa_keep, self.profile.dit_fidelity
+                )
+            else:
+                q_lin = self._matmul(
+                    sn_in,
+                    blk["q_w"],
+                    blk["q_b"],
+                    fidelity=self.profile.dit_fidelity,
+                    hi_lo=False,
+                    out_dtype=t.bfloat16,
+                )
+                q4 = t.reshape(q_lin, (1, 1, self.sa_pad, c.dit_padded_width))
+                q64, _, _ = t.experimental.nlp_create_qkv_heads(
+                    q4,
+                    self._dummy_dit_kv,
+                    num_heads=c.dit_heads,
+                    num_kv_heads=1,
+                    transpose_k_heads=False,
+                    memory_config=t.DRAM_MEMORY_CONFIG,
+                )
+                k_t, v = hoisted_kv[bi]
+                keep = self.dit_non_img_keep if bi % 4 == 0 else self.dit_img_keep
+                a64 = self._sdpa_fast(q64, k_t, v, attn_scale, keep, self.profile.dit_fidelity)
+            merged = t.reshape(
+                t.experimental.nlp_concat_heads(
+                    t.typecast(a64, t.bfloat16), memory_config=t.DRAM_MEMORY_CONFIG
+                ),
+                (1, self.sa_pad, c.dit_padded_width),
+            )
+            sa = t.add(
+                sa,
+                self._matmul(
+                    merged,
+                    blk["o_w"],
+                    blk["o_b"],
+                    fidelity=self.profile.dit_fidelity,
+                    hi_lo=False,
+                    out_dtype=t.float32,
+                ),
+            )
+            fn = self._layer_norm_exact(sa, eps=1e-5)
+            outlier = 12 <= bi <= 25
+            fc1_dt = t.float32 if outlier else self.dit_inter_dt
+            ff = ops.gelu_tanh(
+                self._matmul(
+                    fn,
+                    blk["fc1_w"],
+                    blk["fc1_b"],
+                    fidelity=self.profile.dit_fidelity,
+                    hi_lo=outlier,
+                    out_dtype=fc1_dt,
+                )
+            )
+            fc2_fid = (
+                self.profile.dit_outlier_fc2_fidelity if outlier else self.profile.dit_fidelity
+            )
+            sa = t.add(
+                sa,
+                self._matmul(
+                    ff,
+                    blk["fc2_w"],
+                    blk["fc2_b"],
+                    fidelity=fc2_fid,
+                    hi_lo=outlier,
+                    out_dtype=t.float32,
+                ),
+            )
+            if collect is not None and bi in (0, 7, 15, 23, 31):
+                collect[f"step{step}_dit_{bi:02d}"] = sa[:, : self.sa_len, :]
+
+        out_scale_p1, out_shift = self.out_adaln[step]
+        sa_out = t.add(t.multiply(self._layer_norm_exact(sa, eps=1e-6), out_scale_p1), out_shift)
+        dit_out = self._matmul(
+            sa_out, self.proj_out_2_w, self.proj_out_2_b, fidelity="hifi4", hi_lo=True
+        )
+        return dit_out
+
     def _run_dit_euler(self, vl, state_features, init_noise, emb, collect=None):
         """Run all num_inference_timesteps Euler steps in pure TILE layout with zero RM transitions."""
         t, c = self.tt, self.cfg
         hoisted_kv = self._hoist_dit_cross_kv(vl)
         actions = init_noise if init_noise.dtype == t.float32 else t.typecast(init_noise, t.float32)
-        attn_scale = c.dit_head_dim**-0.5
 
         for step in range(c.num_inference_timesteps):
             a_emb = self._matmul(actions, emb["ae1_w"], emb["ae1_b"], fidelity="hifi4", hi_lo=True)
@@ -1217,124 +1339,18 @@ class Gr00tN1d7:
             )
             if collect is not None:
                 collect[f"step{step}_action_enc"] = act_feat
-            # Persistent 64-row TILE sequence [state(1), act(40), zeros(23)]
+            # Keep the prefix, action rows and masked padding in a single tiled sequence.
             sa = t.concat([state_features, act_feat, self._zero_sa_pad], dim=1)
 
-            for blk in self.dit_blocks:
-                bi = blk["index"]
-                scale_p1, shift = blk["adaln"][step]
-                sn = t.add(
-                    t.multiply(
-                        self._layer_norm_exact(sa, eps=1e-5),
-                        t.typecast(scale_p1, t.float32)
-                        if scale_p1.dtype != t.float32
-                        else scale_p1,
-                    ),
-                    t.typecast(shift, t.float32) if shift.dtype != t.float32 else shift,
-                )
-                sn_in = sn if sn.dtype == self.dit_inter_dt else t.typecast(sn, self.dit_inter_dt)
-                if bi % 2 == 1:
-                    qkv = self._matmul(
-                        sn_in,
-                        blk["qkv_w"],
-                        blk["qkv_b"],
-                        fidelity=self.profile.dit_fidelity,
-                        hi_lo=False,
-                        out_dtype=t.bfloat16,
-                    )
-                    qkv4 = t.reshape(qkv, (1, 1, self.sa_pad, 3 * c.dit_padded_width))
-                    q64, k64_t, v64 = t.experimental.nlp_create_qkv_heads(
-                        qkv4,
-                        num_heads=c.dit_heads,
-                        num_kv_heads=c.dit_heads,
-                        transpose_k_heads=True,
-                        memory_config=t.DRAM_MEMORY_CONFIG,
-                    )
-                    a64 = self._sdpa_fast(
-                        q64, k64_t, v64, attn_scale, self.dit_sa_keep, self.profile.dit_fidelity
-                    )
-                else:
-                    q_lin = self._matmul(
-                        sn_in,
-                        blk["q_w"],
-                        blk["q_b"],
-                        fidelity=self.profile.dit_fidelity,
-                        hi_lo=False,
-                        out_dtype=t.bfloat16,
-                    )
-                    q4 = t.reshape(q_lin, (1, 1, self.sa_pad, c.dit_padded_width))
-                    q64, _, _ = t.experimental.nlp_create_qkv_heads(
-                        q4,
-                        self._dummy_dit_kv,
-                        num_heads=c.dit_heads,
-                        num_kv_heads=1,
-                        transpose_k_heads=False,
-                        memory_config=t.DRAM_MEMORY_CONFIG,
-                    )
-                    k_t, v = hoisted_kv[bi]
-                    keep = self.dit_non_img_keep if bi % 4 == 0 else self.dit_img_keep
-                    a64 = self._sdpa_fast(q64, k_t, v, attn_scale, keep, self.profile.dit_fidelity)
-                merged = t.reshape(
-                    t.experimental.nlp_concat_heads(
-                        t.typecast(a64, t.bfloat16), memory_config=t.DRAM_MEMORY_CONFIG
-                    ),
-                    (1, self.sa_pad, c.dit_padded_width),
-                )
-                sa = t.add(
-                    sa,
-                    self._matmul(
-                        merged,
-                        blk["o_w"],
-                        blk["o_b"],
-                        fidelity=self.profile.dit_fidelity,
-                        hi_lo=False,
-                        out_dtype=t.float32,
-                    ),
-                )
-                fn = self._layer_norm_exact(sa, eps=1e-5)
-                outlier = 12 <= bi <= 25
-                fc1_dt = t.float32 if outlier else self.dit_inter_dt
-                ff = ops.gelu_tanh(
-                    self._matmul(
-                        fn,
-                        blk["fc1_w"],
-                        blk["fc1_b"],
-                        fidelity=self.profile.dit_fidelity,
-                        hi_lo=outlier,
-                        out_dtype=fc1_dt,
-                    )
-                )
-                fc2_fid = (
-                    self.profile.dit_outlier_fc2_fidelity if outlier else self.profile.dit_fidelity
-                )
-                sa = t.add(
-                    sa,
-                    self._matmul(
-                        ff,
-                        blk["fc2_w"],
-                        blk["fc2_b"],
-                        fidelity=fc2_fid,
-                        hi_lo=outlier,
-                        out_dtype=t.float32,
-                    ),
-                )
-                if collect is not None and bi in (0, 7, 15, 23, 31):
-                    collect[f"step{step}_dit_{bi:02d}"] = sa[:, : self.sa_len, :]
-
-            out_scale_p1, out_shift = self.out_adaln[step]
-            sa_out = t.add(
-                t.multiply(self._layer_norm_exact(sa, eps=1e-6), out_scale_p1), out_shift
-            )
-            dit_out = self._matmul(
-                sa_out, self.proj_out_2_w, self.proj_out_2_b, fidelity="hifi4", hi_lo=True
-            )
+            dit_out = self._dit_step(sa, hoisted_kv, step, collect)
             dec_h = t.relu(
                 self._matmul(dit_out, emb["ad1_w"], emb["ad1_b"], fidelity="hifi4", hi_lo=True)
             )
-            pred_all_64 = self._matmul(
+            pred_rows = self._matmul(
                 dec_h, emb["ad2_w"], emb["ad2_b"], fidelity="hifi4", hi_lo=True
             )
-            pred_vel = t.slice(pred_all_64, [0, 1, 0], [1, 1 + c.action_horizon, c.max_action_dim])
+            first = self.sa_len - c.action_horizon
+            pred_vel = t.slice(pred_rows, [0, first, 0], [1, self.sa_len, c.max_action_dim])
             actions = euler_step_update(actions, pred_vel, c.num_inference_timesteps)
             if collect is not None:
                 collect[f"step{step}_dit_out"] = dit_out[:, : self.sa_len, :]
@@ -1353,7 +1369,7 @@ class Gr00tN1d7:
         collect_stages=False,
         backbone_features=None,
     ):
-        """Run GR00T-N1.7-3B on device with zero host reads when collect_stages=False."""
+        """Run the policy on device with optional intermediate tensors for comparison."""
         eid = self.default_eid if eid is None else eid
         self.cfg.validate_eid(eid)
         if eid not in self.embodiments:
@@ -1374,6 +1390,8 @@ class Gr00tN1d7:
         )
         if collect is not None:
             collect["state_features"] = state_features
+        if getattr(self, "future_tokens", None) is not None:
+            state_features = self.tt.concat([state_features, self.future_tokens], dim=1)
         actions = self._run_dit_euler(vl, state_features, init_noise, emb, collect)
         if collect is not None:
             return actions, collect
@@ -1400,3 +1418,7 @@ class Gr00tN1d7:
         if self._trace_id is not None:
             self.tt.release_trace(self.device, self._trace_id)
             self._trace_id = None
+
+
+class Gr00tN1d7(Gr00tPolicy):
+    """GR00T-N1.7-3B with the Qwen3-VL vision and language backbone."""
