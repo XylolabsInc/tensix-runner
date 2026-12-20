@@ -648,3 +648,70 @@ def test_device_fused_weights_and_odd_vocab(tmp_path, device, dense_reader):
         assert model.greedy_normed(h, 1) == [32]  # all real logits are negative
     finally:
         kernels.disable()
+
+
+@pytest.mark.parametrize("fmt", ["bfp4", "bfp8"])
+def test_hy_mt3_prefill_dispatch(monkeypatch, fmt):
+    """Send all 512 rows of each projection to the launcher's own blocking planner."""
+    calls = []
+    t = SimpleNamespace(
+        bfloat4_b="bfp4",
+        bfloat8_b="bfp8",
+        bfloat16=torch.bfloat16,
+        float32=torch.float32,
+        DRAM_MEMORY_CONFIG="dram",
+        deallocate=lambda x: None,
+        reshape=lambda x, shape, padded: x.reshape(shape),
+        add=torch.add,
+        typecast=lambda x, dtype: x.to(dtype),
+    )
+
+    def pack(dev, w, dtype, glu_up=None):
+        assert dtype == fmt
+        if glu_up is not None:
+            assert glu_up.shape == w.shape
+        return {"w": w, "glu": glu_up is not None}
+
+    def dispatch(x, packed, *, fidelity, memory_config, glu_act=None, **kw):
+        n, k = packed["w"].shape
+        assert x.shape == (1, 1, 512, k)
+        assert memory_config == "dram" and fidelity == "hifi4"
+        assert packed["glu"] == (glu_act == 0)
+        assert "cpb" not in kw and "prefill_cpb" not in kw
+        calls.append((k, n, packed["glu"]))
+        return x.new_empty(1, 1, 512, n)
+
+    launcher = SimpleNamespace(pack_weight=pack, matmul=dispatch)
+    monkeypatch.setitem(sys.modules, "ttnn", t)
+    monkeypatch.setattr(kernels, "enabled", lambda: True)
+    monkeypatch.setattr(kernels, "fast_linear_mod", lambda: launcher)
+    monkeypatch.setattr(ops, "rms_norm", lambda x, w, eps: x)
+    monkeypatch.setattr(ops, "split_qkv", lambda x, h, kv: x.split((2048, 512, 512), dim=-1))
+    monkeypatch.setattr(ops, "join_heads", lambda x: x)
+    layer = hunyuan.HunyuanLayer.__new__(hunyuan.HunyuanLayer)
+    layer.model = SimpleNamespace(
+        cfg=SimpleNamespace(heads=16, kv_heads=4, eps=1e-6, residual_multiplier=1.0)
+    )
+    layer.attn_norm = layer.mlp_norm = layer.attn_scale = layer.mlp_scale = None
+    layer._rotate_qk = lambda q, k, *args: (q, k)
+    layer._prefill_attention = lambda q, k, v: q
+    layer.qkv_fmt = layer.o_fmt = fmt
+    dev = object()
+    with torch.device("meta"):
+        layer.wqkv = ops.matrix(dev, torch.empty(3072, 2048), fmt)
+        layer.wo = ops.matrix(dev, torch.empty(2048, 2048), fmt)
+        layer.mlp = ops.SwiGLU(
+            dev,
+            torch.empty(6144, 2048),
+            torch.empty(6144, 2048),
+            torch.empty(2048, 6144),
+            (fmt,) * 3,
+        )
+        x = torch.empty(1, 1, 512, 2048, dtype=torch.bfloat16)
+        assert layer.prefill(x, None, None).shape == x.shape
+    assert calls == [
+        (2048, 3072, False),
+        (2048, 2048, False),
+        (2048, 6144, True),
+        (6144, 2048, False),
+    ]
