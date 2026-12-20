@@ -95,6 +95,28 @@ pytest                               # host tests; device tests need ttnn and a 
 TENSIX_RUNNER_EXPORT=exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 TENSIX_RUNNER_LAYERS=all pytest -m export
 ```
 
+## Quickstart for Agents
+
+Non-interactive setup and verification loop (no Tenstorrent card required with `ttsim`; see [AGENTS.md](AGENTS.md)):
+
+```sh
+# 1. Bootstrap Python 3.12 venv + ttnn 0.83.0 + SFPI 7.96.0 (+ Blackhole ttsim)
+scripts/install.sh --ttsim bh
+source .venv/bin/activate
+source scripts/ttsim.sh bh
+
+# 2. Verify host tests, linter, and simulator device info
+pytest
+ruff check .
+tensix-runner info
+
+# 3. Validate a model export against transformers (pass --kernels ../tensix-kernels if enabled)
+tensix-runner pcc exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --greedy 8
+```
+
+- Run host `pytest` and `ruff check .` after any Python edit; export checks (`pytest -m export` / `tensix-runner pcc`) require `ttnn` plus a card or `ttsim`.
+- Only one process may hold a Tenstorrent chip at a time; inspect active device holders (`tt-smi`) before launching hardware runs.
+
 ## License
 
 Apache 2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)). Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. Each export carries its base model's license.
