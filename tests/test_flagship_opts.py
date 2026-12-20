@@ -507,3 +507,42 @@ def test_opt8_qwen3vl_dense_l1_and_tok_ring(monkeypatch):
     assert Qwen3._dense_l1_decode is True
     assert Qwen3VL._dense_l1_decode is True
 
+
+def test_opt9_minicpm5_l1_decode_residuals_and_moe_mc(monkeypatch):
+    from tensix_runner.models.minicpm5 import MiniCPM5, MiniCPM5Layer
+    from tensix_runner.models.minicpm5_moe import SparseMLP
+    from tensix_runner.models.qwen3 import Qwen3
+
+    calls = []
+    _install_fake_ttnn(monkeypatch, calls)
+    monkeypatch.setattr(kernels, "enabled", lambda: True)
+    monkeypatch.setattr(ops, "rows", lambda t, n: t)
+
+    assert MiniCPM5Layer._l1_input_norm is True
+    seen = {}
+    monkeypatch.setattr(
+        Qwen3,
+        "_decode_layers",
+        lambda self, x, cur, idx, users=1: seen.update(x=x, users=users) or x,
+    )
+    m = object.__new__(MiniCPM5)
+    out = m._decode_layers(_FakeTensor("tok_dram", mc="DRAM"), "cur", "idx", users=1)
+    assert out._mc == "L1"
+    assert ("to_mc", "tok_dram", "L1") in calls
+    assert ("dealloc", "tok_dram") in calls
+
+    mlp = object.__new__(SparseMLP)
+    mlp.kernel = True
+    mlp.select = lambda block: ("ids", "w")
+    mlp.experts = lambda block, ids, w, *, mc=None: (
+        calls.append(("experts", mc)) or _FakeTensor("routed", mc=mc)
+    )
+    mlp.shared = lambda x, *, residual=None, mc=None: (
+        calls.append(("shared", mc, getattr(residual, "tag", None))) or _FakeTensor("shared", mc=mc)
+    )
+    res_out = mlp(_FakeTensor("h_l1", shape=(1, 1, 1, 64), mc="L1"), residual=_FakeTensor("res", mc="L1"), mc="L1")
+    assert res_out.tag == "add(routed,shared)"
+    assert ("experts", "L1") in calls
+    assert ("shared", "L1", "res") in calls
+
+

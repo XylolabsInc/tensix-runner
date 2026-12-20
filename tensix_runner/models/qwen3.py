@@ -283,7 +283,11 @@ class Qwen3Layer:
             qkv = self._project_qkv(h_pre, decode=True)
             ttnn.deallocate(h_pre)
         else:
-            if users == 1 and isinstance(self.wqkv, kernels.Weight) and type(self) is Qwen3Layer:
+            if (
+                users == 1
+                and isinstance(self.wqkv, kernels.Weight)
+                and (type(self) is Qwen3Layer or type(self).__dict__.get("_l1_input_norm", False))
+            ):
                 h = ops.rows(ops.rms_norm(x, self.attn_norm, c.eps, ttnn.L1_MEMORY_CONFIG), 1)
             else:
                 h = ops.rows(self._input_norm(x), users)

@@ -236,7 +236,7 @@ class KernelExperts:
         )
         return ids, w
 
-    def __call__(self, x, ids, w):
+    def __call__(self, x, ids, w, *, mc=None):
         """x [1, 1, R, dim] (R <= 32) and moe8's ids and weights: the routed sum [1, 1, R, dim]."""
         import ttnn
 
@@ -293,7 +293,7 @@ class KernelExperts:
                     ring=2,
                     fidelity=fast_fid,
                     compact=True,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    memory_config=mc if mc is not None else ttnn.DRAM_MEMORY_CONFIG,
                 )
                 ttnn.deallocate(h)
                 return out
@@ -352,8 +352,10 @@ class SparseMLP:
             return self.experts.route(logits)
         return route(logits, self.bias, self.cfg)
 
-    def _routed(self, x):
+    def _routed(self, x, *, mc=None):
         ids, w = self.select(x)
+        if self.kernel:
+            return self.experts(x, ids, w, mc=mc)
         return self.experts(x, ids, w)
 
     def __call__(self, x, *, residual=None, mc=None):
@@ -365,9 +367,9 @@ class SparseMLP:
         for start in range(0, n, TILE):
             rows = min(TILE, n - start)
             block = x if rows == n else ttnn.slice(x, [0, 0, start, 0], [1, 1, start + rows, width])
-            blocks.append(ops.rows(self._routed(block), rows))
+            blocks.append(ops.rows(self._routed(block, mc=(mc if rows == 1 else None)), rows))
         routed = blocks[0] if len(blocks) == 1 else ttnn.concat(blocks, dim=2)
-        shared = ops.rows(self.shared(x, residual=residual), n)
+        shared = ops.rows(self.shared(x, residual=residual, mc=mc), n)
         out = ttnn.add(routed, shared, **({"memory_config": mc} if mc is not None else {}))
         ttnn.deallocate(shared)
         ttnn.deallocate(routed)

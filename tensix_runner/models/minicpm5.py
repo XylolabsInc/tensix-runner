@@ -287,6 +287,8 @@ def require_capacity(device, export, c, layers, head, max_seq):
 class MiniCPM5Layer(Qwen3Layer):
     """Qwen3's decoder layer with the output gate, without q/k norms, and a dense or sparse MLP."""
 
+    _l1_input_norm = True
+
     def __init__(self, model, i):
         ex, dev, c = model.export, model.device, model.cfg
         self.model, self.i = model, i
@@ -368,6 +370,20 @@ class MiniCPM5(Qwen3):
         require_capacity(device, export, c, ids, head, max_seq)
         self._load(export, device, max_seq, ids, head, trace, c, inv=c.inv_freq(max_seq))
         self._ranks = {}
+
+    def _decode_layers(self, x, cur, idx, users=1):
+        import ttnn
+
+        if (
+            users == 1
+            and kernels.enabled()
+            and hasattr(ttnn, "to_memory_config")
+            and hasattr(ttnn, "L1_MEMORY_CONFIG")
+        ):
+            x_l1 = ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG)
+            ttnn.deallocate(x)
+            x = x_l1
+        return super()._decode_layers(x, cur, idx, users=users)
 
     def _load_head(self):
         """The head as a fast_linear or ttnn matrix at its format: greedy and sampling both read
