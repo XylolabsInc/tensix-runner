@@ -394,6 +394,7 @@ class Qwen3Layer:
         if (
             users == 1
             and kernels.enabled()
+            and type(self)._decode_attention is Qwen3Layer._decode_attention
             and type(self.kv) is PagedKV
             and lkv >= 1
             and lh % lkv == 0

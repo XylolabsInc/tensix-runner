@@ -123,16 +123,16 @@ def test_qwen2_export_configs(
     assert FAMILIES[ex.model_type] == "qwen2"
     assert not ex.tied and ex.head_name == HEAD and ex.head_format == "bf16"
     assert [ex.formats[0, p] for p in PROJECTIONS] == formats(size, folder)
+    cfg = Qwen2Config(ex.text_config)
+    assert (cfg.dim, cfg.intermediate, cfg.layers, cfg.heads, cfg.kv_heads) == SHAPES[size]
+    assert cfg.head_dim == 128 and cfg.vocab == 152064
+    assert (cfg.q_width, cfg.kv_width) == (cfg.dim, 128 * cfg.kv_heads)
+    assert cfg.eps == eps and cfg.theta == theta and cfg.max_position_embeddings == limit
+    assert cfg.rope_scaling is None and not cfg.qk_norm
     if variant == "1m":
-        with pytest.raises(NotImplementedError, match="dual_chunk_attention_config"):
-            load(ex, None, max_seq=32, layers=[0], head=False)
+        assert cfg.dca.stride == 253952 and cfg.dca.groups(limit) == 4
     else:
-        cfg = Qwen2Config(ex.text_config)
-        assert (cfg.dim, cfg.intermediate, cfg.layers, cfg.heads, cfg.kv_heads) == SHAPES[size]
-        assert cfg.head_dim == 128 and cfg.vocab == 152064
-        assert (cfg.q_width, cfg.kv_width) == (cfg.dim, 128 * cfg.kv_heads)
-        assert cfg.eps == eps and cfg.theta == theta and cfg.max_position_embeddings == limit
-        assert cfg.rope_scaling is None and not cfg.qk_norm
+        assert cfg.dca is None
 
 
 @pytest.fixture
@@ -183,8 +183,19 @@ def stub_ttnn(monkeypatch):
     return ttnn
 
 
-def test_qwen2_loads_stored_biases(stub_export, stub_ttnn, monkeypatch):
+@pytest.mark.parametrize("long_config", [False, True])
+def test_qwen2_loads_stored_biases(stub_export, stub_ttnn, monkeypatch, long_config):
     ex, tensors = stub_export
+    if long_config:
+        ex.text_config.update(
+            max_position_embeddings=1010000,
+            rope_theta=1e7,
+            dual_chunk_attention_config={
+                "chunk_size": 262144,
+                "local_size": 8192,
+                "original_max_position_embeddings": 262144,
+            },
+        )
     dev = MagicMock()
     dev.compute_with_storage_grid_size.return_value = SimpleNamespace(x=1, y=1)
     ttnn = stub_ttnn
@@ -196,6 +207,7 @@ def test_qwen2_loads_stored_biases(stub_export, stub_ttnn, monkeypatch):
     model = load(ex, dev, max_seq=32)
     assert isinstance(model, Qwen2)
     layer = model.layers[0]
+    assert type(layer) is qwen2.Qwen2Layer
     names = [call.args[0] for call in ex.get.call_args_list]
     assert {name for name in names if name.endswith(".bias")} == {
         LAYER + p + ".bias" for p in PROJECTIONS[:3]
@@ -522,3 +534,35 @@ def test_qwen2_device_bias_broadcast(device, stub_export):
         )
         got = ttnn.to_torch(layer._project_qkv(x, decode=rows == 1)).reshape(rows, -1)
         assert torch.equal(got.view(torch.int16), bias.repeat(rows, 1).view(torch.int16))
+
+
+@pytest.mark.parametrize("size", [7, 14])
+@pytest.mark.parametrize("limit", [262144, 262176, 1009984])
+def test_qwen2_dca_load_boundary(stub_export, stub_ttnn, monkeypatch, size, limit):
+    ex, _ = stub_export
+    ex.text_config = config(size, eps=1e-5, theta=1e7, limit=1010000)
+    ex.text_config["dual_chunk_attention_config"] = {
+        "chunk_size": 262144,
+        "local_size": 8192,
+        "original_max_position_embeddings": 262144,
+    }
+    cfg = Qwen2Config(ex.text_config)
+    resident = qwen2._resident_bytes(ex, cfg, [0], limit, False)
+    view = stub_ttnn.get_memory_view.return_value
+    view.num_banks = 1
+    view.total_bytes_free_per_bank = resident
+    init = MagicMock()
+    monkeypatch.setattr(Qwen2, "_load", init)
+    monkeypatch.setattr(qwen2, "info", lambda dev: SimpleNamespace(arch="blackhole"))
+    if limit > 262144:
+        extra = cfg.dca.workspace_bytes(cfg, limit)
+        view.total_bytes_free_per_bank += extra - 1
+        with pytest.raises(MemoryError, match="DCA workspace"):
+            load(ex, None, layers=[0], head=False, max_seq=limit)
+        init.assert_not_called()
+        view.total_bytes_free_per_bank += 1
+    model = load(ex, None, layers=[0], head=False, max_seq=limit)
+    assert (model._layer_type is qwen2._DualChunkLayer) == (limit > 262144)
+    init.assert_called_once()
+    with pytest.raises(ValueError, match="max_seq=1010016"):
+        load(ex, None, layers=[0], head=False, max_seq=1010016)

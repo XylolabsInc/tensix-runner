@@ -5,7 +5,7 @@
 The export supplies one format per matrix and BF16 Q/K/V biases. The biased projection and
 untied BF16 head use stock TT-NN, including when the other projections use the dense reader.
 At 2048 positions, the BFP4 and BFP8 tensor payloads fit 7B on Blackhole or Wormhole and 14B
-on Blackhole. The 14B model requires Blackhole. Dual-chunk attention is unsupported.
+on Blackhole. The 14B model requires Blackhole. Qwen2.5-1M uses dense Dual Chunk Attention.
 """
 
 import errno
@@ -17,6 +17,7 @@ from safetensors import SafetensorError
 from .. import ops
 from ..device import info
 from ..export import ExportError
+from . import qwen2_dca as dca
 from .qwen3 import TILE, Config, Qwen3, Qwen3Layer
 
 _QKV = tuple(f"self_attn.{role}_proj" for role in "qkv")
@@ -27,8 +28,7 @@ class Qwen2Config(Config):
     """Normalize the dense Qwen2 config and check the attention and RoPE layout."""
 
     def __init__(self, tc):
-        if tc.get("dual_chunk_attention_config") is not None:
-            raise NotImplementedError("Qwen2 does not support dual_chunk_attention_config")
+        self.dca = dca.DualChunk.parse(tc.get("dual_chunk_attention_config"))
         for key in ("use_sliding_window", "use_mrope", "o_proj_bias", "mlp_bias", "lm_head_bias"):
             if tc.get(key):
                 raise NotImplementedError(f"Qwen2 does not support {key}")
@@ -113,7 +113,11 @@ def _resident_bytes(export, config, layers, max_seq, head):
     norm = 2 * c.dim
     bias = 2 * TILE * (c.q_width + 2 * c.kv_width)
     cache = 4 * max_seq * c.kv_width + 4 * (max_seq // TILE)
-    total = 8 * max_seq * c.head_dim + len(layers) * (2 * norm + bias + cache)
+    if c.dca and max_seq > c.dca.chunk_size:
+        rope = (4 * (c.dca.chunk_size + 1) + 2 * max_seq) * c.head_dim
+    else:
+        rope = 8 * max_seq * c.head_dim
+    total = rope + len(layers) * (2 * norm + bias + cache)
     if head:
         total += 4 * c.vocab * c.dim + norm
     for i in layers:
@@ -148,6 +152,7 @@ class Qwen2Layer(Qwen3Layer):
 
     def _load_qkv(self, prefix, fmt):
         import ttnn
+
         from ..device import chips
 
         ex, dev, c = self.model.export, self.model.device, self.model.cfg
@@ -196,6 +201,7 @@ class Qwen2Layer(Qwen3Layer):
 
     def _project_qkv(self, x, decode=False):
         import ttnn
+
         from ..device import chips
 
         dev = self.model.device
@@ -216,6 +222,37 @@ class Qwen2Layer(Qwen3Layer):
             )
         return y
 
+    def prefill_block(self, x, cos, sin, *, start=0):
+        qkv = self._project_qkv(self._input_norm(x))
+        q, k, v = ops.split_qkv(qkv, self.local_heads, self.local_kv_heads)
+        del qkv
+        q, k = self._rotate_qk(q, k, cos, sin, False)
+        a = dca.attend(self.model, self.kv, q, k, v, start=start)
+        del q, k, v
+        return self._rest(x, ops.join_heads(a))
+
+
+class _DualChunkLayer(Qwen2Layer):
+    """Keep the original projection, cache layout and residual path."""
+
+    def _rotate_qk(self, q, k, cos, sin, decode):
+        import ttnn
+
+        key = self._rotate(k, cos[0], sin[0], decode)
+        queries = []
+        for c, s in zip(cos[1:], sin[1:], strict=True):
+            part = self._rotate(q, c, s, decode)
+            if decode:
+                part = ttnn.sharded_to_interleaved(part, ttnn.DRAM_MEMORY_CONFIG)
+            queries.append(part)
+        return (queries[0] if len(queries) == 1 else ttnn.concat(queries, dim=3)), key
+
+    def prefill(self, x, cos, sin):
+        return self.prefill_block(x, cos, sin)
+
+    def _decode_attention(self, q, k, v, pos, users):
+        return dca.attend(self.model, self.kv, q, k, v, pos=pos, users=users)
+
 
 class Qwen2(Qwen3):
     """One sequence and one chip, with a DRAM capacity check for the selected cache and weights."""
@@ -233,6 +270,11 @@ class Qwen2(Qwen3):
                 f"Qwen2 max_seq={max_seq}: expected a positive multiple of {TILE} "
                 f"up to {c.max_position_embeddings}"
             )
+        self._dual_chunk = c.dca is not None and max_seq > c.dca.chunk_size
+        if self._dual_chunk:
+            if c.dca.groups(max_seq) * c.head_dim > 512:
+                raise ValueError(f"Qwen2 max_seq={max_seq} exceeds the 512-wide DCA head limit")
+            self._layer_type = _DualChunkLayer
         ids = range(c.layers) if layers is None else tuple(dict.fromkeys(layers))
         named_head = export.head_name if head else export.manifest.get("lm_head_tensor")
         _check_biases(export, named_head)
@@ -249,6 +291,13 @@ class Qwen2(Qwen3):
                 f"Qwen2 max_seq={max_seq}: {resident} bytes of resident tensors exceed "
                 f"{free} bytes of free DRAM on {info(device)}"
             )
+        if self._dual_chunk and ids:
+            workspace = c.dca.workspace_bytes(c, max_seq)
+            if resident + workspace > free:
+                raise MemoryError(
+                    f"Qwen2 max_seq={max_seq}: {resident} resident + {workspace} DCA workspace "
+                    f"bytes exceed {free} bytes of free DRAM"
+                )
         if c.dim == 5120 and info(device).arch != "blackhole":
             raise NotImplementedError("Qwen2.5-14B requires Blackhole")
         try:
@@ -262,6 +311,69 @@ class Qwen2(Qwen3):
             ):
                 raise MemoryError(f"Qwen2 allocation at max_seq={max_seq}: {exc}") from exc
             raise
+
+    def _load_rope(self, inv):
+        if self._dual_chunk:
+            return dca.DualChunkRope(self.device, self.cfg, self.max_seq)
+        return super()._load_rope(inv)
+
+    def position(self, pos, device=True, *, rope_pos=None):
+        if not 0 <= pos < self.max_seq:
+            raise ValueError(f"Qwen2 position {pos} outside max_seq={self.max_seq}")
+        if not self._dual_chunk:
+            return super().position(pos, device=device, rope_pos=rope_pos)
+        if rope_pos is not None and rope_pos != pos:
+            raise ValueError("Qwen2 dual-chunk positions must match their KV rows")
+        return self._positions(pos, 1, device)
+
+    def _positions(self, start, n, device):
+        import ttnn
+
+        idx = self.rope.positions(start, n, device=device)
+        cur = ttnn.from_torch(
+            torch.arange(start, start + n, dtype=torch.int32),
+            dtype=ttnn.int32,
+            device=self.device if device else None,
+        )
+        return cur, idx
+
+    def verify(self, tokens, pos):
+        n = len(tokens)
+        if not 1 <= n <= TILE or pos < 0 or pos + n > self.max_seq:
+            raise ValueError(f"Qwen2 verify {n} rows at {pos} outside max_seq={self.max_seq}")
+        if not self._dual_chunk:
+            return super().verify(tokens, pos)
+        cur, idx = self._positions(pos, n, True)
+        x = self._decode_layers(self.embed(self.ids(tokens), rows=n), cur, idx, n)
+        return self.greedy(x, n), x
+
+    def check_prefill(self, i, x, tokens):
+        if not self._dual_chunk:
+            return super().check_prefill(i, x, tokens)
+        return self.layers[i].prefill(x, *self.rope.prefill(0, x.shape[-2], len(tokens)))
+
+    def prefill(self, tokens):
+        if not 0 < len(tokens) <= self.max_seq:
+            raise ValueError(f"Qwen2 prompt length {len(tokens)} outside max_seq={self.max_seq}")
+        if not self._dual_chunk and (self.cfg.dca is None or len(tokens) <= dca.PREFILL_ROWS):
+            return super().prefill(tokens)
+
+        import ttnn
+
+        self.release_trace()
+        for start in range(0, len(tokens), dca.PREFILL_ROWS):
+            block = tokens[start : start + dca.PREFILL_ROWS]
+            x = self.embed(self.ids(block))
+            if self._dual_chunk:
+                rotary = self.rope.prefill(start, x.shape[-2], len(tokens))
+            else:
+                rotary = self.rope.prefill(start, x.shape[-2])
+            for i in sorted(self.layers):
+                x = self.layers[i].prefill_block(x, *rotary, start=start)
+            if start + len(block) == len(tokens):
+                row = x[:, :, len(block) - 1 : len(block), :]
+                return self.greedy(row, 1)[0]
+            ttnn.deallocate(x)
 
     def _load_head(self):
         ex = self.export
