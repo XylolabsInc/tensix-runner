@@ -18,10 +18,10 @@ def dtype(fmt):
 
 
 def pack(w, fmt):
-    """A PyTorch [out, in] weight as a host ttnn tensor [in, out] in tile layout at fmt."""
+    """A PyTorch [..., out, in] weight as a host ttnn tensor [..., in, out] in tile layout at fmt."""
     import ttnn
 
-    return ttnn.as_tensor(w.T.contiguous(), dtype=dtype(fmt), layout=ttnn.TILE_LAYOUT)
+    return ttnn.as_tensor(w.mT.contiguous(), dtype=dtype(fmt), layout=ttnn.TILE_LAYOUT)
 
 
 def unpack(t):
@@ -33,10 +33,10 @@ def unpack(t):
 
 def check(w, fmt, device=None):
     """Whether w packs at fmt without moving a value: pack, (with device) write to DRAM and read
-    back, unpack, and compare bit for bit with the stored values in the [in, out] layout."""
+    back, unpack, and compare bit for bit with the stored values in the [..., in, out] layout."""
     import ttnn
 
     t = pack(w, fmt)
     if device is not None:
         t = ttnn.from_device(ttnn.to_device(t, device, memory_config=ttnn.DRAM_MEMORY_CONFIG))
-    return torch.equal(unpack(t), w.T.float())
+    return torch.equal(unpack(t), w.mT.float())

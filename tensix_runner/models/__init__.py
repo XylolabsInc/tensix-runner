@@ -61,6 +61,7 @@ FAMILIES = {
     "modernvbertr2_granite_naflex_qformer": "granite_vision",
     "muse_glimmer": "muse_glimmer",
     "muse_glimmer_text": "muse_glimmer",
+    "mixtral": "mixtral",
 }
 
 
@@ -75,6 +76,7 @@ def check_modes(export, *, trace=False, speculative=False):
         "lfm3",
         "muse_glimmer",
         "muse_glimmer_text",
+        "mixtral",
     ):
         raise NotImplementedError(f"{export.model_type}: speculative decode and MTP")
     if (trace or speculative) and getattr(export, "model_type", None) == "chronos3":
@@ -279,6 +281,10 @@ def load(export, device, **kw):
         from .muse_glimmer import MuseGlimmer
 
         return MuseGlimmer(export, device, **kw)
+    if family == "mixtral":
+        from .mixtral import Mixtral
+
+        return Mixtral(export, device, **kw)
     if family == "inkling2_loop":
         # The export loader, the matrix checks and the host building blocks exist; the device
         # forward (prefill and decode) does not yet.

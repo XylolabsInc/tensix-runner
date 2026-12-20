@@ -325,7 +325,7 @@ def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
     gpt_oss = model_type == "gpt_oss"
     qwen4_moe = getattr(export, "is_qwen4_moe", False)
     minicpm5 = model_type == "minicpm5_moe"
-    if gpt_oss or qwen4_moe or minicpm5:
+    if gpt_oss or qwen4_moe or minicpm5 or model_type == "mixtral":
         kw.update(attn_implementation="eager", experts_implementation="eager")
     if layers and minicpm5:
         # Later decoder blocks cannot affect the selected layers' inputs or outputs.

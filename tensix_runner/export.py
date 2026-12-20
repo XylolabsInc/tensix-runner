@@ -157,6 +157,7 @@ class Export:
                         "minicpm5_moe",
                         "gigachat4",
                         "maxwell_moe",
+                        "mixtral",
                     )
                     or self.speech
                     or (

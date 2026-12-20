@@ -34,9 +34,9 @@ def bfp(x, mant_bits, block=16):
 
 
 def on_grid(w, fmt):
-    """Whether a PyTorch [out, in] weight already lies on fmt's grid ("bf16", "bfp8" or "bfp4") in
-    TT-NN's [in, out] layout, so that packing it changes no value."""
+    """Whether a PyTorch [..., out, in] weight already lies on fmt's grid ("bf16", "bfp8" or "bfp4") in
+    TT-NN's [..., in, out] layout, so that packing it changes no value."""
     if fmt == "bf16":
         return torch.equal(w.float().bfloat16().float(), w.float())
-    t = w.float().T.contiguous()
+    t = w.float().mT.contiguous()
     return torch.equal(bfp(t, MANTISSA_BITS[fmt]), t)
