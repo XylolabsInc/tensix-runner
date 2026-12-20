@@ -732,6 +732,13 @@ class Export:
                 return {key: saved[name] for key, name in self._projections.items()}
 
         def grid(name):
+            if (
+                self.records is not None
+                and not self.unpacks_records
+                and name in self.records
+                and self.records[name].get("orientation") == "transposed"
+            ):
+                return self.records[name]["format"]
             w = self.get(name)
             if w.dtype != torch.bfloat16 and not on_grid(w, "bf16"):
                 raise ExportError(f"{self.root}: {name} has values outside the BF16 grid")

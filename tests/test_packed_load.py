@@ -194,10 +194,17 @@ def test_hunyuan(tmp_path, monkeypatch, variant, index):
     monkeypatch.setenv("TENSIX_RUNNER_CACHE_DIR", str(tmp_path / "cache"))
     root = hunyuan_checkpoint(tmp_path / "src", variant, index=index, declared=True)[0]
     out, _ = assert_twin(root, tmp_path)
-    # Without quant4.json the formats come from the grids of the decoded projections.
+    # Without quant4.json the formats come from tensix_pack.json records without decoding shards.
     (root / "quant4.json").unlink()
     (out / "quant4.json").unlink()
-    assert Export(out).formats == Export(root).formats
+    expected_formats = Export(root).formats
+    packed_ex = Export(out)
+    monkeypatch.setattr(
+        packed_ex,
+        "get",
+        lambda name: (_ for _ in ()).throw(AssertionError(f"decoded packed tensor {name}")),
+    )
+    assert packed_ex.formats == expected_formats
 
 
 def test_nemotron_h(small_export, tmp_path):  # noqa: F811
