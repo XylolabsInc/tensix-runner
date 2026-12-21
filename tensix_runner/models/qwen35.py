@@ -28,7 +28,7 @@ import os
 import torch
 
 from .. import kernels, ops
-from ..device import info
+from ..device import info, planned_decode, prepare_decode
 from ..kv import PagedKV
 from ..rope import HfRope, inv_freq
 from .qwen3 import TILE, head_for
@@ -1347,6 +1347,9 @@ class Qwen35:
             else:
                 self.head, self.khead = head_for(self, ex, device)
 
+        if trace or kernels.enabled():
+            self._decode_plan = prepare_decode(self)
+
     def offset_norm(self, w):
         """The 1 + stored weight used by the layer, q/k and final RMSNorms."""
         if not self.cfg.moe:
@@ -1559,6 +1562,7 @@ class Qwen35:
                     return False
         return True
 
+    @planned_decode
     def _decode_step(self, ids, cur, idx):
         """One decode step with fused 1-chip dense_add_rmsnorm or TP2 reduce2_add_rmsnorm."""
         import ttnn

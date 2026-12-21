@@ -10,6 +10,7 @@ import math
 import torch
 
 from .. import kernels, ops
+from ..device import planned_decode, prepare_decode
 from ..rope import HfRope
 from .glm47_export import KV_A, Q_B, TILE, require_capacity
 from .glm47_moe import SparseMLP, load_glu
@@ -191,14 +192,21 @@ class Layer:
 
         c = self.cfg
         n = x.shape[-2]
-        h = ops.rows(ops.rms_norm(x, self.attn_norm, c.eps), n)
-        q_latent = ops.rows(ops.rms_norm(ops.linear(h, self.q_a), self.q_norm, 1e-6), n)
+        # The two low-rank projections consume the same normalized decode row.
+        # Keep their inputs and the normalized query local until the head split.
+        local = decode and n == 1 and isinstance(self.q_a, kernels.Weight)
+        kw = {"mc": ttnn.L1_MEMORY_CONFIG} if local else {}
+        h = ops.rows(ops.rms_norm(x, self.attn_norm, c.eps, **kw), n)
+        q_low = ops.linear(h, self.q_a, **kw)
+        q_latent = ops.rows(ops.rms_norm(q_low, self.q_norm, 1e-6, **kw), n)
+        del q_low
         if getattr(self, "head_sharded", False) and isinstance(self.q_b, kernels.Weight):
             q_flat = ops.rows(self.q_b(q_latent, "hifi4", ttnn.DRAM_MEMORY_CONFIG), n)
         else:
             q_flat = ops.rows(ops.linear(q_latent, self.q_b), n)
         q = heads(q_flat, getattr(self, "local_heads", c.heads), c.head_dim, decode)
-        kv = ops.rows(ops.linear(h, self.kv_a), n)
+        kv = ops.rows(ops.linear(h, self.kv_a, **kw), n)
+        del h, q_latent
         latent = ops.rows(ops.rms_norm(columns(kv, 0, c.kv_rank), self.kv_norm, 1e-6), n)
 
         def rotate(t):
@@ -359,10 +367,12 @@ class Layer:
                 return self.mlp(h, valid, decode, residual=residual)
             return ttnn.add(residual, ops.rows(self.mlp(h, valid, decode), n))
         if decode and n == 1 and isinstance(self.o_proj, kernels.Weight):
-            residual = ops.linear(o, self.o_proj, residual=x)
+            l1 = ttnn.L1_MEMORY_CONFIG
+            residual = ops.linear(o, self.o_proj, mc=l1, residual=x)
+            h = ops.rows(ops.rms_norm(residual, self.mlp_norm, self.cfg.eps, mc=l1), n)
         else:
             residual = ttnn.add(x, ops.rows(ops.linear(o, self.o_proj), n))
-        h = ops.rows(ops.rms_norm(residual, self.mlp_norm, self.cfg.eps), n)
+            h = ops.rows(ops.rms_norm(residual, self.mlp_norm, self.cfg.eps), n)
         if isinstance(self.mlp, SparseMLP):
             return self.mlp(h, valid, decode, residual=residual)
         return ttnn.add(residual, ops.rows(self.mlp(h, valid, decode), n))
@@ -415,6 +425,9 @@ class Glm47(Qwen3):
             else:
                 self.head = ops.matrix(device, w, export.head_format, kernel=False)
 
+        if trace or kernels.enabled():
+            self._decode_plan = prepare_decode(self)
+
     def check_prefill(self, i, x, tokens):
         return self.layers[i].prefill(x, *self.rope.prefill(0, x.shape[-2]), len(tokens))
 
@@ -442,6 +455,7 @@ class Glm47(Qwen3):
             x = layer.decode(x, cos, sin, cur)
         return x
 
+    @planned_decode
     def decode_layers(self, x, pos):
         cur, idx = self.position(pos)
         cos, sin = self.rope.decode(idx, self.rope_shard)
@@ -449,6 +463,7 @@ class Glm47(Qwen3):
             x = layer.decode(x, cos, sin, cur, pos)
         return x
 
+    @planned_decode
     def decode(self, token, pos):
         if self.trace:
             return self.decode_traced(token, pos)

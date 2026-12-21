@@ -16,6 +16,7 @@ it accumulates in fp32 where ttnn.linear here accumulates in bf16, so it is the 
 import inspect
 import os
 import sys
+from functools import cache
 from pathlib import Path
 
 HEAD_ROWS = 8  # the head's rows a call (rows * k <= 64 per core, with k = 8)
@@ -105,6 +106,8 @@ def enable(path=None):
         sys.path.insert(0, str(gdn_dir))
     from dense_reader import linear as dr
 
+    _dense_launchers.cache_clear()
+    _dense_launchers(root)
     _STATE.update(dr=dr, path=root)
     return True
 
@@ -118,14 +121,26 @@ def enabled():
     return _STATE["dr"] is not None
 
 
+@cache
+def _dense_launchers(root):
+    return frozenset(
+        name
+        for name in ("fast_linear", "fast_rmsnorm")
+        if (root / "dense_reader" / f"{name}.py").is_file()
+    )
 
 
+def decode_scope():
+    """Resolve the kernel checkout's per-step budget binding at model load."""
+    from contextlib import nullcontext
+
+    return _STATE["dr"].dev.decode_l1 if enabled() else nullcontext
 
 
 def fast_linear_mod():
     """Return dense_reader.fast_linear when enabled and available, else None."""
     root = _STATE["path"]
-    if root is None or not (root / "dense_reader" / "fast_linear.py").is_file():
+    if root is None or "fast_linear" not in _dense_launchers(root):
         return None
     if os.environ.get("TENSIX_FAST_LINEAR", "1") == "0":
         return None
@@ -137,7 +152,7 @@ def fast_linear_mod():
 def fast_rmsnorm_mod():
     """Return dense_reader.fast_rmsnorm when enabled and available, else None."""
     root = _STATE["path"]
-    if root is None or not (root / "dense_reader" / "fast_rmsnorm.py").is_file():
+    if root is None or "fast_rmsnorm" not in _dense_launchers(root):
         return None
     if os.environ.get("TENSIX_FAST_RMSNORM", "1") == "0":
         return None

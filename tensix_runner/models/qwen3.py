@@ -26,6 +26,7 @@ from types import MappingProxyType
 import torch
 
 from .. import kernels, ops
+from ..device import planned_decode, prepare_decode
 from ..kv import PagedKV
 from ..rope import HfRope, inv_freq, longrope_gain
 from .llama_memory import LlamaMemory
@@ -783,6 +784,9 @@ class Qwen3:
             if not self._embedding_only:
                 self.head, self.khead = self._load_head()
 
+        if trace or kernels.enabled():
+            self._decode_plan = prepare_decode(self)
+
     def _load_rope(self, inv, *, amplitude=None):
         """Upload the position tables shared by the decoder layers."""
         c = self.cfg
@@ -883,6 +887,7 @@ class Qwen3:
             x = self.layers[i].prefill(x, *rotary)
         return x
 
+    @planned_decode
     def decode_layers(self, x, pos):
         cur, idx = self.position(pos)
         return self._decode_layers(x, cur, idx)
@@ -1045,6 +1050,7 @@ class Qwen3:
         ttnn.deallocate(h)
         return out
 
+    @planned_decode
     def _decode_step(self, ids, cur, idx):
         """One decode step from device inputs to the argmax ids on the device."""
         import ttnn
@@ -1153,6 +1159,7 @@ class Qwen3:
         unit = ttnn.multiply(scaled, ttnn.rsqrt(sum_squares, fast_and_approximate_mode=False))
         return ttnn.to_torch(unit).reshape(-1).tolist()
 
+    @planned_decode
     def decode(self, token, pos):
         """The greedy token after token at pos (eager: ttsim runs only this)."""
         import ttnn
@@ -1171,6 +1178,7 @@ class Qwen3:
                 ttnn.deallocate(t_d)
         return out
 
+    @planned_decode
     def decode_traced(self, token, pos):
         """decode() replayed from a trace: the first call runs the step eagerly on persistent
         inputs (the token id, the position), then captures the same step; later calls copy the

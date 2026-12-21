@@ -4,7 +4,11 @@
 device itself: the architecture, the worker grid, the DRAM banks and the L1 per core. Nothing here
 assumes a particular card (n150, n300's first chip, p100, p150, or ttsim's simulated chips)."""
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from functools import wraps
 from pathlib import Path
 
 
@@ -105,6 +109,9 @@ def _read_first_copy():
 
 def chips(device):
     """How many chips a device spans: 1 for one chip, N for a 1 x N mesh."""
+    plan = _active.get()
+    if plan is not None:
+        return plan.chips
     n = getattr(device, "get_num_devices", None)
     return int(n()) if callable(n) else 1
 
@@ -159,6 +166,9 @@ def program_l1(device):
     relative to each bank, with L1_SMALL immediately above the ordinary bank."""
     import ttnn
 
+    plan = _active.get()
+    if plan is not None:
+        return plan.l1
     worker = info(device)
     base = ttnn.get_allocator_base_address(device, ttnn.BufferType.L1)
     alignment = ttnn.get_dram_alignment()
@@ -180,3 +190,52 @@ def program_l1(device):
         worker.grid,
         worker.arch,
     )
+
+
+@dataclass(frozen=True)
+class DecodePlan:
+    l1: ProgramL1
+    chips: int
+    kernel_scope: Callable[[int], AbstractContextManager]
+
+
+_active = ContextVar("decode_plan", default=None)
+
+
+def prepare_decode(model):
+    """Snapshot the low L1 frontier after loading weights and persistent state."""
+    from . import kernels
+
+    l1 = program_l1(model.device)
+    # Allow eight simultaneous 32-row BF16 head shards on the busiest worker
+    # (Q/K/V, cos/sin, rotation and join scratch). Charge at least one tile per
+    # live interleaved vector. Keep the launchers' own CB margins in addition.
+    c = model.cfg
+    width = max(c.head_dim, getattr(c, "global_head_dim", 0) or 0)
+    shard = 32 * (-(-width // 32) * 32) * 2
+    workers = l1.grid[0] * l1.grid[1]
+    vector = -(-c.dim // (32 * workers)) * 2048
+    reserve = 8 * (shard + vector)
+    span = l1.ordinary - reserve
+    if span <= 0:
+        raise ValueError(f"decode needs {reserve} bytes per worker, {l1.ordinary} available")
+    limit = replace(l1, physical=span, ordinary=span, streaming_limit=span * 95 // 100)
+    return DecodePlan(limit, chips(model.device), kernels.decode_scope())
+
+
+def planned_decode(fn):
+    """Use the same fixed budget for eager decode, warmup and trace capture."""
+
+    @wraps(fn)
+    def run(model, *args, **kwargs):
+        plan = getattr(model, "_decode_plan", None)
+        if plan is None or _active.get() is plan:
+            return fn(model, *args, **kwargs)
+        token = _active.set(plan)
+        try:
+            with plan.kernel_scope(plan.l1.ordinary):
+                return fn(model, *args, **kwargs)
+        finally:
+            _active.reset(token)
+
+    return run

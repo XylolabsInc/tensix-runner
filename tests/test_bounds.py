@@ -145,7 +145,7 @@ def cli_env(monkeypatch, ttnn_stub):
 
     for name, attrs in {
         "tensix_runner.device": {"open_device": open_device, "info": lambda d: "stub"},
-        "tensix_runner.models": {"load": load},
+        "tensix_runner.models": {"load": load, "min_trace_mb": lambda ex: 0},
         "tensix_runner.export": {"Export": Export},
     }.items():
         mod = types.ModuleType(name)

@@ -260,3 +260,79 @@ def test_native_reference_converts_numbered_experts(tmp_path):
     for i, (x, y) in enumerate(expected):
         torch.testing.assert_close(found[i][0], x)
         torch.testing.assert_close(found[i][1], y)
+
+
+def test_single_row_projection_and_residual_keep_bf16_bits(monkeypatch):
+    from tensix_runner import kernels
+
+    t = torch_ops(monkeypatch)
+    t.L1_MEMORY_CONFIG = object()
+    t.get_memory_view = lambda *a: pytest.fail("allocator in decode")
+    calls = []
+    gen = torch.Generator().manual_seed(61)
+
+    def rand(*shape):
+        return torch.randn(shape, generator=gen).bfloat16()
+
+    def norm(x, w, eps, mc=None):
+        calls.append(("norm", mc))
+        return F.rms_norm(x, (x.shape[-1],), w, eps)
+
+    def linear(x, w, fidelity="hifi4", mc=None, *, residual=None):
+        assert fidelity == "hifi4"
+        calls.append(("linear", mc, residual is not None))
+        y = x @ (w.host if isinstance(w, kernels.Weight) else w)
+        return y if residual is None else residual + y
+
+    def add(x, y, *, memory_config=None):
+        if memory_config is not None:
+            assert x.dtype == y.dtype == torch.bfloat16
+            calls.append(("add", memory_config))
+        return x + y
+
+    t.add = add
+    monkeypatch.setattr(ops, "linear", linear)
+    monkeypatch.setattr(ops, "rms_norm", norm)
+    layer = object.__new__(Layer)
+    layer.cfg = SimpleNamespace(
+        heads=2, head_dim=96, content=32, kv_rank=32, cache_dim=96, eps=1e-5
+    )
+    layer.model = SimpleNamespace(rope_shard=None)
+    layer.attn_norm, layer.mlp_norm = rand(64), rand(64)
+    layer.q_norm, layer.kv_norm = rand(32), rand(32)
+    layer.q_a, layer.q_b, layer.kv_a = rand(64, 32), rand(32, 192), rand(64, 96)
+    layer.o_proj = rand(192, 64)
+    layer.mlp = lambda h, valid, decode: h * 0.5
+    x, o, cos, sin = (rand(1, 1, 1, n) for n in (64, 192, 64, 64))
+    expected = (*layer.project(x, cos, sin, True), layer.finish(x, o, 1, True))
+    for attr in ("q_a", "kv_a", "o_proj"):
+        weight = object.__new__(kernels.Weight)
+        weight.host = getattr(layer, attr)
+        setattr(layer, attr, weight)
+    calls.clear()
+    actual = (*layer.project(x, cos, sin, True), layer.finish(x, o, 1, True))
+    for a, b in zip(actual, expected, strict=True):
+        assert torch.equal(a.view(torch.int16), b.view(torch.int16))
+    l1 = t.L1_MEMORY_CONFIG
+    assert calls == [
+        ("norm", l1),
+        ("linear", l1, False),
+        ("norm", l1),
+        ("linear", None, False),
+        ("linear", l1, False),
+        ("norm", None),
+        ("linear", l1, True),
+        ("norm", l1),
+    ]
+    # Keep fused residual=x in L1 across both single-chip and row-parallel axes so
+    # single-chip fast_linear keeps its FP32 fused residual path and TP4 avoids reduce2.
+    monkeypatch.setattr(ops, "can_reduce_add_rmsnorm_fast", lambda *args: False)
+    layer.mlp = lambda h, valid, decode: torch.zeros_like(h)
+    for axis in ("col", "row"):
+        layer.o_proj.mesh_axis = axis
+        calls.clear()
+        layer.finish(x, o, 1, True)
+        assert calls == [("linear", l1, True), ("norm", l1)]
+    calls.clear()
+    layer.project(x, cos, sin, False)
+    assert all(c[1] is None for c in calls)

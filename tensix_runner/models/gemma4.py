@@ -48,6 +48,7 @@ import os
 import torch
 
 from .. import kernels, ops
+from ..device import planned_decode, prepare_decode
 from ..export import ExportError
 from ..kv import PagedKV
 from ..rope import HfRope, inv_freq
@@ -1281,6 +1282,9 @@ class Gemma4(Qwen3):
                 else:
                     self.head, self.khead = head_for(self, ex, device)
 
+        if trace or kernels.enabled():
+            self._decode_plan = prepare_decode(self)
+
     def _narrow(self, x):
         """A bfloat16 copy of the float32 residual stream (fp32_residual) for a norm or a matmul."""
         import ttnn
@@ -1601,6 +1605,7 @@ class Gemma4(Qwen3):
         self.prefill_kv.clear()
         return x
 
+    @planned_decode
     def _decode_layers(self, x, cur, idx, users=1):
         import ttnn
 
