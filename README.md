@@ -17,10 +17,10 @@
   <a href="docs/usage.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-Run BFP4 and BFP8 models on Tenstorrent Blackhole or Wormhole through TT-NN. After [downloading a model](#quick-start), pass its export directory to the runner.
+Run BFP4 and BFP8 models on Tenstorrent Blackhole or Wormhole through TT-NN. After [downloading a model](#quickstart-for-agents), pass its export directory to the runner.
 
 ```sh
-tensix-runner run exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 "What causes tides?"
+tensix-runner run exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed "What causes tides?"
 ```
 
 Qwen3-4B with packed BFP4 MLP weights decoded [44.9 tokens/s](#results-on-a-tt-quietbox-2-blackhole) on one Blackhole chip, traced at batch 1 with MTP off. The figure is the mean of three runs.
@@ -40,17 +40,55 @@ Batch 1, plain decode (MTP off), default exact decode program, mean of 3 runs (`
 | [gemma-4-26B-A4B](https://huggingface.co/Xylolabs/gemma-4-26B-A4B-Tenstorrent-Tensix) | `bfp4-packed` (`--kernels`) | 1 | eager | 1,719 | 19.0 | 45.6 |
 | [gemma-4-31B](https://huggingface.co/Xylolabs/gemma-4-31B-Tenstorrent-Tensix) | `bfp8` | 2 (TP2) | traced | 1,232 | 12.2 | 128.7 |
 
-## Install
+## Quickstart (for agents)
 
-Linux x86_64 with Python 3.12 (uses `uv` if present, else `python3.12 -m venv`). Hardware runs also need Tenstorrent's driver and firmware ([tt-installer](https://github.com/tenstorrent/tt-installer)).
+Prerequisites:
+
+```sh
+uname -sm                     # Linux x86_64 (ttnn 0.83.0 ships no other wheels)
+uv --version                  # uv 0.9.8 (tested)
+python3.12 --version          # Python 3.12.x (requires-python >= 3.12; ttnn 0.83.0 has 3.12 wheels)
+df -Pk . | awk 'NR==2 {print ($4 >= 8388608) ? "disk-ok" : "need 8 GiB"}'   # disk-ok
+cat /sys/module/tenstorrent/version                           # needs the device: TT-KMD, 2.12.0 for the results above
+cat '/sys/class/tenstorrent/tenstorrent!0/tt_fw_bundle_ver'   # needs the device: firmware bundle, 19.15.0.0 for the results above
+```
+
+Install the host-only environment from `main` (tag v0.1.3 still pins ttnn 0.81.1). It has no ttnn and opens no device:
 
 ```sh
 git clone https://github.com/XylolabsInc/tensix-runner.git && cd tensix-runner
-scripts/install.sh                 # .venv with tensix-runner, ttnn 0.83.0, torch (CPU), transformers, pytest, SFPI 7.96.0
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu
+uv pip install --python .venv/bin/python -e ".[test]" safetensors==0.8.0 tokenizers==1.0.0 huggingface_hub==2.8.0 jinja2==3.1.6 numpy==2.5.5 pillow==13.0.0 pytest==9.2.0
 source .venv/bin/activate
 ```
 
-Without a card, run on Tenstorrent's simulator ([ttsim](https://github.com/tenstorrent/ttsim)):
+Smoke test without a device: fetch the 0.9 GB Qwen3-0.6B export and check that layer 0's matrices sit on their BFP grids, with torch alone.
+
+```sh
+tensix-runner download Qwen3-0.6B-Tenstorrent-Tensix --variant bfp4-packed
+tensix-runner check exports/Qwen3-0.6B-Tenstorrent-Tensix/bfp4-packed --host --layers 0 | sed 's/ in [0-9]* s$//'
+# expected: bfp4-packed: 8 of 8 matrices exact (torch's grid check)
+```
+
+`--layers 0` takes about 30 s; without it, all 197 matrices take about 10 minutes on one CPU core.
+
+Needs the device (or ttsim). These steps install and import ttnn:
+
+```sh
+scripts/install.sh                 # .venv with tensix-runner, ttnn 0.83.0, torch (CPU), transformers, pytest, SFPI 7.96.0
+source .venv/bin/activate
+tensix-runner info                 # prints "ttnn 0.83.0: " and what the device reports
+tensix-runner download Qwen3-4B-Tenstorrent-Tensix --variant bfp4-mlp-packed
+tensix-runner run exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed "What is the capital of France?"
+tensix-runner chat exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --system "You are concise."
+tensix-runner bench exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --pp 512 --tg 128 --depth 0
+tensix-runner pcc exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --greedy 8
+tensix-runner download gemma-4-E2B-it-Tenstorrent-Tensix --variant bfp4-mlp-packed
+tensix-runner run exports/gemma-4-E2B-it-Tenstorrent-Tensix/bfp4-mlp-packed "Hello" --kernels ../tensix-kernels
+```
+
+Without a card, use Tenstorrent's simulator ([ttsim](https://github.com/tenstorrent/ttsim)):
 
 ```sh
 scripts/install.sh --ttsim bh      # or wh
@@ -58,23 +96,34 @@ source scripts/ttsim.sh bh
 tensix-runner info
 ```
 
-## Quick start
+One process holds a chip at a time; check for other holders with `tt-smi` before a hardware run. Other subcommands (`embed`, `image`, `act`, `forecast`, `transcribe`, `speak`, `--chips 2`/`4`, `serve_worker`, and `TENSIX_DECODE_PROGRAM`) are in [docs/usage.md](docs/usage.md). Rules for changing the code are in [AGENTS.md](AGENTS.md).
 
-```sh
-# Download a quantized export from Hugging Face
-tensix-runner download Qwen3-4B-Tenstorrent-Tensix --variant bfp4
+Common failures:
 
-# Generate, chat, or benchmark
-tensix-runner run exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 "What is the capital of France?"
-tensix-runner chat exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --system "You are concise."
-tensix-runner bench exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --pp 512 --tg 128 --depth 0
+- `AttributeError: module 'torch._C' has no attribute '_dlpack_exchange_api'` → another torch is on `LD_LIBRARY_PATH` or `PYTHONPATH`; `unset LD_LIBRARY_PATH PYTHONPATH`.
+- `ModuleNotFoundError: No module named 'ttnn'` → `info`, `run`, `chat`, `bench`, `pcc` and `check` without `--host` need `scripts/install.sh`.
+- `Unknown variant 'bfp4'. Available export folders are bfp4-mlp-packed, bfp4-packed, bfp8-packed.` → pass one of the listed folders to `--variant`.
+- `Choose an export folder with --variant (bfp4-mlp-packed, bfp4-packed, bfp8-packed).` → the repo has several folders; add `--variant`.
+- `install.sh: ttnn 0.83.0 ships wheels for Linux x86_64 only` → install the ttnn environment on a Linux x86_64 host.
+- `ttsim.sh: no libttsim_bh.so and soc_descriptor.yaml in` → run `scripts/install.sh --ttsim bh` first.
 
-# Optional custom device kernels (single chip) or 2-chip tensor parallel
-tensix-runner run exports/gemma-4-E2B-it-Tenstorrent-Tensix/bfp4-mlp "Hello" --kernels ../tensix-kernels
-tensix-runner pcc exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --greedy 8
-```
+Outputs:
 
-Other subcommands (`embed`, `image`, `act`, `forecast`, `transcribe`, `speak`, `check`, `--chips 2`/`4`, `serve_worker`, and `TENSIX_DECODE_PROGRAM`) are documented in [docs/usage.md](docs/usage.md).
+- `.venv/`: the environment. `scripts/install.sh` unpacks SFPI into `.venv/lib/python3.12/site-packages/ttnn/runtime/sfpi/`.
+- `exports/<repo name>/<folder>/`: downloaded exports (`--dir` moves them); Hub metadata and the Xet cache go in `exports/<repo name>/.cache/huggingface/`.
+- `ttsim/<arch>/`: `libttsim_<arch>.so` and its `soc_descriptor.yaml`, from `--ttsim`.
+- `${XDG_CACHE_HOME:-~/.cache}/tensix-runner/formats/`: weight formats derived for an export that does not declare them (`TENSIX_RUNNER_CACHE_DIR` moves it).
+
+### Slow start (for humans)
+
+tensix-runner runs Xylolabs' BFP4 and BFP8 exports from Hugging Face on a Tenstorrent Blackhole or Wormhole card through TT-NN. The host tokenizes and schedules; the embedding lookup, the LM head and argmax run on the chip.
+
+1. Install Tenstorrent's driver and firmware with [tt-installer](https://github.com/tenstorrent/tt-installer).
+2. `scripts/install.sh` builds `.venv` with ttnn 0.83.0, a CPU build of torch, and SFPI 7.96.0 (the kernel compiler, which the ttnn wheel leaves out). With no card, `--ttsim bh` (or `wh`) adds the simulator.
+3. `tensix-runner download NAME --variant FOLDER` fetches one export folder into `exports/`.
+4. `tensix-runner run`, `chat` and `bench` take that folder.
+
+Every subcommand and option is in [docs/usage.md](docs/usage.md), and each model's chip coverage is in [docs/models.md](docs/models.md).
 
 ## Supported models
 
@@ -92,30 +141,8 @@ For 4-chip Blackhole `TP4+EP4` / `TP2+PP2` / `PP4` Strata stores (using `strata`
 
 ```sh
 pytest                               # host tests; device tests need ttnn and a card or ttsim
-TENSIX_RUNNER_EXPORT=exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 TENSIX_RUNNER_LAYERS=all pytest -m export
+TENSIX_RUNNER_EXPORT=exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed TENSIX_RUNNER_LAYERS=all pytest -m export
 ```
-
-## Quickstart for Agents
-
-Non-interactive setup and verification loop (no Tenstorrent card required with `ttsim`; see [AGENTS.md](AGENTS.md)):
-
-```sh
-# 1. Bootstrap Python 3.12 venv + ttnn 0.83.0 + SFPI 7.96.0 (+ Blackhole ttsim)
-scripts/install.sh --ttsim bh
-source .venv/bin/activate
-source scripts/ttsim.sh bh
-
-# 2. Verify host tests, linter, and simulator device info
-pytest
-ruff check .
-tensix-runner info
-
-# 3. Validate a model export against transformers (pass --kernels ../tensix-kernels if enabled)
-tensix-runner pcc exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --greedy 8
-```
-
-- Run host `pytest` and `ruff check .` after any Python edit; export checks (`pytest -m export` / `tensix-runner pcc`) require `ttnn` plus a card or `ttsim`.
-- Only one process may hold a Tenstorrent chip at a time; inspect active device holders (`tt-smi`) before launching hardware runs.
 
 ## License
 
