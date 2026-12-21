@@ -1025,8 +1025,7 @@ class GatedDeltaNet:
         self._pending = (win, states)
         o = ttnn.to_layout(ttnn.typecast(o, ttnn.bfloat16), ttnn.TILE_LAYOUT)  # [1, T, HV, V]
         z = ttnn.reshape(z, (1, T, c.v_heads, c.v_dim))
-        res = self._out(o, z)
-        return (res, 0) if dense_branch else res
+        return self._out(o, z)
 
     def commit(self, a):
         """Keep the first a rows of the last verify: the state after row a - 1 and the conv's
@@ -1086,7 +1085,8 @@ class Qwen35Layer:
 
         c = self.model.cfg
         n = x.shape[-2]  # both sides of each add at x's rows
-        s = ttnn.add(x, ops.rows(y, n))
+        row_kw = {"memory_config": ttnn.L1_MEMORY_CONFIG} if n == 1 and kernels.enabled() else {}
+        s = ttnn.add(x, ops.rows(y, n), **row_kw)
         ttnn.deallocate(y)
         ttnn.deallocate(x)  # the layer's input, made by the step before it
         if (
@@ -1105,7 +1105,7 @@ class Qwen35Layer:
         h = ops.rms_norm(s, self.mlp_norm, c.eps, h_mc)
         m = ops.rows(self.mlp(h, real_rows) if c.moe else self.mlp(h), n)
         ttnn.deallocate(h)
-        out = ttnn.add(s, m)
+        out = ttnn.add(s, m, **row_kw)
         ttnn.deallocate(m)
         ttnn.deallocate(s)
         return out
@@ -1242,12 +1242,17 @@ class Qwen35Layer:
                 x_next, h_next = ops.reduce_add_rmsnorm_fast(y_mlp, s, next_norm, c.eps, mc=l1)
                 ttnn.deallocate(s)
                 return x_next, h_next
-            out = ops.all_reduce_fast(y_mlp, residual=s, mc=ttnn.DRAM_MEMORY_CONFIG)
+            out = ops.all_reduce_fast(y_mlp, residual=s, mc=l1)
             ttnn.deallocate(s)
             return out
 
         h_given = h_in if h_in is not None else h_pre
-        h = h_given if h_given is not None else ops.rows(ops.rms_norm(x, self.attn_norm, c.eps), users)
+        h_mc = ttnn.L1_MEMORY_CONFIG if users == 1 and kernels.enabled() else None
+        h = (
+            h_given
+            if h_given is not None
+            else ops.rows(ops.rms_norm(x, self.attn_norm, c.eps, mc=h_mc), users)
+        )
         y = self.mix.decode(h, cos, sin, pos, mcs)
         if h_in is None:
             ttnn.deallocate(h)
@@ -1257,6 +1262,8 @@ class Qwen35Layer:
 
 class Qwen35:
     """Qwen3.5 on one chip; the same interface as Qwen3 (prefill, decode, pcc's layer access)."""
+
+    _trace_history_rows = 32
 
     def __init__(self, export, device, max_seq=1024, layers=None, head=True, trace=False):
         import ttnn
@@ -1559,10 +1566,7 @@ class Qwen35:
         if not self._can_dense_norm_step():
             return Qwen3._decode_step(self, ids, cur, idx)
         l1 = ttnn.L1_MEMORY_CONFIG
-        x = self.embed(ids, rows=1)
-        x_l1 = ttnn.to_memory_config(x, l1)
-        ttnn.deallocate(x)
-        x = x_l1
+        x = self.embed(ids, rows=1, mc=l1)
         mcs = self.decode_configs(1)
         cos = ttnn.unsqueeze_to_4D(
             ttnn.embedding(idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT, memory_config=l1)

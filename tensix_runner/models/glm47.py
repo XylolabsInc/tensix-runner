@@ -387,6 +387,8 @@ class Layer:
 class Glm47(Qwen3):
     """GLM-4.7-Flash decoder with absorbed paged MLA decode, traced decode, and untied BF16 head."""
 
+    _trace_history_rows = 32
+
     def __init__(self, export, device, max_seq=1024, layers=None, head=True, trace=False):
         layout = export.glm47
         self.cfg = c = layout.cfg
@@ -425,7 +427,7 @@ class Glm47(Qwen3):
             w = export.get(export.head_name)
             if kernels.enabled():
                 try:
-                    self.khead = kernels.FastHead(device, w)
+                    self.khead = kernels.FastHead(device, w, fmt=export.head_format)
                 except (ImportError, ValueError, RuntimeError):
                     self.khead = kernels.Head(device, w)
             else:
@@ -456,6 +458,7 @@ class Glm47(Qwen3):
         x = self.prefill_layers(self.embed(self.ids(tokens)), n)
         return self.greedy(ttnn.slice(x, [0, 0, n - 1, 0], [1, 1, n, self.cfg.dim]), 1)[0]
 
+    @planned_decode
     def _decode_layers(self, x, cur, idx):
         cos, sin = self.rope.decode(idx, self.rope_shard)
         for layer in self.layers.values():

@@ -1585,8 +1585,11 @@ def cmd_bench(a):
             for _ in range(a.repeat):
                 t = model.prefill(ids[: max(d, 1)])
                 t0 = time.perf_counter()
-                for k in range(a.tg):
-                    t = model.decode(t, max(d, 1) + k)
+                if a.trace and getattr(type(model), "_trace_history_rows", 1) > 1:
+                    g.decode_fixed(model, t, max(d, 1), a.tg)
+                else:
+                    for k in range(a.tg):
+                        t = model.decode(t, max(d, 1) + k)
                 rates.append(a.tg / (time.perf_counter() - t0))
             print(f"| tg{a.tg} | {d} | {statistics.mean(rates):.2f} | {a.repeat} |", flush=True)
         print(("traced decode" if a.trace else "eager (no trace)") + "; one user")

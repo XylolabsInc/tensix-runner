@@ -437,6 +437,47 @@ def sample_logits(logits, sampling, position, *, seen=None):
     return scores / scale + (sampling.temperature / scale) * noise
 
 
+def decode_fixed(model, token, pos, count):
+    """Greedy continuation with a known length. Only a sequential ring trace
+    can enqueue several steps before the caller needs the next ID.
+    """
+    if count < 0 or pos < 0 or pos + count > model.max_seq:
+        raise ValueError("decode interval outside the allocated context")
+    out = []
+    while len(out) < count:
+        mode = getattr(model, "_trace_aa", None)
+        rows = getattr(type(model), "_trace_history_rows", 1)
+        if (
+            rows <= 1
+            or mode not in ("single", "mesh")
+            or not model.trace
+            or model._trace is None
+            or model._trace_next != (token, pos)
+        ):
+            # Includes first capture, teacher-forced input and ordinary eager models.
+            token = model.decode(token, pos)
+            out.append(token)
+            pos += 1
+            continue
+
+        import ttnn
+
+        hist = model._trace_hist
+        rows = int(hist.shape[-2])
+        n = min(rows, count - len(out))
+        model._trace_next = None
+        for _ in range(n):
+            ttnn.execute_trace(model.device, model._trace, cq_id=0, blocking=False)
+        if mode == "mesh":
+            hist = ttnn.get_device_tensors(hist)[0]
+        ids = ttnn.to_torch(hist).reshape(rows, 8)[:, 0].tolist()
+        # advance writes the token for input p at (p + 1) % rows.
+        out.extend(int(ids[(pos + j + 1) % rows]) & 0xFFFFFFFF for j in range(n))
+        token, pos = out[-1], pos + n
+        model._trace_next = (token, pos)
+    return out
+
+
 def generate(model, tokens, max_new, stop=(), on_token=None, *, image=None, audio=None, sampling=None):
     """Choose tokens after the prompt tokens, until a stop token or max_new. max_new 0 returns no
     tokens and runs nothing. Returns (tokens, prefill seconds, decode seconds)."""
@@ -480,6 +521,17 @@ def generate(model, tokens, max_new, stop=(), on_token=None, *, image=None, audi
     if on_token:
         on_token(out[-1])
     pos = len(tokens)
+    if (
+        not stop
+        and on_token is None
+        and sampling is None
+        and image is None
+        and audio is None
+        and getattr(type(model), "_trace_history_rows", 1) > 1
+        and model.trace
+    ):
+        out.extend(decode_fixed(model, out[0], pos, max_new - 1))
+        return out, t1 - t0, time.perf_counter() - t1
     while len(out) < max_new and out[-1] not in stop:
         if stepwise:
             out.append(model.decode_sampled(out[-1], pos, sampling, len(out)))

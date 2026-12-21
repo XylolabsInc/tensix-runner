@@ -907,7 +907,7 @@ class SparseMLP:
             k_eff = self.cfg.k + 1
             ids, coeff = self._route_decode(x)
             if self.shared_folded:
-                out = self._run_decode_pack(x, ids, coeff, k_eff)
+                out = self._run_decode_pack(x, ids, coeff, k_eff, mc=ttnn.L1_MEMORY_CONFIG)
                 ttnn.deallocate(ids)
                 ttnn.deallocate(coeff)
                 return out

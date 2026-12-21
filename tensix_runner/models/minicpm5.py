@@ -23,6 +23,7 @@ from math import ceil
 import torch
 
 from .. import kernels, ops
+from ..device import planned_decode
 from ..export import ExportError
 from ..kv import PagedKV
 from .minicpm5_moe import GLU, SparseMLP, expert_format
@@ -361,6 +362,8 @@ class MiniCPM5(Qwen3):
     device sampling (sampler)."""
 
     _layer_type = MiniCPM5Layer
+    _trace_history_rows = 32
+    _trace_scalar_pick = True
 
     def __init__(self, export, device, max_seq=1024, layers=None, head=True, trace=False):
         c = Config(export.text_config)
@@ -371,6 +374,12 @@ class MiniCPM5(Qwen3):
         self._load(export, device, max_seq, ids, head, trace, c, inv=c.inv_freq(max_seq))
         self._ranks = {}
 
+    def embed(self, ids, rows=None, *, multiplier=1.0):
+        import ttnn
+
+        mc = ttnn.L1_MEMORY_CONFIG if rows == 1 and kernels.enabled() else None
+        return super().embed(ids, rows=rows, multiplier=multiplier, mc=mc)
+
     def _decode_layers(self, x, cur, idx, users=1):
         import ttnn
 
@@ -379,6 +388,7 @@ class MiniCPM5(Qwen3):
             and kernels.enabled()
             and hasattr(ttnn, "to_memory_config")
             and hasattr(ttnn, "L1_MEMORY_CONFIG")
+            and x.memory_config() != ttnn.L1_MEMORY_CONFIG
         ):
             x_l1 = ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(x)
@@ -495,6 +505,7 @@ class MiniCPM5(Qwen3):
 
         if sample is None:
             return super().prefill(tokens)
+        self.release_trace()
         x = self.prefill_layers(self.embed(self.ids(tokens)))
         last = len(tokens) - 1
         row = ttnn.slice(x, [0, 0, last, 0], [1, 1, last + 1, self.cfg.dim])
@@ -502,12 +513,15 @@ class MiniCPM5(Qwen3):
         ttnn.deallocate(x)
         return out
 
+    @planned_decode
     def decode(self, token, pos, *, sample=None):
         """The token after token at pos: greedy, or drawn by sample."""
         import ttnn
 
         if sample is None:
             return super().decode(token, pos)
+        if getattr(self, "_trace", None) is not None:
+            self.release_trace()
         x = self._decode_layers(self.embed(self.ids([token]), rows=1), *self.position(pos))
         out = sample(x)
         ttnn.deallocate(x)

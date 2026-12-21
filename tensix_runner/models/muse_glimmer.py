@@ -524,6 +524,7 @@ class MuseGlimmer(Qwen3):
     """Muse Glimmer text decoder (Muse-Glimmer-30B / 1.5-30B); same interface as Qwen3."""
 
     _layer_type = MuseGlimmerLayer
+    _trace_history_rows = 32
 
     def __init__(self, export, device, max_seq=1024, layers=None, head=True, trace=False):
         import ttnn
@@ -597,8 +598,8 @@ class MuseGlimmer(Qwen3):
         """MuseGlimmerTextNormedEmbedding: token lookup followed by weightless RMSNorm."""
         import ttnn
 
-        x = super().embed(ids, rows=rows, multiplier=multiplier)
         mc = ttnn.L1_MEMORY_CONFIG if (rows == 1 and kernels.enabled()) else None
+        x = super().embed(ids, rows=rows, multiplier=multiplier, mc=mc)
         out = ops.rms_norm(x, None, self.cfg.eps, mc)
         ttnn.deallocate(x)
         return out

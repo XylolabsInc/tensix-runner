@@ -272,7 +272,11 @@ def test_opt4_qwen35_can_dense_norm_step_and_decode_step_guards(monkeypatch):
     l0.mlp = SimpleNamespace(_glu_weight=object(), down=_FakeWeight("dn0", mesh_split=True, mesh_axis="row"))
 
     # Full _decode_step wiring check
-    m.embed = lambda ids, rows=1: _FakeTensor("emb_tok", mc="DRAM")
+    def embed(ids, rows=1, *, mc):
+        assert rows == 1 and mc == "L1"
+        return _FakeTensor("emb_tok", mc=mc)
+
+    m.embed = embed
     m.decode_configs = lambda u: {"users": u}
     m._head_top1 = lambda h: _FakeTensor(f"top1({h.tag})")
     l0.decode = lambda x, cos, sin, cur, mcs, h_in=None, next_norm=None: (

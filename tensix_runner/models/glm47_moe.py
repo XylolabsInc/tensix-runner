@@ -12,7 +12,7 @@ from pathlib import Path
 import torch
 
 from .. import kernels, ops, weights
-from ..device import worker_grid
+from ..device import decode_planned, worker_grid
 from ..export import ExportError
 from .glm47_export import GLU, TILE
 
@@ -305,7 +305,12 @@ class SparseMLP:
         import ttnn
 
         if self.pack is not None:
-            return self.router(x, "hifi4", ttnn.DRAM_MEMORY_CONFIG, out32=True)
+            mc = (
+                ttnn.L1_MEMORY_CONFIG
+                if decode_planned() and x.shape[-2] == 1
+                else ttnn.DRAM_MEMORY_CONFIG
+            )
+            return self.router(x, "hifi4", mc, out32=True)
         if ops.bf16_matmul(x.device()):
             c = self.cfg
             w = ttnn.reshape(
@@ -427,12 +432,16 @@ class SparseMLP:
                         ring=2,
                         fidelity="hifi3",
                         compact=True,
-                        memory_config=(ttnn.L1_MEMORY_CONFIG if mesh_tp else ttnn.DRAM_MEMORY_CONFIG),
+                        memory_config=ttnn.L1_MEMORY_CONFIG,
                     )
                     if hasattr(ttnn, "deallocate"): ttnn.deallocate(h)
                     if mesh_tp and return_local:
                         return ops.rows(out, 1)
-                    return ops.all_reduce_fast(ops.rows(out, 1), mc=ttnn.DRAM_MEMORY_CONFIG) if mesh_tp else out
+                    return (
+                        ops.all_reduce_fast(ops.rows(out, 1), mc=ttnn.L1_MEMORY_CONFIG)
+                        if mesh_tp
+                        else out
+                    )
                 mesh_tp = bool(isinstance(self.pack, dict) and self.pack.get("mesh_tp", False))
                 h = moe8.gate_up(x, self.pack, ids, w, c.k, act="silu", **options)
                 out = moe8.down(h, self.pack, ids, c.k, **options)
@@ -473,19 +482,28 @@ class SparseMLP:
             y_loc = ttnn.add(sh_loc, rt_loc, memory_config=ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(sh_loc)
             ttnn.deallocate(rt_loc)
-            return ops.all_reduce_fast(y_loc, residual=residual, mc=ttnn.DRAM_MEMORY_CONFIG)
+            return ops.all_reduce_fast(y_loc, residual=residual, mc=ttnn.L1_MEMORY_CONFIG)
 
         shared = ops.rows(self.shared(x, valid, decode), x.shape[-2])
         blocks = []
         for start in range(0, valid, TILE):
             rows = min(TILE, valid - start)
-            block = ttnn.slice(x, [0, 0, start, 0], [1, 1, start + rows, self.cfg.dim])
+            block = (
+                x
+                if rows == x.shape[-2]
+                else ttnn.slice(x, [0, 0, start, 0], [1, 1, start + rows, self.cfg.dim])
+            )
             y = self.routed(block, rows, decode)
             blocks.append(ops.rows(y, min(TILE, x.shape[-2] - start)))
         routed = blocks[0] if len(blocks) == 1 else ttnn.concat(blocks, dim=2)
-        out = ttnn.add(shared, routed)
+        kw = (
+            {"memory_config": ttnn.L1_MEMORY_CONFIG}
+            if decode and valid == 1 and decode_planned()
+            else {}
+        )
+        out = ttnn.add(shared, routed, **kw)
         if residual is not None:
-            z = ttnn.add(residual, out)
+            z = ttnn.add(residual, out, **kw)
             ttnn.deallocate(out)
             return z
         return out

@@ -301,3 +301,40 @@ def test_router_stays_replicated_on_mesh(monkeypatch):
     mlp = SparseMLP(fake_model, specs, layer=1)
     assert mlp.router == "router"
     assert seen_axis == [("mlp.gate.weight", "none")]
+
+
+def test_glm_decode_local_router_and_single_reduce(monkeypatch):
+    from tensix_runner.models import glm47_moe as g
+
+    tt = SimpleNamespace(
+        L1_MEMORY_CONFIG="l1",
+        DRAM_MEMORY_CONFIG="dram",
+        add=lambda a, b, **kw: a + b,
+        deallocate=lambda _: None,
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    monkeypatch.setattr(g.ops, "rows", lambda t, _: t)
+    mlp = object.__new__(g.SparseMLP)
+    mlp.pack = {"mesh_tp": True}
+    mlp.router = lambda x, fid, mc, out32: (fid, mc, out32)
+    row = torch.linspace(-1, 1, 64, dtype=torch.bfloat16).reshape(1, 1, 1, -1)
+    assert mlp.logits(row) == ("hifi4", "dram", True)
+    monkeypatch.setattr(g, "decode_planned", lambda: True)
+    assert mlp.logits(row) == ("hifi4", "l1", True)
+    assert mlp.logits(row.expand(1, 1, 32, 64)) == ("hifi4", "dram", True)
+    mlp.shared = SimpleNamespace(
+        can_call_local_row=lambda: True, call_local=lambda x, mc: x * 0.375
+    )
+    mlp.routed = lambda x, n, decode, *, return_local: (
+        x * 1.25 if return_local else pytest.fail("gather")
+    )
+    calls = []
+
+    def reduce(part, residual, mc):
+        calls.append(mc)
+        return (part + part) + residual
+
+    monkeypatch.setattr(g.ops, "all_reduce_fast", reduce)
+    expected = row * 0.375 + row * 1.25
+    assert torch.equal(mlp(row, 1, True, residual=row), (expected + expected) + row)
+    assert calls == ["l1"]

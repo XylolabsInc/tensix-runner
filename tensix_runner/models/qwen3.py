@@ -26,7 +26,7 @@ from types import MappingProxyType
 import torch
 
 from .. import kernels, ops
-from ..device import planned_decode, prepare_decode, worker_grid
+from ..device import decode_planned, planned_decode, prepare_decode, worker_grid
 from ..kv import PagedKV
 from ..rope import HfRope, inv_freq, longrope_gain
 from .llama_memory import LlamaMemory
@@ -841,6 +841,15 @@ class Qwen3:
         return ops.norm_weight(self.device, weight)
 
     def _norm_final(self, x):
+        # FastDeviceHead otherwise copies this row back into interleaved L1.
+        if (
+            decode_planned()
+            and isinstance(getattr(self, "khead", None), kernels.FastHead)
+            and x.shape[-2] == 1
+        ):
+            import ttnn
+
+            return ops.rms_norm(x, self.final_norm, self.cfg.eps, mc=ttnn.L1_MEMORY_CONFIG)
         return ops.rms_norm(x, self.final_norm, self.cfg.eps)
 
     def decode_configs(self, users=1):
@@ -890,14 +899,15 @@ class Qwen3:
             device=self.device if device else None,
         )
 
-    def embed(self, ids, rows=None, *, multiplier=1.0):
+    def embed(self, ids, rows=None, *, multiplier=1.0, mc=None):
         """Gather and scale [1, 1, n, dim] embedding rows on the device.
 
         With rows=1 (decode), reshape to one logical row in its tile of 32.
         """
         import ttnn
 
-        x = ttnn.embedding(ids, self.embedding, layout=ttnn.TILE_LAYOUT)
+        kw = {} if mc is None else {"memory_config": mc}
+        x = ttnn.embedding(ids, self.embedding, layout=ttnn.TILE_LAYOUT, **kw)
         x = ops.scale(x, multiplier)
         n, d = x.shape[-2], x.shape[-1]
         if rows is None:
@@ -1243,6 +1253,19 @@ class Qwen3:
             self._trace_next = None
             top = self._decode_step(*self._trace_in)
 
+            # MiniCPM5 keeps its exact FP32 logits. Its scalar UINT32 argmax
+            # can feed the ring directly when the first word is in DRAM.
+            scalar_pick = (
+                self.khead is None
+                and getattr(self, "_trace_scalar_pick", False)
+                and kernels.enabled()
+                and getattr(top, "dtype", None) == ttnn.uint32
+                and top.layout == ttnn.ROW_MAJOR_LAYOUT
+                and math.prod(top.shape) == 1
+                and top.memory_config().buffer_type == ttnn.BufferType.DRAM
+                and top.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+            )
+            history_rows = min(self.max_seq, getattr(self, "_trace_history_rows", 1))
             tok_ring = None
             if (
                 os.environ.get("TENSIX_TRACED_AUTO_ADVANCE", "1") != "0"
@@ -1251,8 +1274,7 @@ class Qwen3:
                     or type(self).__dict__.get("_dense_l1_decode", False)
                 )
                 and not getattr(self, "delta", 0)
-                and self.khead is not None
-                and hasattr(self.khead, "pick_device")
+                and (scalar_pick or hasattr(self.khead, "pick_device"))
                 and len(self._trace_in) == 3
                 and pos + 1 < self.max_seq
                 and hasattr(top, "dtype")
@@ -1277,8 +1299,10 @@ class Qwen3:
                     and idx.dtype == ttnn.uint32
                 ):
                     out = self._read_top1(top)
-                    self._trace_hist = tok_ring.history(self.device, 1)
+                    self._trace_hist = tok_ring.history(self.device, history_rows)
                     tok_ring.advance(cur, idx, ids, self._trace_hist, self.max_seq, pick=top)
+                    if scalar_pick:
+                        ttnn.deallocate(top)
                     tid = ttnn.begin_trace_capture(self.device, cq_id=0)
                     self._trace_out = self._decode_step(*self._trace_in)
                     tok_ring.advance(
@@ -1305,7 +1329,7 @@ class Qwen3:
                     and cur.dtype == ttnn.int32
                     and idx.dtype == ttnn.uint32
                 ):
-                    self._trace_hist = tok_ring.history(self.device, 1)
+                    self._trace_hist = tok_ring.history(self.device, history_rows)
                     self._trace_merged_out = ttnn.from_torch(
                         torch.zeros((1, 1, 32, 32), dtype=torch.int32),
                         dtype=ttnn.uint32,

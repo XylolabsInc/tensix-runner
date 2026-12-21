@@ -74,6 +74,7 @@ def test_routing_keeps_expert_order_and_the_shared_slot(monkeypatch, folded, fas
 
     def down(h, pack, ids, k, **kw):
         assert kw["fidelity"] == "hifi4" and k == 5
+        assert kw["memory_config"] is l1
         return h.sum(0).view(1, 1, 1, -1)
 
     mlp.moe_fast = SimpleNamespace(gate_up_fast=gate, down_fast=down) if fast else None
@@ -183,3 +184,51 @@ def test_folded_gdn_uses_loaded_weights_and_only_required_histories(
         h = torch.randn(1, 1, 1, 192, generator=rng).bfloat16()
         assert torch.equal(mix._decode_fused_kernel(h), h[..., 64:128])
     assert len(prepared) == 1
+
+
+def test_verify_returns_rows_and_commit_keeps_only_accepted_history(monkeypatch):
+    from tensix_runner.models import qwen35 as q
+
+    def recurrence(q, k, v, g, beta, *, initial_state, output_per_token_state):
+        assert output_per_token_state and initial_state.item() == 11
+        return v, torch.tensor([12, 13]).reshape(1, 2, 1, 1, 1)
+
+    tt = SimpleNamespace(
+        ROW_MAJOR_LAYOUT=0,
+        TILE_LAYOUT=1,
+        bfloat16=torch.bfloat16,
+        to_layout=lambda t, layout: t,
+        deallocate=lambda t: None,
+        typecast=lambda t, dt: t.to(dt),
+        reshape=torch.reshape,
+        concat=torch.cat,
+        multiply=torch.mul,
+        add=torch.add,
+        silu=torch.nn.functional.silu,
+        slice=lambda t, lo, hi: t[tuple(slice(a, b) for a, b in zip(lo, hi, strict=True))],
+        copy=lambda src, dst: dst.copy_(src),
+        transformer=SimpleNamespace(fused_recurrent_gated_delta_rule=recurrence),
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    monkeypatch.setattr(q.ops, "rows", lambda t, n: t)
+    gdn = object.__new__(q.GatedDeltaNet)
+    gdn.model = SimpleNamespace(cfg=SimpleNamespace(conv=2, v_heads=1, k_heads=1, k_dim=1, v_dim=1))
+    gdn.conv_dim, gdn.kd = 3, 1
+    gdn.state = torch.full((1, 1, 1, 1), 11)
+    gdn.conv_state = [torch.zeros(1, 1, 1, 3)]
+    gdn.taps = [0.0, 1.0]
+    gdn._gates = lambda h, n: (None, None)
+    gdn._l2 = lambda x, heads, rows: x
+    gdn._out = lambda o, z: o + z
+    monkeypatch.setattr(q.GatedDeltaNet, "_proj_qkv_z", lambda self, x: (x, x[..., :1].bfloat16()))
+    rows = torch.arange(6).float().reshape(1, 1, 2, 3)
+    out = gdn.decode(rows, None, None, None, {"users": 2})
+    assert torch.equal(
+        out.flatten(),
+        torch.nn.functional.silu(rows[..., 2]).bfloat16().flatten()
+        + torch.tensor([0, 3]).bfloat16(),
+    )
+    assert gdn.state.item() == 11 and gdn._pending is not None
+    gdn.commit(1)
+    assert gdn.state.item() == 12 and gdn._pending is None
+    assert torch.equal(gdn.conv_state[0], rows[:, :, :1])

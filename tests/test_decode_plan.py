@@ -135,3 +135,52 @@ def test_decode_norm_uses_reservation_without_output_probe(monkeypatch):
         return ops.rms_norm(x, None, 1e-6, mc=l1)
 
     assert torch.equal(step(model), torch.nn.functional.rms_norm(data, (64,), eps=1e-6))
+
+
+@pytest.mark.parametrize("fast", [False, True])
+def test_final_norm_stays_in_l1_only_for_single_fast_head_rows(monkeypatch, fast):
+    from contextlib import nullcontext
+
+    from tensix_runner import ops
+    from tensix_runner.models.qwen35 import Qwen35
+
+    calls = []
+    tt = SimpleNamespace(L1_MEMORY_CONFIG="L1")
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    monkeypatch.setattr(ops, "rms_norm", lambda x, w, eps, mc=None: calls.append((w, eps, mc)))
+    model = object.__new__(Qwen35)
+    model.cfg = SimpleNamespace(eps=1e-6)
+    model.final_norm = "final"
+    model._decode_plan = SimpleNamespace(
+        kernel_scope=lambda n: nullcontext(), l1=SimpleNamespace(ordinary=1)
+    )
+    model.khead = object.__new__(kernels.FastHead if fast else kernels.Head)
+    row = SimpleNamespace(shape=(1, 1, 1, 128))
+    model._norm_final(row)
+    bound = device.planned_decode(Qwen35._norm_final)
+    bound(model, row)
+    bound(model, SimpleNamespace(shape=(1, 1, 32, 128)))
+    assert calls == [("final", 1e-6, mc) for mc in (None, "L1" if fast else None, None)]
+
+
+def test_minicpm_decode_embedding_is_not_copied_or_freed_twice(monkeypatch):
+    from tensix_runner.models.minicpm5 import MiniCPM5
+
+    calls = []
+    tensor = SimpleNamespace(shape=(1, 32, 128), memory_config=lambda: "L1")
+    tt = SimpleNamespace(
+        L1_MEMORY_CONFIG="L1",
+        TILE_LAYOUT="tile",
+        embedding=lambda *a, **kw: calls.append(kw) or tensor,
+        reshape=lambda x, *a: x,
+        to_memory_config=lambda *a: pytest.fail("redundant copy"),
+        deallocate=lambda t: pytest.fail("freed the embedding"),
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    monkeypatch.setattr(kernels, "enabled", lambda: True)
+    monkeypatch.setattr(Qwen3, "_decode_layers", lambda self, x, *a, **kw: x)
+    model = object.__new__(MiniCPM5)
+    model.embedding = object()
+    assert model._decode_layers(model.embed(1, rows=1), 2, 2) is tensor
+    assert model.embed(1) is tensor
+    assert calls == [{"layout": "tile", "memory_config": "L1"}, {"layout": "tile"}]
