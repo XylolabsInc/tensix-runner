@@ -94,6 +94,55 @@ def test_ops_matrix_linear_and_swiglu_mesh_fast_linear(monkeypatch):
     assert t.all_reduce.call_count == 1
 
 
+def test_swiglu_mesh_gathers_the_gate_when_down_is_column_split(monkeypatch):
+    """With row-parallel down off, the fused GLU output is gathered across the mesh before the
+    column-split down projection, and the gather is sized by the device's chip count."""
+    t = MagicMock(name="ttnn")
+    t.DRAM_MEMORY_CONFIG = "DRAM"
+    t.L1_MEMORY_CONFIG = "L1"
+    t.bfloat4_b = "bfp4"
+    t.bfloat8_b = "bfp8"
+    t.bfloat16 = "bf16"
+    monkeypatch.setitem(sys.modules, "ttnn", t)
+    monkeypatch.setenv("TENSIX_MESH_ROW_DOWN", "0")
+    mesh = SimpleNamespace(get_num_devices=lambda: 2)
+    a_local = SimpleNamespace(shape=(1, 1, 1, 64), device=lambda: mesh)
+    gathered = SimpleNamespace(shape=(1, 1, 1, 128), device=lambda: mesh)
+    t.all_gather.side_effect = [gathered, MagicMock(name="y")]
+
+    fl = MagicMock(name="fast_linear")
+    fl.pack_weight.side_effect = lambda dev, w, dt, glu_up=None, mesh_chips=1, mesh_axis="col": {
+        "w": MagicMock(name="w_dev"),
+        "glu": glu_up is not None,
+        "mesh_split": mesh_chips > 1 and w.shape[0] % (32 * mesh_chips) == 0,
+        "mesh_axis": mesh_axis if mesh_chips > 1 else "none",
+    }
+    fl.matmul.return_value = a_local
+    monkeypatch.setattr(kernels, "enabled", lambda: True)
+    monkeypatch.setattr(kernels, "fast_linear_mod", lambda: fl)
+    sizes = []
+    real_kwargs = ops._ccl_kwargs
+
+    def ccl_kwargs(ttnn, **kw):
+        sizes.append(kw["n_chips"])
+        return real_kwargs(ttnn, **kw)
+
+    monkeypatch.setattr(ops, "_ccl_kwargs", ccl_kwargs)
+
+    mlp = ops.SwiGLU(
+        mesh,
+        torch.zeros(128, 64, dtype=torch.bfloat16),
+        torch.zeros(128, 64, dtype=torch.bfloat16),
+        torch.zeros(64, 128, dtype=torch.bfloat16),
+        ("bfp4", "bfp4", "bfp4"),
+    )
+    assert mlp._glu_weight.mesh_split and mlp.down.mesh_axis == "col"
+    mlp(SimpleNamespace(shape=(1, 1, 1, 64)))
+    assert t.all_gather.call_args_list[0].args == (a_local,)
+    assert t.all_gather.call_args_list[0].kwargs["dim"] == 3
+    assert sizes and sizes[0] == 2
+
+
 def test_gpt_oss_budget_includes_bfp8_kernel_pack():
     from tensix_runner.models import gpt_oss
 

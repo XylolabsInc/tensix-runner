@@ -1274,6 +1274,8 @@ class SwiGLU:
                         x, self._fidelity(self.fmts[0]), self._glu_act, out_mc
                     )
                 else:
+                    from .device import chips
+
                     a_local = self._glu_weight.call_glu(
                         x, self._fidelity(self.fmts[0]), self._glu_act, out_mc
                     )
@@ -1285,7 +1287,7 @@ class SwiGLU:
                         **_ccl_kwargs(
                             ttnn,
                             op="all_gather",
-                            n_chips=(chips(dev_a) if dev_a is not None else 2),  # noqa: F821
+                            n_chips=(chips(dev_a) if dev_a is not None else 2),
                             device=dev_a,
                         ),
                     )
