@@ -400,8 +400,8 @@ def require_capacity(device, layout, layers, head, max_seq):
     view = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
     need, block = dram_budget(layout, layers, head, max_seq, banks, kernels.enabled())
     if n_chips > 1:
-        need = int(math.ceil(need / n_chips * 1.25))
-        block = int(math.ceil(block / n_chips * 1.25))
+        need = int(math.ceil(need / n_chips * 1.25))  # noqa: RUF046
+        block = int(math.ceil(block / n_chips * 1.25))  # noqa: RUF046
     free = view.total_bytes_free_per_bank
     largest = view.largest_contiguous_bytes_free_per_bank
     if need > free or block > largest:

@@ -342,11 +342,7 @@ def _build_synthetic_dit_export(
             shard_tensors[name] = rand(shape, dtype=torch.float32, scale=0.05)
         elif name.endswith(".adaln_proj.linear.weight"):
             shard_tensors[name] = rand(shape, dtype=torch.float16, scale=0.02)
-        elif (
-            name.endswith("norm.weight")
-            or name.endswith("norm1.weight")
-            or name.endswith("norm2.weight")
-        ):
+        elif name.endswith(("norm.weight", "norm1.weight", "norm2.weight")):
             shard_tensors[name] = torch.ones(shape, dtype=torch.bfloat16) + rand(shape, scale=0.02)
         else:
             shard_tensors[name] = rand(shape, dtype=torch.bfloat16, scale=0.02)
@@ -456,7 +452,7 @@ def test_zero_ttnn_import_at_module_load():
         "assert b.fits_target_budget and b.fits_single_chip\n"
         "assert sys.modules['ttnn'] is None\n"
     )
-    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
 
 
@@ -782,7 +778,10 @@ def test_rotate_half_matrix_96_matches_reference():
     sin_f = torch.cat([sin_h, sin_h], dim=-1)
     rope_mat = x * cos_f + (x @ r) * sin_f
     rope_ref = torch.cat(
-        [x[..., :half] * cos_h - x[..., half:] * sin_h, x[..., half:] * cos_h + x[..., :half] * sin_h],
+        [
+            x[..., :half] * cos_h - x[..., half:] * sin_h,
+            x[..., half:] * cos_h + x[..., :half] * sin_h,
+        ],
         dim=-1,
     )
     assert torch.allclose(rope_mat, rope_ref, atol=1e-5)

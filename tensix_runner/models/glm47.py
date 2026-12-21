@@ -136,7 +136,9 @@ class Layer:
             norm("self_attn.kv_a_layernorm"),
         )
         import os
+
         import ttnn
+
         from ..device import chips
 
         n_chips = chips(dev)
@@ -154,7 +156,9 @@ class Layer:
         self.q_a, self.q_b = matrix("self_attn.q_a_proj"), matrix(Q_B)
         self.kv_a, self.kv_b = matrix(KV_A), matrix("self_attn.kv_b_proj")
         kv_b_raw = ex.get(specs["self_attn.kv_b_proj.weight"].name)
-        kv_b_3d = kv_b_raw.reshape(self.cfg.heads, self.cfg.content + self.cfg.value, self.cfg.kv_rank)
+        kv_b_3d = kv_b_raw.reshape(
+            self.cfg.heads, self.cfg.content + self.cfg.value, self.cfg.kv_rank
+        )
         w_uk = kv_b_3d[:, : self.cfg.content, :].unsqueeze(0).contiguous()
         w_uv = kv_b_3d[:, self.cfg.content :, :].transpose(1, 2).unsqueeze(0).contiguous()
         mm_kw = {"mesh_mapper": ttnn.ShardTensorToMesh(dev, dim=1)} if self.head_sharded else {}

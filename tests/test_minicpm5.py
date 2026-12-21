@@ -389,6 +389,7 @@ def test_transformers_router_on_the_export(tmp_path):
 
 def test_sparse_mlp_accepts_mc_and_layer_rest_accepts_next_norm():
     import inspect
+
     from tensix_runner.models.minicpm5_moe import SparseMLP
 
     assert "mc" in inspect.signature(SparseMLP.__call__).parameters

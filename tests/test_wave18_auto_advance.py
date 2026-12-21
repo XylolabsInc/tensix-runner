@@ -57,8 +57,12 @@ def test_traced_auto_advance_single_and_teacher_forced(monkeypatch, family):
 
     adv_calls = []
     fake_tr = types.ModuleType("ple.tok_ring")
-    fake_tr.history = lambda dev, rows: SimpleNamespace(dtype=t.uint32, data=torch.zeros(rows, 8, dtype=torch.int32))
-    fake_tr.advance = lambda cur, idx, ids, hist, limit, *, pick=None: adv_calls.append((cur, idx, ids, limit, pick))
+    fake_tr.history = lambda dev, rows: SimpleNamespace(
+        dtype=t.uint32, data=torch.zeros(rows, 8, dtype=torch.int32)
+    )
+    fake_tr.advance = lambda cur, idx, ids, hist, limit, *, pick=None: adv_calls.append(
+        (cur, idx, ids, limit, pick)
+    )
     fake_ple = types.ModuleType("ple")
     fake_ple.tok_ring = fake_tr
     monkeypatch.setitem(sys.modules, "ple", fake_ple)
@@ -75,7 +79,9 @@ def test_traced_auto_advance_single_and_teacher_forced(monkeypatch, family):
     m.khead = SimpleNamespace(pick_device=lambda h, r: pick_buf, read_pick=lambda p, r: [next(seq)])
     if family is Lfm3:
         m.ropes = {}
-        m.layers = {0: SimpleNamespace(kind=SLIDING, mixer=SimpleNamespace(kv=SimpleNamespace(blocks=4)))}
+        m.layers = {
+            0: SimpleNamespace(kind=SLIDING, mixer=SimpleNamespace(kv=SimpleNamespace(blocks=4)))
+        }
 
         def step(ids, idx, cur, slide):
             assert cur is slide and idx.dtype == t.uint32 and cur.dtype == t.int32
@@ -111,7 +117,9 @@ def test_traced_auto_advance_single_and_teacher_forced(monkeypatch, family):
     assert t.copy_host_to_device_tensor.call_count == 3
 
     m.release_trace()
-    assert m._trace is None and m._trace_aa is None and m._trace_next is None and m._trace_hist is None
+    assert (
+        m._trace is None and m._trace_aa is None and m._trace_next is None and m._trace_hist is None
+    )
 
 
 def test_traced_auto_advance_skips_custom_position_subclass(monkeypatch):
@@ -165,7 +173,9 @@ def test_traced_auto_advance_mesh(monkeypatch, chips, links):
             out.data[0, 0] = next(wins)
 
     fake_tr = types.ModuleType("ple.tok_ring")
-    fake_tr.history = lambda dev, rows: SimpleNamespace(dtype=t.uint32, data=torch.zeros(rows, 8, dtype=torch.int32))
+    fake_tr.history = lambda dev, rows: SimpleNamespace(
+        dtype=t.uint32, data=torch.zeros(rows, 8, dtype=torch.int32)
+    )
     fake_tr.merge_advance = _merge
     fake_ple = types.ModuleType("ple")
     fake_ple.tok_ring = fake_tr

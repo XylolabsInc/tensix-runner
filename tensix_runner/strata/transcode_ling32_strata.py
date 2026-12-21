@@ -24,25 +24,22 @@ Key verified invariants (live-verified against HuggingFace binary bytes):
 from __future__ import annotations
 
 import argparse
-from . import paths as _paths
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 import json
 import math
-import os
-from pathlib import Path
-import queue
 import re
 import struct
 import subprocess
-import sys
-import threading
 import time
 import urllib.request
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
 import torch
 from safetensors.torch import save_file
+
+from . import paths as _paths
 
 BASE_URL = "https://huggingface.co/strata-engine/Ling-3.2-Air-Strata/resolve/main"
 PART_NAMES = [
@@ -59,12 +56,21 @@ TILE = 32
 BFP4_TB = 576
 KT, IT, PAIRS = H // TILE, I_MOE // TILE, I_MOE // TILE  # 80, 24, 24
 GU_EXP_BYTES = KT * (2 * PAIRS) * BFP4_TB  # 2,211,840 B
-DN_EXP_BYTES = IT * KT * BFP4_TB           # 1,105,920 B
-EXP_BYTES = GU_EXP_BYTES + DN_EXP_BYTES    # 3,317,760 B
-LAYER_EXP_BYTES = E_MOE * EXP_BYTES        # 1,698,693,120 B
+DN_EXP_BYTES = IT * KT * BFP4_TB  # 1,105,920 B
+EXP_BYTES = GU_EXP_BYTES + DN_EXP_BYTES  # 3,317,760 B
+LAYER_EXP_BYTES = E_MOE * EXP_BYTES  # 1,698,693,120 B
 
 SB_BYTES = {1: 58, 2: 70, 3: 102, 4: 134, 5: 166, 6: 198, 7: 70, 8: 262}
-FMT_CODE = {"S1.5": 1, "S2_K": 2, "S3_K": 3, "S4_K": 4, "S5_K": 5, "S6_K": 6, "S2_E8P": 7, "S8_K": 8}
+FMT_CODE = {
+    "S1.5": 1,
+    "S2_K": 2,
+    "S3_K": 3,
+    "S4_K": 4,
+    "S5_K": 5,
+    "S6_K": 6,
+    "S2_E8P": 7,
+    "S8_K": 8,
+}
 
 _H128_NP: np.ndarray | None = None
 
@@ -89,33 +95,51 @@ def build_e8p_codebook() -> np.ndarray:
     rows = [[0] * 8]
     for a in range(8):
         for b in range(a + 1, 8):
-            v = [0] * 8; v[a] = 2; v[b] = 2; rows.append(v)
+            v = [0] * 8
+            v[a] = 2
+            v[b] = 2
+            rows.append(v)
     rows.append([1] * 8)
     for a in range(8):
-        v = [0] * 8; v[a] = 4; rows.append(v)
+        v = [0] * 8
+        v[a] = 4
+        rows.append(v)
     for a in range(8):
         for b in range(a + 1, 8):
             for c in range(b + 1, 8):
                 for d in range(c + 1, 8):
-                    v = [0] * 8; v[a] = v[b] = v[c] = v[d] = 2; rows.append(v)
+                    v = [0] * 8
+                    v[a] = v[b] = v[c] = v[d] = 2
+                    rows.append(v)
     for a in range(8):
-        v = [1] * 8; v[a] = 3; rows.append(v)
+        v = [1] * 8
+        v[a] = 3
+        rows.append(v)
     for a in range(8):
         for b in range(a + 1, 8):
             for c in range(b + 1, 8):
                 for d in range(c + 1, 8):
                     for e in range(d + 1, 8):
                         for f in range(e + 1, 8):
-                            v = [0] * 8; v[a] = v[b] = v[c] = v[d] = v[e] = v[f] = 2; rows.append(v)
+                            v = [0] * 8
+                            v[a] = v[b] = v[c] = v[d] = v[e] = v[f] = 2
+                            rows.append(v)
     for a in range(8):
         for b in range(a + 1, 8):
-            v = [1] * 8; v[a] = 3; v[b] = 3; rows.append(v)
+            v = [1] * 8
+            v[a] = 3
+            v[b] = 3
+            rows.append(v)
     for p4 in range(8):
         rem = [i for i in range(8) if i != p4]
         for i in range(7):
             for j in range(i + 1, 7):
                 if ((p4 + rem[i] + rem[j]) % 2) == 0:
-                    v = [0] * 8; v[p4] = 4; v[rem[i]] = 2; v[rem[j]] = 2; rows.append(v)
+                    v = [0] * 8
+                    v[p4] = 4
+                    v[rem[i]] = 2
+                    v[rem[j]] = 2
+                    rows.append(v)
     return np.array(rows, dtype=np.uint8)
 
 
@@ -141,7 +165,9 @@ def decode_superblocks_np(code: int, raw: np.ndarray) -> np.ndarray:
     elif code == 3:
         lo, hi = pl[:, :64], pl[:, 64:96]
         for i in range(256):
-            q[:, i] = (((lo[:, i >> 2] >> (2 * (i & 3))) & 3) | (((hi[:, i >> 3] >> (i & 7)) & 1) << 2)) - 3.5
+            q[:, i] = (
+                ((lo[:, i >> 2] >> (2 * (i & 3))) & 3) | (((hi[:, i >> 3] >> (i & 7)) & 1) << 2)
+            ) - 3.5
     elif code == 4:
         q[:, 0::2] = (pl & 15) - 7.5
         q[:, 1::2] = (pl >> 4) - 7.5
@@ -182,12 +208,16 @@ def bfp4_tiles_bytes(w_kn: torch.Tensor) -> torch.Tensor:
     )
     amax = x.abs().amax(dim=-1, keepdim=True)
     nz = amax > 0
-    e_raw = torch.where(nz, torch.floor(torch.log2(amax.clamp_min(1e-38))) + 127.0, torch.zeros_like(amax)).clamp(0.0, 255.0)
+    e_raw = torch.where(
+        nz, torch.floor(torch.log2(amax.clamp_min(1e-38))) + 127.0, torch.zeros_like(amax)
+    ).clamp(0.0, 255.0)
     e_step = torch.pow(2.0, e_raw - 129.0)
     bump = nz & (torch.round(amax / e_step.clamp_min(1e-38)) >= 8.0) & (e_raw < 255.0)
     exp = torch.where(bump, e_raw + 1.0, e_raw)
     step = torch.pow(2.0, exp - 129.0)
-    mag = torch.where(nz, torch.round(x.abs() / step.clamp_min(1e-38)).clamp(0.0, 7.0), torch.zeros_like(x))
+    mag = torch.where(
+        nz, torch.round(x.abs() / step.clamp_min(1e-38)).clamp(0.0, 7.0), torch.zeros_like(x)
+    )
     sgn = (x < 0) & (mag > 0)
     nib = (sgn.to(torch.uint8) << 3) | mag.to(torch.uint8)
     nib_flat = nib.reshape(kt, nt, 1024)
@@ -198,7 +228,9 @@ def bfp4_tiles_bytes(w_kn: torch.Tensor) -> torch.Tensor:
 
 def transcode_one_expert_slab(slab_u8: np.ndarray, gc: int, dc: int, dn_off: int) -> bytes:
     """Decode one Ling-3.2-air S4 slab (sxd + FWHT-128 gu + SQ+FWHT-128 dn) -> Blackhole BFP4_R bytes (3,317,760 B)."""
-    sxd = torch.from_numpy(np.frombuffer(slab_u8[: 2 * I_MOE].tobytes(), dtype=np.float16).astype(np.float32).copy())
+    sxd = torch.from_numpy(
+        np.frombuffer(slab_u8[: 2 * I_MOE].tobytes(), dtype=np.float16).astype(np.float32).copy()
+    )
     gu_sb = SB_BYTES[gc]
     dn_sb = SB_BYTES[dc]
     gu_n = (2 * I_MOE) * (H // 256) * gu_sb
@@ -236,7 +268,9 @@ class VirtualStrataSource:
                 self.parts.append((name, p.stat().st_size, p))
         else:
             for name in PART_NAMES:
-                req = urllib.request.Request(f"{BASE_URL}/{name}", method="HEAD", headers={"User-Agent": "python-urllib/3"})
+                req = urllib.request.Request(
+                    f"{BASE_URL}/{name}", method="HEAD", headers={"User-Agent": "python-urllib/3"}
+                )
                 with urllib.request.urlopen(req, timeout=30) as r:
                     sz = int(r.headers["Content-Length"])
                     self._cdn_urls[name] = r.geturl()
@@ -257,21 +291,28 @@ class VirtualStrataSource:
                 else:
                     last_err = None
                     for attempt in range(retries):
-                        url = self._cdn_urls.get(name, f"{BASE_URL}/{name}") if attempt == 0 else f"{BASE_URL}/{name}"
+                        url = (
+                            self._cdn_urls.get(name, f"{BASE_URL}/{name}")
+                            if attempt == 0
+                            else f"{BASE_URL}/{name}"
+                        )
                         try:
                             req = urllib.request.Request(
                                 url,
-                                headers={"Range": f"bytes={lo}-{lo+take-1}", "User-Agent": "python-urllib/3"},
+                                headers={
+                                    "Range": f"bytes={lo}-{lo + take - 1}",
+                                    "User-Agent": "python-urllib/3",
+                                },
                             )
                             with urllib.request.urlopen(req, timeout=180) as r:
                                 self._cdn_urls[name] = r.geturl()
                                 data = r.read()
                             if len(data) != take:
-                                raise IOError(f"Short read {len(data)} != {take}")
+                                raise OSError(f"Short read {len(data)} != {take}")
                             out.extend(data)
                             last_err = None
                             break
-                        except Exception as e:
+                        except Exception as e:  # noqa: BLE001
                             last_err = e
                             self._cdn_urls.pop(name, None)
                             time.sleep(min(2**attempt, 16))
@@ -289,9 +330,17 @@ def decode_trunk_tensor(raw: bytes, fmt: str, shape: list[int]) -> torch.Tensor:
     if fmt == "F32":
         return torch.from_numpy(np.frombuffer(raw, dtype=np.float32).copy()).reshape(shape)
     if fmt == "BF16":
-        return torch.from_numpy(np.frombuffer(raw, dtype=np.uint16).copy()).view(torch.bfloat16).reshape(shape)
+        return (
+            torch.from_numpy(np.frombuffer(raw, dtype=np.uint16).copy())
+            .view(torch.bfloat16)
+            .reshape(shape)
+        )
     if fmt == "F16":
-        return torch.from_numpy(np.frombuffer(raw, dtype=np.float16).copy()).to(torch.bfloat16).reshape(shape)
+        return (
+            torch.from_numpy(np.frombuffer(raw, dtype=np.float16).copy())
+            .to(torch.bfloat16)
+            .reshape(shape)
+        )
     if fmt in FMT_CODE:
         code = FMT_CODE[fmt]
         sb = SB_BYTES[code]
@@ -311,50 +360,75 @@ def ensure_file_size(path: Path, size: int):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-store", default=_paths.default_store_dir("ling32_store"))
-    ap.add_argument("--local-parts-dir", default="", help="Optional dir with local .strata.part-{aa,ab}; if empty streams directly over HTTP!")
+    ap.add_argument(
+        "--local-parts-dir",
+        default="",
+        help="Optional dir with local .strata.part-{aa,ab}; if empty streams directly over HTTP!",
+    )
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
     if args.dry_run:
-        print(json.dumps({
-            "model": "inclusionAI/Ling-3.2-air",
-            "source": f"{BASE_URL} ({', '.join(PART_NAMES)})",
-            "out_store": args.out_store,
-            "experts_gb": round(MOE_LAYERS * LAYER_EXP_BYTES / 1e9, 2),
-            "per_chip_4xBH_gib": 18.28,
-            "zero_temp_staging": True,
-        }, indent=2))
+        print(
+            json.dumps(
+                {
+                    "model": "inclusionAI/Ling-3.2-air",
+                    "source": f"{BASE_URL} ({', '.join(PART_NAMES)})",
+                    "out_store": args.out_store,
+                    "experts_gb": round(MOE_LAYERS * LAYER_EXP_BYTES / 1e9, 2),
+                    "per_chip_4xBH_gib": 18.28,
+                    "zero_temp_staging": True,
+                },
+                indent=2,
+            )
+        )
         return
 
     store = Path(args.out_store)
     (store / "dense").mkdir(parents=True, exist_ok=True)
     (store / "experts").mkdir(parents=True, exist_ok=True)
     state_path = store / "pack_state.json"
-    state = json.loads(state_path.read_text()) if state_path.exists() else {"s1_done": False, "done_entries": []}
+    state = (
+        json.loads(state_path.read_text())
+        if state_path.exists()
+        else {"s1_done": False, "done_entries": []}
+    )
 
     src = VirtualStrataSource(args.local_parts_dir or None)
-    print(f"[LING32] Source total={src.total_size/1e9:.2f} GB ({'local' if args.local_parts_dir else 'direct HTTP stream'})", flush=True)
+    print(
+        f"[LING32] Source total={src.total_size / 1e9:.2f} GB ({'local' if args.local_parts_dir else 'direct HTTP stream'})",
+        flush=True,
+    )
 
     # 1) Parse 16 KiB header & S0 zstd manifest
     hdr = src.read_range(0, 16384)
-    magic, flags, profile, nsec = struct.unpack_from("<8sIHH", hdr, 0)
+    magic, _flags, _profile, nsec = struct.unpack_from("<8sIHH", hdr, 0)
     assert magic == b"STRATA\x00\x01", f"Bad magic {magic!r}"
     secs = {}
     for i in range(nsec):
-        soff, slen, _, sid, sfl, _ = struct.unpack_from("<QQ32sIIQ", hdr, 0x20 + i * 64)
+        soff, slen, _, sid, _sfl, _ = struct.unpack_from("<QQ32sIIQ", hdr, 0x20 + i * 64)
         secs[sid] = (soff, slen)
     s0_off, s0_len = secs[0]
     s1_off, s1_len = secs[1]
     s3_off, s3_len = secs[3]
     s4_off, s4_len = secs[4]
 
-    man = json.loads(subprocess.check_output(["zstd", "-d", "-c"], input=src.read_range(s0_off, s0_len)).decode("utf-8"))
+    man = json.loads(
+        subprocess.check_output(["zstd", "-d", "-c"], input=src.read_range(s0_off, s0_len)).decode(
+            "utf-8"
+        )
+    )
     (store / "config.json").write_text(json.dumps(man["config"], indent=2))
     if "tokenizer" in man:
         tok_obj = man["tokenizer"]
-        (store / "tokenizer.json").write_text(tok_obj if isinstance(tok_obj, str) else json.dumps(tok_obj))
-    print(f"[LING32] Parsed S0 manifest: {len(man['trunk_tensors'])} trunk tensors, S1={s1_len/1e9:.2f} GB, S4={s4_len/1e9:.2f} GB", flush=True)
+        (store / "tokenizer.json").write_text(
+            tok_obj if isinstance(tok_obj, str) else json.dumps(tok_obj)
+        )
+    print(
+        f"[LING32] Parsed S0 manifest: {len(man['trunk_tensors'])} trunk tensors, S1={s1_len / 1e9:.2f} GB, S4={s4_len / 1e9:.2f} GB",
+        flush=True,
+    )
 
     # 2) Extract S1 trunk tensors (skip dfly drafter & sq.* side tables; keep embed, norm, lm_head, L0..41!)
     if not state.get("s1_done"):
@@ -377,7 +451,10 @@ def main():
         for t in glob_list:
             raw = src.read_range(s1_off + t["offset"], t["bytes"])
             g_tensors[t["name"]] = decode_trunk_tensor(raw, t["format"], t["shape"])
-            print(f"  [S1 GLOBAL] {t['name']} {tuple(g_tensors[t['name']].shape)} {g_tensors[t['name']].dtype}", flush=True)
+            print(
+                f"  [S1 GLOBAL] {t['name']} {tuple(g_tensors[t['name']].shape)} {g_tensors[t['name']].dtype}",
+                flush=True,
+            )
         save_file(g_tensors, str(store / "dense/global.safetensors"))
         del g_tensors
 
@@ -393,10 +470,13 @@ def main():
                 d[t["name"]] = decode_trunk_tensor(sl, t["format"], t["shape"])
             save_file(d, str(store / f"dense/layer_{lay:02d}.safetensors"))
             if lay % 10 == 0 or lay == 41:
-                print(f"  [S1 LAYER] L{lay:02d} saved ({len(d)} tensors, elapsed={time.time()-t0:.1f}s)", flush=True)
+                print(
+                    f"  [S1 LAYER] L{lay:02d} saved ({len(d)} tensors, elapsed={time.time() - t0:.1f}s)",
+                    flush=True,
+                )
         state["s1_done"] = True
         state_path.write_text(json.dumps(state, indent=2))
-        print(f"[LING32] S1 trunk extraction DONE in {time.time()-t0:.1f}s!", flush=True)
+        print(f"[LING32] S1 trunk extraction DONE in {time.time() - t0:.1f}s!", flush=True)
 
     # 3) Parse S3 expert directory (20,480 entries) and sort by ascending S4 offset for pure sequential streaming!
     s3_raw = src.read_range(s3_off, s3_len)
@@ -404,7 +484,9 @@ def main():
     assert n_ent == MOE_LAYERS * E_MOE, (n_ent, MOE_LAYERS * E_MOE)
     entries = []
     for i in range(n_ent):
-        eid, gc, dc, _prio, rel_off, blen, dn_off, _meta = struct.unpack_from("<HBBIQIII", s3_raw, i * 32)
+        eid, gc, dc, _prio, rel_off, blen, dn_off, _meta = struct.unpack_from(
+            "<HBBIQIII", s3_raw, i * 32
+        )
         moe_l = i // E_MOE
         assert eid == (i % E_MOE), (i, eid)
         entries.append((rel_off, i, moe_l, gc, dc, eid, blen, dn_off))
@@ -412,7 +494,10 @@ def main():
 
     done_set = set(state.get("done_entries", []))
     todo = [e for e in entries if e[1] not in done_set]
-    print(f"[LING32] S4 experts: {len(done_set)}/{n_ent} done, {len(todo)} remaining (sequential stream)", flush=True)
+    print(
+        f"[LING32] S4 experts: {len(done_set)}/{n_ent} done, {len(todo)} remaining (sequential stream)",
+        flush=True,
+    )
 
     # Pre-allocate memmaps for all 40 MoE layers (L02..L41)
     mmaps = {}
@@ -430,7 +515,11 @@ def main():
         g_lo = todo[idx][0]
         g_hi = todo[idx][0] + todo[idx][6]
         idx += 1
-        while idx < len(todo) and (todo[idx][0] + todo[idx][6] - g_lo) <= BATCH_BYTES and todo[idx][0] <= g_hi + 1024 * 1024:
+        while (
+            idx < len(todo)
+            and (todo[idx][0] + todo[idx][6] - g_lo) <= BATCH_BYTES
+            and todo[idx][0] <= g_hi + 1024 * 1024
+        ):
             grp.append(todo[idx])
             g_hi = max(g_hi, todo[idx][0] + todo[idx][6])
             idx += 1
@@ -464,11 +553,11 @@ def main():
                 futs.append(dl_pool.submit(_fetch_batch, batches[next_submit]))
                 next_submit += 1
 
-            grp, g_lo, chunk_bytes, dl_mbps = fut.result()
+            grp, g_lo, chunk_bytes, _dl_mbps = fut.result()
 
             def _work(ent):
                 rel_off, s3_i, ml, gc, dc, eid, blen, dn_off = ent
-                sl = np.frombuffer(chunk_bytes, dtype=np.uint8, count=blen, offset=rel_off - g_lo)
+                sl = np.frombuffer(chunk_bytes, dtype=np.uint8, count=blen, offset=rel_off - g_lo)  # noqa: B023
                 return s3_i, ml, eid, transcode_one_expert_slab(sl, gc, dc, dn_off)
 
             for s3_i, ml, eid, bfp4_b in cpu_pool.map(_work, grp):
@@ -482,8 +571,8 @@ def main():
             eff_mbps = (n_proc * 4.027e6 * 8 / 1e6) / max(el, 1e-6)
             eta_m = (el / max(n_proc, 1)) * (len(todo) - n_proc) / 60.0
             print(
-                f"  [S4 {len(done_set):5d}/{n_ent}] batch={len(grp):2d} ({len(chunk_bytes)/1e6:.1f} MB | eff={eff_mbps:.0f} Mbps) | "
-                f"elapsed={el/60:.1f}m ETA={eta_m:.1f}m",
+                f"  [S4 {len(done_set):5d}/{n_ent}] batch={len(grp):2d} ({len(chunk_bytes) / 1e6:.1f} MB | eff={eff_mbps:.0f} Mbps) | "
+                f"elapsed={el / 60:.1f}m ETA={eta_m:.1f}m",
                 flush=True,
             )
     finally:
@@ -493,7 +582,10 @@ def main():
             mm.flush()
 
     assert len(done_set) == n_ent
-    print(f"TRANSCODE_LING32_COMPLETE! 40/40 MoE layers (67.95 GB BFP4_R) + 42/42 dense layers ready at {store}", flush=True)
+    print(
+        f"TRANSCODE_LING32_COMPLETE! 40/40 MoE layers (67.95 GB BFP4_R) + 42/42 dense layers ready at {store}",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

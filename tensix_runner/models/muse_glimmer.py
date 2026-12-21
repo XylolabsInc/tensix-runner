@@ -73,7 +73,9 @@ class Config:
             self.layer_rope_theta = [float(v) for v in raw_thetas]
             nonzero = {v for v in self.layer_rope_theta if v != 0.0}
             if len(nonzero) > 1:
-                raise NotImplementedError(f"Muse Glimmer with multiple nonzero RoPE thetas {sorted(nonzero)}")
+                raise NotImplementedError(
+                    f"Muse Glimmer with multiple nonzero RoPE thetas {sorted(nonzero)}"
+                )
             if nonzero:
                 self.theta = next(iter(nonzero))
 
@@ -116,7 +118,12 @@ class MuseGlimmerLayer:
             self.local_heads, self.local_kv_heads, self._kv_slices = c.heads, c.kv_heads, None
         self.head_sharded = tp > 1
 
-        qkv_names = ("self_attn.q_proj", "self_attn.gate_proj", "self_attn.k_proj", "self_attn.v_proj")
+        qkv_names = (
+            "self_attn.q_proj",
+            "self_attn.gate_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+        )
         fmts = [fmt(n) for n in qkv_names]
         self.qkv_fmt = fmts[0]
         self.qkv_fmts = tuple(fmts)
@@ -141,7 +148,11 @@ class MuseGlimmerLayer:
                 from attention import prep as _aprep
             except ImportError:
                 _aprep = None
-            if _aprep is not None and hasattr(_aprep, "attention_prep") and hasattr(_aprep, "gated_join"):
+            if (
+                _aprep is not None
+                and hasattr(_aprep, "attention_prep")
+                and hasattr(_aprep, "gated_join")
+            ):
                 self.attn_prep_k = _aprep
 
         if self.attn_prep_k is not None:
@@ -166,7 +177,9 @@ class MuseGlimmerLayer:
                 ).contiguous()
                 self.wqkv_fused = ops.matrix(dev, fused_w, self.qkv_fmt, mesh_axis="col")
             else:
-                self.wqkv_fused = ops.matrix(dev, torch.cat([q_w, gate_w, k_w, v_w], dim=0), self.qkv_fmt)
+                self.wqkv_fused = ops.matrix(
+                    dev, torch.cat([q_w, gate_w, k_w, v_w], dim=0), self.qkv_fmt
+                )
         else:
             if tp > 1:
                 # Without attention_prep, keep attention replicated on stock TT-NN.
@@ -178,7 +191,8 @@ class MuseGlimmerLayer:
                 self.wqkv = ops.matrix(dev, torch.cat([q_w, k_w, v_w], dim=0), fmts[0])
             else:
                 self.wqkv = tuple(
-                    ops.matrix(dev, w, f) for w, f in ((q_w, fmts[0]), (k_w, fmts[2]), (v_w, fmts[3]))
+                    ops.matrix(dev, w, f)
+                    for w, f in ((q_w, fmts[0]), (k_w, fmts[2]), (v_w, fmts[3]))
                 )
             self.wgate = ops.matrix(dev, gate_w, fmts[1])
 
@@ -191,9 +205,15 @@ class MuseGlimmerLayer:
 
         # Centered RMSNorms (weight + 1.0): pre-norms use rms_norm_eps, post-norms use post_norm_eps.
         self.in_norm = ops.norm_weight(dev, ex.get(f"{p}input_layernorm.weight"), 1.0)
-        self.post_attn_norm = ops.norm_weight(dev, ex.get(f"{p}post_attention_layernorm.weight"), 1.0)
-        self.pre_ffn_norm = ops.norm_weight(dev, ex.get(f"{p}pre_feedforward_layernorm.weight"), 1.0)
-        self.post_ffn_norm = ops.norm_weight(dev, ex.get(f"{p}post_feedforward_layernorm.weight"), 1.0)
+        self.post_attn_norm = ops.norm_weight(
+            dev, ex.get(f"{p}post_attention_layernorm.weight"), 1.0
+        )
+        self.pre_ffn_norm = ops.norm_weight(
+            dev, ex.get(f"{p}pre_feedforward_layernorm.weight"), 1.0
+        )
+        self.post_ffn_norm = ops.norm_weight(
+            dev, ex.get(f"{p}post_feedforward_layernorm.weight"), 1.0
+        )
 
         self.mlp = ops.SwiGLU(
             dev,
@@ -210,7 +230,9 @@ class MuseGlimmerLayer:
         if isinstance(self.wqkv, tuple):
             parts = [
                 ops.linear(h, w, ops.fidelity_for(f), mc)
-                for w, f in zip(self.wqkv, (self.qkv_fmts[0], self.qkv_fmts[2], self.qkv_fmts[3]), strict=True)
+                for w, f in zip(
+                    self.wqkv, (self.qkv_fmts[0], self.qkv_fmts[2], self.qkv_fmts[3]), strict=True
+                )
             ]
             kw = {"memory_config": mc} if mc is not None else {}
             out = ttnn.concat(parts, dim=3, **kw)
@@ -226,7 +248,9 @@ class MuseGlimmerLayer:
         if not decode:
             return ops.rms_norm(x, None, eps)
         mc = x.memory_config()
-        y = ops.rms_norm(ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG), None, eps, ttnn.L1_MEMORY_CONFIG)
+        y = ops.rms_norm(
+            ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG), None, eps, ttnn.L1_MEMORY_CONFIG
+        )
         return ttnn.to_memory_config(y, mc)
 
     def _rest(self, x, o, *, n):
@@ -254,7 +278,12 @@ class MuseGlimmerLayer:
             )
             if use_dccl:
                 y_part = ops.linear(
-                    o, self.wo, ops.fidelity_for(self.o_fmt), ttnn.L1_MEMORY_CONFIG, reduce=False, dense_out=True
+                    o,
+                    self.wo,
+                    ops.fidelity_for(self.o_fmt),
+                    ttnn.L1_MEMORY_CONFIG,
+                    reduce=False,
+                    dense_out=True,
                 )
                 ttnn.deallocate(o)
                 y_all = ttnn.all_gather(
@@ -267,15 +296,23 @@ class MuseGlimmerLayer:
                 ttnn.deallocate(y_all)
                 ttnn.deallocate(x)
             elif use_1c_dense:
-                y_d = ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt), ttnn.L1_MEMORY_CONFIG, dense_out=True)
+                y_d = ops.linear(
+                    o, self.wo, ops.fidelity_for(self.o_fmt), ttnn.L1_MEMORY_CONFIG, dense_out=True
+                )
                 ttnn.deallocate(o)
-                s = fr.dense_rmsnorm(y_d, self.post_attn_norm, c.post_norm_eps, residual=x, memory_config=res_mc)
+                s = fr.dense_rmsnorm(
+                    y_d, self.post_attn_norm, c.post_norm_eps, residual=x, memory_config=res_mc
+                )
                 ttnn.deallocate(y_d)
                 ttnn.deallocate(x)
             else:
-                y = ops.rows(ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt), ttnn.L1_MEMORY_CONFIG), n)
+                y = ops.rows(
+                    ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt), ttnn.L1_MEMORY_CONFIG), n
+                )
                 ttnn.deallocate(o)
-                s = fr.rms_norm(y, self.post_attn_norm, c.post_norm_eps, memory_config=res_mc, residual=x)
+                s = fr.rms_norm(
+                    y, self.post_attn_norm, c.post_norm_eps, memory_config=res_mc, residual=x
+                )
                 ttnn.deallocate(y)
                 ttnn.deallocate(x)
 
@@ -311,13 +348,17 @@ class MuseGlimmerLayer:
             if use_ff_1c_dense:
                 m_d = self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG, dense_out=True)
                 ttnn.deallocate(h)
-                out = fr.dense_rmsnorm(m_d, self.post_ffn_norm, c.post_norm_eps, residual=s, memory_config=res_mc)
+                out = fr.dense_rmsnorm(
+                    m_d, self.post_ffn_norm, c.post_norm_eps, residual=s, memory_config=res_mc
+                )
                 ttnn.deallocate(m_d)
                 ttnn.deallocate(s)
                 return out
             m = ops.rows(self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG), n)
             ttnn.deallocate(h)
-            out = fr.rms_norm(m, self.post_ffn_norm, c.post_norm_eps, memory_config=res_mc, residual=s)
+            out = fr.rms_norm(
+                m, self.post_ffn_norm, c.post_norm_eps, memory_config=res_mc, residual=s
+            )
             ttnn.deallocate(m)
             ttnn.deallocate(s)
             return out
@@ -408,12 +449,16 @@ class MuseGlimmerLayer:
         c = self.model.cfg
         users = mcs["users"]
         use_l1 = users == 1 and isinstance(self.wqkv_fused, kernels.Weight)
-        h = ops.rows(ops.rms_norm(x, self.in_norm, c.eps, ttnn.L1_MEMORY_CONFIG if use_l1 else None), users)
+        h = ops.rows(
+            ops.rms_norm(x, self.in_norm, c.eps, ttnn.L1_MEMORY_CONFIG if use_l1 else None), users
+        )
         if self.attn_prep_k is not None and users == 1:
             raw = (
                 _local_linear(h, self.wqkv_fused, self.qkv_fmt, ttnn.L1_MEMORY_CONFIG)
                 if self.tp > 1
-                else ops.linear(h, self.wqkv_fused, ops.fidelity_for(self.qkv_fmt), ttnn.L1_MEMORY_CONFIG)
+                else ops.linear(
+                    h, self.wqkv_fused, ops.fidelity_for(self.qkv_fmt), ttnn.L1_MEMORY_CONFIG
+                )
             )
             ttnn.deallocate(h)
             if self.use_rope:
@@ -432,11 +477,15 @@ class MuseGlimmerLayer:
             raw1 = ops.rows(raw, 1)
             skip_gate = getattr(self, "_attn_prep_gate_out", None)
             if skip_gate is None:
-                skip_gate = "gate_out" in inspect.signature(self.attn_prep_k.attention_prep).parameters
+                skip_gate = (
+                    "gate_out" in inspect.signature(self.attn_prep_k.attention_prep).parameters
+                )
                 self._attn_prep_gate_out = skip_gate
             prep_kw = {"gate_out": False} if skip_gate else {}
             gate_plan = "none" if skip_gate else "blocked"
-            hpc = kernels.attn_hpc(raw.device(), self.local_heads, self.local_kv_heads, c.head_dim, gate=gate_plan)
+            hpc = kernels.attn_hpc(
+                raw.device(), self.local_heads, self.local_kv_heads, c.head_dim, gate=gate_plan
+            )
             cs = kernels.attn_col_split(
                 raw.device(),
                 self.local_heads,
@@ -470,9 +519,15 @@ class MuseGlimmerLayer:
                 ttnn.deallocate(cos_i)
             if self.use_rope and sin_i is not sin:
                 ttnn.deallocate(sin_i)
-            a = self.kv.attend(q_dram, pos, c.attention_scale, ops.compute_config("hifi4"), 1, self.window)
+            a = self.kv.attend(
+                q_dram, pos, c.attention_scale, ops.compute_config("hifi4"), 1, self.window
+            )
             ttnn.deallocate(q_dram)
-            o_mc = ttnn.L1_MEMORY_CONFIG if isinstance(self.wo, kernels.Weight) else ttnn.DRAM_MEMORY_CONFIG
+            o_mc = (
+                ttnn.L1_MEMORY_CONFIG
+                if isinstance(self.wo, kernels.Weight)
+                else ttnn.DRAM_MEMORY_CONFIG
+            )
             y = self.attn_prep_k.gated_join(
                 a,
                 raw1 if skip_gate else gate_t,
@@ -506,15 +561,23 @@ class MuseGlimmerLayer:
         self.kv.update(k, v, pos, users)
         ttnn.deallocate(k)
         ttnn.deallocate(v)
-        a = self.kv.attend(q, pos, c.attention_scale, ops.compute_config("hifi4"), users, self.window)
+        a = self.kv.attend(
+            q, pos, c.attention_scale, ops.compute_config("hifi4"), users, self.window
+        )
         ttnn.deallocate(q)
         a = ttnn.to_memory_config(a, mcs["sdpa_out"])
         o = ttnn.experimental.nlp_concat_heads_decode(a, num_heads=self.local_heads)
         ttnn.deallocate(a)
-        o_mc = ttnn.L1_MEMORY_CONFIG if (users == 1 and isinstance(self.wo, kernels.Weight)) else ttnn.DRAM_MEMORY_CONFIG
+        o_mc = (
+            ttnn.L1_MEMORY_CONFIG
+            if (users == 1 and isinstance(self.wo, kernels.Weight))
+            else ttnn.DRAM_MEMORY_CONFIG
+        )
         o = ops.rows(ttnn.to_memory_config(o, o_mc), users)
         g = ops.rows(ttnn.to_memory_config(g, o_mc), users)
-        gated = ttnn.multiply(g, o, input_tensor_a_activations=[ttnn.UnaryOpType.SIGMOID], memory_config=o_mc)
+        gated = ttnn.multiply(
+            g, o, input_tensor_a_activations=[ttnn.UnaryOpType.SIGMOID], memory_config=o_mc
+        )
         ttnn.deallocate(g)
         ttnn.deallocate(o)
         return self._rest(x, gated, n=users)
@@ -536,7 +599,11 @@ class MuseGlimmer(Qwen3):
         self.n_chips = chips(device)
         self.tp_chips = (
             self.n_chips
-            if (self.n_chips > 1 and kernels.enabled() and os.environ.get("TENSIX_MESH_HEAD_SHARD", "1") != "0")
+            if (
+                self.n_chips > 1
+                and kernels.enabled()
+                and os.environ.get("TENSIX_MESH_HEAD_SHARD", "1") != "0"
+            )
             else 1
         )
         # Constant unit-weight tile for weightless Q/K RMSNorm and identity RoPE for NoPE layers.

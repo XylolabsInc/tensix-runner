@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 
 from tensix_runner.models.flung import Flung, top_p_filter
-from tensix_runner.models.glm47 import LatentCache, LatentRope, Layer
+from tensix_runner.models.glm47 import LatentCache, Layer
 from tensix_runner.models.glm47_export import rotary_rows
 from tensix_runner.models.qwen35_moe import default_formats, default_projection_format
 
@@ -85,7 +85,10 @@ def test_glm47_absorbed_mla_matches_transformers(monkeypatch):
     layer.cache = LatentCache(layer.model)
     layer.cache.pages = layer.cache.pages.float()
     attn = ref.self_attn
-    layer.attn_norm, layer.mlp_norm = ref.input_layernorm.weight, ref.post_attention_layernorm.weight
+    layer.attn_norm, layer.mlp_norm = (
+        ref.input_layernorm.weight,
+        ref.post_attention_layernorm.weight,
+    )
     layer.q_norm, layer.kv_norm = attn.q_a_layernorm.weight, attn.kv_a_layernorm.weight
     layer.q_a, layer.kv_b, layer.o_proj = (
         attn.q_a_proj.weight.T,
@@ -113,7 +116,9 @@ def test_glm47_absorbed_mla_matches_transformers(monkeypatch):
             for p in range(prompt, n):
                 row = x[:, None, p : p + 1]
                 # Notice absolute=None: trace-safe absorbed MLA never touches host position!
-                out = layer.decode(row, cos[:, None, p : p + 1], sin[:, None, p : p + 1], torch.tensor([p]))
+                out = layer.decode(
+                    row, cos[:, None, p : p + 1], sin[:, None, p : p + 1], torch.tensor([p])
+                )
                 torch.testing.assert_close(out[0, 0, 0], want[0, p], atol=1e-5, rtol=1e-4)
 
 
@@ -228,7 +233,11 @@ def test_qwen35_moe_default_formats():
         "head_dim": 256,
         "vocab_size": 248320,
         "rms_norm_eps": 1e-6,
-        "rope_parameters": {"rope_theta": 1e7, "partial_rotary_factor": 0.25, "rope_type": "default"},
+        "rope_parameters": {
+            "rope_theta": 1e7,
+            "partial_rotary_factor": 0.25,
+            "rope_type": "default",
+        },
         "layer_types": ["linear_attention", "full_attention"],
         "linear_num_key_heads": 16,
         "linear_num_value_heads": 32,

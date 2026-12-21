@@ -43,6 +43,7 @@ def open_device(device_id=0, l1_small_size=24576, trace_region_size=0, chips=1):
             )
         _read_first_copy()
         import os
+
         from . import kernels as _kernels
 
         ttnn_file = getattr(ttnn, "__file__", None)

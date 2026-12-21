@@ -495,4 +495,3 @@ def test_glm4v_layer_rest_accepts_next_norm(monkeypatch):
     o = torch.ones(1, 1, 1, 4)
     out = layer._rest(x, o, next_norm="unused")
     assert torch.equal(out, torch.full((1, 1, 1, 4), 3.0))
-

@@ -491,7 +491,7 @@ def test_hunyuan_fp32_residual_accumulation_and_norm(monkeypatch):
     monkeypatch.setattr(
         ops,
         "linear",
-        lambda o, w, fid, mc=None: (lin_mcs.append(mc) or FakeTensor(o.data, "bf16")),
+        lambda o, w, fid, mc=None: lin_mcs.append(mc) or FakeTensor(o.data, "bf16"),
     )
     layer.mlp = lambda h, mc=None: (
         mlp_mcs.append(mc) or FakeTensor(torch.full_like(h.data, 2**-10), "bf16")

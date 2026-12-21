@@ -590,7 +590,7 @@ def eval_adaln_t_curve(adaln_t_table: torch.Tensor, t_val: float) -> torch.Tenso
     table = adaln_t_table.float()
     t_clamped = max(0.0, min(1.0, float(t_val)))
     pos = t_clamped * (table.shape[0] - 1)
-    i0 = min(int(math.floor(pos)), table.shape[0] - 2)
+    i0 = min(int(math.floor(pos)), table.shape[0] - 2)  # noqa: RUF046
     frac = pos - i0
     return (table[i0] * (1.0 - frac) + table[i0 + 1] * frac).unsqueeze(0)
 
@@ -923,7 +923,7 @@ def load_vae_state_dict(
     cfg_dict = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
     sd: dict[str, torch.Tensor] = {}
     with safe_open(st_path, framework="pt", device="cpu") as f:
-        for k in f.keys():
+        for k in f.keys():  # noqa: SIM118
             if k.startswith(("decoder.", "post_quant_conv.", "latents_")):
                 sd[k] = f.get_tensor(k)
     if "latents_mean" in sd and "latents_mean" not in cfg_dict:
@@ -1180,7 +1180,9 @@ class MiniMaxH3VAEDecoderTT:
             rot = ttnn.add(t1, t2, memory_config=self.dram)
             self._free(x_rh, t1, t2)
         else:
-            rot = ttnn.experimental.rotary_embedding_hf(x_rot, cos_full, sin_full, is_decode_mode=False)
+            rot = ttnn.experimental.rotary_embedding_hf(
+                x_rot, cos_full, sin_full, is_decode_mode=False
+            )
         out = ttnn.concat([rot, x_pass], dim=-1)
         self._free(x_rot, x_pass, rot)
         return out
@@ -1859,7 +1861,9 @@ class MiniMaxH3ImageDiT:
             rot = ttnn.add(t1, t2, memory_config=self.dram)
             self._free(x_rh, t1, t2)
         else:
-            rot = ttnn.experimental.rotary_embedding_hf(x_rot, cos_full, sin_full, is_decode_mode=False)
+            rot = ttnn.experimental.rotary_embedding_hf(
+                x_rot, cos_full, sin_full, is_decode_mode=False
+            )
         self._free(x_rot)
         if c.rotary_dim < c.head_dim:
             x_pass = ttnn.slice(x, [0, 0, 0, c.rotary_dim], [1, heads, seq_pad, c.head_dim])
@@ -2235,7 +2239,7 @@ class MiniMaxH3ImageDiT:
             for tensor in self._allocated:
                 try:
                     dealloc(tensor)
-                except Exception:
+                except Exception:  # noqa: BLE001, S110
                     pass
         self._allocated.clear()
 

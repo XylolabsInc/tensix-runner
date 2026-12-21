@@ -363,7 +363,12 @@ class FlungBlockDevice:
         self.mlp0_fmt = fmts.get(mlp0_name, "bf16")
         mlp0_w = ex.get(mlp0_name)
         mid = model.cfg.mlp_hidden
-        if use_fast and mlp0_w.shape[0] == 2 * mid and mid % TILE == 0 and mlp0_w.shape[1] % TILE == 0:
+        if (
+            use_fast
+            and mlp0_w.shape[0] == 2 * mid
+            and mid % TILE == 0
+            and mlp0_w.shape[1] % TILE == 0
+        ):
             self.mlp0_glu = kernels.Weight.glu_fused(dev, mlp0_w[:mid], mlp0_w[mid:], self.mlp0_fmt)
             self.mlp0 = None
         else:
@@ -605,7 +610,9 @@ class Flung:
             )
             return w, b
 
-        self.self_cond = linear_pair("self_cond_proj", allow_fast=True) if c.self_conditioning else None
+        self.self_cond = (
+            linear_pair("self_cond_proj", allow_fast=True) if c.self_conditioning else None
+        )
         self.input_head = (
             linear_pair("input_head.proj", allow_fast=True)
             if "input_head.proj.weight" in export.weight_map
@@ -839,7 +846,9 @@ class Flung:
         self._prefix_len = len(padded)
         return caches
 
-    TOP_P_CANDIDATES = 256  # primary ttnn.topk width; widens to TOP_P_CANDIDATES_WIDE before full sort
+    TOP_P_CANDIDATES = (
+        256  # primary ttnn.topk width; widens to TOP_P_CANDIDATES_WIDE before full sort
+    )
     TOP_P_CANDIDATES_WIDE = 2048
 
     @staticmethod
@@ -903,7 +912,11 @@ class Flung:
                 rows = int(scaled_in.shape[-2])
                 vocab = int(scaled_in.shape[-1])
                 s32 = ttnn.typecast(scaled_in, ttnn.float32)
-                tiers = [t_k for t_k in (32, self.TOP_P_CANDIDATES, self.TOP_P_CANDIDATES_WIDE) if t_k < vocab]
+                tiers = [
+                    t_k
+                    for t_k in (32, self.TOP_P_CANDIDATES, self.TOP_P_CANDIDATES_WIDE)
+                    if t_k < vocab
+                ]
                 top = z = v32 = p_k = cum_k = None
                 sorted_all = True
                 for k_try in tiers:
@@ -917,7 +930,10 @@ class Flung:
                     above_k = ttnn.subtract(cum_k, p_k)
                     if k_try == 32 and rows * k_try < vocab:
                         above_last = ttnn.slice(above_k, [0, 0, 0, k_try - 1], [1, 1, rows, k_try])
-                        if float(ttnn.to_torch(ttnn.min(above_last, dim=-2, keepdim=True)).min()) > top_p:
+                        if (
+                            float(ttnn.to_torch(ttnn.min(above_last, dim=-2, keepdim=True)).min())
+                            > top_p
+                        ):
                             kept_k = ttnn.where(ttnn.le(above_k, float(top_p)), v32, float("inf"))
                             tau_k = ttnn.min(kept_k, dim=-1, keepdim=True)
                             keep_k = ttnn.typecast(ttnn.ge(v32, tau_k), ttnn.float32)
@@ -943,9 +959,28 @@ class Flung:
                             out_rm = ttnn.reshape(out_rm0, (1, 1, rows, self.cfg.embed_rep_dim))
                             out = ttnn.to_layout(out_rm, ttnn.TILE_LAYOUT)
                             for t_d in (
-                                scaled_in, s32, vals, idxs, v32, top, z, p_k, cum_k, above_k,
-                                above_last, kept_k, tau_k, keep_k, w_k, probs_k, idxs_rm, emb_k,
-                                probs_rm, probs_4d, out_mm, out_rm,
+                                scaled_in,
+                                s32,
+                                vals,
+                                idxs,
+                                v32,
+                                top,
+                                z,
+                                p_k,
+                                cum_k,
+                                above_k,
+                                above_last,
+                                kept_k,
+                                tau_k,
+                                keep_k,
+                                w_k,
+                                probs_k,
+                                idxs_rm,
+                                emb_k,
+                                probs_rm,
+                                probs_4d,
+                                out_mm,
+                                out_rm,
                             ):
                                 ttnn.deallocate(t_d)
                             return out
@@ -973,9 +1008,25 @@ class Flung:
                 out = ttnn.matmul(
                     ttnn.typecast(probs, ttnn.bfloat16),
                     self.embedding_norm_t,
-                    compute_kernel_config=ops.compute_config("hifi4", matmul=True, device=self.device),
+                    compute_kernel_config=ops.compute_config(
+                        "hifi4", matmul=True, device=self.device
+                    ),
                 )
-                for t_d in (scaled_in, s32, top, z, v32, p_k, cum_k, above_k, kept, tau, keep, scaled, probs):
+                for t_d in (
+                    scaled_in,
+                    s32,
+                    top,
+                    z,
+                    v32,
+                    p_k,
+                    cum_k,
+                    above_k,
+                    kept,
+                    tau,
+                    keep,
+                    scaled,
+                    probs,
+                ):
                     if t_d is not None:
                         ttnn.deallocate(t_d)
                 return out
@@ -1116,7 +1167,11 @@ class Flung:
         def gaussian(alloc=False):
             nonlocal noise_buf
             z = torch.randn((1, 1, BLOCK_SIZE, self.cfg.embed_rep_dim), generator=gen)
-            if alloc or not hasattr(ttnn, "copy_host_to_device_tensor") or not hasattr(ttnn, "from_torch"):
+            if (
+                alloc
+                or not hasattr(ttnn, "copy_host_to_device_tensor")
+                or not hasattr(ttnn, "from_torch")
+            ):
                 return ttnn.as_tensor(
                     z.to(torch.bfloat16).contiguous(),
                     dtype=ttnn.bfloat16,
@@ -1221,7 +1276,9 @@ class Flung:
                     ttnn.copy_host_to_device_tensor(_step1_host(i + 1), trace_step1)
                     if tid is None:
                         logits, r, ids_dev = _run_traced_step()
-                        eager_outputs = tuple(t_o for t_o in (logits, r, ids_dev) if t_o is not None)
+                        eager_outputs = tuple(
+                            t_o for t_o in (logits, r, ids_dev) if t_o is not None
+                        )
                         tid = ttnn.begin_trace_capture(self.device, cq_id=0)
                         tr_logits, tr_r, tr_ids = _run_traced_step()
                         ttnn.end_trace_capture(self.device, tid, cq_id=0)

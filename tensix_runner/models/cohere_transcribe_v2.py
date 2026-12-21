@@ -172,7 +172,9 @@ def slaney_mel_filters(sr=16000, n_fft=NFFT, n_mels=NMEL, fmin=0.0, fmax=8000.0)
     fftfreqs = torch.linspace(0.0, sr / 2.0, n_fft // 2 + 1, dtype=torch.float64)
     fdiff = mel_f[1:] - mel_f[:-1]
     ramps = mel_f[:, None] - fftfreqs[None, :]
-    weights = torch.clamp(torch.minimum(-ramps[:-2] / fdiff[:-1, None], ramps[2:] / fdiff[1:, None]), min=0.0)
+    weights = torch.clamp(
+        torch.minimum(-ramps[:-2] / fdiff[:-1, None], ramps[2:] / fdiff[1:, None]), min=0.0
+    )
     return weights * (2.0 / (mel_f[2 : n_mels + 2] - mel_f[:n_mels]))[:, None]
 
 
@@ -194,7 +196,9 @@ def llama_rope_cos_sin(seq_len, dk, theta=10000.0):
     """Float64-derived pairwise-interleaved `[seq_len, dk]` cos/sin tables."""
     inv = 1.0 / (theta ** (torch.arange(0, dk, 2, dtype=torch.float64) / dk))
     ang = torch.arange(seq_len, dtype=torch.float64)[:, None] * inv[None, :]
-    return torch.cos(ang).float().repeat_interleave(2, dim=-1), torch.sin(ang).float().repeat_interleave(2, dim=-1)
+    return torch.cos(ang).float().repeat_interleave(2, dim=-1), torch.sin(
+        ang
+    ).float().repeat_interleave(2, dim=-1)
 
 
 def llama_trans_mat():
@@ -217,7 +221,9 @@ def shift_matrix(lp, kconv=9):
     return m.reshape(lp, kconv * lp)
 
 
-def extract_word_timestamps_10ms(boundary_logits, n_frames, *, start_threshold=0.5, end_threshold=0.5):
+def extract_word_timestamps_10ms(
+    boundary_logits, n_frames, *, start_threshold=0.5, end_threshold=0.5
+):
     """Decode `[T, 2]` 10 ms word-boundary logits into `(start_s, end_s)` spans at 10 ms resolution."""
     probs = torch.sigmoid(torch.as_tensor(boundary_logits, dtype=torch.float32)[:n_frames, :2])
     starts = (probs[:, 0] >= start_threshold).nonzero(as_tuple=False).reshape(-1).tolist()
@@ -239,7 +245,14 @@ def build_prompt_ids(vocab_map, *, language="auto", mode="verbatim"):
     if "<|startofcontext|>" in vocab_map and "<|pnc|>" in vocab_map:
         lang_tok = "<|unklang|>" if language in (None, "auto") else f"<|{language}|>"
         ids = []
-        for tok in ("\u2581", "<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", mode_tok, lang_tok):
+        for tok in (
+            "\u2581",
+            "<|startofcontext|>",
+            "<|startoftranscript|>",
+            "<|pnc|>",
+            mode_tok,
+            lang_tok,
+        ):
             if tok in vocab_map:
                 ids.append(int(vocab_map[tok]))
         return ids
@@ -284,7 +297,9 @@ class CohereTranscribeV2:
         self.device = device
         self.root = Path(root if isinstance(root, (str, Path)) else root.root)
         if (self.root / "tensix_pack.json").exists():
-            raise NotImplementedError("Cohere Transcribe reads its components, not tensix_pack.json")
+            raise NotImplementedError(
+                "Cohere Transcribe reads its components, not tensix_pack.json"
+            )
         cfg_dict = json.loads((self.root / "config.json").read_text(encoding="utf-8"))
         self.cfg = CohereV2Config.from_dict(cfg_dict)
         self.nl = self.cfg.nl if max_enc_layers is None else min(self.cfg.nl, max_enc_layers)
@@ -323,7 +338,11 @@ class CohereTranscribeV2:
                 parts = full_key.rsplit(".", 2)
                 base_key = parts[0]
                 fmt = meta["native_format"]
-                lay = ttnn.ROW_MAJOR_LAYOUT if meta["source_layout"] == "row_major" else ttnn.TILE_LAYOUT
+                lay = (
+                    ttnn.ROW_MAJOR_LAYOUT
+                    if meta["source_layout"] == "row_major"
+                    else ttnn.TILE_LAYOUT
+                )
                 ten = f.get_tensor(full_key)
                 if fmt in ("bfloat8_b", "bfloat4_b"):
                     ten = ten.float()
@@ -346,13 +365,11 @@ class CohereTranscribeV2:
             dw3_raw = sf.get_tensor(sub_keys["sub.dw3"]).to(torch.bfloat16)
             db3_raw = sf.get_tensor(sub_keys["sub.db3"]).to(torch.bfloat16).reshape(-1)
         self.w2rows = [
-            [self._up(dw2_raw[:, a, b].repeat(16)[None, :]) for b in range(3)]
-            for a in range(3)
+            [self._up(dw2_raw[:, a, b].repeat(16)[None, :]) for b in range(3)] for a in range(3)
         ]
         self.b2row = self._up(db2_raw.repeat(16)[None, :])
         self.w3rows = [
-            [self._up(dw3_raw[:, a, b].repeat(16)[None, :]) for b in range(3)]
-            for a in range(3)
+            [self._up(dw3_raw[:, a, b].repeat(16)[None, :]) for b in range(3)] for a in range(3)
         ]
         self.b3row = self._up(db3_raw.repeat(16)[None, :])
         self._lrot = {}
@@ -363,7 +380,9 @@ class CohereTranscribeV2:
             p = f"enc.{i}."
             dw_raw = self.ttnn.to_torch(c[p + "dw"]).float()  # [kconv, d]
             taps32 = self._up(
-                dw_raw.reshape(1, self.cfg.kconv, 1, self.cfg.d).expand(1, self.cfg.kconv, TILE, self.cfg.d).contiguous()
+                dw_raw.reshape(1, self.cfg.kconv, 1, self.cfg.d)
+                .expand(1, self.cfg.kconv, TILE, self.cfg.d)
+                .contiguous()
             )
             c[p + "taps32"] = taps32
             self.enc_layers.append(c)
@@ -379,7 +398,7 @@ class CohereTranscribeV2:
             bcomp = self._load_comp(f"b{lp}")
             t = 8 * lp
             k_ar = torch.arange(t, dtype=torch.float32)
-            tail = (HOP * (k_ar[:, None] - 2) + torch.arange(640, dtype=torch.float32)[None] + 2)
+            tail = HOP * (k_ar[:, None] - 2) + torch.arange(640, dtype=torch.float32)[None] + 2
             t3 = torch.arange(lp, dtype=torch.float32)
             b = {
                 "cos": bcomp[f"b{lp}.cos"],
@@ -389,7 +408,11 @@ class CohereTranscribeV2:
                 "t3": bcomp[f"b{lp}.t3_0"],
                 "t3row": self._up((HOP * (8 * t3 + 1))[None, :], self.ttnn.float32),
                 "shift": self._up(shift_matrix(lp, self.cfg.kconv)[None]),
-                "down": self._up(torch.eye(lp, dtype=torch.bfloat16).roll(1, dims=0).index_fill(0, torch.tensor([0]), 0.0)),
+                "down": self._up(
+                    torch.eye(lp, dtype=torch.bfloat16)
+                    .roll(1, dims=0)
+                    .index_fill(0, torch.tensor([0]), 0.0)
+                ),
                 "zeros_sub": self._up(torch.zeros(lp, self.cfg.sub_channels)),
             }
             for r in range(-3, 4):
@@ -477,7 +500,10 @@ class CohereTranscribeV2:
             ah = ttnn.typecast(a, ttnn.bfloat16)
             al = ttnn.typecast(ttnn.subtract(a, ttnn.typecast(ah, ttnn.float32)), ttnn.bfloat16)
             bh, bl = b
-            s = ttnn.add(self._mm(ah, bh, ck=self.ck_hi, dtype=ttnn.float32), self._mm(ah, bl, ck=self.ck_hi, dtype=ttnn.float32))
+            s = ttnn.add(
+                self._mm(ah, bh, ck=self.ck_hi, dtype=ttnn.float32),
+                self._mm(ah, bl, ck=self.ck_hi, dtype=ttnn.float32),
+            )
             return ttnn.add(s, self._mm(al, bh, ck=self.ck_hi, dtype=ttnn.float32))
 
         x = mm3(fr2, self.dft)
@@ -489,7 +515,9 @@ class CohereTranscribeV2:
         tv = self._colsum(m, t)
         mean = ttnn.multiply(self._colsum(ttnn.multiply(lg, m), t), ttnn.reciprocal(tv))
         dev = ttnn.multiply(ttnn.subtract(lg, mean), m)
-        var = ttnn.multiply(self._colsum(ttnn.multiply(dev, dev), t), ttnn.reciprocal(ttnn.subtract(tv, 1.0)))
+        var = ttnn.multiply(
+            self._colsum(ttnn.multiply(dev, dev), t), ttnn.reciprocal(ttnn.subtract(tv, 1.0))
+        )
         inv = ttnn.reciprocal(ttnn.add(ttnn.sqrt(var), 1e-5))
         return ttnn.typecast(ttnn.multiply(dev, inv), ttnn.bfloat16)
 
@@ -551,7 +579,9 @@ class CohereTranscribeV2:
 
         m3 = self._mask(k["t3"], n_t)
         acc = ttnn.multiply(dw(f2block, self.w3rows, self.b3row), m3)
-        y = ttnn.silu(self._mm(ttnn.reshape(acc, [lp * 16, ch]), self.sub["sub.pw3"], self.sub["sub.pb3"]))
+        y = ttnn.silu(
+            self._mm(ttnn.reshape(acc, [lp * 16, ch]), self.sub["sub.pw3"], self.sub["sub.pb3"])
+        )
         h3 = ttnn.multiply(ttnn.reshape(y, [lp, w16]), m3)
         return ttnn.reshape(self._mm(h3, self.sub["sub.wo"], self.sub["sub.bo"]), [1, lp, pc.d])
 
@@ -573,7 +603,12 @@ class CohereTranscribeV2:
                 h = self._rmsnorm(x, layer[p + which + ".n"], pc.enc_eps)
                 g = ttnn.silu(self._mm(h, layer[p + which + ".gw"], layer[p + which + ".gb"]))
                 u = self._mm(h, layer[p + which + ".uw"], layer[p + which + ".ub"])
-                x = ttnn.add(x, self._mm(ttnn.multiply(g, u), layer[p + which + ".dw"], layer[p + which + ".db"]))
+                x = ttnn.add(
+                    x,
+                    self._mm(
+                        ttnn.multiply(g, u), layer[p + which + ".dw"], layer[p + which + ".db"]
+                    ),
+                )
 
             # Bidirectional self-attention with QK-RMSNorm + pairwise RoPE
             h = self._rmsnorm(x, layer[p + "an"], pc.enc_eps)
@@ -582,8 +617,12 @@ class CohereTranscribeV2:
                 qkv, num_heads=pc.h, transpose_key=False, memory_config=self.dram
             )
             q = self._apply_rope(self._rmsnorm(q, layer[p + "qn"], pc.enc_eps), k["cos"], k["sin"])
-            kk = self._apply_rope(self._rmsnorm(kk, layer[p + "kn"], pc.enc_eps), k["cos"], k["sin"])
-            sc = ttnn.matmul(q, kk, transpose_b=True, compute_kernel_config=self.ck_hi, memory_config=self.dram)
+            kk = self._apply_rope(
+                self._rmsnorm(kk, layer[p + "kn"], pc.enc_eps), k["cos"], k["sin"]
+            )
+            sc = ttnn.matmul(
+                q, kk, transpose_b=True, compute_kernel_config=self.ck_hi, memory_config=self.dram
+            )
             att = ttnn.softmax(
                 ttnn.add(ttnn.multiply(sc, pc.dk**-0.5), keymask),
                 dim=-1,
@@ -591,18 +630,25 @@ class CohereTranscribeV2:
                 compute_kernel_config=self.ck_hi,
                 memory_config=self.dram,
             )
-            o = ttnn.transformer.concatenate_heads(self._mm(att, v, ck=self.ck_hi), memory_config=self.dram)
+            o = ttnn.transformer.concatenate_heads(
+                self._mm(att, v, ck=self.ck_hi), memory_config=self.dram
+            )
             x = ttnn.add(x, self._mm(o, layer[p + "ow"], layer[p + "ob"]))
 
             # Conformer conv module (GLU + rowmask + depthwise k=9 + SiLU + pw2)
-            g = self._mm(self._rmsnorm(x, layer[p + "cn"], pc.enc_eps), layer[p + "p1w"], layer[p + "p1b"])
+            g = self._mm(
+                self._rmsnorm(x, layer[p + "cn"], pc.enc_eps), layer[p + "p1w"], layer[p + "p1b"]
+            )
             glu = ttnn.multiply(
                 ttnn.slice(g, [0, 0, 0], [1, lp, pc.d]),
                 ttnn.sigmoid(ttnn.slice(g, [0, 0, pc.d], [1, lp, 2 * pc.d])),
             )
             glu = ttnn.multiply(glu, rowmask)
             t9 = ttnn.multiply(ttnn.reshape(glu, [lp // TILE, 1, TILE, pc.d]), layer[p + "taps32"])
-            dw_y = ttnn.add(self._mm(k["shift"], ttnn.reshape(t9, [1, pc.kconv * lp, pc.d]), ck=self.ck_hi), layer[p + "dwb"])
+            dw_y = ttnn.add(
+                self._mm(k["shift"], ttnn.reshape(t9, [1, pc.kconv * lp, pc.d]), ck=self.ck_hi),
+                layer[p + "dwb"],
+            )
             x = ttnn.add(x, self._mm(ttnn.silu(dw_y), layer[p + "p2w"], layer[p + "p2b"]))
 
             # Macaron FFN2
@@ -641,11 +687,21 @@ class CohereTranscribeV2:
     def decode_step_logits(self, tok_id, pos_idx, st):
         """Run one autoregressive decoder step at `pos_idx`, updating `st` KV caches."""
         ttnn, pc = self.ttnn, self.cfg
-        tok_t = self._up(torch.tensor([[tok_id]], dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
-        pos_t = self._up(torch.tensor([[pos_idx]], dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        tok_t = self._up(
+            torch.tensor([[tok_id]], dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT
+        )
+        pos_t = self._up(
+            torch.tensor([[pos_idx]], dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT
+        )
         x = ttnn.embedding(tok_t, self.dec["dec.emb"], layout=ttnn.TILE_LAYOUT)
-        cos_p = ttnn.reshape(ttnn.embedding(pos_t, self.dec["dec.cos_tab"], layout=ttnn.TILE_LAYOUT), [1, 1, 1, pc.ddk])
-        sin_p = ttnn.reshape(ttnn.embedding(pos_t, self.dec["dec.sin_tab"], layout=ttnn.TILE_LAYOUT), [1, 1, 1, pc.ddk])
+        cos_p = ttnn.reshape(
+            ttnn.embedding(pos_t, self.dec["dec.cos_tab"], layout=ttnn.TILE_LAYOUT),
+            [1, 1, 1, pc.ddk],
+        )
+        sin_p = ttnn.reshape(
+            ttnn.embedding(pos_t, self.dec["dec.sin_tab"], layout=ttnn.TILE_LAYOUT),
+            [1, 1, 1, pc.ddk],
+        )
         kv_w = pc.dkv * pc.ddk
         scale = pc.ddk**-0.5
         rep = pc.dh // pc.dkv
@@ -665,11 +721,16 @@ class CohereTranscribeV2:
                 (0, 2, 1, 3),
             )
             kr = ttnn.permute(
-                ttnn.reshape(ttnn.slice(qkv, [0, 0, pc.dd], [1, 1, pc.dd + kv_w]), [1, 1, pc.dkv, pc.ddk]),
+                ttnn.reshape(
+                    ttnn.slice(qkv, [0, 0, pc.dd], [1, 1, pc.dd + kv_w]), [1, 1, pc.dkv, pc.ddk]
+                ),
                 (0, 2, 1, 3),
             )
             vh = ttnn.permute(
-                ttnn.reshape(ttnn.slice(qkv, [0, 0, pc.dd + kv_w], [1, 1, pc.dd + 2 * kv_w]), [1, 1, pc.dkv, pc.ddk]),
+                ttnn.reshape(
+                    ttnn.slice(qkv, [0, 0, pc.dd + kv_w], [1, 1, pc.dd + 2 * kv_w]),
+                    [1, 1, pc.dkv, pc.ddk],
+                ),
                 (0, 2, 1, 3),
             )
             qh = self._apply_rope(self._rmsnorm(qr, layer[p + "sqn"], pc.dec_eps), cos_p, sin_p)
@@ -683,22 +744,45 @@ class CohereTranscribeV2:
                 v_full = ttnn.reshape(ttnn.concat([vc_r] * rep, dim=1), [1, pc.dh, TMAX, pc.ddk])
             else:
                 k_full, v_full = st["kc"][i], st["vc"][i]
-            sc = ttnn.matmul(qh, k_full, transpose_b=True, compute_kernel_config=self.ck_hi, memory_config=self.dram)
-            att = ttnn.softmax(ttnn.add(ttnn.multiply(sc, scale), smask), dim=-1, numeric_stable=True, compute_kernel_config=self.ck_hi)
-            o = ttnn.reshape(ttnn.permute(self._mm(att, v_full, ck=self.ck_hi), (0, 2, 1, 3)), [1, 1, pc.dd])
+            sc = ttnn.matmul(
+                qh,
+                k_full,
+                transpose_b=True,
+                compute_kernel_config=self.ck_hi,
+                memory_config=self.dram,
+            )
+            att = ttnn.softmax(
+                ttnn.add(ttnn.multiply(sc, scale), smask),
+                dim=-1,
+                numeric_stable=True,
+                compute_kernel_config=self.ck_hi,
+            )
+            o = ttnn.reshape(
+                ttnn.permute(self._mm(att, v_full, ck=self.ck_hi), (0, 2, 1, 3)), [1, 1, pc.dd]
+            )
             x = ttnn.add(x, self._mm(o, layer[p + "so.w"]))
 
             cq = ttnn.permute(
                 self._rmsnorm(
-                    ttnn.reshape(self._mm(self._rmsnorm(x, layer[p + "cn"], pc.dec_eps), layer[p + "cq.w"]), [1, 1, pc.dh, pc.ddk]),
+                    ttnn.reshape(
+                        self._mm(self._rmsnorm(x, layer[p + "cn"], pc.dec_eps), layer[p + "cq.w"]),
+                        [1, 1, pc.dh, pc.ddk],
+                    ),
                     layer[p + "cqn"],
                     pc.dec_eps,
                 ),
                 (0, 2, 1, 3),
             )
             kt, vv = st["ckv"][i]
-            catt = ttnn.softmax(ttnn.add(ttnn.multiply(self._mm(cq, kt, ck=self.ck_hi), scale), st["cmask"]), dim=-1, numeric_stable=True, compute_kernel_config=self.ck_hi)
-            co = ttnn.reshape(ttnn.permute(self._mm(catt, vv, ck=self.ck_hi), (0, 2, 1, 3)), [1, 1, pc.dd])
+            catt = ttnn.softmax(
+                ttnn.add(ttnn.multiply(self._mm(cq, kt, ck=self.ck_hi), scale), st["cmask"]),
+                dim=-1,
+                numeric_stable=True,
+                compute_kernel_config=self.ck_hi,
+            )
+            co = ttnn.reshape(
+                ttnn.permute(self._mm(catt, vv, ck=self.ck_hi), (0, 2, 1, 3)), [1, 1, pc.dd]
+            )
             x = ttnn.add(x, self._mm(co, layer[p + "co.w"]))
 
             fh = self._rmsnorm(x, layer[p + "fn"], pc.dec_eps)
@@ -706,7 +790,12 @@ class CohereTranscribeV2:
             fu = self._mm(fh, layer[p + "up.w"])
             x = ttnn.add(x, self._mm(ttnn.multiply(fg, fu), layer[p + "down.w"]))
 
-        logits = self._mm(self._rmsnorm(x, self.dec["dec.final_norm"], pc.dec_eps), self.head_w, ck=self.ck_hi, dtype=ttnn.float32)
+        logits = self._mm(
+            self._rmsnorm(x, self.dec["dec.final_norm"], pc.dec_eps),
+            self.head_w,
+            ck=self.ck_hi,
+            dtype=ttnn.float32,
+        )
         return ttnn.reshape(logits, [1, pc.vocab])
 
     def init_decode_state(self, enc, cmask, lp):
@@ -741,7 +830,9 @@ class SingleBucketTrace:
             return self
         graph_fn()
         self.model.ttnn.synchronize_device(self.model.device)
-        tid, out = self._stack.enter_context(_captured_trace(self.model.ttnn, self.model.device, graph_fn))
+        tid, out = self._stack.enter_context(
+            _captured_trace(self.model.ttnn, self.model.device, graph_fn)
+        )
         self.model.ttnn.synchronize_device(self.model.device)
         self._trace_id = tid
         self._out = out
@@ -750,7 +841,9 @@ class SingleBucketTrace:
     def run(self):
         """Execute captured trace or eager graph."""
         if self.capture:
-            self.model.ttnn.execute_trace(self.model.device, self._trace_id, cq_id=0, blocking=False)
+            self.model.ttnn.execute_trace(
+                self.model.device, self._trace_id, cq_id=0, blocking=False
+            )
             return self._out
         return self._graph_fn()
 

@@ -14,20 +14,19 @@
 from __future__ import annotations
 
 import argparse
+
 from . import paths as _paths
 
 _paths.ensure_kernels_on_path()
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 import json
-import os
-from pathlib import Path
 import queue
 import re
 import shutil
-import sys
 import threading
 import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -37,12 +36,14 @@ from safetensors.torch import save_file
 
 from . import paths as _paths
 
+
 def _strata_mods():
     _paths.ensure_kernels_on_path()
-    from strata.strata_format import fwht128
     from strata import strata_moe as sm
+    from strata.strata_format import fwht128
 
     return fwht128, sm
+
 
 REPO = "Qwen/Qwen3.8-Flash-Next-FP8"
 REV = "7fb48d708ca6cd8eeed8f4db0433be18af96984f"
@@ -51,22 +52,28 @@ PREFIX = "model.language_model."
 H, I, E, L = 2560, 640, 512, 48
 KT, IT, PAIRS = H // 32, I // 32, I // 32
 GU_EXP_BYTES = KT * (2 * PAIRS) * 576  # 1,843,200
-DN_EXP_BYTES = IT * KT * 576           #   921,600
+DN_EXP_BYTES = IT * KT * 576  #   921,600
 EXP_BYTES = GU_EXP_BYTES + DN_EXP_BYTES  # 2,764,800
-LAYER_EXP_BYTES = E * EXP_BYTES          # 1,415,577,600
+LAYER_EXP_BYTES = E * EXP_BYTES  # 1,415,577,600
 
 PLE_SHARD_ROWS = 2_500_012
 PLE_NUM_SHARDS = 128
 PLE_TOTAL_ROWS = PLE_SHARD_ROWS * PLE_NUM_SHARDS  # 320,001,536 (div by 32!)
 
-RE_EXP = re.compile(r"^model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.(weight|weight_scale_inv)$")
-RE_PLE_SHARD = re.compile(r"^model\.language_model\.layers\.1\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight$")
+RE_EXP = re.compile(
+    r"^model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.(weight|weight_scale_inv)$"
+)
+RE_PLE_SHARD = re.compile(
+    r"^model\.language_model\.layers\.1\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight$"
+)
 RE_LAYER = re.compile(r"^model\.language_model\.layers\.(\d+)\.")
 
 
 def deq_fp8_block128(w_fp8: torch.Tensor, s_inv: torch.Tensor) -> torch.Tensor:
     M, K = w_fp8.shape
-    return (w_fp8.float().reshape(M // 128, 128, K // 128, 128) * s_inv.float()[:, None, :, None]).reshape(M, K)
+    return (
+        w_fp8.float().reshape(M // 128, 128, K // 128, 128) * s_inv.float()[:, None, :, None]
+    ).reshape(M, K)
 
 
 def pack_one_expert_bfp4(wg_f: torch.Tensor, wu_f: torch.Tensor, wd_f: torch.Tensor) -> bytes:
@@ -75,8 +82,8 @@ def pack_one_expert_bfp4(wg_f: torch.Tensor, wu_f: torch.Tensor, wd_f: torch.Ten
     wg_r = fwht128(wg_f)
     wu_r = fwht128(wu_f)
     wd_r = fwht128(wd_f)
-    tg = sm._bfp4_tiles_bytes(wg_r.T.contiguous())   # [80, 20, 576]
-    tu = sm._bfp4_tiles_bytes(wu_r.T.contiguous())   # [80, 20, 576]
+    tg = sm._bfp4_tiles_bytes(wg_r.T.contiguous())  # [80, 20, 576]
+    tu = sm._bfp4_tiles_bytes(wu_r.T.contiguous())  # [80, 20, 576]
     t_gu = torch.stack([tg, tu], dim=2).reshape(KT, 2 * PAIRS, 576).contiguous()
     t_dn = sm._bfp4_tiles_bytes(wd_r.T.contiguous()).contiguous()
     return t_gu.numpy().tobytes() + t_dn.numpy().tobytes()
@@ -94,7 +101,11 @@ def pack_ple_chunk_int4_int2(raw_fp8: torch.Tensor, w_scale: float):
     s4 = torch.where(nz, s4, torch.zeros_like(s4))
     s4_bf16 = s4.squeeze(-1).to(torch.bfloat16)
     s4_eff = s4_bf16.float().unsqueeze(-1).clamp_min(1e-8)
-    q4 = torch.where(nz, (torch.round(x / s4_eff).clamp(-7, 7) + 8).to(torch.uint8), torch.full_like(x, 8, dtype=torch.uint8))
+    q4 = torch.where(
+        nz,
+        (torch.round(x / s4_eff).clamp(-7, 7) + 8).to(torch.uint8),
+        torch.full_like(x, 8, dtype=torch.uint8),
+    )
     q4p = q4.reshape(M, 80, 2)
     i4_codes = (q4p[..., 0] | (q4p[..., 1] << 4)).contiguous().numpy()
     i4_sc = s4_bf16.view(torch.uint16).contiguous().numpy()
@@ -104,13 +115,23 @@ def pack_ple_chunk_int4_int2(raw_fp8: torch.Tensor, w_scale: float):
     for _ in range(3):
         q2f = torch.floor(x / s2 + 2.0).clamp(0.0, 3.0)
         c2 = q2f - 1.5
-        s2 = ((x * c2).sum(dim=-1, keepdim=True) / (c2 * c2).sum(dim=-1, keepdim=True).clamp_min(1e-8)).clamp_min(1e-8)
+        s2 = (
+            (x * c2).sum(dim=-1, keepdim=True) / (c2 * c2).sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        ).clamp_min(1e-8)
     s2 = torch.where(nz, s2, torch.zeros_like(s2))
     s2_bf16 = s2.squeeze(-1).to(torch.bfloat16)
     s2_eff = s2_bf16.float().unsqueeze(-1).clamp_min(1e-8)
-    q2 = torch.where(nz, torch.floor(x / s2_eff + 2.0).clamp(0.0, 3.0).to(torch.uint8), torch.zeros_like(x, dtype=torch.uint8))
+    q2 = torch.where(
+        nz,
+        torch.floor(x / s2_eff + 2.0).clamp(0.0, 3.0).to(torch.uint8),
+        torch.zeros_like(x, dtype=torch.uint8),
+    )
     q2p = q2.reshape(M, 40, 4)
-    i2_codes = (q2p[..., 0] | (q2p[..., 1] << 2) | (q2p[..., 2] << 4) | (q2p[..., 3] << 6)).contiguous().numpy()
+    i2_codes = (
+        (q2p[..., 0] | (q2p[..., 1] << 2) | (q2p[..., 2] << 4) | (q2p[..., 3] << 6))
+        .contiguous()
+        .numpy()
+    )
     i2_sc = s2_bf16.view(torch.uint16).contiguous().numpy()
 
     return i4_codes, i4_sc, i2_codes, i2_sc
@@ -147,9 +168,9 @@ def main():
         dst = store / tok_file
         if not dst.exists():
             try:
-                p = hf_hub_download(REPO, tok_file, revision=REV, local_dir=str(store))
+                hf_hub_download(REPO, tok_file, revision=REV, local_dir=str(store))
                 print(f"[INIT] Downloaded {tok_file}", flush=True)
-            except Exception as ex:
+            except Exception as ex:  # noqa: BLE001
                 print(f"[INIT] Skipped optional {tok_file}: {ex}", flush=True)
 
     idx_map = json.loads((store / "model.safetensors.index.json").read_text())["weight_map"]
@@ -170,20 +191,34 @@ def main():
 
     all_shards = sorted(shard_to_keys.keys())
     if args.max_shards > 0:
-        all_shards = all_shards[:args.max_shards]
+        all_shards = all_shards[: args.max_shards]
 
     state_path = store / "pack_state.json"
     if state_path.exists():
         state = json.loads(state_path.read_text())
     else:
-        state = {"done_shards": [], "done_ple_shards": [], "done_layers_exp": [], "done_layers_dense": []}
+        state = {
+            "done_shards": [],
+            "done_ple_shards": [],
+            "done_layers_exp": [],
+            "done_layers_dense": [],
+        }
     done_shards = set(state["done_shards"])
     done_ple = set(state["done_ple_shards"])
 
     # Read PLE weight_scale from already-downloaded model-00005
-    with safe_open(str(reuse / "model-00005-of-00131.safetensors"), framework="pt", device="cpu") as f:
-        ple_scale = float(f.get_tensor(PREFIX + "layers.1.ple.ple_embedding.ngram_embedding.weight_scale").float().item())
-    print(f"[INIT] PLE weight_scale={ple_scale:.8f} | shards={len(all_shards)} (already done={len(done_shards)})", flush=True)
+    with safe_open(
+        str(reuse / "model-00005-of-00131.safetensors"), framework="pt", device="cpu"
+    ) as f:
+        ple_scale = float(
+            f.get_tensor(PREFIX + "layers.1.ple.ple_embedding.ngram_embedding.weight_scale")
+            .float()
+            .item()
+        )
+    print(
+        f"[INIT] PLE weight_scale={ple_scale:.8f} | shards={len(all_shards)} (already done={len(done_shards)})",
+        flush=True,
+    )
 
     # Pre-allocate PLE mmap files (sparse until written; ~44.8 GB total)
     p_i4c = store / "ple/ple_int4_codes.bin"
@@ -210,7 +245,7 @@ def main():
     # Load any already-saved global/layer dense tensors if resuming
     if (store / "dense/global.safetensors").exists():
         with safe_open(str(store / "dense/global.safetensors"), framework="pt", device="cpu") as f:
-            for k in f.keys():
+            for k in f.keys():  # noqa: SIM118
                 pending_global[k] = f.get_tensor(k)
 
     def get_exp_mm(lay: int) -> np.memmap:
@@ -223,7 +258,10 @@ def main():
     # Note: if resuming mid-layer, always re-process shards of incomplete layers cleanly
     # Order: shards with reuse first or strictly sequential 00001..00131 (sequential keeps pending RAM tiny!)
     todo_shards = [sh for sh in all_shards if sh not in done_shards]
-    print(f"[START] Processing {len(todo_shards)} shards with {args.workers} CPU workers (2-shard prefetch)...", flush=True)
+    print(
+        f"[START] Processing {len(todo_shards)} shards with {args.workers} CPU workers (2-shard prefetch)...",
+        flush=True,
+    )
 
     # Prefetch queue (max 1 shard downloaded ahead -> peak dl_tmp <= 2.8 GB!)
     q_dl: queue.Queue = queue.Queue(maxsize=2)
@@ -244,11 +282,14 @@ def main():
                     p_str = hf_hub_download(REPO, sh, revision=REV, local_dir=str(dl_tmp))
                     dt = time.time() - t_d0
                     sz_mb = Path(p_str).stat().st_size / 1e6
-                    print(f"  [DL] {sh} ({sz_mb:.0f} MB in {dt:.1f}s = {sz_mb*8/max(dt,0.1):.0f} Mbps)", flush=True)
+                    print(
+                        f"  [DL] {sh} ({sz_mb:.0f} MB in {dt:.1f}s = {sz_mb * 8 / max(dt, 0.1):.0f} Mbps)",
+                        flush=True,
+                    )
                     q_dl.put((sh, Path(p_str), True))
                     break
-                except Exception as ex:
-                    print(f"  [DL RETRY {attempt+1}] {sh}: {ex}", flush=True)
+                except Exception as ex:  # noqa: BLE001
+                    print(f"  [DL RETRY {attempt + 1}] {sh}: {ex}", flush=True)
                     time.sleep(5 * (attempt + 1))
             else:
                 dl_err.append(f"Failed to download {sh}")
@@ -279,7 +320,12 @@ def main():
                 for k in shard_to_keys[sh]:
                     m_e = RE_EXP.match(k)
                     if m_e:
-                        lay, eid, proj, kind = int(m_e.group(1)), int(m_e.group(2)), m_e.group(3), m_e.group(4)
+                        lay, eid, proj, kind = (
+                            int(m_e.group(1)),
+                            int(m_e.group(2)),
+                            m_e.group(3),
+                            m_e.group(4),
+                        )
                         slot = pending_exp[(lay, eid)]
                         slot[f"{proj}.{kind}"] = f.get_tensor(k)
                         if len(slot) == 6:
@@ -302,6 +348,7 @@ def main():
 
             # Pack ready experts in parallel
             if ready_experts:
+
                 def _do_exp(job):
                     lay, eid, d = job
                     wg = deq_fp8_block128(d["gate_proj.weight"], d["gate_proj.weight_scale_inv"])
@@ -319,16 +366,23 @@ def main():
                         del exp_mmaps[lay]
                         if lay not in state["done_layers_exp"]:
                             state["done_layers_exp"].append(lay)
-                        print(f"  [LAYER EXP DONE] L{lay:02d} (512/512 experts, 1.416 GB BFP4_R)", flush=True)
+                        print(
+                            f"  [LAYER EXP DONE] L{lay:02d} (512/512 experts, 1.416 GB BFP4_R)",
+                            flush=True,
+                        )
 
             # Pack PLE shards in parallel chunks (250k rows per chunk -> 10 chunks per PLE shard!)
             for sn, raw_fp8 in ple_jobs:
                 row0 = sn * PLE_SHARD_ROWS
                 chunk = 250_000
-                ranges = [(r0, min(PLE_SHARD_ROWS, r0 + chunk)) for r0 in range(0, PLE_SHARD_ROWS, chunk)]
+                ranges = [
+                    (r0, min(PLE_SHARD_ROWS, r0 + chunk)) for r0 in range(0, PLE_SHARD_ROWS, chunk)
+                ]
+
                 def _do_ple(rr):
                     a, b = rr
-                    return a, b, pack_ple_chunk_int4_int2(raw_fp8[a:b], ple_scale)
+                    return a, b, pack_ple_chunk_int4_int2(raw_fp8[a:b], ple_scale)  # noqa: B023
+
                 for a, b, (i4c, i4s, i2c, i2s) in pool.map(_do_ple, ranges):
                     mm_i4c[row0 + a : row0 + b] = i4c
                     mm_i4s[row0 + a : row0 + b] = i4s
@@ -341,14 +395,16 @@ def main():
             # Flush any completed dense layers immediately to disk!
             for lay in list(pending_dense_layer.keys()):
                 if len(pending_dense_layer[lay]) == len(layer_dense_expected[lay]):
-                    save_file(pending_dense_layer.pop(lay), str(store / f"dense/layer_{lay:02d}.safetensors"))
+                    save_file(
+                        pending_dense_layer.pop(lay),
+                        str(store / f"dense/layer_{lay:02d}.safetensors"),
+                    )
                     if lay not in state["done_layers_dense"]:
                         state["done_layers_dense"].append(lay)
 
             # Delete temporary downloaded shard immediately (keep reuse_dir intact)
             if should_delete and sh_path.exists():
                 sh_path.unlink()
-                pass
 
             done_shards.add(sh)
             n_done_run += 1
@@ -362,7 +418,7 @@ def main():
             print(
                 f"[{len(done_shards):3d}/{len(all_shards)}] {sh} packed in {dt_p:.1f}s "
                 f"(exp_ready={len(ready_experts)}, ple={len(ple_jobs)}, pending_exp={len(pending_exp)}) | "
-                f"total_exp={total_exp_packed}, total_ple={total_ple_packed}/128 | elapsed={el/60:.1f}m ETA={eta_m:.1f}m",
+                f"total_exp={total_exp_packed}, total_ple={total_ple_packed}/128 | elapsed={el / 60:.1f}m ETA={eta_m:.1f}m",
                 flush=True,
             )
     finally:
@@ -370,7 +426,10 @@ def main():
         pool.shutdown(wait=True)
         for mm in exp_mmaps.values():
             mm.flush()
-        mm_i4c.flush(); mm_i4s.flush(); mm_i2c.flush(); mm_i2s.flush()
+        mm_i4c.flush()
+        mm_i4s.flush()
+        mm_i2c.flush()
+        mm_i2s.flush()
         if pending_global:
             save_file(pending_global, str(store / "dense/global.safetensors"))
         for lay, d in pending_dense_layer.items():
@@ -378,7 +437,10 @@ def main():
 
     if dl_err:
         raise RuntimeError(f"Download errors: {dl_err}")
-    print(f"\nPACK_QWEN38_FULL_COMPLETE! shards={len(done_shards)}/{len(all_shards)}, exp_layers={len(state["done_layers_exp"])}/48, ple={len(done_ple)}/128", flush=True)
+    print(
+        f"\nPACK_QWEN38_FULL_COMPLETE! shards={len(done_shards)}/{len(all_shards)}, exp_layers={len(state['done_layers_exp'])}/48, ple={len(done_ple)}/128",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

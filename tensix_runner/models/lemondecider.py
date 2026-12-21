@@ -75,7 +75,9 @@ class LemonDeciderConfig:
         ]
         rp = tc.get("rope_parameters") or {}
         hd = int(tc.get("head_dim", 256))
-        rotary = int(hd * float(rp.get("partial_rotary_factor", tc.get("partial_rotary_factor", 0.25))))
+        rotary = int(
+            hd * float(rp.get("partial_rotary_factor", tc.get("partial_rotary_factor", 0.25)))
+        )
         return cls(
             dim=int(tc["hidden_size"]),
             num_layers=nl,
@@ -166,7 +168,9 @@ class LemonDecider:
         self.root = Path(root if isinstance(root, (str, Path)) else root.root)
         cfg_dict = json.loads((self.root / "config.json").read_text(encoding="utf-8"))
         self.cfg = LemonDeciderConfig.from_dict(cfg_dict)
-        self.num_layers = self.cfg.num_layers if num_layers is None else min(self.cfg.num_layers, num_layers)
+        self.num_layers = (
+            self.cfg.num_layers if num_layers is None else min(self.cfg.num_layers, num_layers)
+        )
         self.wfmt = wfmt
         self.wdt = weights.dtype(wfmt)
         self.dram = ttnn.DRAM_MEMORY_CONFIG
@@ -181,7 +185,11 @@ class LemonDecider:
         self.prefix = (
             "backbone.language_model."
             if sf.has("backbone.language_model.embed_tokens.weight")
-            else ("model.language_model." if sf.has("model.language_model.embed_tokens.weight") else "model.")
+            else (
+                "model.language_model."
+                if sf.has("model.language_model.embed_tokens.weight")
+                else "model."
+            )
         )
         self._load(sf)
 
@@ -222,7 +230,9 @@ class LemonDecider:
             ltype = c.layer_types[li]
             lw = {
                 "type": ltype,
-                "in_norm": self._up_rmsnorm(sf.get(f"{pfx}.input_layernorm.weight"), zero_centered=True),
+                "in_norm": self._up_rmsnorm(
+                    sf.get(f"{pfx}.input_layernorm.weight"), zero_centered=True
+                ),
                 "post_norm": self._up_rmsnorm(
                     sf.get(f"{pfx}.post_attention_layernorm.weight"), zero_centered=True
                 ),
@@ -244,9 +254,16 @@ class LemonDecider:
                     lw["w_b"] = self._up_lin(w_b, self.wdt)
                     lw["w_z"] = self._up_lin(w_z, self.wdt)
                 cw = sf.get(f"{lp}.conv1d.weight").bfloat16().reshape(c.gdn_qkv_dim, c.conv_kernel)
-                lw["conv_taps"] = [self._up(cw[:, k].reshape(1, 1, 1, c.gdn_qkv_dim)) for k in range(c.conv_kernel)]
-                lw["a_neg"] = self._up((-torch.exp(sf.get(f"{lp}.A_log").float())).reshape(1, 1, 1, c.gdn_hv), ttnn.float32)
-                lw["dt_bias"] = self._up(sf.get(f"{lp}.dt_bias").float().reshape(1, 1, 1, c.gdn_hv), ttnn.float32)
+                lw["conv_taps"] = [
+                    self._up(cw[:, k].reshape(1, 1, 1, c.gdn_qkv_dim)) for k in range(c.conv_kernel)
+                ]
+                lw["a_neg"] = self._up(
+                    (-torch.exp(sf.get(f"{lp}.A_log").float())).reshape(1, 1, 1, c.gdn_hv),
+                    ttnn.float32,
+                )
+                lw["dt_bias"] = self._up(
+                    sf.get(f"{lp}.dt_bias").float().reshape(1, 1, 1, c.gdn_hv), ttnn.float32
+                )
                 lw["gdn_norm"] = self._up_rmsnorm(sf.get(f"{lp}.norm.weight"), zero_centered=False)
                 lw["out_proj"] = self._up_lin(sf.get(f"{lp}.out_proj.weight"), self.wdt)
             else:
@@ -254,7 +271,9 @@ class LemonDecider:
                 wqg = sf.get(f"{ap}.q_proj.weight").reshape(c.attn_heads, 2, c.attn_head_dim, c.dim)
                 wq = wqg[:, 0].reshape(c.attn_heads * c.attn_head_dim, c.dim).contiguous()
                 wg = wqg[:, 1].reshape(c.attn_heads * c.attn_head_dim, c.dim).contiguous()
-                wkv = torch.cat([sf.get(f"{ap}.k_proj.weight"), sf.get(f"{ap}.v_proj.weight")], dim=0).contiguous()
+                wkv = torch.cat(
+                    [sf.get(f"{ap}.k_proj.weight"), sf.get(f"{ap}.v_proj.weight")], dim=0
+                ).contiguous()
                 lw["q_only"] = self._up_lin(wq, self.wdt)
                 lw["gate_only"] = self._up_lin(wg, self.wdt)
                 lw["kv_fused"] = self._up_lin(wkv, self.wdt)
@@ -274,7 +293,12 @@ class LemonDecider:
     def _lin(self, x, w, kc=None):
         ttnn = self.ttnn
         return ttnn.linear(
-            x, w, compute_kernel_config=kc or self.kc_lin, core_grid=self.cg, dtype=ttnn.bfloat16, memory_config=self.dram
+            x,
+            w,
+            compute_kernel_config=kc or self.kc_lin,
+            core_grid=self.cg,
+            dtype=ttnn.bfloat16,
+            memory_config=self.dram,
         )
 
     def _get_rope(self, seq_pad):
@@ -300,15 +324,23 @@ class LemonDecider:
         half = rd // 2
         x0 = ttnn.slice(x_rot, [0, 0, 0, 0], [1, nh, tp, half], memory_config=self.dram)
         x1 = ttnn.slice(x_rot, [0, 0, 0, half], [1, nh, tp, rd], memory_config=self.dram)
-        x_half = ttnn.concat([ttnn.neg(x1, memory_config=self.dram), x0], dim=-1, memory_config=self.dram)
-        rot = ttnn.add(ttnn.multiply(x_rot, t_cos, memory_config=self.dram), ttnn.multiply(x_half, t_sin, memory_config=self.dram), memory_config=self.dram)
+        x_half = ttnn.concat(
+            [ttnn.neg(x1, memory_config=self.dram), x0], dim=-1, memory_config=self.dram
+        )
+        rot = ttnn.add(
+            ttnn.multiply(x_rot, t_cos, memory_config=self.dram),
+            ttnn.multiply(x_half, t_sin, memory_config=self.dram),
+            memory_config=self.dram,
+        )
         return ttnn.concat([rot, x_pass], dim=-1, memory_config=self.dram)
 
     def _l2_heads(self, x, n_heads, seq_pad):
         ttnn = self.ttnn
         d = x.shape[-1] // n_heads
         x4 = ttnn.reshape(x, (1, seq_pad, n_heads, d))
-        sq = ttnn.sum(ttnn.multiply(x4, x4), dim=-1, keepdim=True, compute_kernel_config=self.kc_exact)
+        sq = ttnn.sum(
+            ttnn.multiply(x4, x4), dim=-1, keepdim=True, compute_kernel_config=self.kc_exact
+        )
         inv = ttnn.rsqrt(ttnn.add(sq, 1e-6))
         return ttnn.multiply(x4, inv)
 
@@ -318,7 +350,10 @@ class LemonDecider:
         z = self._lin(h_4d, lw["w_z"])
         a = ttnn.typecast(self._lin(h_4d, lw["w_a"]), ttnn.float32)
         b = ttnn.typecast(self._lin(h_4d, lw["w_b"]), ttnn.float32)
-        gdec = ttnn.reshape(ttnn.multiply(ttnn.softplus(ttnn.add(a, lw["dt_bias"])), lw["a_neg"]), (1, seq_pad, c.gdn_hv))
+        gdec = ttnn.reshape(
+            ttnn.multiply(ttnn.softplus(ttnn.add(a, lw["dt_bias"])), lw["a_neg"]),
+            (1, seq_pad, c.gdn_hv),
+        )
         beta = ttnn.reshape(ttnn.sigmoid(b), (1, seq_pad, c.gdn_hv))
         if seq_real < seq_pad:
             keep = torch.zeros(1, seq_pad, c.gdn_hv, dtype=torch.float32)
@@ -328,16 +363,30 @@ class LemonDecider:
 
         # Causal depthwise conv1d (k=4) + SiLU in pure TT-NN
         rm = ttnn.to_layout(qkv, ttnn.ROW_MAJOR_LAYOUT)
-        pad = ttnn.zeros([1, 1, c.conv_kernel - 1, c.gdn_qkv_dim], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, memory_config=self.dram)
+        pad = ttnn.zeros(
+            [1, 1, c.conv_kernel - 1, c.gdn_qkv_dim],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.device,
+            memory_config=self.dram,
+        )
         xp = ttnn.concat([pad, rm], dim=2)
         acc = None
         for j in range(c.conv_kernel):
-            sl = ttnn.to_layout(ttnn.slice(xp, [0, 0, j, 0], [1, 1, j + seq_pad, c.gdn_qkv_dim]), ttnn.TILE_LAYOUT)
+            sl = ttnn.to_layout(
+                ttnn.slice(xp, [0, 0, j, 0], [1, 1, j + seq_pad, c.gdn_qkv_dim]), ttnn.TILE_LAYOUT
+            )
             term = ttnn.multiply(sl, lw["conv_taps"][j])
             acc = term if acc is None else ttnn.add(acc, term)
         x_conv = ttnn.silu(acc)
-        q = self._l2_heads(ttnn.slice(x_conv, [0, 0, 0, 0], [1, 1, seq_pad, c.gdn_key_dim]), c.gdn_hk, seq_pad)
-        k = self._l2_heads(ttnn.slice(x_conv, [0, 0, 0, c.gdn_key_dim], [1, 1, seq_pad, 2 * c.gdn_key_dim]), c.gdn_hk, seq_pad)
+        q = self._l2_heads(
+            ttnn.slice(x_conv, [0, 0, 0, 0], [1, 1, seq_pad, c.gdn_key_dim]), c.gdn_hk, seq_pad
+        )
+        k = self._l2_heads(
+            ttnn.slice(x_conv, [0, 0, 0, c.gdn_key_dim], [1, 1, seq_pad, 2 * c.gdn_key_dim]),
+            c.gdn_hk,
+            seq_pad,
+        )
         v = ttnn.slice(x_conv, [0, 0, 0, 2 * c.gdn_key_dim], [1, 1, seq_pad, c.gdn_qkv_dim])
         o, _ = ttnn.transformer.chunk_gated_delta_rule(
             ttnn.reshape(q, (1, seq_pad, c.gdn_key_dim)),
@@ -361,7 +410,11 @@ class LemonDecider:
         kv = self._lin(h_4d, lw["kv_fused"])
         qkv = ttnn.concat([q, kv], dim=-1, memory_config=self.dram)
         q4, k4, v4 = ttnn.experimental.nlp_create_qkv_heads(
-            qkv, num_heads=c.attn_heads, num_kv_heads=c.attn_kv_heads, transpose_k_heads=False, memory_config=self.dram
+            qkv,
+            num_heads=c.attn_heads,
+            num_kv_heads=c.attn_kv_heads,
+            transpose_k_heads=False,
+            memory_config=self.dram,
         )
         q4 = ops.rms_norm(q4, lw["q_norm"], c.eps)
         k4 = ops.rms_norm(k4, lw["k_norm"], c.eps)
@@ -401,7 +454,9 @@ class LemonDecider:
             raise ValueError("input_ids must be non-empty")
         seq_pad = pad_to_tile(seq_real)
         padded = ids + [ids[-1]] * (seq_pad - seq_real)
-        id_t = self._up(torch.tensor([padded], dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        id_t = self._up(
+            torch.tensor([padded], dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT
+        )
         x = ttnn.unsqueeze_to_4D(ttnn.embedding(id_t, self.embed_w, layout=ttnn.TILE_LAYOUT))
 
         for lw in self.layers:
@@ -420,7 +475,9 @@ class LemonDecider:
 
         x_norm = ops.rms_norm(x, self.final_norm, c.eps)
         tile_r = ((seq_real - 1) // TILE) * TILE
-        last_tile = ttnn.slice(x_norm, [0, 0, tile_r, 0], [1, 1, tile_r + TILE, c.dim], memory_config=self.dram)
+        last_tile = ttnn.slice(
+            x_norm, [0, 0, tile_r, 0], [1, 1, tile_r + TILE, c.dim], memory_config=self.dram
+        )
         logits_tile = ttnn.linear(
             last_tile,
             self.readout_w,

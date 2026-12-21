@@ -154,7 +154,9 @@ def test_sparse_row_sorts_ids_and_runs_fp32_softmax(monkeypatch):
         softmax=_softmax,
     )
     monkeypatch.setitem(sys.modules, "ttnn", tt)
-    monkeypatch.setattr("tensix_runner.models.gigachat4.ops.compute_config", lambda *a, **k: "hifi4")
+    monkeypatch.setattr(
+        "tensix_runner.models.gigachat4.ops.compute_config", lambda *a, **k: "hifi4"
+    )
 
     mla = object.__new__(MLA)
     mla.topk, mla.cache_width, mla.scale = 4, 8, 0.5

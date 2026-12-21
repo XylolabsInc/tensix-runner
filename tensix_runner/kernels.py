@@ -213,7 +213,9 @@ class TernaryWeight:
     ):
         t2 = ternary_mod()
         if t2 is None:
-            raise RuntimeError("TernaryWeight requires --kernels / TENSIX_KERNELS with ternary_matmul")
+            raise RuntimeError(
+                "TernaryWeight requires --kernels / TENSIX_KERNELS with ternary_matmul"
+            )
         self.n, self.k = int(trits.shape[0]), int(trits.shape[1])
         self.g = int(g)
         self.fmt = fmt
@@ -228,7 +230,17 @@ class TernaryWeight:
         self.mesh_split = False
         self.mesh_axis = "none"
 
-    def __call__(self, x, fidelity="hifi4", mc=None, *, pre_rotated=False, residual=None, residual2=None, dense_out=False):
+    def __call__(
+        self,
+        x,
+        fidelity="hifi4",
+        mc=None,
+        *,
+        pre_rotated=False,
+        residual=None,
+        residual2=None,
+        dense_out=False,
+    ):
         import ttnn
 
         t2 = ternary_mod()
@@ -339,7 +351,14 @@ class Weight:
             fl = fast_linear_mod() if fast else None
             if fl is not None and w.ndim == 2 and w.shape[1] % 32 == 0:
                 n_chips = 1 if mesh_axis == "none" else chips(device)
-                kw = {"mesh_chips": n_chips, **({"mesh_axis": mesh_axis} if mesh_axis != "col" else {})} if n_chips > 1 else {}
+                kw = (
+                    {
+                        "mesh_chips": n_chips,
+                        **({"mesh_axis": mesh_axis} if mesh_axis != "col" else {}),
+                    }
+                    if n_chips > 1
+                    else {}
+                )
                 self._fast = fl.pack_weight(device, w, dtype, **kw)
                 self.t = self._fast["w"]
                 self.mesh_split = bool(self._fast.get("mesh_split", False))
@@ -384,7 +403,9 @@ class Weight:
         )
         return weight
 
-    def __call__(self, x, fidelity, mc, *, out32=False, residual=None, residual2=None, dense_out=False):
+    def __call__(
+        self, x, fidelity, mc, *, out32=False, residual=None, residual2=None, dense_out=False
+    ):
         import ttnn
 
         fast = getattr(self, "_fast", None)
@@ -413,11 +434,19 @@ class Weight:
         if fast is None or not fast.get("glu"):
             raise RuntimeError("call_glu requires a glu_fused Weight")
         fl = fast_linear_mod()
-        kw = {"scale_tensor": scale_tensor, "scale_col": scale_col} if scale_tensor is not None else {}
+        kw = (
+            {"scale_tensor": scale_tensor, "scale_col": scale_col}
+            if scale_tensor is not None
+            else {}
+        )
         return fl.matmul(x, fast, fidelity=fidelity, glu_act=act, memory_config=mc, **kw)
 
     def can_relu2(self, x):
-        return getattr(self, "_fast", None) is not None and not self._fast.get("glu") and x.shape[-2] == 1
+        return (
+            getattr(self, "_fast", None) is not None
+            and not self._fast.get("glu")
+            and x.shape[-2] == 1
+        )
 
     def call_relu2(self, x, fidelity, mc):
         fl = fast_linear_mod()

@@ -504,7 +504,12 @@ class Attention(Qwen3Layer):
         ttnn.deallocate(k_sh)
         ttnn.deallocate(v)
         a = self.kv.attend(
-            q_sh, cur, cfg.attention_scale, ops.compute_config(), window=self.window, page_table=pages
+            q_sh,
+            cur,
+            cfg.attention_scale,
+            ops.compute_config(),
+            window=self.window,
+            page_table=pages,
         )
         ttnn.deallocate(q_sh)
         if own_cur:

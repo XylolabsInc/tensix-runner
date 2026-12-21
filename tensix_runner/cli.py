@@ -685,9 +685,14 @@ def cmd_check(a):
             from .bfp import on_grid
 
             def check_matrix(w, fmt):
-                partial = ex.is_qwen35_moe or ex.is_qwen4_moe or ex.model_type in (
-                    "inkling2_loop",
-                    "inkling2_loop_text",
+                partial = (
+                    ex.is_qwen35_moe
+                    or ex.is_qwen4_moe
+                    or ex.model_type
+                    in (
+                        "inkling2_loop",
+                        "inkling2_loop_text",
+                    )
                 )
                 if partial and fmt != "bf16" and w.shape[0] % 16:
                     # A partial final exponent group is zero-filled in the packed tile.
@@ -1355,9 +1360,7 @@ def _open_model(a, ex=None):
     try:
         _text_only(ex)
         trace_mb = max(a.trace_mb, min_trace_mb(ex)) if trace else 0
-        dev = open_device(
-            a.device_id, trace_region_size=trace_mb << 20, **_mesh(a)
-        )
+        dev = open_device(a.device_id, trace_region_size=trace_mb << 20, **_mesh(a))
         print(f"device: {info(dev)}", flush=True)
         t0 = time.monotonic()
         model = load(ex, dev, max_seq=a.max_seq, trace=trace, **_lofi_options(a))

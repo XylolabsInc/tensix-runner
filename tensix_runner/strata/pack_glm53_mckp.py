@@ -16,17 +16,15 @@ Streams 62 FP8 shards from HuggingFace zai-org/GLM-5.3-Flash, deletes each temp 
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 import json
-import os
-from pathlib import Path
 import queue
 import re
-import sys
 import threading
 import time
 import urllib.request
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -42,6 +40,7 @@ def _sf():
 
     return sf
 
+
 REPO = "zai-org/GLM-5.3-Flash"
 BASE_URL = f"https://huggingface.co/{REPO}/resolve/main"
 PREFIX = "model.language_model."
@@ -51,13 +50,15 @@ E_MOE = 288
 FIRST_MOE_LAYER = 3
 N_LAYERS = 45
 
-RE_EXP = re.compile(r"^model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.(weight|weight_scale_inv)$")
+RE_EXP = re.compile(
+    r"^model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.(weight|weight_scale_inv)$"
+)
 RE_LAYER = re.compile(r"^model\.language_model\.layers\.(\d+)\.")
 
 
 def deq_fp8_block128(w_fp8: torch.Tensor, s_inv: torch.Tensor) -> torch.Tensor:
     M, K = w_fp8.shape
-    bm, bk = s_inv.shape
+    _bm, _bk = s_inv.shape
     s_exp = s_inv.float().repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)[:M, :K]
     return w_fp8.float() * s_exp
 
@@ -76,11 +77,13 @@ def layer_s3_quota(layer_id: int, global_s3_frac: float) -> int:
     mean_w = sum(ws) / len(ws)
     frac = min(1.0, max(0.0, global_s3_frac * (ws[layer_id - FIRST_MOE_LAYER] / mean_w)))
     # Keep even count so EP2 (even/odd experts across chips 0,1) stays balanced!
-    q = int(round(frac * E_MOE / 2.0)) * 2
+    q = int(round(frac * E_MOE / 2.0)) * 2  # noqa: RUF046
     return min(E_MOE, max(0, q))
 
 
-def pack_expert_codes_bytes(w_gu: torch.Tensor, w_dn: torch.Tensor, codec: int) -> tuple[bytes, bytes, bytes, bytes]:
+def pack_expert_codes_bytes(
+    w_gu: torch.Tensor, w_dn: torch.Tensor, codec: int
+) -> tuple[bytes, bytes, bytes, bytes]:
     """FWHT-128 rotate + quantize (gu [4096,4096], dn [4096,2048]) to compact Strata S2_K or S3_K bytes.
 
     Returns (q_gu_packed_bytes, sc_gu_u16_bytes, q_dn_packed_bytes, sc_dn_u16_bytes) in bit-packed
@@ -90,15 +93,21 @@ def pack_expert_codes_bytes(w_gu: torch.Tensor, w_dn: torch.Tensor, codec: int) 
     assert codec in (sf.CODEC_S2K, sf.CODEC_S3K)
     w_gu_r = sf.fwht128(w_gu.float())
     w_dn_r = sf.fwht128(w_dn.float())
-    q_gu, sc_gu = sf.quantize_to_strata_codes(w_gu_r, codec)  # q: uint8 [2I, H], sc: bf16 [2I, H//64]
-    q_dn, sc_dn = sf.quantize_to_strata_codes(w_dn_r, codec)  # q: uint8 [H, I],  sc: bf16 [H, I//64]
+    q_gu, sc_gu = sf.quantize_to_strata_codes(
+        w_gu_r, codec
+    )  # q: uint8 [2I, H], sc: bf16 [2I, H//64]
+    q_dn, sc_dn = sf.quantize_to_strata_codes(
+        w_dn_r, codec
+    )  # q: uint8 [H, I],  sc: bf16 [H, I//64]
 
     def _bitpack(q_u8: torch.Tensor, c: int) -> bytes:
         arr = q_u8.to(torch.uint8).numpy().reshape(-1)
         if c == sf.CODEC_S2K:
             # 4 x 2-bit codes per byte
             a4 = arr.reshape(-1, 4)
-            packed = (a4[:, 0] | (a4[:, 1] << 2) | (a4[:, 2] << 4) | (a4[:, 3] << 6)).astype(np.uint8)
+            packed = (a4[:, 0] | (a4[:, 1] << 2) | (a4[:, 2] << 4) | (a4[:, 3] << 6)).astype(
+                np.uint8
+            )
             return packed.tobytes()
         # S3_K: 2-bit low plane (4 per byte) + 1-bit high plane (8 per byte)
         lo = (arr & 3).reshape(-1, 4)
@@ -115,10 +124,17 @@ def pack_expert_codes_bytes(w_gu: torch.Tensor, w_dn: torch.Tensor, codec: int) 
 
 
 def unpack_expert_codes_bytes(
-    q_gu_b: bytes, sc_gu_b: bytes, q_dn_b: bytes, sc_dn_b: bytes, codec: int, H_dim: int = H, I_dim: int = I_MOE
+    q_gu_b: bytes,
+    sc_gu_b: bytes,
+    q_dn_b: bytes,
+    sc_dn_b: bytes,
+    codec: int,
+    H_dim: int = H,
+    I_dim: int = I_MOE,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Inverse of pack_expert_codes_bytes -> (q_gu [2I,H] u8, sc_gu [2I,H//64] bf16, q_dn [H,I] u8, sc_dn [H,I//64] bf16)."""
     sf = _sf()
+
     def _unbitpack(raw: bytes, n_elems: int, c: int) -> torch.Tensor:
         if c == sf.CODEC_S2K:
             p = np.frombuffer(raw, dtype=np.uint8)
@@ -138,17 +154,39 @@ def unpack_expert_codes_bytes(
 
     q_gu = _unbitpack(q_gu_b, 2 * I_dim * H_dim, codec).reshape(2 * I_dim, H_dim)
     q_dn = _unbitpack(q_dn_b, H_dim * I_dim, codec).reshape(H_dim, I_dim)
-    sc_gu = torch.from_numpy(np.frombuffer(sc_gu_b, dtype=np.uint16).copy()).view(torch.bfloat16).reshape(2 * I_dim, H_dim // 64)
-    sc_dn = torch.from_numpy(np.frombuffer(sc_dn_b, dtype=np.uint16).copy()).view(torch.bfloat16).reshape(H_dim, I_dim // 64)
+    sc_gu = (
+        torch.from_numpy(np.frombuffer(sc_gu_b, dtype=np.uint16).copy())
+        .view(torch.bfloat16)
+        .reshape(2 * I_dim, H_dim // 64)
+    )
+    sc_dn = (
+        torch.from_numpy(np.frombuffer(sc_dn_b, dtype=np.uint16).copy())
+        .view(torch.bfloat16)
+        .reshape(H_dim, I_dim // 64)
+    )
     return q_gu, sc_gu, q_dn, sc_dn
 
 
-def save_layer_mckp_pack(out_dir: Path, layer_id: int, experts_raw: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]], global_s3_frac: float, pool: ThreadPoolExecutor):
+def save_layer_mckp_pack(
+    out_dir: Path,
+    layer_id: int,
+    experts_raw: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    global_s3_frac: float,
+    pool: ThreadPoolExecutor,
+):
     """Assign S3_K vs S2_K across 288 experts by Frobenius norm salience & write layer_XX.mckp.bin + .json."""
     quota = layer_s3_quota(layer_id, global_s3_frac)
     # Balance even vs odd experts (EP2) cleanly!
-    even_e = sorted([e for e in range(E_MOE) if e % 2 == 0], key=lambda e: float(experts_raw[e][2].float().norm()), reverse=True)
-    odd_e = sorted([e for e in range(E_MOE) if e % 2 == 1], key=lambda e: float(experts_raw[e][2].float().norm()), reverse=True)
+    even_e = sorted(
+        [e for e in range(E_MOE) if e % 2 == 0],
+        key=lambda e: float(experts_raw[e][2].float().norm()),
+        reverse=True,
+    )
+    odd_e = sorted(
+        [e for e in range(E_MOE) if e % 2 == 1],
+        key=lambda e: float(experts_raw[e][2].float().norm()),
+        reverse=True,
+    )
     s3_set = set(even_e[: quota // 2]) | set(odd_e[: quota // 2])
     sf = _sf()
     codecs = [sf.CODEC_S3K if e in s3_set else sf.CODEC_S2K for e in range(E_MOE)]
@@ -164,11 +202,31 @@ def save_layer_mckp_pack(out_dir: Path, layer_id: int, experts_raw: dict[int, tu
     cur = 0
     with open(bin_path, "wb") as fb:
         for e, c_id, (qgu, sgu, qdn, sdn) in pool.map(_one, range(E_MOE)):
-            rec = {"e": e, "codec": c_id, "off": cur, "lens": [len(qgu), len(sgu), len(qdn), len(sdn)]}
-            fb.write(qgu); fb.write(sgu); fb.write(qdn); fb.write(sdn)
+            rec = {
+                "e": e,
+                "codec": c_id,
+                "off": cur,
+                "lens": [len(qgu), len(sgu), len(qdn), len(sdn)],
+            }
+            fb.write(qgu)
+            fb.write(sgu)
+            fb.write(qdn)
+            fb.write(sdn)
             cur += sum(rec["lens"])
             records.append(rec)
-    meta_path.write_text(json.dumps({"layer": layer_id, "H": H, "I": I_MOE, "E": E_MOE, "s3_count": len(s3_set), "bytes": cur, "records": records}))
+    meta_path.write_text(
+        json.dumps(
+            {
+                "layer": layer_id,
+                "H": H,
+                "I": I_MOE,
+                "E": E_MOE,
+                "s3_count": len(s3_set),
+                "bytes": cur,
+                "records": records,
+            }
+        )
+    )
     return len(s3_set), cur
 
 
@@ -196,7 +254,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-store", default=_paths.default_store_dir("glm53_store"))
     ap.add_argument("--dl-tmp", default=_paths.default_cache_dir("glm53_dl_tmp"))
-    ap.add_argument("--s3-frac", type=float, default=0.30, help="Global S3_K fraction (0.30=MCKP_2.55 -> 25.8 GiB/chip; 0.50 -> 27.8 GiB/chip)")
+    ap.add_argument(
+        "--s3-frac",
+        type=float,
+        default=0.30,
+        help="Global S3_K fraction (0.30=MCKP_2.55 -> 25.8 GiB/chip; 0.50 -> 27.8 GiB/chip)",
+    )
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
@@ -208,11 +271,21 @@ def main():
         s2_b = int(2.25 / 8 * (3 * H * I_MOE))
         s3_b = int(3.25 / 8 * (3 * H * I_MOE))
         exp_gib = (tot_s3 * s3_b + (tot_e - tot_s3) * s2_b) / (1024**3)
-        print(json.dumps({
-            "model": REPO, "s3_frac_target": args.s3_frac, "s3_frac_actual": round(tot_s3 / tot_e, 4),
-            "s3_experts": tot_s3, "s2_experts": tot_e - tot_s3, "experts_gib": round(exp_gib, 2),
-            "per_chip_4xBH_gib_est": round(exp_gib / 4.0 + 2.5, 2), "free_per_chip_gib_est": round(31.8 - (exp_gib / 4.0 + 2.5), 2),
-        }, indent=2))
+        print(
+            json.dumps(
+                {
+                    "model": REPO,
+                    "s3_frac_target": args.s3_frac,
+                    "s3_frac_actual": round(tot_s3 / tot_e, 4),
+                    "s3_experts": tot_s3,
+                    "s2_experts": tot_e - tot_s3,
+                    "experts_gib": round(exp_gib, 2),
+                    "per_chip_4xBH_gib_est": round(exp_gib / 4.0 + 2.5, 2),
+                    "free_per_chip_gib_est": round(31.8 - (exp_gib / 4.0 + 2.5), 2),
+                },
+                indent=2,
+            )
+        )
         return
 
     store = Path(args.out_store)
@@ -228,7 +301,11 @@ def main():
     idx = json.loads((store / "model.safetensors.index.json").read_text())["weight_map"]
 
     state_path = store / "pack_state.json"
-    state = json.loads(state_path.read_text()) if state_path.exists() else {"done_shards": [], "done_layers_exp": []}
+    state = (
+        json.loads(state_path.read_text())
+        if state_path.exists()
+        else {"done_shards": [], "done_layers_exp": []}
+    )
     done_shards = set(state["done_shards"])
 
     # Group text keys by shard & count expected dense keys per layer (skip MTP layer >= N_LAYERS)
@@ -238,7 +315,7 @@ def main():
         if not k.startswith(PREFIX):
             return False
         m = RE_LAYER.match(k)
-        if m and int(m.group(1)) >= N_LAYERS:
+        if m and int(m.group(1)) >= N_LAYERS:  # noqa: SIM103
             return False
         return True
 
@@ -254,7 +331,10 @@ def main():
             layer_dense_exp[int(m.group(1))].add(k)
 
     todo_shards = [s for s in all_shards if s not in done_shards]
-    print(f"[GLM53] {len(done_shards)}/{len(all_shards)} shards done, {len(todo_shards)} remaining | s3_frac={args.s3_frac}", flush=True)
+    print(
+        f"[GLM53] {len(done_shards)}/{len(all_shards)} shards done, {len(todo_shards)} remaining | s3_frac={args.s3_frac}",
+        flush=True,
+    )
 
     # Background 1-shard prefetch thread
     q: queue.Queue = queue.Queue(maxsize=1)
@@ -267,9 +347,11 @@ def main():
                 t0 = time.time()
                 download_file(f"{BASE_URL}/{sh}", dst)
                 mbps = (dst.stat().st_size * 8 / 1e6) / max(time.time() - t0, 1e-6)
-                print(f"  [DL] {sh} ({dst.stat().st_size/1e6:.0f} MB @ {mbps:.0f} Mbps)", flush=True)
+                print(
+                    f"  [DL] {sh} ({dst.stat().st_size / 1e6:.0f} MB @ {mbps:.0f} Mbps)", flush=True
+                )
                 q.put((sh, dst))
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 dl_err.append((sh, repr(e)))
                 q.put(None)
                 return
@@ -281,7 +363,9 @@ def main():
     pending_global: dict[str, torch.Tensor] = {}
     pending_fp8_scales: dict[str, torch.Tensor] = {}
     pending_fp8_weights: dict[str, torch.Tensor] = {}
-    pending_exp: dict[int, dict[int, dict[str, torch.Tensor]]] = defaultdict(lambda: defaultdict(dict))
+    pending_exp: dict[int, dict[int, dict[str, torch.Tensor]]] = defaultdict(
+        lambda: defaultdict(dict)
+    )
 
     pool = ThreadPoolExecutor(max_workers=args.workers)
     t_start = time.time()
@@ -300,16 +384,25 @@ def main():
                     t = f.get_tensor(k)
                     me = RE_EXP.match(k)
                     if me:
-                        lay, eid, proj, kind = int(me.group(1)), int(me.group(2)), me.group(3), me.group(4)
+                        lay, eid, proj, kind = (
+                            int(me.group(1)),
+                            int(me.group(2)),
+                            me.group(3),
+                            me.group(4),
+                        )
                         pending_exp[lay][eid][f"{proj}.{kind}"] = t
                         continue
                     # Non-expert dense/global FP8 or BF16/F32
                     if k.endswith(".weight_scale_inv"):
                         base_k = k[: -len("_scale_inv")]
                         if base_k in pending_fp8_weights:
-                            deq = deq_fp8_block128(pending_fp8_weights.pop(base_k), t).to(torch.bfloat16)
+                            deq = deq_fp8_block128(pending_fp8_weights.pop(base_k), t).to(
+                                torch.bfloat16
+                            )
                             ml = RE_LAYER.match(base_k)
-                            (pending_dense[int(ml.group(1))] if ml else pending_global)[base_k] = deq
+                            (pending_dense[int(ml.group(1))] if ml else pending_global)[base_k] = (
+                                deq
+                            )
                         else:
                             pending_fp8_scales[base_k] = t
                     elif t.dtype == torch.float8_e4m3fn:
@@ -329,23 +422,36 @@ def main():
                 if len(ed) == E_MOE and all(len(v) == 6 for v in ed.values()):
                     exps_f32 = {
                         e: (
-                            deq_fp8_block128(ed[e]["gate_proj.weight"], ed[e]["gate_proj.weight_scale_inv"]),
-                            deq_fp8_block128(ed[e]["up_proj.weight"], ed[e]["up_proj.weight_scale_inv"]),
-                            deq_fp8_block128(ed[e]["down_proj.weight"], ed[e]["down_proj.weight_scale_inv"]),
+                            deq_fp8_block128(
+                                ed[e]["gate_proj.weight"], ed[e]["gate_proj.weight_scale_inv"]
+                            ),
+                            deq_fp8_block128(
+                                ed[e]["up_proj.weight"], ed[e]["up_proj.weight_scale_inv"]
+                            ),
+                            deq_fp8_block128(
+                                ed[e]["down_proj.weight"], ed[e]["down_proj.weight_scale_inv"]
+                            ),
                         )
                         for e in range(E_MOE)
                     }
                     del pending_exp[lay]
-                    s3_cnt, n_bytes = save_layer_mckp_pack(store / "experts", lay, exps_f32, args.s3_frac, pool)
+                    s3_cnt, n_bytes = save_layer_mckp_pack(
+                        store / "experts", lay, exps_f32, args.s3_frac, pool
+                    )
                     del exps_f32
                     if lay not in state["done_layers_exp"]:
                         state["done_layers_exp"].append(lay)
-                    print(f"  [GLM53 LAYER EXP DONE] L{lay:02d} (288/288: {s3_cnt} S3_K + {E_MOE-s3_cnt} S2_K = {n_bytes/1e9:.2f} GB)", flush=True)
+                    print(
+                        f"  [GLM53 LAYER EXP DONE] L{lay:02d} (288/288: {s3_cnt} S3_K + {E_MOE - s3_cnt} S2_K = {n_bytes / 1e9:.2f} GB)",
+                        flush=True,
+                    )
 
             # Flush any complete dense layer
             for lay in list(pending_dense.keys()):
                 if len(pending_dense[lay]) == len(layer_dense_exp[lay]):
-                    save_file(pending_dense.pop(lay), str(store / f"dense/layer_{lay:02d}.safetensors"))
+                    save_file(
+                        pending_dense.pop(lay), str(store / f"dense/layer_{lay:02d}.safetensors")
+                    )
 
             sh_path.unlink(missing_ok=True)
             done_shards.add(sh)
@@ -354,27 +460,33 @@ def main():
             state_path.write_text(json.dumps(state, indent=2))
             el = time.time() - t_start
             eta_m = (el / n_done_run) * (len(todo_shards) - n_done_run) / 60.0
-            print(f"[GLM53 {len(done_shards):2d}/{len(all_shards)}] {sh} done | exp_layers={len(state['done_layers_exp'])}/42 | elapsed={el/60:.1f}m ETA={eta_m:.1f}m", flush=True)
+            print(
+                f"[GLM53 {len(done_shards):2d}/{len(all_shards)}] {sh} done | exp_layers={len(state['done_layers_exp'])}/42 | elapsed={el / 60:.1f}m ETA={eta_m:.1f}m",
+                flush=True,
+            )
     finally:
         pool.shutdown(wait=True)
         if pending_global:
             gp = store / "dense/global.safetensors"
             if gp.exists():
                 with safe_open(str(gp), framework="pt", device="cpu") as f:
-                    for k in f.keys():
+                    for k in f.keys():  # noqa: SIM118
                         pending_global.setdefault(k, f.get_tensor(k))
             save_file(pending_global, str(gp))
         for lay, d in pending_dense.items():
             lp = store / f"dense/layer_{lay:02d}.safetensors"
             if lp.exists():
                 with safe_open(str(lp), framework="pt", device="cpu") as f:
-                    for k in f.keys():
+                    for k in f.keys():  # noqa: SIM118
                         d.setdefault(k, f.get_tensor(k))
             save_file(d, str(lp))
 
     if dl_err:
         raise RuntimeError(f"Download errors: {dl_err}")
-    print(f"PACK_GLM53_MCKP_COMPLETE! shards={len(done_shards)}/{len(all_shards)}, exp_layers={len(state['done_layers_exp'])}/42", flush=True)
+    print(
+        f"PACK_GLM53_MCKP_COMPLETE! shards={len(done_shards)}/{len(all_shards)}, exp_layers={len(state['done_layers_exp'])}/42",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

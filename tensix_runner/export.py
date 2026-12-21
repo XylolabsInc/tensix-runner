@@ -674,13 +674,15 @@ class Export:
         ):
             proj = "self_attn.q_proj"
         tails = self._tails(layer, proj)
-        hits = list(dict.fromkeys(
-            key[: -len(tail)]
-            for key in self.weight_map
-            if "mtp." not in key and not (qwen_moe and "visual." in key)
-            for tail in tails
-            if key == tail or key.endswith("." + tail)
-        ))
+        hits = list(
+            dict.fromkeys(
+                key[: -len(tail)]
+                for key in self.weight_map
+                if "mtp." not in key and not (qwen_moe and "visual." in key)
+                for tail in tails
+                if key == tail or key.endswith("." + tail)
+            )
+        )
         if len(hits) != 1:
             raise ExportError(f"{self.root}: {len(hits)} tensors end in {tails[0]}")
         return hits[0]
@@ -1020,9 +1022,12 @@ class Export:
                 return self._decode_int8_grouped(name)
             if f"{name}.trits" in self.weight_map and f"{name}.scale" in self.weight_map:
                 import torch
+
                 trits, scales = self.get_ternary(name)
                 g = trits.shape[1] // scales.shape[1]
-                return (trits.float() * scales.float().repeat_interleave(g, dim=1)).to(torch.bfloat16)
+                return (trits.float() * scales.float().repeat_interleave(g, dim=1)).to(
+                    torch.bfloat16
+                )
         try:
             tensor = self._handle(name).get_tensor(name)
         except SafetensorError as e:
@@ -1046,7 +1051,9 @@ class Export:
         for r0 in range(0, n, chunk):
             r1 = min(n, r0 + chunk)
             qc = q[r0:r1].reshape(r1 - r0, ng, g).float()
-            out[r0:r1] = (qc * sc[r0:r1].float().unsqueeze(-1)).reshape(r1 - r0, k).to(torch.bfloat16)
+            out[r0:r1] = (
+                (qc * sc[r0:r1].float().unsqueeze(-1)).reshape(r1 - r0, k).to(torch.bfloat16)
+            )
         return out
 
     def get_ternary(self, name):

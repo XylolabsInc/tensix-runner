@@ -201,12 +201,16 @@ class KernelExperts:
                 key = f"mlp.experts.{e}.{proj}.weight"
                 fmt = ex.formats[(layer, key.removesuffix(".weight"))]
                 if fmt not in ("bfp4", "bfp8"):
-                    raise NotImplementedError(f"layer {layer} {key}: moe8 packs bfp4 or bfp8, not {fmt}")
+                    raise NotImplementedError(
+                        f"layer {layer} {key}: moe8 packs bfp4 or bfp8, not {fmt}"
+                    )
                 seen_fmts.add(fmt)
                 name = f"{ex.prefix}layers.{layer}.{key}"
                 specs[key] = TensorSpec(name, tuple(ex.shape(name)), fmt)
         if len(seen_fmts) != 1:
-            raise NotImplementedError(f"layer {layer}: moe8 requires uniform expert format, got {seen_fmts}")
+            raise NotImplementedError(
+                f"layer {layer}: moe8 requires uniform expert format, got {seen_fmts}"
+            )
         self.fmt = seen_fmts.pop()
         self.pack = pack_experts(model, specs, layer=layer, dtype=self.fmt)
 

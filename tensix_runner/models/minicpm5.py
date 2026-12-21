@@ -326,7 +326,11 @@ class MiniCPM5Layer(Qwen3Layer):
                 from attention import prep as _aprep
             except ImportError:
                 _aprep = None
-            if _aprep is not None and hasattr(_aprep, "attention_prep") and hasattr(_aprep, "gated_join"):
+            if (
+                _aprep is not None
+                and hasattr(_aprep, "attention_prep")
+                and hasattr(_aprep, "gated_join")
+            ):
                 self.attn_prep_k = _aprep
         self._gate = None
 
@@ -334,7 +338,11 @@ class MiniCPM5Layer(Qwen3Layer):
         """q, k and v of the normed rows; their output gate is kept for _rest."""
         import ttnn
 
-        mc = ttnn.L1_MEMORY_CONFIG if decode and getattr(self, "attn_prep_k", None) is not None else None
+        mc = (
+            ttnn.L1_MEMORY_CONFIG
+            if decode and getattr(self, "attn_prep_k", None) is not None
+            else None
+        )
         self._gate = ops.linear(x, self.wgate, ops.fidelity_for(self.qkv_fmt), mc)
         return super()._project_qkv(x, decode)
 

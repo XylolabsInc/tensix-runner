@@ -4,7 +4,6 @@
 
 from types import SimpleNamespace
 
-import pytest
 import torch
 
 
@@ -72,7 +71,11 @@ def test_qwen3_layer_head_sharded_qkv_order(monkeypatch):
     monkeypatch.setattr(qwen3.ops, "SwiGLU", lambda *a, **kw: "MLP")
     monkeypatch.setattr(qwen3.kernels, "enabled", lambda: True)
     monkeypatch.setattr(qwen3.kernels, "fast_linear_mod", lambda: object())
-    monkeypatch.setattr(qwen3.kernels, "Weight", lambda d, w, f, **kw: captured.append((w.clone(), f, kw)) or ("WEIGHT", tuple(w.shape), kw))
+    monkeypatch.setattr(
+        qwen3.kernels,
+        "Weight",
+        lambda d, w, f, **kw: captured.append((w.clone(), f, kw)) or ("WEIGHT", tuple(w.shape), kw),
+    )
     monkeypatch.setenv("TENSIX_MESH_HEAD_SHARD", "1")
 
     # 2 chips: heads=8 (4/chip), kv_heads=4 (2/chip), head_dim=32 -> q=256, k=128, v=128
@@ -91,10 +94,18 @@ def test_qwen3_layer_head_sharded_qkv_order(monkeypatch):
         "model.layers.0.mlp.up_proj.weight": torch.zeros((128, 64)),
         "model.layers.0.mlp.down_proj.weight": torch.zeros((64, 128)),
     }
-    fmts = {(0, p): "bfp4" for p in (
-        "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
-        "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"
-    )}
+    fmts = {
+        (0, p): "bfp4"
+        for p in (
+            "self_attn.q_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.o_proj",
+            "mlp.gate_proj",
+            "mlp.up_proj",
+            "mlp.down_proj",
+        )
+    }
     dev = SimpleNamespace(get_num_devices=lambda: 2)
     cfg = SimpleNamespace(heads=8, kv_heads=4, head_dim=32, qk_norm=False, phi4=False, eps=1e-6)
     ex = SimpleNamespace(prefix="model.", formats=fmts, get=lambda n: tensors[n])
@@ -104,7 +115,7 @@ def test_qwen3_layer_head_sharded_qkv_order(monkeypatch):
     assert layer.head_sharded is True
     assert (layer.local_heads, layer.local_kv_heads) == (4, 2)
     # First matrix call is wqkv: [q0|k0|v0|q1|k1|v1]
-    wqkv_mat, _, wqkv_kw = captured[0]
+    wqkv_mat, _, _wqkv_kw = captured[0]
     expected_qkv = torch.cat([q_w[:128], k_w[:64], v_w[:64], q_w[128:], k_w[64:], v_w[64:]], dim=0)
     assert torch.equal(wqkv_mat, expected_qkv)
     # Second matrix call is wo with mesh_axis="row"

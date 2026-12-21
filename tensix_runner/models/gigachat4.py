@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import torch
 
 from .. import ops
-from ..device import decode_planned, info, planned_decode, prepare_decode
+from ..device import decode_planned, info, planned_decode
 from ..rope import HfRope
 from .gigachat4_export import NORMS, TILE, dram_budget
 from .gigachat4_moe import MoE, SwiGLU
@@ -505,7 +505,10 @@ class MLA:
         k, v = self.expand(picked)
         q = ttnn.transpose(q, 1, 2)
         score = ttnn.matmul(
-            q, ttnn.transpose(k, -2, -1), compute_kernel_config=self.model.compute, dtype=ttnn.float32
+            q,
+            ttnn.transpose(k, -2, -1),
+            compute_kernel_config=self.model.compute,
+            dtype=ttnn.float32,
         )
         probs = ttnn.typecast(
             ttnn.softmax(

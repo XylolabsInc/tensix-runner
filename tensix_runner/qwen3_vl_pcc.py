@@ -101,7 +101,8 @@ def check_image(model, tokens, image, layers, decode, greedy, log):
     import ttnn
 
     truncated = not greedy and (
-        getattr(model.export, "is_qwen35_moe", False) or getattr(model.export, "is_qwen4_moe", False)
+        getattr(model.export, "is_qwen35_moe", False)
+        or getattr(model.export, "is_qwen4_moe", False)
     )
     ref_kw = {"truncated": True} if truncated else {}
     stages, steps, logits = reference(

@@ -82,10 +82,14 @@ class Config:
         )
         mel_bins = normalized.get("num_mel_bins")
         if mel_bins not in (80, 128):
-            raise NotImplementedError(f"Whisper requires num_mel_bins in (80, 128), got {mel_bins!r}")
+            raise NotImplementedError(
+                f"Whisper requires num_mel_bins in (80, 128), got {mel_bins!r}"
+            )
         vocab = normalized.get("vocab_size")
         if vocab not in (51865, 51866):
-            raise NotImplementedError(f"Whisper requires vocab_size in (51865, 51866), got {vocab!r}")
+            raise NotImplementedError(
+                f"Whisper requires vocab_size in (51865, 51866), got {vocab!r}"
+            )
         enc_layers = normalized.get("encoder_layers")
         dec_layers = normalized.get("decoder_layers")
         if not isinstance(enc_layers, int) or enc_layers <= 0:

@@ -20,7 +20,15 @@ from tensix_runner.models import cohere_transcribe_v2 as ct2
 def test_families_and_mode_guards():
     assert FAMILIES["cohere_asr_v2"] == "cohere_transcribe_v2"
     assert FAMILIES["cohere_transcribe_v2"] == "cohere_transcribe_v2"
-    for mt in ("Gr00tN1d6", "gr00t_n1_6", "Gr00tN1d5", "gr00t_n1_5", "GR00T_N1", "Gr00tN1", "gr00t_n1"):
+    for mt in (
+        "Gr00tN1d6",
+        "gr00t_n1_6",
+        "Gr00tN1d5",
+        "gr00t_n1_5",
+        "GR00T_N1",
+        "Gr00tN1",
+        "gr00t_n1",
+    ):
         assert FAMILIES[mt] == "gr00t_eagle"
     assert FAMILIES["kandinsky_sr2"] == "kandinsky_sr2"
     assert FAMILIES["kandinsky_imagesr_2"] == "kandinsky_sr2"
@@ -132,8 +140,22 @@ def test_cohere_v2_timestamps_prompt_and_single_bucket_lifecycle():
         "<|en|>": 62,
         "<|ko|>": 110,
     }
-    assert ct2.build_prompt_ids(v2_vocab, language="en", mode="verbatim") == [13764, 7, 4, 5, 221, 62]
-    assert ct2.build_prompt_ids(v2_vocab, language="auto", mode="clean") == [13764, 7, 4, 5, 222, 21]
+    assert ct2.build_prompt_ids(v2_vocab, language="en", mode="verbatim") == [
+        13764,
+        7,
+        4,
+        5,
+        221,
+        62,
+    ]
+    assert ct2.build_prompt_ids(v2_vocab, language="auto", mode="clean") == [
+        13764,
+        7,
+        4,
+        5,
+        222,
+        21,
+    ]
     assert hasattr(ct2.CohereTranscribeV2, "subsample")
 
     freed = []
@@ -164,7 +186,12 @@ def test_gr00t_eagle_specs_and_head_padding():
     tiny = gr00t_eagle.resolve_spec(
         {
             "model_type": "Gr00tN1d6",
-            "eagle_overrides": {"dit_layers": 2, "dit_hidden": 96, "dit_heads": 2, "dit_head_dim": 48},
+            "eagle_overrides": {
+                "dit_layers": 2,
+                "dit_hidden": 96,
+                "dit_heads": 2,
+                "dit_head_dim": 48,
+            },
         }
     )
     assert tiny.dit_layers == 2 and tiny.dit_head_dim_pad == 64
@@ -204,7 +231,13 @@ def test_kandinsky_sr2_config_rope_and_output_perm():
 
     with pytest.raises(ValueError):
         kandinsky_sr2.KandinskySR2Config.from_dict(
-            {"model_dim": 100, "ff_dim": 128, "num_visual_blocks": 1, "axes_dims": [16, 24, 24], "baked_timesteps": [0.05]}
+            {
+                "model_dim": 100,
+                "ff_dim": 128,
+                "num_visual_blocks": 1,
+                "axes_dims": [16, 24, 24],
+                "baked_timesteps": [0.05],
+            }
         )
 
     cos, sin = kandinsky_sr2.build_rope_3d_cos_sin(4, 8, axes_dims=(16, 24, 24))
@@ -249,7 +282,12 @@ def test_lemondecider_config_rope_and_option_masking():
     )
     assert cfg.readout_pad == 256
     assert cfg.rotary_dim == 32
-    assert cfg.layer_types == ("linear_attention", "linear_attention", "linear_attention", "full_attention")
+    assert cfg.layer_types == (
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+    )
     assert cfg.gdn_qkv_dim == 2 * 64 + 128
 
     assert lemondecider.pad_to_tile(1) == 32

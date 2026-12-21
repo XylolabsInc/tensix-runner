@@ -234,10 +234,7 @@ def _block(src, expert, rec, rows, cols):
         tiles = _tiles(src, expert, rows.start * per_row, rows.stop * per_row)
     else:
         tiles = torch.cat(
-            [
-                _tiles(src, expert, t * per_row + cols.start, t * per_row + cols.stop)
-                for t in rows
-            ]
+            [_tiles(src, expert, t * per_row + cols.start, t * per_row + cols.stop) for t in rows]
         )
     return _matrix(tiles, rec["format"], [len(rows) * TILE, len(cols) * TILE])
 

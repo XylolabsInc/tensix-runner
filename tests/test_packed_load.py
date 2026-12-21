@@ -7,6 +7,7 @@ tensor, its stored shape and its dtype with the unpacked export; the negative te
 packed copy one field at a time and expect a refusal."""
 
 import json
+from typing import ClassVar
 
 import pytest
 import torch
@@ -144,8 +145,8 @@ def test_packed_reference_loads_local_auto_map_with_trust_remote_code(tmp_path):
     weight = torch.eye(4, dtype=torch.bfloat16)
 
     class FakePackedExport:
-        records = {"proj.weight": {"format": "bfp8"}}
-        weight_map = {"proj.weight": "model.safetensors"}
+        records: ClassVar[dict] = {"proj.weight": {"format": "bfp8"}}
+        weight_map: ClassVar[dict] = {"proj.weight": "model.safetensors"}
 
         def get(self, name):
             return weight

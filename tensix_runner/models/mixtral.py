@@ -11,7 +11,7 @@ from math import ceil
 
 import torch
 
-from .. import kernels, ops, weights
+from .. import kernels, ops
 from ..export import EXPERT_DOWN, EXPERT_GATE_UP, ExportError
 from ..kv import PagedKV
 from .minicpm5_moe import pack_stacked, router_logits, sparse_grid
@@ -200,14 +200,22 @@ class MixtralSparseMLP:
         dn_fmt = ex.formats[(layer, EXPERT_DOWN)]
         gu_raw = ex.get(p + EXPERT_GATE_UP)  # [E, 2*I, H]
         dn_raw = ex.get(p + EXPERT_DOWN)  # [E, H, I]
-        gate_t = gu_raw[:, : c.expert, :].transpose(-1, -2).contiguous().unsqueeze(0)  # [1, E, H, I]
+        gate_t = (
+            gu_raw[:, : c.expert, :].transpose(-1, -2).contiguous().unsqueeze(0)
+        )  # [1, E, H, I]
         up_t = gu_raw[:, c.expert :, :].transpose(-1, -2).contiguous().unsqueeze(0)
         down_t = dn_raw.transpose(-1, -2).contiguous().unsqueeze(0)  # [1, E, I, H]
         del gu_raw, dn_raw
 
-        self.gate = ttnn.to_device(pack_stacked(gate_t, gu_fmt), dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        self.up = ttnn.to_device(pack_stacked(up_t, gu_fmt), dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        self.down = ttnn.to_device(pack_stacked(down_t, dn_fmt), dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        self.gate = ttnn.to_device(
+            pack_stacked(gate_t, gu_fmt), dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        self.up = ttnn.to_device(
+            pack_stacked(up_t, gu_fmt), dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        self.down = ttnn.to_device(
+            pack_stacked(down_t, dn_fmt), dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
         del gate_t, up_t, down_t
 
         numbers = torch.arange(c.experts, dtype=torch.float32).reshape(1, 1, 1, c.experts)
@@ -332,7 +340,9 @@ class MixtralKernelMLP:
 
         gu_raw = ex.get(p + EXPERT_GATE_UP)  # [E, 2*I, H] (gate, up)
         gate, up = gu_raw.chunk(2, dim=1)
-        gu = torch.cat((up.transpose(1, 2), gate.transpose(1, 2)), dim=2).contiguous()  # [E, H, up|gate]
+        gu = torch.cat(
+            (up.transpose(1, 2), gate.transpose(1, 2)), dim=2
+        ).contiguous()  # [E, H, up|gate]
         dn = ex.get(p + EXPERT_DOWN).transpose(1, 2).contiguous()  # [E, I, H]
         del gu_raw, gate, up
 
@@ -365,8 +375,12 @@ class MixtralKernelMLP:
         import ttnn
 
         c, rows = self.cfg, logits.shape[-2]
-        ids = ttnn.empty([1, 1, rows, c.k], dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=self.device)
-        w = ttnn.empty([1, 1, rows, c.k], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device)
+        ids = ttnn.empty(
+            [1, 1, rows, c.k], dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=self.device
+        )
+        w = ttnn.empty(
+            [1, 1, rows, c.k], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device
+        )
         self.moe8.route(
             logits,
             ids,
@@ -509,7 +523,12 @@ class MixtralLayer(Qwen3Layer):
         gu_fmt, dn_fmt = fmt(EXPERT_GATE_UP), fmt(EXPERT_DOWN)
         dg = dev.dram_grid_size()
         banks = max(1, dg.x * dg.y)
-        if kernels.enabled() and gu_fmt == dn_fmt and gu_fmt in ("bfp4", "bfp8") and (c.dim // TILE) >= banks:
+        if (
+            kernels.enabled()
+            and gu_fmt == dn_fmt
+            and gu_fmt in ("bfp4", "bfp8")
+            and (c.dim // TILE) >= banks
+        ):
             self.mlp = MixtralKernelMLP(model, i)
         else:
             self.mlp = MixtralSparseMLP(model, i)
@@ -526,7 +545,11 @@ class MixtralLayer(Qwen3Layer):
                 from attention import prep as _aprep
             except ImportError:
                 _aprep = None
-            if _aprep is not None and hasattr(_aprep, "attention_prep") and hasattr(_aprep, "gated_join"):
+            if (
+                _aprep is not None
+                and hasattr(_aprep, "attention_prep")
+                and hasattr(_aprep, "gated_join")
+            ):
                 self.attn_prep_k = _aprep
 
 

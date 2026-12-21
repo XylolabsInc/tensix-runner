@@ -81,11 +81,7 @@ def build_rope_3d_cos_sin(ht, wt, axes_dims=(32, 48, 48), max_period=ROPE_MAX_PE
     """Build static 3D RoPE cos/sin `[1, 1, ht*wt, sum(axes_dims)]` in pairwise Llama layout."""
     head_dim = sum(axes_dims)
     freqs = [
-        torch.exp(
-            -math.log(max_period)
-            * torch.arange(0, ax // 2, dtype=torch.float32)
-            / (ax // 2)
-        )
+        torch.exp(-math.log(max_period) * torch.arange(0, ax // 2, dtype=torch.float32) / (ax // 2))
         for ax in axes_dims
     ]
     pos_t = torch.zeros(1, dtype=torch.float32)
@@ -193,9 +189,13 @@ class KandinskySR2DiT:
         w_src_f32 = self.wdtype in (ttnn.bfloat8_b, ttnn.bfloat4_b)
 
         with safe_open(str(st_path), framework="pt", device="cpu") as sf:
-            self.w["in.w"] = self._up(sf.get_tensor("visual_embeddings.in_layer.weight").t().bfloat16())
+            self.w["in.w"] = self._up(
+                sf.get_tensor("visual_embeddings.in_layer.weight").t().bfloat16()
+            )
             self.w["in.b"] = self._up(
-                sf.get_tensor("visual_embeddings.in_layer.bias").reshape(1, 1, 1, c.model_dim).bfloat16()
+                sf.get_tensor("visual_embeddings.in_layer.bias")
+                .reshape(1, 1, 1, c.model_dim)
+                .bfloat16()
             )
             perm = out_layer_cphw_to_phwc_perm(c.patch_size, c.latent_channels)
             out_w = sf.get_tensor("out_layer.out_layer.weight")[perm].t().contiguous()
@@ -237,11 +237,15 @@ class KandinskySR2DiT:
                 ).reshape(1, 1, 1, 3 * c.model_dim)
                 self.w[f"b{bi}.qkv.b"] = self._up(qkv_b.bfloat16())
                 self.w[f"b{bi}.nq"] = self._up(
-                    sf.get_tensor(f"{pfx}.self_attention.query_norm.weight").reshape(1, 1, -1, 32).bfloat16(),
+                    sf.get_tensor(f"{pfx}.self_attention.query_norm.weight")
+                    .reshape(1, 1, -1, 32)
+                    .bfloat16(),
                     layout=ttnn.ROW_MAJOR_LAYOUT,
                 )
                 self.w[f"b{bi}.nk"] = self._up(
-                    sf.get_tensor(f"{pfx}.self_attention.key_norm.weight").reshape(1, 1, -1, 32).bfloat16(),
+                    sf.get_tensor(f"{pfx}.self_attention.key_norm.weight")
+                    .reshape(1, 1, -1, 32)
+                    .bfloat16(),
                     layout=ttnn.ROW_MAJOR_LAYOUT,
                 )
                 ow = sf.get_tensor(f"{pfx}.self_attention.out_layer.weight").t()
@@ -249,7 +253,9 @@ class KandinskySR2DiT:
                     ow.float() if w_src_f32 else ow.bfloat16(), dtype=self.wdtype
                 )
                 self.w[f"b{bi}.out.b"] = self._up(
-                    sf.get_tensor(f"{pfx}.self_attention.out_layer.bias").reshape(1, 1, 1, c.model_dim).bfloat16()
+                    sf.get_tensor(f"{pfx}.self_attention.out_layer.bias")
+                    .reshape(1, 1, 1, c.model_dim)
+                    .bfloat16()
                 )
                 fi = sf.get_tensor(f"{pfx}.feed_forward.in_layer.weight").t()
                 fo = sf.get_tensor(f"{pfx}.feed_forward.out_layer.weight").t()
@@ -345,16 +351,36 @@ class KandinskySR2DiT:
             qkv = self._mm(h, self.w[f"b{bi}.qkv.w"], bias=self.w[f"b{bi}.qkv.b"])
             ttnn.deallocate(h)
             q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-                qkv, num_heads=c.num_heads, num_kv_heads=c.num_heads, transpose_k_heads=False, memory_config=self.dram
+                qkv,
+                num_heads=c.num_heads,
+                num_kv_heads=c.num_heads,
+                transpose_k_heads=False,
+                memory_config=self.dram,
             )
             ttnn.deallocate(qkv)
-            q_n = ttnn.rms_norm(q, epsilon=RMS_EPS, weight=self.w[f"b{bi}.nq"], compute_kernel_config=self.kc_exact, memory_config=self.dram)
+            q_n = ttnn.rms_norm(
+                q,
+                epsilon=RMS_EPS,
+                weight=self.w[f"b{bi}.nq"],
+                compute_kernel_config=self.kc_exact,
+                memory_config=self.dram,
+            )
             ttnn.deallocate(q)
-            q_r = ttnn.experimental.rotary_embedding_llama(q_n, cos, sin, self.trans, is_decode_mode=False, compute_kernel_config=self.kc_exact)
+            q_r = ttnn.experimental.rotary_embedding_llama(
+                q_n, cos, sin, self.trans, is_decode_mode=False, compute_kernel_config=self.kc_exact
+            )
             ttnn.deallocate(q_n)
-            k_n = ttnn.rms_norm(k, epsilon=RMS_EPS, weight=self.w[f"b{bi}.nk"], compute_kernel_config=self.kc_exact, memory_config=self.dram)
+            k_n = ttnn.rms_norm(
+                k,
+                epsilon=RMS_EPS,
+                weight=self.w[f"b{bi}.nk"],
+                compute_kernel_config=self.kc_exact,
+                memory_config=self.dram,
+            )
             ttnn.deallocate(k)
-            k_r = ttnn.experimental.rotary_embedding_llama(k_n, cos, sin, self.trans, is_decode_mode=False, compute_kernel_config=self.kc_exact)
+            k_r = ttnn.experimental.rotary_embedding_llama(
+                k_n, cos, sin, self.trans, is_decode_mode=False, compute_kernel_config=self.kc_exact
+            )
             ttnn.deallocate(k_n)
 
             attn = ttnn.transformer.scaled_dot_product_attention(

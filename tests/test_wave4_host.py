@@ -10,7 +10,6 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
 import torch
 
 from tensix_runner import kernels, ops
@@ -60,7 +59,8 @@ def test_ops_matrix_linear_and_swiglu_mesh_fast_linear(monkeypatch):
     fl.pack_weight.side_effect = lambda dev, w, dt, glu_up=None, mesh_chips=1, mesh_axis="col": {
         "w": MagicMock(name="w_dev"),
         "glu": glu_up is not None,
-        "mesh_split": mesh_chips > 1 and ((w.shape[1] if mesh_axis == "row" else w.shape[0]) % (32 * mesh_chips) == 0),
+        "mesh_split": mesh_chips > 1
+        and ((w.shape[1] if mesh_axis == "row" else w.shape[0]) % (32 * mesh_chips) == 0),
         "mesh_axis": mesh_axis if mesh_chips > 1 else "none",
     }
     fl.matmul.return_value = y_local
@@ -117,7 +117,9 @@ def test_qwen3_mesh_local_head_top1(monkeypatch):
     import sys
     from types import SimpleNamespace
     from unittest.mock import MagicMock
+
     import torch
+
     from tensix_runner.models.qwen3 import Qwen3
 
     t = MagicMock(name="ttnn")
@@ -159,7 +161,9 @@ def test_fast_head_bfp4_scan_and_balanced_share(monkeypatch):
     import sys
     from types import SimpleNamespace
     from unittest.mock import MagicMock
+
     import torch
+
     from tensix_runner import kernels
 
     fake_ttnn = MagicMock(name="ttnn")
@@ -199,6 +203,7 @@ def test_qwen4_mhc_mega_l1_hyper_and_live_out(monkeypatch):
     import sys
     from types import SimpleNamespace
     from unittest.mock import MagicMock
+
     from tensix_runner.models.qwen4_moe import HyperConnection
 
     fake_ttnn = MagicMock(name="ttnn")

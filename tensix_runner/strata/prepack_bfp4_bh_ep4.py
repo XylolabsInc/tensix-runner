@@ -11,11 +11,11 @@ Works for both Qwen3.8-Flash-Next (H=2560, I=640, E=512, 48L) and Ling-3.2-air (
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
-from pathlib import Path
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
 
@@ -73,7 +73,10 @@ def prepack_one(bin_path: Path, *, H: int, I: int, E: int, dn_cpb: int = 10, gu_
     exp_b = gu_exp_b + dn_exp_b
     bank_cols = _dn_bank_cols(H, BANKS)
     core_slices = _dn_core_slices(bank_cols, dn_cpb)
-    dn_slices_per_b = [[(gcol0, nc) for sb, _coff, nc, gcol0 in core_slices if sb == b and nc > 0] for b in range(BANKS)]
+    dn_slices_per_b = [
+        [(gcol0, nc) for sb, _coff, nc, gcol0 in core_slices if sb == b and nc > 0]
+        for b in range(BANKS)
+    ]
     E_loc = E // CHIPS
     mm = np.memmap(str(bin_path), dtype=np.uint8, mode="r", shape=(E, exp_b))
 
@@ -122,7 +125,9 @@ def prepack_one(bin_path: Path, *, H: int, I: int, E: int, dn_cpb: int = 10, gu_
                 gu_meta[e_glob * BANKS + b, 0] = CODEC_BFP4_R
                 gu_meta[e_glob * BANKS + b, 1] = off
                 gu_off[b] += _align64(sz)
-        gu_host = np.ascontiguousarray(gu_banks.reshape(BANKS, GU_R, gu_wrow).transpose(1, 0, 2).reshape(GU_R, BANKS * gu_wrow))
+        gu_host = np.ascontiguousarray(
+            gu_banks.reshape(BANKS, GU_R, gu_wrow).transpose(1, 0, 2).reshape(GU_R, BANKS * gu_wrow)
+        )
 
         dn_meta = np.zeros((E * BANKS, 16), dtype=np.uint32)
         dn_meta[:, 0] = CODEC_SKIP
@@ -143,8 +148,17 @@ def prepack_one(bin_path: Path, *, H: int, I: int, E: int, dn_cpb: int = 10, gu_
                 dn_meta[e_glob * BANKS + b, 0] = CODEC_BFP4_R
                 dn_meta[e_glob * BANKS + b, 1] = off
                 dn_off[b] += _align64(cur - off)
-        dn_host = np.ascontiguousarray(dn_banks.reshape(BANKS, DN_R, dn_wrow).transpose(1, 0, 2).reshape(DN_R, BANKS * dn_wrow))
-        return gu_host, gu_meta.view(np.uint8).reshape(E * BANKS, 64), dn_host, dn_meta.view(np.uint8).reshape(E * BANKS, 64), gu_wrow, dn_wrow
+        dn_host = np.ascontiguousarray(
+            dn_banks.reshape(BANKS, DN_R, dn_wrow).transpose(1, 0, 2).reshape(DN_R, BANKS * dn_wrow)
+        )
+        return (
+            gu_host,
+            gu_meta.view(np.uint8).reshape(E * BANKS, 64),
+            dn_host,
+            dn_meta.view(np.uint8).reshape(E * BANKS, 64),
+            gu_wrow,
+            dn_wrow,
+        )
 
     ranks = [_build(r) for r in range(CHIPS)]
     gu_wrow = max(x[4] for x in ranks)
@@ -167,15 +181,29 @@ def prepack_one(bin_path: Path, *, H: int, I: int, E: int, dn_cpb: int = 10, gu_
     offsets = {}
     pos = 0
     with open(tmp_bin, "wb") as f:
-        for name, arr in [("gu", gu_stack), ("gu_meta", gum_stack), ("dn", dn_stack), ("dn_meta", dnm_stack)]:
+        for name, arr in [
+            ("gu", gu_stack),
+            ("gu_meta", gum_stack),
+            ("dn", dn_stack),
+            ("dn_meta", dnm_stack),
+        ]:
             b = memoryview(arr).cast("B")
             f.write(b)
             offsets[name] = {"off": pos, "nbytes": len(b), "shape": list(arr.shape)}
             pos += len(b)
     os.replace(tmp_bin, out_bin)
     meta = {
-        "H": H, "I": I, "E": E, "banks": BANKS, "chips": CHIPS, "dn_cpb": dn_cpb, "gu_ps": gu_ps,
-        "gu_r": GU_R, "dn_r": DN_R, "gu_wrow": gu_wrow, "dn_wrow": dn_wrow,
+        "H": H,
+        "I": I,
+        "E": E,
+        "banks": BANKS,
+        "chips": CHIPS,
+        "dn_cpb": dn_cpb,
+        "gu_ps": gu_ps,
+        "gu_r": GU_R,
+        "dn_r": DN_R,
+        "gu_wrow": gu_wrow,
+        "dn_wrow": dn_wrow,
         "tensors": offsets,
     }
     tmp_json = Path(f"{stem}.bh_ep4{ps_sfx}.json.tmp")
@@ -197,9 +225,17 @@ def main():
 
     t0 = time.perf_counter()
     files = sorted(Path(args.experts_dir).glob("layer_*.bfp4.bin"))
-    print(f"Pre-packing {len(files)} BFP4_R layers -> .bh_ep4 (H={args.H}, I={args.I}, E={args.E}) with {args.workers} workers...", flush=True)
+    print(
+        f"Pre-packing {len(files)} BFP4_R layers -> .bh_ep4 (H={args.H}, I={args.I}, E={args.E}) with {args.workers} workers...",
+        flush=True,
+    )
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        for msg in pool.map(lambda p: prepack_one(p, H=args.H, I=args.I, E=args.E, dn_cpb=args.dn_cpb, gu_ps=args.gu_ps), files):
+        for msg in pool.map(
+            lambda p: prepack_one(
+                p, H=args.H, I=args.I, E=args.E, dn_cpb=args.dn_cpb, gu_ps=args.gu_ps
+            ),
+            files,
+        ):
             print(" ", msg, flush=True)
     print(f"DONE {len(files)} layers in {time.perf_counter() - t0:.1f}s", flush=True)
 

@@ -47,6 +47,7 @@ def test_nanbeige_43_3b_config():
 
 def test_nanbeige_bind_loop_kv_switches_distinct_caches():
     from types import SimpleNamespace
+
     from tensix_runner.models.nanbeige import Nanbeige
 
     l0 = SimpleNamespace(kv="loop0_l0")

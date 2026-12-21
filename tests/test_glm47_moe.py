@@ -251,7 +251,8 @@ def test_router_stays_replicated_on_mesh(monkeypatch):
     """MoE router weights must replicate across TP chips (mesh_axis='none'), not column-shard."""
     import sys
 
-    from tensix_runner import device as dev_mod, kernels
+    from tensix_runner import device as dev_mod
+    from tensix_runner import kernels
     from tensix_runner.models import glm47_moe
 
     calls = []
@@ -288,9 +289,7 @@ def test_router_stays_replicated_on_mesh(monkeypatch):
             return "router"
 
     fake_ex = SimpleNamespace(get=lambda name: torch.zeros(64))
-    fake_model = SimpleNamespace(
-        cfg=SimpleNamespace(experts=64), device=object(), export=fake_ex
-    )
+    fake_model = SimpleNamespace(cfg=SimpleNamespace(experts=64), device=object(), export=fake_ex)
     specs = {
         "mlp.gate.weight": FakeSpec("mlp.gate.weight"),
         "mlp.gate.e_score_correction_bias": FakeSpec("mlp.gate.e_score_correction_bias"),

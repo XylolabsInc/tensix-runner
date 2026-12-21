@@ -363,7 +363,9 @@ def _nanbeige_reference(export, layers=None):
     from transformers import AutoConfig, AutoModelForCausalLM
     from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
-    cfg = AutoConfig.from_pretrained(str(export.root), trust_remote_code=True, local_files_only=True)
+    cfg = AutoConfig.from_pretrained(
+        str(export.root), trust_remote_code=True, local_files_only=True
+    )
     cfg._attn_implementation = "eager"
     if getattr(export, "records", None) is None:
         return AutoModelForCausalLM.from_pretrained(

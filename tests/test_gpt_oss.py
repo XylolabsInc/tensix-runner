@@ -12,7 +12,7 @@ import pytest
 import torch
 from conftest import write_export
 
-from tensix_runner import cli, generate, kernels, models, ops, rope, serve_worker, weights
+from tensix_runner import cli, generate, kernels, models, ops, rope, weights
 from tensix_runner.bfp import MANTISSA_BITS, bfp, on_grid
 from tensix_runner.export import EXPERT_DOWN, EXPERT_GU, Export, ExportError
 from tensix_runner.models import gpt_oss as family
@@ -840,11 +840,18 @@ def test_sdpa_sink_decode_disables_qk_norm(monkeypatch):
     layer.sink_packed = MagicMock()
     layer.kv = SimpleNamespace(k=MagicMock(), v=MagicMock(), table=lambda: MagicMock(), _sdpa=None)
     layer.model = SimpleNamespace(cfg=c, device=MagicMock(), mcs={}, sliding_sdpa=None)
-    layer._attention_args = lambda: {}
-    layer._qkv = lambda x, h_in=None: fake_tensor([1, 1, 1, (c.heads + 2 * c.kv_heads) * c.head_dim])
+    layer._attention_args = dict
+    layer._qkv = lambda x, h_in=None: fake_tensor(
+        [1, 1, 1, (c.heads + 2 * c.kv_heads) * c.head_dim]
+    )
     layer._rest = lambda x, o, dec, next_norm=None: o
 
-    layer.decode(fake_tensor([1, 1, 1, c.dim]), fake_tensor([1, 1, 1, c.head_dim]), fake_tensor([1, 1, 1, c.head_dim]), MagicMock())
+    layer.decode(
+        fake_tensor([1, 1, 1, c.dim]),
+        fake_tensor([1, 1, 1, c.head_dim]),
+        fake_tensor([1, 1, 1, c.head_dim]),
+        MagicMock(),
+    )
     assert calls["prep"]["q_norm"] is False
     assert calls["prep"]["k_norm"] is False
     assert calls["sdpa"]["sliding_window"] == c.window

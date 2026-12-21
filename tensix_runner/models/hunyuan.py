@@ -225,7 +225,11 @@ def _norm(x, weight, eps, *, mc=None):
             if mc is not None
             else ttnn.typecast(x, ttnn.bfloat16)
         )
-        out = ops.rms_norm(narrow, weight, eps, mc) if mc is not None else ops.rms_norm(narrow, weight, eps)
+        out = (
+            ops.rms_norm(narrow, weight, eps, mc)
+            if mc is not None
+            else ops.rms_norm(narrow, weight, eps)
+        )
         ttnn.deallocate(narrow)
         return out
     return ops.rms_norm(x, weight, eps, mc) if mc is not None else ops.rms_norm(x, weight, eps)
@@ -260,7 +264,11 @@ class HunyuanLayer(Qwen3Layer):
         y = ops.rows(ops.scale(y, c.residual_multiplier), n)
         ttnn.deallocate(o)
         if self.attn_scale is not None:
-            y = ttnn.multiply(y, self.attn_scale, memory_config=mc) if use_l1 else ttnn.multiply(y, self.attn_scale)
+            y = (
+                ttnn.multiply(y, self.attn_scale, memory_config=mc)
+                if use_l1
+                else ttnn.multiply(y, self.attn_scale)
+            )
         x32, y32 = _widen(x, mc), _widen(y, mc)
         s = ttnn.add(x32, y32, memory_config=mc) if use_l1 else ttnn.add(x32, y32)
         ttnn.deallocate(y32)
@@ -270,7 +278,11 @@ class HunyuanLayer(Qwen3Layer):
         m = ops.rows(ops.scale(m_raw, c.residual_multiplier), n)
         ttnn.deallocate(h)
         if self.mlp_scale is not None:
-            m = ttnn.multiply(m, self.mlp_scale, memory_config=mc) if use_l1 else ttnn.multiply(m, self.mlp_scale)
+            m = (
+                ttnn.multiply(m, self.mlp_scale, memory_config=mc)
+                if use_l1
+                else ttnn.multiply(m, self.mlp_scale)
+            )
         m32 = _widen(m, mc)
         out = ttnn.add(s, m32, memory_config=mc) if use_l1 else ttnn.add(s, m32)
         ttnn.deallocate(m32)

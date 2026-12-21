@@ -29,12 +29,12 @@ from .qwen3 import Qwen3
 def _tile(device, data, dtype, *, shard_dim=None):
     import ttnn
 
-    kw = dict(
-        dtype=dtype,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-    )
+    kw = {
+        "dtype": dtype,
+        "layout": ttnn.TILE_LAYOUT,
+        "device": device,
+        "memory_config": ttnn.DRAM_MEMORY_CONFIG,
+    }
     if shard_dim is not None:
         kw["mesh_mapper"] = ttnn.ShardTensorToMesh(device, dim=shard_dim)
     return ttnn.as_tensor(data.contiguous(), **kw)
@@ -87,13 +87,22 @@ def _linear(x, matrix, *, router=False, mc=None, residual=None, reduce=True, den
                 ttnn.deallocate(y)
                 y = y_ag
         else:
-            y = ops.linear(x4, matrix, mc=out_mc, residual=residual, reduce=reduce, dense_out=dense_out)
+            y = ops.linear(
+                x4, matrix, mc=out_mc, residual=residual, reduce=reduce, dense_out=dense_out
+            )
         out_cols = matrix.n
     elif kernels.enabled():
         from dense_reader import linear
 
         if mc is not None:
-            y = linear.matmul(ttnn.unsqueeze_to_4D(x), matrix, None, fidelity="hifi4", out32=router, memory_config=mc)
+            y = linear.matmul(
+                ttnn.unsqueeze_to_4D(x),
+                matrix,
+                None,
+                fidelity="hifi4",
+                out32=router,
+                memory_config=mc,
+            )
         else:
             y = linear.matmul(ttnn.unsqueeze_to_4D(x), matrix, None, fidelity="hifi4", out32=router)
         if id(matrix) in ops._COLUMN_SPLIT:
@@ -144,7 +153,12 @@ class LayerWeights:
 
         w = self.get(proj + ".weight") if data is None else data
         fmt = fmt or self.ex.formats[self.i, "mixer." + proj]
-        if kernels.enabled() and kernels.fast_linear_mod() is not None and w.ndim == 2 and w.shape[1] % TILE == 0:
+        if (
+            kernels.enabled()
+            and kernels.fast_linear_mod() is not None
+            and w.ndim == 2
+            and w.shape[1] % TILE == 0
+        ):
             return ops.matrix(self.device, w, fmt, mesh_axis=mesh_axis)
         mat = ops.matrix(self.device, w, fmt, kernel=False)
         return ttnn.reshape(mat, (1, 1, *mat.shape)) if kernels.enabled() else mat
@@ -210,7 +224,11 @@ class Mamba:
                     [
                         xd_raw[r * li : (r + 1) * li],
                         xd_raw[c.inner + r * lgs : c.inner + (r + 1) * lgs],
-                        xd_raw[c.inner + c.group_state + r * lgs : c.inner + c.group_state + (r + 1) * lgs],
+                        xd_raw[
+                            c.inner + c.group_state + r * lgs : c.inner
+                            + c.group_state
+                            + (r + 1) * lgs
+                        ],
                         xd_raw[c.conv + r * lh : c.conv + (r + 1) * lh],
                     ],
                     dim=0,
@@ -235,7 +253,9 @@ class Mamba:
                 self.xd = None
             else:
                 self.z = w.matrix("in_proj", z_raw, mesh_axis="col")
-                self.xd = w.matrix("in_proj", torch.cat(xd_parts, dim=0).contiguous(), mesh_axis="col")
+                self.xd = w.matrix(
+                    "in_proj", torch.cat(xd_parts, dim=0).contiguous(), mesh_axis="col"
+                )
             self.out = w.matrix("out_proj", mesh_axis="row")
         elif (
             kernels.enabled()
@@ -270,7 +290,11 @@ class Mamba:
                             [
                                 t[r * li : (r + 1) * li],
                                 t[c.inner + r * lgs : c.inner + (r + 1) * lgs],
-                                t[c.inner + c.group_state + r * lgs : c.inner + c.group_state + (r + 1) * lgs],
+                                t[
+                                    c.inner + c.group_state + r * lgs : c.inner
+                                    + c.group_state
+                                    + (r + 1) * lgs
+                                ],
                             ],
                             dim=0,
                         )
@@ -281,7 +305,10 @@ class Mamba:
 
             conv_r = _reorder_conv(conv)
             cbias_r = _reorder_conv(cbias)
-            self.taps = [_tile(dev, tap.reshape(1, 1, -1), tap_dtype, shard_dim=-1) for tap in conv_r.unbind(1)]
+            self.taps = [
+                _tile(dev, tap.reshape(1, 1, -1), tap_dtype, shard_dim=-1)
+                for tap in conv_r.unbind(1)
+            ]
             self.bias = _tile(dev, cbias_r.reshape(1, 1, -1), ttnn.bfloat16, shard_dim=-1)
             self.norm = _tile(dev, norm_w.reshape(1, 1, -1), ttnn.bfloat16, shard_dim=-1)
             self.norm4 = _tile(dev, norm_w.reshape(1, 1, 1, -1), ttnn.bfloat16, shard_dim=-1)
@@ -322,7 +349,9 @@ class Mamba:
             "memory_config": ttnn.DRAM_MEMORY_CONFIG,
         }
         self.history = ttnn.zeros((1, c.taps - 1, self.loc_conv), dtype=ttnn.bfloat16, **kw)
-        self.state = ttnn.zeros((1, self.loc_ssm_heads, c.state, c.channels), dtype=ttnn.float32, **kw)
+        self.state = ttnn.zeros(
+            (1, self.loc_ssm_heads, c.state, c.channels), dtype=ttnn.float32, **kw
+        )
 
     def _conv(self, xd):
         """Convolve a chunk against the last three raw rows, oldest tap first."""
@@ -410,7 +439,13 @@ class Mamba:
                     **g_kw,
                 )
             conv = gated_conv_step(
-                xd, self.history, self.taps, self.bias, channels=self.loc_conv, x_col=x_col, memory_config=mc
+                xd,
+                self.history,
+                self.taps,
+                self.bias,
+                channels=self.loc_conv,
+                x_col=x_col,
+                memory_config=mc,
             )
             y = gated_delta_verify(
                 conv,
@@ -462,7 +497,9 @@ class Mamba:
                     ttnn.deallocate(z_use)
                 gated = ttnn.multiply(y, sz, dtype=ttnn.float32, memory_config=l1)
                 ttnn.deallocate(sz)
-                groups = ttnn.reshape(gated, (1, 1, self.loc_groups, self.loc_inner // self.loc_groups))
+                groups = ttnn.reshape(
+                    gated, (1, 1, self.loc_groups, self.loc_inner // self.loc_groups)
+                )
                 ttnn.deallocate(gated)
                 sq = ttnn.square(groups, memory_config=l1)
                 ms = ttnn.mean(sq, dim=-1, keepdim=True, memory_config=l1)
@@ -478,14 +515,18 @@ class Mamba:
                 ttnn.deallocate(unit)
                 normed = ttnn.multiply(u4, self.norm4, dtype=ttnn.bfloat16, memory_config=l1)
                 ttnn.deallocate(u4)
-            out = _linear(normed, self.out, mc=l1, residual=residual, reduce=reduce, dense_out=dense_out)
+            out = _linear(
+                normed, self.out, mc=l1, residual=residual, reduce=reduce, dense_out=dense_out
+            )
             ttnn.deallocate(normed)
             return out
         dealloc = getattr(ttnn, "deallocate", lambda _t: None)
         sz = ttnn.silu(z)
         gated = ttnn.multiply(y, sz, dtype=ttnn.float32)
         dealloc(sz)
-        groups = ttnn.reshape(gated, (1, z.shape[-2], self.loc_groups, self.loc_inner // self.loc_groups))
+        groups = ttnn.reshape(
+            gated, (1, z.shape[-2], self.loc_groups, self.loc_inner // self.loc_groups)
+        )
         dealloc(gated)
         sq = ttnn.square(groups)
         ms = ttnn.mean(sq, dim=-1, keepdim=True)
@@ -519,14 +560,29 @@ class Mamba:
                     else _linear(h3, self.win_fused, mc=l1)
                 )
                 y = self._scan(xdz, mc=l1)
-                out = self._output(y, xdz, residual=residual, z_col=self.xd_dim // TILE, reduce=reduce, dense_out=dense_out)
+                out = self._output(
+                    y,
+                    xdz,
+                    residual=residual,
+                    z_col=self.xd_dim // TILE,
+                    reduce=reduce,
+                    dense_out=dense_out,
+                )
                 ttnn.deallocate(y)
                 ttnn.deallocate(xdz)
                 return out
-            xd = _local_linear(h3, self.xd, self.in_fmt, mc=l1) if self.tp > 1 else _linear(h3, self.xd, mc=l1)
+            xd = (
+                _local_linear(h3, self.xd, self.in_fmt, mc=l1)
+                if self.tp > 1
+                else _linear(h3, self.xd, mc=l1)
+            )
             y = self._scan(xd, mc=l1)
             ttnn.deallocate(xd)
-            z = _local_linear(h3, self.z, self.in_fmt, mc=l1) if self.tp > 1 else _linear(h3, self.z, mc=l1)
+            z = (
+                _local_linear(h3, self.z, self.in_fmt, mc=l1)
+                if self.tp > 1
+                else _linear(h3, self.z, mc=l1)
+            )
             out = self._output(y, z, residual=residual, reduce=reduce, dense_out=dense_out)
             ttnn.deallocate(y)
             ttnn.deallocate(z)
@@ -586,7 +642,6 @@ class Attention:
 
         c, dev = model.cfg, model.device
         self.model = model
-        from ..device import chips
 
         n_chips = chips(dev)
         self.tp = n_chips
@@ -628,11 +683,14 @@ class Attention:
         """Install the chunk in its pages. Every query sees its prefix and earlier prompt chunks."""
         import ttnn
 
-        c = self.model.cfg
         real = x.shape[-2]
         rows = (real + TILE - 1) // TILE * TILE
         # SDPA takes whole tiles. Causality isolates the padding to the right of the final token.
-        qkv = _local_linear(ops.rows(x, rows), self.qkv, self.q_fmt) if getattr(self, "head_sharded", False) else _linear(ops.rows(x, rows), self.qkv)
+        qkv = (
+            _local_linear(ops.rows(x, rows), self.qkv, self.q_fmt)
+            if getattr(self, "head_sharded", False)
+            else _linear(ops.rows(x, rows), self.qkv)
+        )
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             qkv,
             num_heads=self.local_heads,
@@ -670,7 +728,11 @@ class Attention:
             from attention.prep import attention_prep, gated_join
 
             lh, lkv = self.local_heads, self.local_kv_heads
-            qkv = ops.rows(_local_linear(x, self.qkv, self.q_fmt, mc=l1), 1) if getattr(self, "head_sharded", False) else _linear(x, self.qkv, mc=l1)
+            qkv = (
+                ops.rows(_local_linear(x, self.qkv, self.q_fmt, mc=l1), 1)
+                if getattr(self, "head_sharded", False)
+                else _linear(x, self.qkv, mc=l1)
+            )
             use_sink = os.environ.get("TENSIX_NEMOTRON_SDPA_SINK", "0") == "1"
             sdpa_mod = None
             if use_sink:
@@ -721,7 +783,9 @@ class Attention:
                 ttnn.deallocate(q)
                 joined = gated_join(a, None, heads=lh, head_dim=c.head_dim, memory_config=l1)
                 ttnn.deallocate(a)
-            out = _linear(joined, self.out, mc=l1, residual=residual, reduce=reduce, dense_out=dense_out)
+            out = _linear(
+                joined, self.out, mc=l1, residual=residual, reduce=reduce, dense_out=dense_out
+            )
             ttnn.deallocate(joined)
             return out
         qkv = _linear(x, self.qkv)
@@ -761,7 +825,12 @@ class MoE:
         ibw = next((d for d in (32, 28, 24, 22, 16, 14, 12, 8, 7, 6, 4, 2, 1) if kt_r % d == 0), 1)
         from ..device import chips as _mesh_chips
 
-        if kernels.enabled() and nt_r >= 1 and nt_r <= 8 and os.environ.get("TENSIX_NEMOTRON_FAST_ROUTER", "1") != "0":
+        if (
+            kernels.enabled()
+            and nt_r >= 1
+            and nt_r <= 8
+            and os.environ.get("TENSIX_NEMOTRON_FAST_ROUTER", "1") != "0"
+        ):
             if _mesh_chips(model.device) > 1:
                 self.gate = ttnn.as_tensor(
                     gw.T.contiguous().reshape(1, 1, gw.shape[1], gw.shape[0]),
@@ -798,7 +867,9 @@ class MoE:
             try:
                 from moe import moe8, router_fused
 
-                if hasattr(router_fused, "pack_router_splitk") and hasattr(router_fused, "moe_router_fused"):
+                if hasattr(router_fused, "pack_router_splitk") and hasattr(
+                    router_fused, "moe_router_fused"
+                ):
                     rb = moe8.resolve_banks(model.device)
                     if rb >= c.experts // TILE:
                         self.gate_sk = router_fused.pack_router_splitk(
@@ -860,14 +931,21 @@ class MoE:
                 n_chips = chips(model.device)
                 if self.mesh_tp and n_chips > 1:
                     import json as _json
+
                     import numpy as _np
 
                     i_full = c.routed
                     i_pad = ((i_full + n_chips * TILE - 1) // (n_chips * TILE)) * (n_chips * TILE)
                     i_loc = i_pad // n_chips
                     e_pack = c.experts + shared_folded_n
-                    shard_dirs = [cdir / f"tp{n_chips}_s{r}" for r in range(n_chips)] if cdir is not None else None
-                    if shard_dirs is not None and all((d / "meta.json").is_file() for d in shard_dirs):
+                    shard_dirs = (
+                        [cdir / f"tp{n_chips}_s{r}" for r in range(n_chips)]
+                        if cdir is not None
+                        else None
+                    )
+                    if shard_dirs is not None and all(
+                        (d / "meta.json").is_file() for d in shard_dirs
+                    ):
                         from moe import moe8 as _moe8
 
                         cols = _moe8._split(c.dim // TILE, banks)
@@ -885,30 +963,36 @@ class MoE:
                             ):
                                 hosts = []
                                 break
-                            hosts.append({
-                                "version": meta.get("version", moe_relu2.PACK_VERSION),
-                                "E": meta["E"],
-                                "H": meta["H"],
-                                "I": meta["I"],
-                                "banks": banks,
-                                "cpb": cpb,
-                                "dtype": exp_dt,
-                                "tb": exp_tb,
-                                "up_data": _np.load(d / "up.npy", mmap_mode="r"),
-                                "dn_data": _np.load(d / "dn.npy", mmap_mode="r"),
-                                "table": _np.array(_np.load(d / "table.npy", mmap_mode="r")),
-                                "dn_cols": cols,
-                                "dn_core": dn_core,
-                                "dn_width": dn_width,
-                            })
+                            hosts.append(
+                                {
+                                    "version": meta.get("version", moe_relu2.PACK_VERSION),
+                                    "E": meta["E"],
+                                    "H": meta["H"],
+                                    "I": meta["I"],
+                                    "banks": banks,
+                                    "cpb": cpb,
+                                    "dtype": exp_dt,
+                                    "tb": exp_tb,
+                                    "up_data": _np.load(d / "up.npy", mmap_mode="r"),
+                                    "dn_data": _np.load(d / "dn.npy", mmap_mode="r"),
+                                    "table": _np.array(_np.load(d / "table.npy", mmap_mode="r")),
+                                    "dn_cols": cols,
+                                    "dn_core": dn_core,
+                                    "dn_width": dn_width,
+                                }
+                            )
                         if len(hosts) == n_chips:
                             self.pack = moe_relu2.pack_relu2_upload_mesh(model.device, hosts)
                     if self.pack is None:
                         up_t = torch.zeros((e_pack, c.dim, i_pad), dtype=torch.bfloat16)
                         dn_t = torch.zeros((e_pack, i_pad, c.dim), dtype=torch.bfloat16)
                         for e in range(c.experts):
-                            up_t[e, :, :i_full].copy_(w.get(expert_proj("experts.up_proj", e) + ".weight").T)
-                            dn_t[e, :i_full, :].copy_(w.get(expert_proj("experts.down_proj", e) + ".weight").T)
+                            up_t[e, :, :i_full].copy_(
+                                w.get(expert_proj("experts.up_proj", e) + ".weight").T
+                            )
+                            dn_t[e, :i_full, :].copy_(
+                                w.get(expert_proj("experts.down_proj", e) + ".weight").T
+                            )
                         if shared_folded_n > 0:
                             sh_up = w.get("shared_experts.up_proj.weight").T
                             sh_dn = w.get("shared_experts.down_proj.weight").T
@@ -937,9 +1021,12 @@ class MoE:
                             cand = moe_relu2.pack_relu2_cached(
                                 model.device, cdir, cores_per_bank=cpb, banks=banks, verify=True
                             )
-                            if cand.get("E") == e_pack and cand.get("dtype", ttnn.bfloat4_b) == exp_dt:
+                            if (
+                                cand.get("E") == e_pack
+                                and cand.get("dtype", ttnn.bfloat4_b) == exp_dt
+                            ):
                                 self.pack = cand
-                        except Exception:
+                        except Exception:  # noqa: BLE001
                             self.pack = None
                     if self.pack is None:
                         up_t = torch.empty((e_pack, c.dim, c.routed), dtype=torch.bfloat16)
@@ -1083,7 +1170,11 @@ class MoE:
         exp_fid = "hifi4" if self.pack.get("dtype", ttnn.bfloat4_b) == ttnn.bfloat8_b else "hifi3"
         if rows == 1:
             l1 = ttnn.L1_MEMORY_CONFIG
-            n_sh = getattr(self, "shared_folded_n", 0) if getattr(self, "gate_sk", None) is not None else 0
+            n_sh = (
+                getattr(self, "shared_folded_n", 0)
+                if getattr(self, "gate_sk", None) is not None
+                else 0
+            )
             k_tot = c.picks + n_sh
             shape = (1, 1, 1, k_tot)
             opts = {"layout": ttnn.TILE_LAYOUT, "device": h.device(), "memory_config": l1}
@@ -1133,7 +1224,11 @@ class MoE:
             g_grid = h.device().compute_with_storage_grid_size()
             max_up_cpb = (g_grid.x * g_grid.y) // self.pack["banks"]
             g_up, _ = moe_relu2.up_groups(it_dn, self.pack["banks"])
-            default_up_cpb = min(k_tot * g_up, max_up_cpb) if (g_up > 1 and g_grid.x * g_grid.y >= 100) else min(8 if n_sh else 6, k_tot, max_up_cpb)
+            default_up_cpb = (
+                min(k_tot * g_up, max_up_cpb)
+                if (g_up > 1 and g_grid.x * g_grid.y >= 100)
+                else min(8 if n_sh else 6, k_tot, max_up_cpb)
+            )
             up_cpb = int(os.environ.get("TENSIX_MOE_UP_CPB", "0") or 0) or default_up_cpb
             if up_kw_env == 0 and kt_up % 3 == 0 and up_cpb >= 8 and up_kw >= 6:
                 up_kw = 3
@@ -1152,13 +1247,13 @@ class MoE:
             ttnn.deallocate(scores)
             dn_kw_env = int(os.environ.get("TENSIX_MOE_DN_KW", "0") or 0)
             dn_kw_eff = (
-                min(dn_kw_env, it_dn)
-                if dn_kw_env > 0
-                else (dn_kw if dn_kw >= 4 else min(4, it_dn))
+                min(dn_kw_env, it_dn) if dn_kw_env > 0 else (dn_kw if dn_kw >= 4 else min(4, it_dn))
             )
             dn_ring = int(os.environ.get("TENSIX_MOE_DN_RING", "2") or 2)
             mesh_tp = getattr(self, "mesh_tp", False)
-            use_dn_dense = bool(dense_out and n_sh > 0 and ((mesh_tp and not reduce) or not mesh_tp))
+            use_dn_dense = bool(
+                dense_out and n_sh > 0 and ((mesh_tp and not reduce) or not mesh_tp)
+            )
             use_res_in_dn = (
                 residual is not None
                 and n_sh > 0
@@ -1190,7 +1285,11 @@ class MoE:
                 if mesh_tp:
                     return ops.all_reduce_fast(
                         ops.rows(routed, 1),
-                        residual=(ops.rows(residual, 1) if (residual is not None and not use_res_in_dn) else None),
+                        residual=(
+                            ops.rows(residual, 1)
+                            if (residual is not None and not use_res_in_dn)
+                            else None
+                        ),
                         mc=l1,
                     )
                 if residual is not None and not use_res_in_dn:
@@ -1204,7 +1303,10 @@ class MoE:
                 sh_up = _linear(h, self.shared_up, mc=l1)
                 sh_act = self._activate(sh_up, mc=l1)
                 ttnn.deallocate(sh_up)
-            sh_fast = isinstance(self.shared_down, kernels.Weight) and getattr(self.shared_down, "_fast", None) is not None
+            sh_fast = (
+                isinstance(self.shared_down, kernels.Weight)
+                and getattr(self.shared_down, "_fast", None) is not None
+            )
             if mesh_tp and sh_fast and getattr(self.shared_down, "mesh_axis", "none") == "row":
                 use_sh_dense = bool(dense_out and not reduce)
                 partial = self.shared_down(
@@ -1249,9 +1351,15 @@ class MoE:
         h_pad = h
         if rows < TILE:
             padding = [(0, 0), (0, 0), (0, TILE - rows), (0, 0)]
-            h_pad = ttnn.to_layout(ttnn.pad(ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT), padding, 0.0), ttnn.TILE_LAYOUT)
+            h_pad = ttnn.to_layout(
+                ttnn.pad(ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT), padding, 0.0), ttnn.TILE_LAYOUT
+            )
         logits = _linear(h_pad, self.gate, router=True)
-        opts = {"layout": ttnn.TILE_LAYOUT, "device": h.device(), "memory_config": ttnn.DRAM_MEMORY_CONFIG}
+        opts = {
+            "layout": ttnn.TILE_LAYOUT,
+            "device": h.device(),
+            "memory_config": ttnn.DRAM_MEMORY_CONFIG,
+        }
         ids = ttnn.zeros((1, 1, TILE, c.picks), dtype=ttnn.uint16, **opts)
         scores = ttnn.zeros((1, 1, TILE, c.picks), dtype=ttnn.bfloat16, **opts)
         moe8.route(
@@ -1265,7 +1373,9 @@ class MoE:
             scale=c.scale,
         )
         ttnn.deallocate(logits)
-        act = moe_relu2.up_relu2_rows(h_pad, self.pack, ids, scores, c.picks, rows, kw=up_kw, fidelity=exp_fid)
+        act = moe_relu2.up_relu2_rows(
+            h_pad, self.pack, ids, scores, c.picks, rows, kw=up_kw, fidelity=exp_fid
+        )
         if h_pad is not h:
             ttnn.deallocate(h_pad)
         ttnn.deallocate(scores)
@@ -1276,7 +1386,9 @@ class MoE:
             sh_up = _local_linear(h, self.shared_up, self.sh_up_fmt)
             sh_act = self._activate(sh_up)
             ttnn.deallocate(sh_up)
-            shared = ops.linear(sh_act, self.shared_down, ops.fidelity_for(self.sh_dn_fmt), reduce=False)
+            shared = ops.linear(
+                sh_act, self.shared_down, ops.fidelity_for(self.sh_dn_fmt), reduce=False
+            )
             ttnn.deallocate(sh_act)
             out_part = ttnn.add(_rows(routed, 0, rows), ops.rows(shared, rows), dtype=ttnn.bfloat16)
             ttnn.deallocate(routed)
@@ -1348,7 +1460,9 @@ class MoE:
             sh_up = _local_linear(h, self.shared_up, self.sh_up_fmt)
             sh_act = self._activate(sh_up)
             ttnn.deallocate(sh_up)
-            shared = ops.linear(sh_act, self.shared_down, ops.fidelity_for(self.sh_dn_fmt), reduce=False)
+            shared = ops.linear(
+                sh_act, self.shared_down, ops.fidelity_for(self.sh_dn_fmt), reduce=False
+            )
             ttnn.deallocate(sh_act)
             out_part = ttnn.add(routed, ops.rows(shared, h.shape[-2]), dtype=ttnn.bfloat16)
             ttnn.deallocate(routed)
@@ -1402,7 +1516,9 @@ class DenseMLP:
             ttnn.deallocate(u)
             a = ttnn.square(r, memory_config=l1)
             ttnn.deallocate(r)
-            out = _linear(a, self.down, mc=l1, residual=residual, reduce=reduce, dense_out=dense_out)
+            out = _linear(
+                a, self.down, mc=l1, residual=residual, reduce=reduce, dense_out=dense_out
+            )
             ttnn.deallocate(a)
             return out
         return _linear(ttnn.square(ttnn.relu(_linear(h, self.up))), self.down, residual=residual)
@@ -1532,8 +1648,11 @@ class NemotronH(Qwen3):
                 )
             head = self.khead.head
             if hasattr(head, "packed"):
-                if head.rows_t is not None and not torch.equal(
-                    ttnn.to_torch(head.rows_t[: self.cfg.vocab]), part[: self.cfg.vocab]
+                if (  # noqa: SIM103
+                    head.rows_t is not None
+                    and not torch.equal(
+                        ttnn.to_torch(head.rows_t[: self.cfg.vocab]), part[: self.cfg.vocab]
+                    )
                 ):
                     return False
                 return True
@@ -1652,8 +1771,14 @@ class NemotronH(Qwen3):
                         and getattr(l.mixer.shared_down, "_fast", None) is not None
                     )
                 )
-                and (l.kind != MLP or getattr(getattr(l.mixer, "down", None), "_fast", None) is not None)
-                and (l.kind not in (MAMBA, ATTENTION) or getattr(getattr(l.mixer, "out", None), "_fast", None) is not None)
+                and (
+                    l.kind != MLP
+                    or getattr(getattr(l.mixer, "down", None), "_fast", None) is not None
+                )
+                and (
+                    l.kind not in (MAMBA, ATTENTION)
+                    or getattr(getattr(l.mixer, "out", None), "_fast", None) is not None
+                )
                 for l in self.layers.values()
             )
         )
@@ -1794,7 +1919,9 @@ class NemotronH(Qwen3):
                 for idx_k, layer in enumerate(layers_l):
                     y_d = layer.mixer(h, cur, dense_out=True)
                     ttnn.deallocate(h)
-                    next_w = layers_l[idx_k + 1].norm if idx_k + 1 < len(layers_l) else self.final_norm
+                    next_w = (
+                        layers_l[idx_k + 1].norm if idx_k + 1 < len(layers_l) else self.final_norm
+                    )
                     x_new, h = _frn.dense_add_rmsnorm(
                         y_d,
                         x,
@@ -2038,5 +2165,3 @@ class NemotronH(Qwen3):
 
     def commit(self, a):
         raise NotImplementedError("Nemotron-H rollback")
-
-

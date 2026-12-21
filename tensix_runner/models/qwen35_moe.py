@@ -7,8 +7,8 @@ the top-k selection. Only the expert coefficients and shared sigmoid are rounded
 """
 
 import os
-from pathlib import Path
 from math import ceil
+from pathlib import Path
 
 import torch
 
@@ -233,6 +233,7 @@ class ShardedWeight(kernels.Weight):
     def __init__(self, device, w, fmt, *, fast=True, mesh_axis=None):
         import ttnn
         from common.device import sharded_memcfg
+
         from ..device import chips
 
         self.n, dim = w.shape
@@ -243,7 +244,9 @@ class ShardedWeight(kernels.Weight):
         if fl is not None and w.ndim == 2 and dim % TILE == 0 and self.n % TILE == 0:
             n_chips = chips(device)
             if mesh_axis is not None and n_chips > 1:
-                self._fast = fl.pack_weight(device, w, weights.dtype(fmt), mesh_chips=n_chips, mesh_axis=mesh_axis)
+                self._fast = fl.pack_weight(
+                    device, w, weights.dtype(fmt), mesh_chips=n_chips, mesh_axis=mesh_axis
+                )
                 self.mesh_split = bool(self._fast.get("mesh_split", False))
                 self.mesh_axis = self._fast.get("mesh_axis", "none")
             else:
@@ -386,7 +389,11 @@ def _alloc(device, rows, width, dtype, *, mc=None):
     import ttnn
 
     return ttnn.allocate_tensor_on_device(
-        ttnn.Shape((1, 1, rows, width)), dtype, ttnn.TILE_LAYOUT, device, mc or ttnn.DRAM_MEMORY_CONFIG
+        ttnn.Shape((1, 1, rows, width)),
+        dtype,
+        ttnn.TILE_LAYOUT,
+        device,
+        mc or ttnn.DRAM_MEMORY_CONFIG,
     )
 
 
@@ -479,7 +486,9 @@ class SparseMLP:
 
         n_chips = chips(dev)
         self.mesh_tp = False
-        moe_cache_root = os.environ.get("TENSIX_MOE_CACHE") or os.environ.get("TENSIX_MOE_CACHE_DIR")
+        moe_cache_root = os.environ.get("TENSIX_MOE_CACHE") or os.environ.get(
+            "TENSIX_MOE_CACHE_DIR"
+        )
         cached_dir = Path(moe_cache_root) / f"layer_{i:02d}" if moe_cache_root else None
         use_mesh_tp = (
             n_chips > 1
@@ -489,14 +498,23 @@ class SparseMLP:
         )
         if use_mesh_tp:
             import json as _json
+
             import numpy as _np
 
             fold_now = bool(can_fold and self.fused_router is not None)
             i_full = self.cfg.width
             i_pad = ((i_full + n_chips * TILE - 1) // (n_chips * TILE)) * (n_chips * TILE)
             i_loc = i_pad // n_chips
-            cpb_want = min(int(os.environ.get("TENSIX_MOE_PACK_CPB", "0") or 0) or min(3, max(1, tiles // banks)), max(1, tiles // banks))
-            shard_dirs = [cached_dir / f"tp{n_chips}_s{r}" for r in range(n_chips)] if cached_dir is not None else None
+            cpb_want = min(
+                int(os.environ.get("TENSIX_MOE_PACK_CPB", "0") or 0)
+                or min(3, max(1, tiles // banks)),
+                max(1, tiles // banks),
+            )
+            shard_dirs = (
+                [cached_dir / f"tp{n_chips}_s{r}" for r in range(n_chips)]
+                if cached_dir is not None
+                else None
+            )
             hosts = None
             e_want = self.cfg.experts + (1 if fold_now else 0)
             if shard_dirs is not None and all((d / "meta.json").is_file() for d in shard_dirs):
@@ -504,14 +522,18 @@ class SparseMLP:
                     cand = []
                     for d in shard_dirs:
                         hp = _json.loads((d / "meta.json").read_text())
-                        if int(hp.get("E", 0)) != e_want or int(hp.get("I", 0)) != i_loc or int(hp.get("banks", 0)) != banks:
+                        if (
+                            int(hp.get("E", 0)) != e_want
+                            or int(hp.get("I", 0)) != i_loc
+                            or int(hp.get("banks", 0)) != banks
+                        ):
                             raise ValueError("tp cache mismatch")
                         for _k in ("gu_data", "dn_data", "table"):
                             hp[_k] = _np.load(d / f"{_k}.npy", mmap_mode="r")
                         cand.append(hp)
                     hosts = cand
                     self.shared_folded = int(hosts[0]["E"]) > self.cfg.experts
-                except Exception:
+                except Exception:  # noqa: BLE001
                     hosts = None
             if hosts is None:
                 gu_exp, down_exp = expert_matrices(ex, i)
@@ -559,8 +581,14 @@ class SparseMLP:
                 self.shared_folded = fold_now
             self.pack = self.moe8.pack_upload_mesh(dev, hosts)
             self.mesh_tp = True
-        elif can_fold and self.fused_router is not None and cached_dir is not None and (cached_dir / "meta.json").is_file():
+        elif (
+            can_fold
+            and self.fused_router is not None
+            and cached_dir is not None
+            and (cached_dir / "meta.json").is_file()
+        ):
             import json as _json
+
             import numpy as _np
 
             host_pack = _json.loads((cached_dir / "meta.json").read_text())
@@ -580,6 +608,7 @@ class SparseMLP:
             host_pack = append_shared(host_pack, s_gu, s_down)
             if cached_dir is not None:
                 import json as _json
+
                 import numpy as _np
 
                 cached_dir.mkdir(parents=True, exist_ok=True)
@@ -597,6 +626,7 @@ class SparseMLP:
             self.shared_folded = True
         elif cached_dir is not None and (cached_dir / "meta.json").is_file():
             import json as _json
+
             import numpy as _np
 
             host_pack = _json.loads((cached_dir / "meta.json").read_text())
@@ -612,12 +642,15 @@ class SparseMLP:
                 host_pack["E"] = e_want
                 host_pack["table"] = tbl[:e_want]
                 host_pack["gu_data"] = _np.ascontiguousarray(host_pack["gu_data"][:, :gu_sz])
-                host_pack["dn_data"] = _np.ascontiguousarray(host_pack["dn_data"][:, : e_want * estride])
+                host_pack["dn_data"] = _np.ascontiguousarray(
+                    host_pack["dn_data"][:, : e_want * estride]
+                )
             self.pack = self.moe8.pack_upload(dev, host_pack)
         else:
             gu_exp, down_exp = expert_matrices(ex, i)
             if cached_dir is not None and hasattr(self.moe8, "pack_host"):
                 import json as _json
+
                 import numpy as _np
 
                 host_pack = self.moe8.pack_host(
@@ -754,7 +787,10 @@ class SparseMLP:
         if not isinstance(self.down, kernels.Weight) or getattr(self.down, "_fast", None) is None:
             return False
         if getattr(self, "mesh_tp", False):
-            return bool(getattr(self.down, "mesh_split", False) and getattr(self.down, "mesh_axis", "col") == "row")
+            return bool(
+                getattr(self.down, "mesh_split", False)
+                and getattr(self.down, "mesh_axis", "col") == "row"
+            )
         return not getattr(self.down, "mesh_split", False)
 
     def can_call_local_row(self):
@@ -790,7 +826,9 @@ class SparseMLP:
         k_eff = self.cfg.k + 1
         ids, coeff = self._route_decode(x)
         if self.shared_folded:
-            out = self._run_decode_pack(x, ids, coeff, k_eff, mc=l1, reduce=False, dense_out=dense_out)
+            out = self._run_decode_pack(
+                x, ids, coeff, k_eff, mc=l1, reduce=False, dense_out=dense_out
+            )
             ttnn.deallocate(ids)
             ttnn.deallocate(coeff)
             return out
@@ -901,8 +939,13 @@ class SparseMLP:
         import ttnn
 
         n = x.shape[-2]
-        if n == 1 and self.fused_router is not None and (
-            self.shared_folded or (self.shared_glu_fast is not None and isinstance(self.down, kernels.Weight))
+        if (
+            n == 1
+            and self.fused_router is not None
+            and (
+                self.shared_folded
+                or (self.shared_glu_fast is not None and isinstance(self.down, kernels.Weight))
+            )
         ):
             k_eff = self.cfg.k + 1
             ids, coeff = self._route_decode(x)
@@ -935,7 +978,9 @@ class SparseMLP:
                 ttnn.deallocate(sh_mid)
                 ttnn.deallocate(routed_p)
                 if use_dccl:
-                    y_all = ttnn.all_gather(y_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
+                    y_all = ttnn.all_gather(
+                        y_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn)
+                    )
                     ttnn.deallocate(y_part)
                     out = frn.reduce2_unpack(y_all, kt=self.down.n // TILE, memory_config=l1)
                     ttnn.deallocate(y_all)

@@ -153,7 +153,9 @@ def test_lfm3_sliding_position_plan_and_trace_replay(monkeypatch):
     model.khead = None
     model.seen = None
     model.ropes = {lfm3.FULL: SimpleNamespace(prepare_table=prepared.append)}
-    model.layers = {0: SimpleNamespace(kind=lfm3.SLIDING, mixer=SimpleNamespace(kv=SimpleNamespace(blocks=2)))}
+    model.layers = {
+        0: SimpleNamespace(kind=lfm3.SLIDING, mixer=SimpleNamespace(kv=SimpleNamespace(blocks=2)))
+    }
     model.ids = lambda toks, device=True: FakeTensor(torch.tensor([toks], dtype=torch.int32))
     model.position = lambda pos, device=True: (
         FakeTensor(torch.tensor([pos], dtype=torch.int32)),

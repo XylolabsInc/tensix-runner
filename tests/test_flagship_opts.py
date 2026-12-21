@@ -2,9 +2,10 @@
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Host-only unit tests for GLM-4.7, MiniCPM5, Nemotron-H, and Qwen3.5 decode paths."""
 
-from types import SimpleNamespace
 import sys
 import types
+from types import SimpleNamespace
+
 import pytest
 
 from tensix_runner import kernels, ops
@@ -37,7 +38,9 @@ class _FakeWeight(kernels.Weight):
 
     def __call__(self, x, fidelity, mc=None, *, residual=None, dense_out=False):
         self.calls.append((x.tag, fidelity, mc, getattr(residual, "tag", None), dense_out))
-        return _FakeTensor(f"{self.name}({x.tag},res={getattr(residual,'tag',None)},dense={dense_out})")
+        return _FakeTensor(
+            f"{self.name}({x.tag},res={getattr(residual, 'tag', None)},dense={dense_out})"
+        )
 
 
 def _install_fake_ttnn(monkeypatch, calls):
@@ -84,6 +87,7 @@ def _install_fake_ttnn(monkeypatch, calls):
 
 def test_opt1_glm4_moe_lite_trace_unblocked():
     from pathlib import Path
+
     import tensix_runner.cli as cli_mod
     import tensix_runner.serve_worker as sw_mod
 
@@ -95,10 +99,22 @@ def test_opt2_minicpm5_uses_kernels_bfp8_and_rejects_mixed(monkeypatch):
     monkeypatch.setattr(kernels, "enabled", lambda: True)
     cfg = SimpleNamespace(experts=2)
 
-    ex_bfp8 = SimpleNamespace(formats={(0, f"mlp.experts.{e}.{p}"): "bfp8" for e in range(2) for p in ("gate_proj", "up_proj", "down_proj")})
+    ex_bfp8 = SimpleNamespace(
+        formats={
+            (0, f"mlp.experts.{e}.{p}"): "bfp8"
+            for e in range(2)
+            for p in ("gate_proj", "up_proj", "down_proj")
+        }
+    )
     assert minicpm5_moe.uses_kernels(ex_bfp8, 0, cfg) is True
 
-    ex_bfp4 = SimpleNamespace(formats={(0, f"mlp.experts.{e}.{p}"): "bfp4" for e in range(2) for p in ("gate_proj", "up_proj", "down_proj")})
+    ex_bfp4 = SimpleNamespace(
+        formats={
+            (0, f"mlp.experts.{e}.{p}"): "bfp4"
+            for e in range(2)
+            for p in ("gate_proj", "up_proj", "down_proj")
+        }
+    )
     assert minicpm5_moe.uses_kernels(ex_bfp4, 0, cfg) is True
 
     ex_mixed_proj = SimpleNamespace(formats=dict(ex_bfp8.formats))
@@ -111,7 +127,13 @@ def test_opt2_minicpm5_uses_kernels_bfp8_and_rejects_mixed(monkeypatch):
     with pytest.raises(NotImplementedError):
         minicpm5_moe.uses_kernels(ex_mixed_exp, 0, cfg)
 
-    ex_bf16 = SimpleNamespace(formats={(0, f"mlp.experts.{e}.{p}"): "bf16" for e in range(2) for p in ("gate_proj", "up_proj", "down_proj")})
+    ex_bf16 = SimpleNamespace(
+        formats={
+            (0, f"mlp.experts.{e}.{p}"): "bf16"
+            for e in range(2)
+            for p in ("gate_proj", "up_proj", "down_proj")
+        }
+    )
     assert minicpm5_moe.uses_kernels(ex_bf16, 0, cfg) is False
 
 
@@ -133,7 +155,9 @@ def test_opt3_nemotron_h_can_1c_and_tp2_unfolded_bfp4(monkeypatch):
 
     moe_layer_tp2 = SimpleNamespace(
         kind=nemotron_h.MOE,
-        mixer=SimpleNamespace(mesh_tp=True, shared_folded_n=0, pack={"H": 64}, shared_down=sh_dn_tp2),
+        mixer=SimpleNamespace(
+            mesh_tp=True, shared_folded_n=0, pack={"H": 64}, shared_down=sh_dn_tp2
+        ),
     )
     assert moe_layer_tp2.mixer.shared_down.mesh_axis == "row"
     assert mamba_out_tp2.mesh_axis == "row"
@@ -146,11 +170,23 @@ def test_opt4_qwen35_layer_decode_fused_1c_and_tp2(monkeypatch, n_ch):
     monkeypatch.setattr(kernels, "enabled", lambda: True)
     monkeypatch.setattr(ops, "_ccl_kwargs", lambda ttnn, **kw: {})
     monkeypatch.setattr(ops, "rows", lambda t, n: t)
-    monkeypatch.setattr(ops, "rms_norm", lambda x, w, eps, mc=None: _FakeTensor(f"rms({x.tag},{w})", mc=mc))
+    monkeypatch.setattr(
+        ops, "rms_norm", lambda x, w, eps, mc=None: _FakeTensor(f"rms({x.tag},{w})", mc=mc)
+    )
 
     frn = SimpleNamespace()
+
     def fake_r2n(y_all, res, w, eps, **kw):
-        calls.append(("reduce2_add_rmsnorm", y_all.tag, res.tag, w, kw.get("dense_in"), kw.get("dense_x_out")))
+        calls.append(
+            (
+                "reduce2_add_rmsnorm",
+                y_all.tag,
+                res.tag,
+                w,
+                kw.get("dense_in"),
+                kw.get("dense_x_out"),
+            )
+        )
         return _FakeTensor(f"x_r2n({w})"), _FakeTensor(f"h_r2n({w})")
 
     def fake_d1n(y_d, res, w, eps, **kw):
@@ -170,7 +206,9 @@ def test_opt4_qwen35_layer_decode_fused_1c_and_tp2(monkeypatch, n_ch):
     mix = object.__new__(qwen35.GatedDeltaNet)
     mix.tp = n_ch
     mix.gdn_decode_k = object()
-    mix.wout = _FakeWeight("wout", mesh_split=(n_ch == 2), mesh_axis=("row" if n_ch == 2 else "none"))
+    mix.wout = _FakeWeight(
+        "wout", mesh_split=(n_ch == 2), mesh_axis=("row" if n_ch == 2 else "none")
+    )
 
     def mix_decode(h, cos, sin, pos, mcs, *, dense_branch=False, local_out=False):
         calls.append(("mix_decode", h.tag, dense_branch))
@@ -182,17 +220,23 @@ def test_opt4_qwen35_layer_decode_fused_1c_and_tp2(monkeypatch, n_ch):
 
     mlp = SimpleNamespace(
         _glu_weight=object(),
-        down=_FakeWeight("mlp_down", mesh_split=(n_ch == 2), mesh_axis=("row" if n_ch == 2 else "none")),
+        down=_FakeWeight(
+            "mlp_down", mesh_split=(n_ch == 2), mesh_axis=("row" if n_ch == 2 else "none")
+        ),
     )
+
     def mlp_call(hm, *, mc=None, reduce=True, dense_out=False):
         calls.append(("mlp", hm.tag, reduce, dense_out))
         return _FakeTensor(f"mlp_out_{n_ch}")
+
     mlp.__call__ = mlp_call
+
     # Make mlp callable via a tiny helper class
     class _MLP:
         def __init__(self, down):
             self._glu_weight = object()
             self.down = down
+
         def __call__(self, hm, *, mc=None, reduce=True, dense_out=False):
             calls.append(("mlp", hm.tag, reduce, dense_out))
             return _FakeTensor(f"mlp_out_{n_ch}")
@@ -201,7 +245,9 @@ def test_opt4_qwen35_layer_decode_fused_1c_and_tp2(monkeypatch, n_ch):
 
     x0 = _FakeTensor("x0")
     h0 = _FakeTensor("h0")
-    x1, h1 = layer.decode(x0, _FakeTensor("cos"), _FakeTensor("sin"), 0, {"users": 1}, h_in=h0, next_norm="final_norm")
+    x1, h1 = layer.decode(
+        x0, _FakeTensor("cos"), _FakeTensor("sin"), 0, {"users": 1}, h_in=h0, next_norm="final_norm"
+    )
 
     if n_ch == 2:
         assert x1.tag == "x_r2n(final_norm)"
@@ -209,7 +255,14 @@ def test_opt4_qwen35_layer_decode_fused_1c_and_tp2(monkeypatch, n_ch):
         assert ("mlp", "h_r2n(mlp_norm_0)", False, True) in calls
         assert any(c[0] == "all_gather" and c[1] == "mlp_out_2" for c in calls)
         assert ("reduce2_add_rmsnorm", "mix_out_2", "x0", "mlp_norm_0", True, True) in calls
-        assert ("reduce2_add_rmsnorm", "ag(mlp_out_2)", "x_r2n(mlp_norm_0)", "final_norm", True, True) in calls
+        assert (
+            "reduce2_add_rmsnorm",
+            "ag(mlp_out_2)",
+            "x_r2n(mlp_norm_0)",
+            "final_norm",
+            True,
+            True,
+        ) in calls
     else:
         assert x1.tag == "x_d1n(final_norm)"
         assert h1.tag == "h_d1n(final_norm)"
@@ -226,9 +279,13 @@ def test_opt4_qwen35_can_dense_norm_step_and_decode_step_guards(monkeypatch):
     _install_fake_ttnn(monkeypatch, calls)
     monkeypatch.setattr(kernels, "enabled", lambda: True)
     monkeypatch.setattr(ops, "rows", lambda t, n: t)
-    monkeypatch.setattr(ops, "rms_norm", lambda x, w, eps, mc=None: _FakeTensor(f"rms({x.tag},{w})", mc=mc))
+    monkeypatch.setattr(
+        ops, "rms_norm", lambda x, w, eps, mc=None: _FakeTensor(f"rms({x.tag},{w})", mc=mc)
+    )
 
-    frn = SimpleNamespace(reduce2_add_rmsnorm=lambda *a, **k: None, dense_add_rmsnorm=lambda *a, **k: None)
+    frn = SimpleNamespace(
+        reduce2_add_rmsnorm=lambda *a, **k: None, dense_add_rmsnorm=lambda *a, **k: None
+    )
     monkeypatch.setattr(kernels, "fast_rmsnorm_mod", lambda: frn)
 
     m = object.__new__(qwen35.Qwen35)
@@ -242,7 +299,9 @@ def test_opt4_qwen35_can_dense_norm_step_and_decode_step_guards(monkeypatch):
 
     l0 = object.__new__(qwen35.Qwen35Layer)
     l0.attn_norm = "an0"
-    l0.mlp = SimpleNamespace(_glu_weight=object(), down=_FakeWeight("dn0", mesh_split=True, mesh_axis="row"))
+    l0.mlp = SimpleNamespace(
+        _glu_weight=object(), down=_FakeWeight("dn0", mesh_split=True, mesh_axis="row")
+    )
     mix0 = object.__new__(qwen35.GatedAttention)
     mix0.tp = 2
     mix0.attn_prep_k = object()
@@ -269,7 +328,9 @@ def test_opt4_qwen35_can_dense_norm_step_and_decode_step_guards(monkeypatch):
     l0.mlp = SimpleNamespace(mesh_tp=True, can_decode_local=lambda *, dense_out=False: True)
     assert m._can_dense_norm_step() is True
     m.cfg.moe = False
-    l0.mlp = SimpleNamespace(_glu_weight=object(), down=_FakeWeight("dn0", mesh_split=True, mesh_axis="row"))
+    l0.mlp = SimpleNamespace(
+        _glu_weight=object(), down=_FakeWeight("dn0", mesh_split=True, mesh_axis="row")
+    )
 
     # Full _decode_step wiring check
     def embed(ids, rows=1, *, mc):
@@ -291,9 +352,13 @@ def test_opt3b_nemotron_h_tp4_rar_and_mlp_guard(monkeypatch):
     calls = []
     _install_fake_ttnn(monkeypatch, calls)
     monkeypatch.setattr(kernels, "enabled", lambda: True)
-    monkeypatch.setattr(kernels, "bh_fast_aux_mod", lambda: SimpleNamespace(reduce_add_rmsnorm_v2=object()))
+    monkeypatch.setattr(
+        kernels, "bh_fast_aux_mod", lambda: SimpleNamespace(reduce_add_rmsnorm_v2=object())
+    )
     monkeypatch.setattr(ops, "rows", lambda t, n: t)
-    monkeypatch.setattr(ops, "rms_norm", lambda x, w, eps, mc=None: _FakeTensor(f"rms({x.tag},{w})", mc=mc))
+    monkeypatch.setattr(
+        ops, "rms_norm", lambda x, w, eps, mc=None: _FakeTensor(f"rms({x.tag},{w})", mc=mc)
+    )
 
     def fake_rar(y_loc, x_res, w, eps, *, mc=None):
         calls.append(("rar_v2", y_loc.tag, x_res.tag, w))
@@ -312,6 +377,7 @@ def test_opt3b_nemotron_h_tp4_rar_and_mlp_guard(monkeypatch):
         def _call(h, cur, *, reduce=True, dense_out=False):
             calls.append(("mixer", tag, h.tag, reduce, dense_out))
             return _FakeTensor(f"out_{tag}")
+
         return _call
 
     mamba_w = _FakeWeight("m_out", mesh_split=True, mesh_axis="row")
@@ -321,7 +387,13 @@ def test_opt3b_nemotron_h_tp4_rar_and_mlp_guard(monkeypatch):
     moe_mixer = type(
         "MOEM",
         (),
-        {"mesh_tp": True, "shared_folded_n": 0, "pack": {"H": 64}, "shared_down": moe_sh, "__call__": staticmethod(_mk_mixer("moe"))},
+        {
+            "mesh_tp": True,
+            "shared_folded_n": 0,
+            "pack": {"H": 64},
+            "shared_down": moe_sh,
+            "__call__": staticmethod(_mk_mixer("moe")),
+        },
     )()
     m.layers = {
         0: SimpleNamespace(kind=nemotron_h.MAMBA, norm="n0", mixer=mamba_mixer),
@@ -354,17 +426,22 @@ def test_opt5_qwen35_moe_fused_1c_tp2_tp4(monkeypatch, n_ch):
     monkeypatch.setattr(kernels, "enabled", lambda: True)
     monkeypatch.setattr(ops, "_ccl_kwargs", lambda ttnn, **kw: {})
     monkeypatch.setattr(ops, "rows", lambda t, n: t)
-    monkeypatch.setattr(ops, "rms_norm", lambda x, w, eps, mc=None: _FakeTensor(f"rms({x.tag},{w})", mc=mc))
+    monkeypatch.setattr(
+        ops, "rms_norm", lambda x, w, eps, mc=None: _FakeTensor(f"rms({x.tag},{w})", mc=mc)
+    )
 
     import tensix_runner.device as dev_mod
+
     monkeypatch.setattr(dev_mod, "chips", lambda dev: n_ch)
 
     frn = SimpleNamespace(
         reduce2_add_rmsnorm=lambda y_all, res, w, eps, **kw: (
-            calls.append(("r2n", y_all.tag, w, kw.get("dense_in"))) or (_FakeTensor(f"x_r2n({w})"), _FakeTensor(f"h_r2n({w})"))
+            calls.append(("r2n", y_all.tag, w, kw.get("dense_in")))
+            or (_FakeTensor(f"x_r2n({w})"), _FakeTensor(f"h_r2n({w})"))
         ),
         dense_add_rmsnorm=lambda y_d, res, w, eps, **kw: (
-            calls.append(("d1n", y_d.tag, w)) or (_FakeTensor(f"x_d1n({w})"), _FakeTensor(f"h_d1n({w})"))
+            calls.append(("d1n", y_d.tag, w))
+            or (_FakeTensor(f"x_d1n({w})"), _FakeTensor(f"h_d1n({w})"))
         ),
     )
     monkeypatch.setattr(kernels, "fast_rmsnorm_mod", lambda: frn)
@@ -372,7 +449,8 @@ def test_opt5_qwen35_moe_fused_1c_tp2_tp4(monkeypatch, n_ch):
         ops,
         "reduce_add_rmsnorm_fast",
         lambda y_loc, x_res, w, eps, *, mc=None: (
-            calls.append(("rar_v2", y_loc.tag, w)) or (_FakeTensor(f"x_rar({w})"), _FakeTensor(f"h_rar({w})"))
+            calls.append(("rar_v2", y_loc.tag, w))
+            or (_FakeTensor(f"x_rar({w})"), _FakeTensor(f"h_rar({w})"))
         ),
     )
 
@@ -383,7 +461,9 @@ def test_opt5_qwen35_moe_fused_1c_tp2_tp4(monkeypatch, n_ch):
     smlp.shared_folded = False
     smlp.shared_glu_fast = object()
     smlp.mesh_tp = n_ch > 1
-    smlp.down = _FakeWeight("sh_dn", mesh_split=(n_ch > 1), mesh_axis=("row" if n_ch > 1 else "none"))
+    smlp.down = _FakeWeight(
+        "sh_dn", mesh_split=(n_ch > 1), mesh_axis=("row" if n_ch > 1 else "none")
+    )
     assert smlp.can_decode_local(dense_out=True) is True
     assert smlp.can_call_local_row() is (n_ch > 1)
 
@@ -402,13 +482,16 @@ def test_opt5_qwen35_moe_fused_1c_tp2_tp4(monkeypatch, n_ch):
     layer.mix = mix
 
     smlp.call_local = lambda hm, *, mc=None, dense_out=False: (
-        calls.append(("smlp_local", hm.tag, dense_out)) or _FakeTensor(f"smlp_out_{n_ch}_d{int(dense_out)}")
+        calls.append(("smlp_local", hm.tag, dense_out))
+        or _FakeTensor(f"smlp_out_{n_ch}_d{int(dense_out)}")
     )
     layer.mlp = smlp
 
     x0 = _FakeTensor("x0")
     h0 = _FakeTensor("h0")
-    x1, h1 = layer.decode(x0, _FakeTensor("cos"), _FakeTensor("sin"), 0, {"users": 1}, h_in=h0, next_norm="an1")
+    x1, h1 = layer.decode(
+        x0, _FakeTensor("cos"), _FakeTensor("sin"), 0, {"users": 1}, h_in=h0, next_norm="an1"
+    )
     if n_ch == 4:
         assert ("rar_v2", "mix_loc_4", "mn0") in calls
         assert ("smlp_local", "h_rar(mn0)", False) in calls
@@ -439,7 +522,9 @@ def test_opt8_qwen3vl_dense_l1_and_tok_ring(monkeypatch):
     ttnn.end_trace_capture = lambda dev, tid, cq_id=0: None
     monkeypatch.setattr(kernels, "enabled", lambda: True)
     monkeypatch.setattr(ops, "rows", lambda t, n: t)
-    monkeypatch.setattr(ops, "rms_norm", lambda x, w, eps, mc=None: _FakeTensor(f"rms({x.tag},{w})", mc=mc))
+    monkeypatch.setattr(
+        ops, "rms_norm", lambda x, w, eps, mc=None: _FakeTensor(f"rms({x.tag},{w})", mc=mc)
+    )
 
     # 1. Qwen3VL opts into Qwen3._decode_step fused L1 dense-norm path (works for both delta==0 and delta!=0)
     m = object.__new__(Qwen3VL)
@@ -479,10 +564,13 @@ def test_opt8_qwen3vl_dense_l1_and_tok_ring(monkeypatch):
 
     # 2. decode_traced enables tok_ring auto-advance when delta == 0, and disables it when delta != 0
     import tensix_runner.device as dev_mod
+
     monkeypatch.setattr(dev_mod, "chips", lambda dev: 1)
     tr_mod = types.ModuleType("ple.tok_ring")
     tr_mod.history = lambda dev, n: _FakeTensor("hist")
-    tr_mod.advance = lambda cur, idx, ids, hist, max_seq, pick=None: calls.append(("tok_ring_advance", max_seq))
+    tr_mod.advance = lambda cur, idx, ids, hist, max_seq, pick=None: calls.append(
+        ("tok_ring_advance", max_seq)
+    )
     ple_pkg = types.ModuleType("ple")
     ple_pkg.tok_ring = tr_mod
     monkeypatch.setitem(sys.modules, "ple", ple_pkg)
@@ -496,7 +584,10 @@ def test_opt8_qwen3vl_dense_l1_and_tok_ring(monkeypatch):
         q._trace = None
         q.khead = SimpleNamespace(pick_device=True, n_chips=1)
         q.ids = lambda toks, device=True: SimpleNamespace(dtype="u32")
-        q.position = lambda pos, device=True: (SimpleNamespace(dtype="i32"), SimpleNamespace(dtype="u32"))
+        q.position = lambda pos, device=True: (
+            SimpleNamespace(dtype="i32"),
+            SimpleNamespace(dtype="u32"),
+        )
         q._decode_step = lambda *a: SimpleNamespace(dtype="u32")
         q._read_top1 = lambda t: 7
         return q
@@ -544,9 +635,11 @@ def test_opt9_minicpm5_l1_decode_residuals_and_moe_mc(monkeypatch):
     mlp.shared = lambda x, *, residual=None, mc=None: (
         calls.append(("shared", mc, getattr(residual, "tag", None))) or _FakeTensor("shared", mc=mc)
     )
-    res_out = mlp(_FakeTensor("h_l1", shape=(1, 1, 1, 64), mc="L1"), residual=_FakeTensor("res", mc="L1"), mc="L1")
+    res_out = mlp(
+        _FakeTensor("h_l1", shape=(1, 1, 1, 64), mc="L1"),
+        residual=_FakeTensor("res", mc="L1"),
+        mc="L1",
+    )
     assert res_out.tag == "add(routed,shared)"
     assert ("experts", "L1") in calls
     assert ("shared", "L1", "res") in calls
-
-

@@ -5,7 +5,6 @@ normalization and the weighted sum stay on the device for both TT-NN and moe8.
 """
 
 import math
-
 import os
 from pathlib import Path
 
@@ -164,7 +163,9 @@ def verify_stripes(host, gu, down, specs):
         spec = specs[f"mlp.experts.{e}.{proj}.weight"]
         canonical = weights.unpack(weights.pack(value.T, spec.fmt))
         if not torch.equal(canonical, value) or not torch.equal(actual, canonical):
-            raise ExportError(f"{spec.name}: striped {spec.fmt.upper()} tiles differ from the TT-NN pack")
+            raise ExportError(
+                f"{spec.name}: striped {spec.fmt.upper()} tiles differ from the TT-NN pack"
+            )
 
 
 def pack_experts(model, specs, layer=None, dtype=None):
@@ -172,6 +173,7 @@ def pack_experts(model, specs, layer=None, dtype=None):
     import ttnn
     from common.device import dram_banks
     from moe import moe8
+
     from ..device import chips
 
     dev = model.device
@@ -189,9 +191,12 @@ def pack_experts(model, specs, layer=None, dtype=None):
         and hasattr(moe8, "pack_upload_mesh")
         and os.environ.get("TENSIX_MESH_MOE_TP", "1") != "0"
     ):
-        shard_dirs = [cdir / f"tp{n_chips}_s{r}" for r in range(n_chips)] if cdir is not None else None
+        shard_dirs = (
+            [cdir / f"tp{n_chips}_s{r}" for r in range(n_chips)] if cdir is not None else None
+        )
         if shard_dirs is not None and all((d / "meta.json").is_file() for d in shard_dirs):
             import json as _json
+
             import numpy as _np
 
             hosts = []
@@ -225,15 +230,17 @@ def pack_experts(model, specs, layer=None, dtype=None):
         hosts = []
         for r in range(n_chips):
             lo, hi = r * i_loc, (r + 1) * i_loc
-            gu_r = torch.cat([gu[:, :, lo:hi], gu[:, :, i_full + lo : i_full + hi]], dim=2).contiguous()
+            gu_r = torch.cat(
+                [gu[:, :, lo:hi], gu[:, :, i_full + lo : i_full + hi]], dim=2
+            ).contiguous()
             dn_r = down[:, lo:hi, :].contiguous()
             sdir = (cdir / f"tp{n_chips}_s{r}") if cdir is not None else None
-            kw_s = {"cache": sdir} if sdir is not None else {}
             if sdir is not None:
                 sdir.mkdir(parents=True, exist_ok=True)
             hp = moe8.pack_host(gu_r, dn_r, banks, cores_per_bank=cpb, kblock=False, dtype=dt)
             if sdir is not None:
                 import json as _json
+
                 import numpy as _np
 
                 sdir.mkdir(parents=True, exist_ok=True)
@@ -249,10 +256,12 @@ def pack_experts(model, specs, layer=None, dtype=None):
         return pack
     if cdir is not None and (cdir / "meta.json").is_file():
         try:
-            cand = moe8.pack_cached(dev, cdir, cores_per_bank=cpb, banks=banks, kblock=False, verify=True, dtype=dt)
+            cand = moe8.pack_cached(
+                dev, cdir, cores_per_bank=cpb, banks=banks, kblock=False, verify=True, dtype=dt
+            )
             if cand.get("dtype", ttnn.bfloat4_b) == dt:
                 return cand
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
     gu, down = expert_values(model.export, specs, model.cfg)
     kw = {}
@@ -393,7 +402,11 @@ class SparseMLP:
                     kw_dn = max(v for v in (8, 4, 2, 1) if it % v == 0)
                     g_grid = worker_grid(self.device)
                     max_cpb = max(1, (g_grid.x * g_grid.y) // self.pack["banks"])
-                    cpb_gu = min(c.k, max_cpb) if (g_grid.x * g_grid.y >= 100 and c.k >= 4) else self.pack["cpb"]
+                    cpb_gu = (
+                        min(c.k, max_cpb)
+                        if (g_grid.x * g_grid.y >= 100 and c.k >= 4)
+                        else self.pack["cpb"]
+                    )
                     g_cnt = moe8.gu_groups(it, self.pack["banks"])[0]
                     if hasattr(mf, "gate_up_fast"):
                         h = mf.gate_up_fast(
@@ -434,7 +447,8 @@ class SparseMLP:
                         compact=True,
                         memory_config=ttnn.L1_MEMORY_CONFIG,
                     )
-                    if hasattr(ttnn, "deallocate"): ttnn.deallocate(h)
+                    if hasattr(ttnn, "deallocate"):
+                        ttnn.deallocate(h)
                     if mesh_tp and return_local:
                         return ops.rows(out, 1)
                     return (
@@ -445,12 +459,18 @@ class SparseMLP:
                 mesh_tp = bool(isinstance(self.pack, dict) and self.pack.get("mesh_tp", False))
                 h = moe8.gate_up(x, self.pack, ids, w, c.k, act="silu", **options)
                 out = moe8.down(h, self.pack, ids, c.k, **options)
-                if hasattr(ttnn, "deallocate"): ttnn.deallocate(h)
-                return ops.all_reduce_fast(ops.rows(out, 1), mc=ttnn.DRAM_MEMORY_CONFIG) if mesh_tp else out
+                if hasattr(ttnn, "deallocate"):
+                    ttnn.deallocate(h)
+                return (
+                    ops.all_reduce_fast(ops.rows(out, 1), mc=ttnn.DRAM_MEMORY_CONFIG)
+                    if mesh_tp
+                    else out
+                )
             mesh_tp = bool(isinstance(self.pack, dict) and self.pack.get("mesh_tp", False))
             h = moe8.gate_up_rows(x, self.pack, ids, w, c.k, rows, act="silu", **options)
             out = moe8.down_rows(h, self.pack, ids, c.k, rows, **options)
-            if hasattr(ttnn, "deallocate"): ttnn.deallocate(h)
+            if hasattr(ttnn, "deallocate"):
+                ttnn.deallocate(h)
             return ops.all_reduce_fast(out, mc=ttnn.DRAM_MEMORY_CONFIG) if mesh_tp else out
 
         ids, w = stock_route(logits, self.bias, c)

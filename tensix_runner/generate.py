@@ -480,7 +480,9 @@ def decode_fixed(model, token, pos, count):
     return out
 
 
-def generate(model, tokens, max_new, stop=(), on_token=None, *, image=None, audio=None, sampling=None):
+def generate(
+    model, tokens, max_new, stop=(), on_token=None, *, image=None, audio=None, sampling=None
+):
     """Choose tokens after the prompt tokens, until a stop token or max_new. max_new 0 returns no
     tokens and runs nothing. Returns (tokens, prefill seconds, decode seconds)."""
     check_count(max_new)

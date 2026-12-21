@@ -101,7 +101,11 @@ def test_export_reads_muse_glimmer_quant4(tmp_path: Path):
         "mlp.up_proj": {"format": "bfp4", "online": False},
         "mlp.down_proj": {"format": "bfp4", "online": False},
     }
-    manifest = {"layers": {"0": projs, "1": projs}, "lm_head": "bf16", "lm_head_tensor": "lm_head.weight"}
+    manifest = {
+        "layers": {"0": projs, "1": projs},
+        "lm_head": "bf16",
+        "lm_head_tensor": "lm_head.weight",
+    }
     (tmp_path / "quant4.json").write_text(json.dumps(manifest))
     tensors = {
         "model.language_model.embed_tokens.weight": torch.zeros(512, 128, dtype=torch.bfloat16),

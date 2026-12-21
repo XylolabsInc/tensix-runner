@@ -1017,7 +1017,10 @@ class Generator:
         n = prompt.shape[2]
         if n + cap - 1 > self.talker.max_seq:
             raise ValueError("prompt and generation exceed the allocated talker context")
-        traced = bool(getattr(self.talker, "trace", False) or getattr(getattr(self, "predictor", None), "trace", False))
+        traced = bool(
+            getattr(self.talker, "trace", False)
+            or getattr(getattr(self, "predictor", None), "trace", False)
+        )
         self._res_total = None
         h = rows(self.talker.prompt(prompt), n - 1, n)
         if traced:
@@ -1056,16 +1059,22 @@ class Generator:
                     check_canceled()
                 if traced:
                     if isinstance(codes, list):
-                        host_frames.append(torch.tensor(codes, dtype=torch.int32).reshape(1, 1, 1, -1))
+                        host_frames.append(
+                            torch.tensor(codes, dtype=torch.int32).reshape(1, 1, 1, -1)
+                        )
                     else:
-                        host_frames.append(ttnn.to_torch(codes).to(torch.int32).reshape(1, 1, 1, -1))
+                        host_frames.append(
+                            ttnn.to_torch(codes).to(torch.int32).reshape(1, 1, 1, -1)
+                        )
                         ttnn.deallocate(codes)
                 else:
                     frames.append(codes)
                     if len(frames) == 32:
                         pages.append(ttnn.concat(frames, dim=2))
                         frames.clear()
-                text = rows(tail, step, step + 1) if tail is not None and step < tail.shape[2] else pad
+                text = (
+                    rows(tail, step, step + 1) if tail is not None and step < tail.shape[2] else pad
+                )
                 nxt = value + text
                 if traced:
                     ttnn.deallocate(value)
@@ -1189,7 +1198,11 @@ def synthesize(model, args, open_device, *, read_reference=None, check_canceled=
             ref = ReferenceEncoder(ex.codec, dev)(audio)
         del audio
     sampler = Sampler(dev, options, getattr(args, "greedy", False), getattr(args, "seed", None))
-    generator = Generator(ex, dev, context, sampler, trace=True) if getattr(args, "trace", False) else Generator(ex, dev, context, sampler)
+    generator = (
+        Generator(ex, dev, context, sampler, trace=True)
+        if getattr(args, "trace", False)
+        else Generator(ex, dev, context, sampler)
+    )
     try:
         frames = generator.generate(turn, cap, speaker, ref, check_canceled=check_canceled)
     finally:

@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 import os
 from pathlib import Path
-import sys
+
 import torch
 
 TILE = 32
@@ -51,6 +51,7 @@ def _get_fl():
     if _FL_MOD is None:
         _ensure_wave4_path()
         from dense_reader import fast_linear as _fl
+
         _FL_MOD = _fl
     return _FL_MOD
 
@@ -60,6 +61,7 @@ def _get_frms():
     if _FRMS_MOD is None:
         _ensure_wave4_path()
         from dense_reader import fast_rmsnorm as _frms
+
         _FRMS_MOD = _frms
     return _FRMS_MOD
 
@@ -69,6 +71,7 @@ def _get_dr():
     if _DR_MOD is None:
         _paths.ensure_kernels_on_path()
         from dense_reader import linear as _dr_linear
+
         _DR_MOD = _dr_linear
     return _DR_MOD
 
@@ -76,7 +79,7 @@ def _get_dr():
 class _FLWeight:
     """Wave-4 subblock-major TRID-ring fast_linear weight (1 or N-chip MeshDevice, preserves (1, N) topology)."""
 
-    __slots__ = ("packed", "k", "n", "fmt", "sharded_col")
+    __slots__ = ("fmt", "k", "n", "packed", "sharded_col")
 
     def __init__(self, packed: dict, k: int, n: int, fmt: str, sharded_col: bool = False):
         self.packed = packed
@@ -118,6 +121,7 @@ def _pack_fl_ranks(
                 return None
 
     import ttnn
+
     from tensix_runner import weights
 
     fl = _get_fl()
@@ -188,12 +192,18 @@ def _pack_fl_ranks(
 
     if chips <= 1:
         t = _pack_one(w_ranks[0], glu_up_ranks[0] if glu else None)
-        w_dev = ttnn.from_torch(t, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=mc)
+        w_dev = ttnn.from_torch(
+            t, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=mc
+        )
         del t
     elif replicated:
         t = _pack_one(w_ranks[0], glu_up_ranks[0] if glu else None)
         w_dev = ttnn.from_torch(
-            t, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=mc,
+            t,
+            dtype=ttnn.uint8,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=dev,
+            memory_config=mc,
             mesh_mapper=ttnn.ReplicateTensorToMesh(dev),
         )
         del t
@@ -202,7 +212,11 @@ def _pack_fl_ranks(
         t_all = torch.cat(parts, dim=0)
         del parts
         w_dev = ttnn.from_torch(
-            t_all, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=mc,
+            t_all,
+            dtype=ttnn.uint8,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=dev,
+            memory_config=mc,
             mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=0),
         )
         del t_all
@@ -234,7 +248,7 @@ def _pack_fl_ranks(
 class _DRWeight:
     """DRAM width-sharded dense_reader weight [1, 1, K, N_loc] per chip (1 or N-chip MeshDevice)."""
 
-    __slots__ = ("t", "k", "n", "fmt")
+    __slots__ = ("fmt", "k", "n", "t")
 
     def __init__(self, t, k: int, n: int, fmt: str):
         self.t = t
@@ -243,7 +257,15 @@ class _DRWeight:
         self.fmt = fmt
 
 
-def _make_dr_weight(dev, wt_ranks: list[torch.Tensor], fmt: str, chips: int, *, replicated: bool = False, allow_pad: bool = False):
+def _make_dr_weight(
+    dev,
+    wt_ranks: list[torch.Tensor],
+    fmt: str,
+    chips: int,
+    *,
+    replicated: bool = False,
+    allow_pad: bool = False,
+):
     """Build DRAM width-sharded _DRWeight if eligible (n_loc >= 512, aligned to banks*32 unless allow_pad, k%32==0), else None."""
     if not _use_dr() or fmt not in ("bfp8", "bfp4", "bf16"):
         return None
@@ -256,6 +278,7 @@ def _make_dr_weight(dev, wt_ranks: list[torch.Tensor], fmt: str, chips: int, *, 
     if not allow_pad and (n_loc % align != 0):
         return None
     import ttnn
+
     from tensix_runner import weights
 
     n_pad = ((n_loc + align - 1) // align) * align
@@ -274,18 +297,28 @@ def _make_dr_weight(dev, wt_ranks: list[torch.Tensor], fmt: str, chips: int, *, 
     if chips <= 1:
         t = ttnn.from_torch(
             wt_use[0].reshape(1, 1, k_loc, n_pad).contiguous(),
-            dtype=dt, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=mc,
+            dtype=dt,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=mc,
         )
     elif replicated:
         t = ttnn.from_torch(
             wt_use[0].reshape(1, 1, k_loc, n_pad).contiguous(),
-            dtype=dt, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=mc,
+            dtype=dt,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=mc,
             mesh_mapper=ttnn.ReplicateTensorToMesh(dev),
         )
     else:
         stacked = torch.stack([r.reshape(1, k_loc, n_pad) for r in wt_use], dim=0).contiguous()
         t = ttnn.from_torch(
-            stacked, dtype=dt, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=mc,
+            stacked,
+            dtype=dt,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=mc,
             mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=0),
         )
     return _DRWeight(t, k_loc, n_loc, fmt)
@@ -294,10 +327,13 @@ def _make_dr_weight(dev, wt_ranks: list[torch.Tensor], fmt: str, chips: int, *, 
 def sharded_col_lm_head(dev, w: torch.Tensor, fmt: str, chips: int):
     """Column-parallel lm_head [vocab, H] -> Wave-4 fast_linear (STRATA_FAST_LINEAR=1), dense_reader, or ops.matrix."""
     from tensix_runner import ops
+
     if _use_fl() and (chips <= 1 or int(w.shape[0]) % (TILE * chips) == 0):
         loc = int(w.shape[0]) // max(chips, 1)
         w_ranks = [w[r * loc : (r + 1) * loc] for r in range(max(chips, 1))]
-        flw = _pack_fl_ranks(dev, w_ranks, fmt, chips, replicated=(chips <= 1), sharded_col=(chips > 1))
+        flw = _pack_fl_ranks(
+            dev, w_ranks, fmt, chips, replicated=(chips <= 1), sharded_col=(chips > 1)
+        )
         if flw is not None:
             return flw
     if _use_dr() and (chips <= 1 or int(w.shape[0]) % (TILE * chips) == 0):
@@ -312,11 +348,16 @@ def sharded_col_lm_head(dev, w: torch.Tensor, fmt: str, chips: int):
 def lm_head_linear(h, w, chips: int, fidelity: str = "hifi2"):
     """Run lm_head [1,1,1,H] @ w -> full [1,1,1,vocab] logits (gathers across chips if sharded)."""
     import ttnn
+
     from tensix_runner import ops
+
     if isinstance(w, (_FLWeight, _DRWeight)):
         h_in = h
         dealloc_h = False
-        if math.prod(tuple(h.shape)[:-1]) == 1 and h.memory_config().buffer_type != ttnn.BufferType.L1:
+        if (
+            math.prod(tuple(h.shape)[:-1]) == 1
+            and h.memory_config().buffer_type != ttnn.BufferType.L1
+        ):
             h_in = ttnn.to_memory_config(h, ttnn.L1_MEMORY_CONFIG)
             dealloc_h = True
         y_loc = local_linear(h_in, w, fidelity)
@@ -330,16 +371,28 @@ def lm_head_linear(h, w, chips: int, fidelity: str = "hifi2"):
     return ops.linear(h, w, fidelity)
 
 
-def open_mesh(chips: int = 4, *, trace_region_size: int = 64 << 20, l1_small_size: int = 24576, fabric: str | None = None):
+def open_mesh(
+    chips: int = 4,
+    *,
+    trace_region_size: int = 64 << 20,
+    l1_small_size: int = 24576,
+    fabric: str | None = None,
+):
     """Open 1 chip or a 1 x chips mesh (chips in (1, 2, 4)) with verified 1x4 MGD and fabric config."""
-    if chips == 4 and not os.environ.get("TT_MESH_GRAPH_DESC_PATH"):
-        if Path(DEFAULT_1X4_MGD).exists():
-            os.environ["TT_MESH_GRAPH_DESC_PATH"] = DEFAULT_1X4_MGD
+    if (
+        chips == 4
+        and not os.environ.get("TT_MESH_GRAPH_DESC_PATH")
+        and Path(DEFAULT_1X4_MGD).exists()
+    ):
+        os.environ["TT_MESH_GRAPH_DESC_PATH"] = DEFAULT_1X4_MGD
     import ttnn
+
     from tensix_runner import device as tr_dev
 
     if chips <= 1:
-        return ttnn.open_device(device_id=0, l1_small_size=l1_small_size, trace_region_size=trace_region_size)
+        return ttnn.open_device(
+            device_id=0, l1_small_size=l1_small_size, trace_region_size=trace_region_size
+        )
 
     tr_dev._read_first_copy()
     fab_name = fabric or os.environ.get("STRATA_FABRIC", "FABRIC_1D")
@@ -359,13 +412,16 @@ def open_mesh(chips: int = 4, *, trace_region_size: int = 64 << 20, l1_small_siz
 
 def rep_kw(dev, chips: int) -> dict:
     import ttnn
+
     return {"mesh_mapper": ttnn.ReplicateTensorToMesh(dev)} if chips > 1 else {}
 
 
 def replicated_matrix(dev, w: torch.Tensor, fmt: str, chips: int):
     """Upload [out, in] weight as replicated tensor (Wave-4 fast_linear when STRATA_FAST_LINEAR=1)."""
     import ttnn
+
     from tensix_runner import weights
+
     flw = _pack_fl_ranks(dev, [w], fmt, chips, replicated=True)
     if flw is not None:
         return flw
@@ -386,10 +442,14 @@ def replicated_matrix(dev, w: torch.Tensor, fmt: str, chips: int):
 def sharded_col_matrix(dev, w: torch.Tensor, fmt: str, chips: int):
     """Column-parallel [out, in] -> [out // chips, in] per chip (stays local!)."""
     import ttnn
+
     from tensix_runner import weights
+
     if chips <= 1:
         return replicated_matrix(dev, w, fmt, 1)
-    assert w.shape[0] % (TILE * chips) == 0, f"sharded_col_matrix: out={w.shape[0]} not divisible by {TILE * chips}"
+    assert w.shape[0] % (TILE * chips) == 0, (
+        f"sharded_col_matrix: out={w.shape[0]} not divisible by {TILE * chips}"
+    )
     loc = int(w.shape[0]) // chips
     w_ranks = [w[r * loc : (r + 1) * loc] for r in range(chips)]
     flw = _pack_fl_ranks(dev, w_ranks, fmt, chips, replicated=False, sharded_col=True)
@@ -418,14 +478,18 @@ def sharded_col_glu_matrix(dev, w_gate: torch.Tensor, w_up: torch.Tensor, fmt: s
         loc = int(w_gate.shape[0]) // chips
         g_ranks = [w_gate[r * loc : (r + 1) * loc] for r in range(chips)]
         u_ranks = [w_up[r * loc : (r + 1) * loc] for r in range(chips)]
-        return _pack_fl_ranks(dev, g_ranks, fmt, chips, glu_up_ranks=u_ranks, replicated=False, sharded_col=True)
+        return _pack_fl_ranks(
+            dev, g_ranks, fmt, chips, glu_up_ranks=u_ranks, replicated=False, sharded_col=True
+        )
     return _pack_fl_ranks(dev, [w_gate], fmt, 1, glu_up_ranks=[w_up], replicated=True)
 
 
 def sharded_col_padded_matrix(dev, w: torch.Tensor, fmt: str, chips: int):
     """Column-parallel [out, in] where out // chips may be < 32 (padded per rank to multiple of 32)."""
     import ttnn
+
     from tensix_runner import weights
+
     out_dim, in_dim = int(w.shape[0]), int(w.shape[1])
     assert out_dim % chips == 0, f"out={out_dim} not divisible by chips={chips}"
     loc = out_dim // chips
@@ -457,18 +521,24 @@ def sharded_col_padded_matrix(dev, w: torch.Tensor, fmt: str, chips: int):
 def sharded_col_fused_matrix(dev, w_list: list[torch.Tensor], fmt: str, chips: int):
     """Fuse multiple column-parallel weights [W_0, W_1, ...] so chip r holds [W_0_r | W_1_r | ...]."""
     import ttnn
+
     from tensix_runner import weights
+
     in_dim = int(w_list[0].shape[1])
     loc_widths = []
     for w in w_list:
         assert int(w.shape[1]) == in_dim
-        assert int(w.shape[0]) % (TILE * chips) == 0, f"fused col width {w.shape[0]} not divisible by {TILE * chips}"
+        assert int(w.shape[0]) % (TILE * chips) == 0, (
+            f"fused col width {w.shape[0]} not divisible by {TILE * chips}"
+        )
         loc_widths.append(int(w.shape[0]) // chips)
     if chips <= 1:
         wf = torch.cat(w_list, dim=0)
         return replicated_matrix(dev, wf, fmt, 1), loc_widths
     per_rank_nk = [
-        torch.cat([w[r * lw : (r + 1) * lw] for w, lw in zip(w_list, loc_widths)], dim=0).contiguous()
+        torch.cat(
+            [w[r * lw : (r + 1) * lw] for w, lw in zip(w_list, loc_widths)], dim=0
+        ).contiguous()
         for r in range(chips)
     ]
     flw = _pack_fl_ranks(dev, per_rank_nk, fmt, chips, replicated=False, sharded_col=True)
@@ -493,10 +563,14 @@ def sharded_col_fused_matrix(dev, w_list: list[torch.Tensor], fmt: str, chips: i
 def sharded_row_matrix(dev, w: torch.Tensor, fmt: str, chips: int):
     """Row-parallel [out, in] -> [out, in // chips] per chip (shards K dim across chips!)."""
     import ttnn
+
     from tensix_runner import weights
+
     if chips <= 1:
         return replicated_matrix(dev, w, fmt, 1)
-    assert w.shape[1] % (TILE * chips) == 0, f"sharded_row_matrix: in={w.shape[1]} not divisible by {TILE * chips}"
+    assert w.shape[1] % (TILE * chips) == 0, (
+        f"sharded_row_matrix: in={w.shape[1]} not divisible by {TILE * chips}"
+    )
     k_loc = int(w.shape[1]) // chips
     w_ranks = [w[:, r * k_loc : (r + 1) * k_loc].contiguous() for r in range(chips)]
     if not (os.environ.get("STRATA_SMALL_K_STOCK", "0") == "1" and k_loc <= 1024 and fmt == "bfp8"):
@@ -517,10 +591,14 @@ def sharded_row_matrix(dev, w: torch.Tensor, fmt: str, chips: int):
     )
 
 
-def local_linear(x, w, fidelity: str = "hifi4", mc=None, *, residual=None, out32: bool = False, glu_act: int = 0):
+def local_linear(
+    x, w, fidelity: str = "hifi4", mc=None, *, residual=None, out32: bool = False, glu_act: int = 0
+):
     """Local per-chip matmul using Wave-4 fast_linear, dense_reader, or stock decode_program."""
     import ttnn
+
     from tensix_runner import ops
+
     out = mc or ttnn.DRAM_MEMORY_CONFIG
     if isinstance(w, _FLWeight):
         fl = _get_fl()
@@ -528,10 +606,19 @@ def local_linear(x, w, fidelity: str = "hifi4", mc=None, *, residual=None, out32
         use_fid = fidelity
         if w.fmt == "bfp4" and use_fid == "lofi":
             use_fid = "hifi3"
-        elif m_rows == 1 and w.fmt == "bfp8" and (not out32) and os.environ.get("STRATA_BFP8_LOFI", "0") == "1":
+        elif (
+            m_rows == 1
+            and w.fmt == "bfp8"
+            and (not out32)
+            and os.environ.get("STRATA_BFP8_LOFI", "0") == "1"
+        ):
             use_fid = "lofi"
         extra_kw = {}
-        if m_rows == 1 and os.environ.get("STRATA_FL_CPB2", "0") == "1" and w.packed["bank_nsb"] >= 2:
+        if (
+            m_rows == 1
+            and os.environ.get("STRATA_FL_CPB2", "0") == "1"
+            and w.packed["bank_nsb"] >= 2
+        ):
             extra_kw["cpb"] = 2
         elif w.fmt == "bfp4" and w.k >= 4096 and w.n >= 8192:
             extra_kw["cpb"] = 6
@@ -561,7 +648,7 @@ def local_linear(x, w, fidelity: str = "hifi4", mc=None, *, residual=None, out32
             opts = {"full_sync": True}
         try:
             y = dr.matmul(x_in, w.t, None, fidelity=fidelity, memory_config=out, **opts)
-        except Exception:
+        except Exception:  # noqa: BLE001
             y = dr.matmul(x_in, w.t, None, fidelity=fidelity, memory_config=out)
         if dealloc_x:
             ttnn.deallocate(x_in)
@@ -570,9 +657,13 @@ def local_linear(x, w, fidelity: str = "hifi4", mc=None, *, residual=None, out32
             ttnn.deallocate(y)
             y = z
         if residual is not None:
-            y2 = ttnn.add(y, residual); ttnn.deallocate(y); y = y2
+            y2 = ttnn.add(y, residual)
+            ttnn.deallocate(y)
+            y = y2
         if out32 and y.dtype != ttnn.float32:
-            y2 = ttnn.typecast(y, ttnn.float32); ttnn.deallocate(y); y = y2
+            y2 = ttnn.typecast(y, ttnn.float32)
+            ttnn.deallocate(y)
+            y = y2
         return y
     program = ops.decode_program(x, w, out)
     y = ttnn.linear(
@@ -584,14 +675,18 @@ def local_linear(x, w, fidelity: str = "hifi4", mc=None, *, residual=None, out32
         **({"program_config": program} if program is not None else {}),
     )
     if residual is not None:
-        y2 = ttnn.add(y, residual); ttnn.deallocate(y); y = y2
+        y2 = ttnn.add(y, residual)
+        ttnn.deallocate(y)
+        y = y2
     return y
 
 
 def fast_rms_norm(x, weight, eps: float, *, residual=None, memory_config=None):
     """Single-row decode Wave-4 0-semaphore multicore RMSNorm (falls back cleanly to ops.rms_norm on prefill)."""
     import ttnn
+
     from tensix_runner import ops
+
     rows = math.prod(tuple(x.shape)[:-1])
     k_dim = int(x.shape[-1])
     if (
@@ -608,45 +703,76 @@ def fast_rms_norm(x, weight, eps: float, *, residual=None, memory_config=None):
         return frms.rms_norm(x, weight, eps, memory_config=mc, cores=nc, residual=residual)
     y = ops.rms_norm(x, weight, eps)
     if residual is not None:
-        y2 = ttnn.add(y, residual); ttnn.deallocate(y); y = y2
+        y2 = ttnn.add(y, residual)
+        ttnn.deallocate(y)
+        y = y2
     return y
 
 
 def reduce_sum_mesh(y_part, chips: int, *, memory_config=None):
     """Sum-reduce partial [1, 1, R, H] TILE tensor across 1 x chips mesh."""
     from strata import strata_moe as sm
+
     return sm.reduce_sum_mesh(y_part, chips, memory_config=memory_config)
 
 
 class MegatronSwiGLU:
     """Megatron-style fused [gate|up] column-parallel + down row-parallel SwiGLU (0 or 1 CCL total!)."""
 
-    def __init__(self, dev, w_gate: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor, *, fmt: str = "bfp8", chips: int = 1, swiglu_limit: float | None = None):
+    def __init__(
+        self,
+        dev,
+        w_gate: torch.Tensor,
+        w_up: torch.Tensor,
+        w_down: torch.Tensor,
+        *,
+        fmt: str = "bfp8",
+        chips: int = 1,
+        swiglu_limit: float | None = None,
+    ):
         self.dev = dev
         self.chips = int(chips)
         self.fmt = fmt
-        self.limit = float(swiglu_limit) if (swiglu_limit is not None and swiglu_limit > 0) else None
-        self.w_glu = sharded_col_glu_matrix(dev, w_gate, w_up, fmt, self.chips) if self.limit is None else None
+        self.limit = (
+            float(swiglu_limit) if (swiglu_limit is not None and swiglu_limit > 0) else None
+        )
+        self.w_glu = (
+            sharded_col_glu_matrix(dev, w_gate, w_up, fmt, self.chips)
+            if self.limit is None
+            else None
+        )
         if self.w_glu is None:
-            self.w_gu, (self.i_loc, _) = sharded_col_fused_matrix(dev, [w_gate, w_up], fmt, self.chips)
+            self.w_gu, (self.i_loc, _) = sharded_col_fused_matrix(
+                dev, [w_gate, w_up], fmt, self.chips
+            )
         else:
             self.w_gu = None
             self.i_loc = int(w_gate.shape[0]) // max(self.chips, 1)
         if os.environ.get("STRATA_SHARED_FL_DOWN", "0") == "1":
             k_loc = int(w_down.shape[1]) // max(self.chips, 1)
-            ranks_dn = [w_down[:, r * k_loc : (r + 1) * k_loc].contiguous() for r in range(self.chips)]
-            fl_dn = _pack_fl_ranks(dev, ranks_dn, fmt, self.chips, replicated=False, sharded_col=False, force=True)
-            self.w_down = fl_dn if fl_dn is not None else sharded_row_matrix(dev, w_down, fmt, self.chips)
+            ranks_dn = [
+                w_down[:, r * k_loc : (r + 1) * k_loc].contiguous() for r in range(self.chips)
+            ]
+            fl_dn = _pack_fl_ranks(
+                dev, ranks_dn, fmt, self.chips, replicated=False, sharded_col=False, force=True
+            )
+            self.w_down = (
+                fl_dn if fl_dn is not None else sharded_row_matrix(dev, w_down, fmt, self.chips)
+            )
         else:
             self.w_down = sharded_row_matrix(dev, w_down, fmt, self.chips)
 
-    def forward_partial(self, x, rows: int | None = None, *, out_mc=None, partial_addend=None, residual=None):
+    def forward_partial(
+        self, x, rows: int | None = None, *, out_mc=None, partial_addend=None, residual=None
+    ):
         """Return local per-chip partial sum [1, 1, R, H] (+ optional non-replicated per-chip partial_addend) WITHOUT reducing across chips."""
         if partial_addend is not None and residual is not None:
             raise ValueError("pass either partial_addend or residual, not both")
         addend = partial_addend if partial_addend is not None else residual
         import ttnn
+
         from tensix_runner import ops
+
         fid = ops.fidelity_for(self.fmt)
         mc = out_mc or ttnn.DRAM_MEMORY_CONFIG
         if self.w_glu is not None:
@@ -659,8 +785,13 @@ class MegatronSwiGLU:
         r = rows if rows is not None else int(x.shape[-2])
         imc = mc if (rows == 1) else ttnn.DRAM_MEMORY_CONFIG
         gu = local_linear(x, self.w_gu, fid, mc=imc)
-        if self.limit is not None and r == 1 and os.environ.get("STRATA_CLAMPED_SWIGLU", "1") == "1":
+        if (
+            self.limit is not None
+            and r == 1
+            and os.environ.get("STRATA_CLAMPED_SWIGLU", "1") == "1"
+        ):
             from strata import bh_fast_aux as _fa
+
             h = _fa.clamped_swiglu(gu, self.limit, memory_config=imc)
             ttnn.deallocate(gu)
         else:
@@ -668,10 +799,17 @@ class MegatronSwiGLU:
             u = ttnn.slice(gu, [0, 0, 0, self.i_loc], [1, 1, r, 2 * self.i_loc], memory_config=imc)
             ttnn.deallocate(gu)
             if self.limit is not None:
-                g2 = ttnn.clamp(g, max=self.limit, memory_config=imc); ttnn.deallocate(g); g = g2
-                u2 = ttnn.clamp(u, min=-self.limit, max=self.limit, memory_config=imc); ttnn.deallocate(u); u = u2
-            gs = ttnn.silu(g, memory_config=imc); ttnn.deallocate(g)
-            h = ttnn.multiply(gs, u, memory_config=imc); ttnn.deallocate(gs); ttnn.deallocate(u)
+                g2 = ttnn.clamp(g, max=self.limit, memory_config=imc)
+                ttnn.deallocate(g)
+                g = g2
+                u2 = ttnn.clamp(u, min=-self.limit, max=self.limit, memory_config=imc)
+                ttnn.deallocate(u)
+                u = u2
+            gs = ttnn.silu(g, memory_config=imc)
+            ttnn.deallocate(g)
+            h = ttnn.multiply(gs, u, memory_config=imc)
+            ttnn.deallocate(gs)
+            ttnn.deallocate(u)
         if rows is not None:
             h = ops.rows(h, rows)
         y_loc = local_linear(h, self.w_down, fid, mc=mc, residual=addend)
@@ -687,7 +825,6 @@ class MegatronSwiGLU:
 
 def register_sharded_gdn_conv_taps(dev, taps_dev: list, cw_ranks: list[torch.Tensor], C: int):
     """Populate gdn_conv._PACKED with a ShardTensorToMesh(dim=0) packed tap tensor for head-parallel TP4."""
-    import sys
     import ttnn
 
     _paths.ensure_kernels_on_path("gated_delta")
@@ -729,9 +866,16 @@ def register_sharded_gdn_conv_taps(dev, taps_dev: list, cw_ranks: list[torch.Ten
     gdn_conv._PACKED[key] = (taps_dev, None, packed, first)
 
 
-def register_sharded_gdn_fold_taps(dev, taps_dev: list, cw_ranks: list[torch.Tensor], H_loc: int, HV_loc: int, K: int = 128, V: int = 128):
+def register_sharded_gdn_fold_taps(
+    dev,
+    taps_dev: list,
+    cw_ranks: list[torch.Tensor],
+    H_loc: int,
+    HV_loc: int,
+    K: int = 128,
+    V: int = 128,
+):
     """Populate gdn_verify._FOLD_TAPS with a ShardTensorToMesh(dim=0) packed tap tensor for head-parallel TP4."""
-    import sys
     import ttnn
 
     _paths.ensure_kernels_on_path("gated_delta")
@@ -739,7 +883,9 @@ def register_sharded_gdn_fold_taps(dev, taps_dev: list, cw_ranks: list[torch.Ten
 
     kt, vt = K // TILE, V // TILE
     plans = [gdn_verify._fold_cores(dev, HV_loc, HV_loc // H_loc)]
-    if hasattr(gdn_verify, "_can_split_fold") and gdn_verify._can_split_fold(dev, HV_loc, HV_loc // H_loc, kt, vt):
+    if hasattr(gdn_verify, "_can_split_fold") and gdn_verify._can_split_fold(
+        dev, HV_loc, HV_loc // H_loc, kt, vt
+    ):
         plans.append(gdn_verify._fold_cores_split(dev, HV_loc))
     for plan in plans:
         chans = gdn_verify._fold_chans(plan, H_loc, HV_loc, kt, vt, (0, H_loc * kt, 2 * H_loc * kt))
@@ -774,7 +920,9 @@ def replicated_fl_router_matrix(dev, w: torch.Tensor, chips: int, *, fmt: str = 
     """Pack router w [E, H] (stock BF16 when STRATA_ROUTER_STOCK=1, else fast_linear) for FP32 decode logits in L1."""
     if os.environ.get("STRATA_ROUTER_STOCK", "0") == "1":
         import ttnn
+
         from tensix_runner import weights
+
         wt = w.to(torch.bfloat16).T.contiguous()
         return ttnn.as_tensor(
             wt,
@@ -785,33 +933,49 @@ def replicated_fl_router_matrix(dev, w: torch.Tensor, chips: int, *, fmt: str = 
             **rep_kw(dev, chips),
         )
     w_bf16 = w.to(torch.bfloat16).contiguous()
-    return _pack_fl_ranks(dev, [w_bf16], fmt=fmt, chips=chips, replicated=True, sharded_col=False, force=True)
+    return _pack_fl_ranks(
+        dev, [w_bf16], fmt=fmt, chips=chips, replicated=True, sharded_col=False, force=True
+    )
 
 
-def sharded_col_ranks(dev, w_ranks: list[torch.Tensor], fmt: str, chips: int, *, force_stock: bool = False):
+def sharded_col_ranks(
+    dev, w_ranks: list[torch.Tensor], fmt: str, chips: int, *, force_stock: bool = False
+):
     """Upload per-rank column-parallel weights [out_loc, in] (one per chip) cleanly."""
     import ttnn
+
     from tensix_runner import weights as tr_weights
+
     assert len(w_ranks) == max(chips, 1)
     if (not force_stock) and _use_fl():
-        flw = _pack_fl_ranks(dev, w_ranks, fmt, chips, replicated=(chips <= 1), sharded_col=(chips > 1))
+        flw = _pack_fl_ranks(
+            dev, w_ranks, fmt, chips, replicated=(chips <= 1), sharded_col=(chips > 1)
+        )
         if flw is not None:
             return flw
     if chips <= 1:
         from tensix_runner import ops
+
         return ops.matrix(dev, w_ranks[0], fmt, kernel=False)
     w_cat = torch.cat([wr.to(torch.bfloat16).T.contiguous() for wr in w_ranks], dim=-1).contiguous()
     return ttnn.as_tensor(
-        w_cat, dtype=tr_weights.dtype(fmt), layout=ttnn.TILE_LAYOUT,
-        device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        w_cat,
+        dtype=tr_weights.dtype(fmt),
+        layout=ttnn.TILE_LAYOUT,
+        device=dev,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
         mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=-1),
     )
 
 
-def sharded_row_ranks(dev, w_ranks: list[torch.Tensor], fmt: str, chips: int, *, force_stock: bool = False):
+def sharded_row_ranks(
+    dev, w_ranks: list[torch.Tensor], fmt: str, chips: int, *, force_stock: bool = False
+):
     """Upload per-rank row-parallel weights [out, in_loc] (one per chip) cleanly."""
     import ttnn
+
     from tensix_runner import weights as tr_weights
+
     assert len(w_ranks) == max(chips, 1)
     if (not force_stock) and _use_fl():
         flw = _pack_fl_ranks(dev, w_ranks, fmt, chips, replicated=(chips <= 1), sharded_col=False)
@@ -819,11 +983,15 @@ def sharded_row_ranks(dev, w_ranks: list[torch.Tensor], fmt: str, chips: int, *,
             return flw
     if chips <= 1:
         from tensix_runner import ops
+
         return ops.matrix(dev, w_ranks[0], fmt, kernel=False)
     w_cat = torch.cat([wr.to(torch.bfloat16).T.contiguous() for wr in w_ranks], dim=0).contiguous()
     return ttnn.as_tensor(
-        w_cat, dtype=tr_weights.dtype(fmt), layout=ttnn.TILE_LAYOUT,
-        device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        w_cat,
+        dtype=tr_weights.dtype(fmt),
+        layout=ttnn.TILE_LAYOUT,
+        device=dev,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
         mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=0),
     )
 
@@ -833,10 +1001,14 @@ def lm_head_fast_top1(h, w, chips: int, fidelity: str = "hifi2"):
     Returns (max16_dev [1,1,16,16] u32 per chip, v_loc). Use decode_local_max16_host() to pick global token ID!"""
     import ttnn
     from strata import bh_fast_aux as fa
+
     if isinstance(w, (_FLWeight, _DRWeight)):
         h_in = h
         dealloc_h = False
-        if math.prod(tuple(h.shape)[:-1]) == 1 and h.memory_config().buffer_type != ttnn.BufferType.L1:
+        if (
+            math.prod(tuple(h.shape)[:-1]) == 1
+            and h.memory_config().buffer_type != ttnn.BufferType.L1
+        ):
             h_in = ttnn.to_memory_config(h, ttnn.L1_MEMORY_CONFIG)
             dealloc_h = True
         y_loc = local_linear(h_in, w, fidelity, mc=ttnn.DRAM_MEMORY_CONFIG)
@@ -851,8 +1023,9 @@ def lm_head_fast_top1(h, w, chips: int, fidelity: str = "hifi2"):
 
 def decode_local_max16_host(max16_dev, v_loc: int, chips: int) -> int:
     """Read tiny 128 B/chip local_max16 output and return exact global argmax token ID."""
-    import ttnn
     import numpy as np
+    import ttnn
+
     if chips <= 1:
         arr = ttnn.to_torch(max16_dev).numpy().view(np.uint32).reshape(-1, 16)
         vals = arr[:, 0].view(np.float32)
@@ -875,14 +1048,21 @@ def decode_local_max16_host(max16_dev, v_loc: int, chips: int) -> int:
 
 def reduce_add_mesh(y_part, x_res, chips: int, *, memory_config=None):
     from strata import strata_moe as sm
+
     return sm.reduce_add_mesh(y_part, x_res, chips, memory_config=memory_config)
 
 
 def all_gather_mesh(y_part, chips: int, *, memory_config=None):
     from strata import strata_moe as sm
+
     return sm.all_gather_mesh(y_part, chips, memory_config=memory_config)
 
 
-def reduce_add_rmsnorm_mesh(y_part, x_res, w_norm, eps: float, chips: int, *, cores: int | None = None, memory_config=None):
+def reduce_add_rmsnorm_mesh(
+    y_part, x_res, w_norm, eps: float, chips: int, *, cores: int | None = None, memory_config=None
+):
     from strata import strata_moe as sm
-    return sm.reduce_add_rmsnorm_mesh(y_part, x_res, w_norm, eps, chips, cores=cores, memory_config=memory_config)
+
+    return sm.reduce_add_rmsnorm_mesh(
+        y_part, x_res, w_norm, eps, chips, cores=cores, memory_config=memory_config
+    )

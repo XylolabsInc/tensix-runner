@@ -166,6 +166,7 @@ def kernel_pack(ex, layer, c, banks):
 
 def _load_host_pack(cdir):
     import json
+
     import numpy as np
 
     host = json.loads((cdir / "meta.json").read_text())
@@ -176,6 +177,7 @@ def _load_host_pack(cdir):
 
 def _save_host_pack(cdir, host):
     import json
+
     import numpy as np
 
     cdir.mkdir(parents=True, exist_ok=True)
@@ -197,6 +199,7 @@ class ExpertBanks:
 
     def __init__(self, ex, layer, c, device):
         import ttnn
+
         from ..device import chips
 
         self.pack = None
@@ -227,13 +230,17 @@ class ExpertBanks:
                         if cdir is not None
                         else None
                     )
-                    if shard_dirs is not None and all((d / "meta.json").is_file() for d in shard_dirs):
+                    if shard_dirs is not None and all(
+                        (d / "meta.json").is_file() for d in shard_dirs
+                    ):
                         hosts = [_load_host_pack(d) for d in shard_dirs]
                     else:
                         gu_full = _bank(ex, layer, GU, c, up_first=True)
                         dn_full = _bank(ex, layer, DOWN, c, up_first=False)
                         i_full = c.expert_dim
-                        i_pad = ((i_full + n_chips * TILE - 1) // (n_chips * TILE)) * (n_chips * TILE)
+                        i_pad = ((i_full + n_chips * TILE - 1) // (n_chips * TILE)) * (
+                            n_chips * TILE
+                        )
                         if i_pad > i_full:
                             pad = i_pad - i_full
                             up_p = torch.nn.functional.pad(gu_full[:, :, :i_full], (0, pad))
@@ -646,7 +653,9 @@ class RoutedExperts:
             try:
                 from moe import moe8, router_fused
 
-                if hasattr(router_fused, "pack_router_splitk") and hasattr(router_fused, "moe_router_fused"):
+                if hasattr(router_fused, "pack_router_splitk") and hasattr(
+                    router_fused, "moe_router_fused"
+                ):
                     rb = moe8.resolve_banks(device)
                     if rb >= c.experts // TILE:
                         self.router_sk = router_fused.pack_router_splitk(
@@ -790,7 +799,11 @@ class RoutedExperts:
                     it = pack["I"] // TILE
                     kw_gu = max(v for v in (8, 4, 2, 1) if kt % v == 0)
                     kw_dn_env = int(os.environ.get("TENSIX_GEMMA4_KW_DN", "0") or 0)
-                    kw_dn = min(kw_dn_env, it) if kw_dn_env > 0 else next(v for v in (11, 8, 6, 4, 3, 2, 1) if it % v == 0)
+                    kw_dn = (
+                        min(kw_dn_env, it)
+                        if kw_dn_env > 0
+                        else next(v for v in (11, 8, 6, 4, 3, 2, 1) if it % v == 0)
+                    )
                     use_compact = os.environ.get("TENSIX_GEMMA4_MOE_COMPACT", "0") == "1"
                     g = worker_grid(self.device)
                     max_cpb = (g.x * g.y) // pack["banks"]
@@ -798,7 +811,11 @@ class RoutedExperts:
                     if cpb_env:
                         cpb = min(int(cpb_env), c.top_k, max_cpb)
                     else:
-                        cpb = min(8, c.top_k, max_cpb) if (g.x * g.y >= 100 and c.top_k >= 4) else pack["cpb"]
+                        cpb = (
+                            min(8, c.top_k, max_cpb)
+                            if (g.x * g.y >= 100 and c.top_k >= 4)
+                            else pack["cpb"]
+                        )
                     split_last = cpb == 2 and (c.top_k % 2 == 1)
                     ffid = "hifi3" if (fid == "hifi4" and int(pack.get("tb", 576)) == 576) else fid
                     h = mf.gate_up_fast(
@@ -817,7 +834,13 @@ class RoutedExperts:
                         compact=use_compact,
                         memory_config=ttnn.L1_MEMORY_CONFIG,
                     )
-                    use_dn_dense = bool(dense_out and ((getattr(self.banks, "mesh_tp", False) and not reduce) or not getattr(self.banks, "mesh_tp", False)))
+                    use_dn_dense = bool(
+                        dense_out
+                        and (
+                            (getattr(self.banks, "mesh_tp", False) and not reduce)
+                            or not getattr(self.banks, "mesh_tp", False)
+                        )
+                    )
                     out = mf.down_fast(
                         h,
                         pack,
@@ -887,8 +910,12 @@ class RoutedExperts:
 
             l1 = ttnn.L1_MEMORY_CONFIG
             shape = ttnn.Shape([1, 1, 1, c.top_k])
-            ids = ttnn.allocate_tensor_on_device(shape, ttnn.uint16, ttnn.TILE_LAYOUT, self.device, l1)
-            w = ttnn.allocate_tensor_on_device(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, l1)
+            ids = ttnn.allocate_tensor_on_device(
+                shape, ttnn.uint16, ttnn.TILE_LAYOUT, self.device, l1
+            )
+            w = ttnn.allocate_tensor_on_device(
+                shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, l1
+            )
             router_fused.moe_router_fused(
                 router_x,
                 self.router_sk,

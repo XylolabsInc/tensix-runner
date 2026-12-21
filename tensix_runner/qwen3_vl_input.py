@@ -122,15 +122,12 @@ def image_prompt(export, prompt, files, *, raw=False, thinking=False):
     """Render the export's template (or a raw wrapper) and expand its one image placeholder."""
     if export.model_type not in MODEL_TYPES:
         raise NotImplementedError(f"{export.model_type} does not support image input")
-    if (
-        export.model_type not in ("qwen3_vl", "qwen3_vl_text")
-        and (
-            not export.config.get("vision_config")
-            or export.config.get("language_model_only") is True
-            or (
-                hasattr(export, "weight_map")
-                and "model.visual.patch_embed.proj.weight" not in export.weight_map
-            )
+    if export.model_type not in ("qwen3_vl", "qwen3_vl_text") and (
+        not export.config.get("vision_config")
+        or export.config.get("language_model_only") is True
+        or (
+            hasattr(export, "weight_map")
+            and "model.visual.patch_embed.proj.weight" not in export.weight_map
         )
     ):
         raise NotImplementedError(f"{export.model_type} export has no vision tower")

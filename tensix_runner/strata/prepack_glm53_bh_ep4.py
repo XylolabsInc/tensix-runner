@@ -10,14 +10,15 @@ strata_moe.pack_layer_from_mixed_store(chips=4, H=4096, I=2048, E=288, dn_cpb=10
 from __future__ import annotations
 
 import argparse
-from . import paths as _paths
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
-from pathlib import Path
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
+
+from . import paths as _paths
 
 TILE = 32
 CODEC_SKIP = 255
@@ -53,7 +54,7 @@ def unbp_fast(buf: memoryview, n: int, codec: int) -> np.ndarray:
     out = out.reshape(n)
     if codec == 3:
         hi = np.unpackbits(np.frombuffer(buf[n_lo:], dtype=np.uint8), bitorder="little")
-        out |= (hi << 2)
+        out |= hi << 2
     return out
 
 
@@ -84,12 +85,19 @@ def pack_scales_u16_fast(sc_ng: np.ndarray) -> np.ndarray:
         ra = r1 - r0
         sub = s_gn[r0:r1].reshape(ra, bnc, 32).transpose(1, 0, 2)
         if ra <= 16:
-            pb = np.concatenate([sub[:, :, :16].reshape(bnc, -1), sub[:, :, 16:].reshape(bnc, -1)], axis=1)
+            pb = np.concatenate(
+                [sub[:, :, :16].reshape(bnc, -1), sub[:, :, 16:].reshape(bnc, -1)], axis=1
+            )
         else:
-            pb = np.concatenate([
-                sub[:, :16, :16].reshape(bnc, -1), sub[:, :16, 16:].reshape(bnc, -1),
-                sub[:, 16:, :16].reshape(bnc, -1), sub[:, 16:, 16:].reshape(bnc, -1),
-            ], axis=1)
+            pb = np.concatenate(
+                [
+                    sub[:, :16, :16].reshape(bnc, -1),
+                    sub[:, :16, 16:].reshape(bnc, -1),
+                    sub[:, 16:, :16].reshape(bnc, -1),
+                    sub[:, 16:, 16:].reshape(bnc, -1),
+                ],
+                axis=1,
+            )
         chunks.append(np.ascontiguousarray(pb).view(np.uint8).reshape(-1))
     return np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
 
@@ -117,14 +125,22 @@ def prepack_one_layer(mckp_json: Path, workers: int = 12) -> bool:
         codec = int(r["codec"])
         off = int(r["off"])
         l0, l1, l2, l3 = [int(x) for x in r["lens"]]
-        p0 = off; p1 = p0 + l0; p2 = p1 + l1; p3 = p2 + l2; p4 = p3 + l3
+        p0 = off
+        p1 = p0 + l0
+        p2 = p1 + l1
+        p3 = p2 + l2
+        p4 = p3 + l3
         q_gu = unbp_fast(mv[p0:p1], 2 * I * H, codec).reshape(2 * I, H)
         sc_gu = np.frombuffer(mv[p1:p2], dtype=np.uint16).reshape(2 * I, H // 64)
         q_dn = unbp_fast(mv[p2:p3], H * I, codec).reshape(H, I)
         sc_dn = np.frombuffer(mv[p3:p4], dtype=np.uint16).reshape(H, I // 64)
 
-        qi = np.stack([q_gu[:I].T.reshape(H, pairs, TILE), q_gu[I:].T.reshape(H, pairs, TILE)], axis=2).reshape(H, 2 * I)
-        si = np.stack([sc_gu[:I].reshape(pairs, TILE, -1), sc_gu[I:].reshape(pairs, TILE, -1)], axis=1).reshape(2 * I, -1)
+        qi = np.stack(
+            [q_gu[:I].T.reshape(H, pairs, TILE), q_gu[I:].T.reshape(H, pairs, TILE)], axis=2
+        ).reshape(H, 2 * I)
+        si = np.stack(
+            [sc_gu[:I].reshape(pairs, TILE, -1), sc_gu[I:].reshape(pairs, TILE, -1)], axis=1
+        ).reshape(2 * I, -1)
 
         gu_pb = []
         for b in range(BANKS):
@@ -157,38 +173,57 @@ def prepack_one_layer(mckp_json: Path, workers: int = 12) -> bool:
 
         for e, gu_pb, dn_pb in pool.map(_enc, local_e):
             for b, (codec, wb, sb, hb) in enumerate(gu_pb):
-                woff = gu_off[b]; wpad = _align64(wb.size)
+                woff = gu_off[b]
+                wpad = _align64(wb.size)
                 gu_chunks[b].append(wb if wpad == wb.size else np.pad(wb, (0, wpad - wb.size)))
                 gu_off[b] += wpad
-                soff = gu_off[b]; spad = _align64(sb.size)
+                soff = gu_off[b]
+                spad = _align64(sb.size)
                 gu_chunks[b].append(sb if spad == sb.size else np.pad(sb, (0, spad - sb.size)))
                 gu_off[b] += spad
                 hoff = 0
                 if hb is not None:
-                    hoff = gu_off[b]; hpad = _align64(hb.size)
+                    hoff = gu_off[b]
+                    hpad = _align64(hb.size)
                     gu_chunks[b].append(hb if hpad == hb.size else np.pad(hb, (0, hpad - hb.size)))
                     gu_off[b] += hpad
                 row = e * BANKS + b
-                gu_meta[row, 0] = codec; gu_meta[row, 1] = woff; gu_meta[row, 2] = soff; gu_meta[row, 3] = hoff
+                gu_meta[row, 0] = codec
+                gu_meta[row, 1] = woff
+                gu_meta[row, 2] = soff
+                gu_meta[row, 3] = hoff
 
             for b, (codec, wb, sb, hb) in enumerate(dn_pb):
-                woff = dn_off[b]; wpad = _align64(wb.size)
+                woff = dn_off[b]
+                wpad = _align64(wb.size)
                 dn_chunks[b].append(wb if wpad == wb.size else np.pad(wb, (0, wpad - wb.size)))
                 dn_off[b] += wpad
-                soff = dn_off[b]; spad = _align64(sb.size)
+                soff = dn_off[b]
+                spad = _align64(sb.size)
                 dn_chunks[b].append(sb if spad == sb.size else np.pad(sb, (0, spad - sb.size)))
                 dn_off[b] += spad
                 hoff = 0
                 if hb is not None:
-                    hoff = dn_off[b]; hpad = _align64(hb.size)
+                    hoff = dn_off[b]
+                    hpad = _align64(hb.size)
                     dn_chunks[b].append(hb if hpad == hb.size else np.pad(hb, (0, hpad - hb.size)))
                     dn_off[b] += hpad
                 row = e * BANKS + b
-                dn_meta[row, 0] = codec; dn_meta[row, 1] = woff; dn_meta[row, 2] = soff; dn_meta[row, 3] = hoff
+                dn_meta[row, 0] = codec
+                dn_meta[row, 1] = woff
+                dn_meta[row, 2] = soff
+                dn_meta[row, 3] = hoff
 
         gu_wrow = _align64(-(-max(gu_off) // GU_R))
         dn_wrow = _align64(-(-max(dn_off) // DN_R))
-        return gu_chunks, dn_chunks, gu_meta.view(np.uint8).reshape(E * BANKS, 64), dn_meta.view(np.uint8).reshape(E * BANKS, 64), gu_wrow, dn_wrow
+        return (
+            gu_chunks,
+            dn_chunks,
+            gu_meta.view(np.uint8).reshape(E * BANKS, 64),
+            dn_meta.view(np.uint8).reshape(E * BANKS, 64),
+            gu_wrow,
+            dn_wrow,
+        )
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         ranks = [_build_rank(r, pool) for r in range(CHIPS)]
@@ -207,36 +242,57 @@ def prepack_one_layer(mckp_json: Path, workers: int = 12) -> bool:
             flats.append(c.reshape(nrows, wrow))
         return np.ascontiguousarray(np.stack(flats, axis=1).reshape(nrows, BANKS * wrow))
 
-    gu_stack = np.ascontiguousarray(np.stack([_assemble(x[0], gu_bsize, GU_R, gu_wrow) for x in ranks], axis=0))
+    gu_stack = np.ascontiguousarray(
+        np.stack([_assemble(x[0], gu_bsize, GU_R, gu_wrow) for x in ranks], axis=0)
+    )
     gum_stack = np.ascontiguousarray(np.stack([x[2] for x in ranks], axis=0))
-    dn_stack = np.ascontiguousarray(np.stack([_assemble(x[1], dn_bsize, DN_R, dn_wrow) for x in ranks], axis=0))
+    dn_stack = np.ascontiguousarray(
+        np.stack([_assemble(x[1], dn_bsize, DN_R, dn_wrow) for x in ranks], axis=0)
+    )
     dnm_stack = np.ascontiguousarray(np.stack([x[3] for x in ranks], axis=0))
 
     tmp_bin = Path(f"{stem}.bh_ep4.bin.tmp")
     offsets = {}
     pos = 0
     with open(tmp_bin, "wb") as f:
-        for name, arr in [("gu", gu_stack), ("gu_meta", gum_stack), ("dn", dn_stack), ("dn_meta", dnm_stack)]:
+        for name, arr in [
+            ("gu", gu_stack),
+            ("gu_meta", gum_stack),
+            ("dn", dn_stack),
+            ("dn_meta", dnm_stack),
+        ]:
             b = memoryview(arr).cast("B")
             f.write(b)
             offsets[name] = {"off": pos, "nbytes": len(b), "shape": list(arr.shape)}
             pos += len(b)
     os.replace(tmp_bin, out_bin)
     meta = {
-        "H": H, "I": I, "E": E, "banks": BANKS, "chips": CHIPS,
-        "gu_r": GU_R, "dn_r": DN_R, "gu_wrow": gu_wrow, "dn_wrow": dn_wrow,
+        "H": H,
+        "I": I,
+        "E": E,
+        "banks": BANKS,
+        "chips": CHIPS,
+        "gu_r": GU_R,
+        "dn_r": DN_R,
+        "gu_wrow": gu_wrow,
+        "dn_wrow": dn_wrow,
         "tensors": offsets,
     }
     tmp_json = Path(f"{stem}.bh_ep4.json.tmp")
     tmp_json.write_text(json.dumps(meta, indent=2))
     os.replace(tmp_json, out_json)
-    print(f"[PREPACK EP4] {mckp_json.name} -> {out_bin.name} ({pos / 1e9:.2f} GB) in {time.perf_counter() - t0:.1f}s", flush=True)
+    print(
+        f"[PREPACK EP4] {mckp_json.name} -> {out_bin.name} ({pos / 1e9:.2f} GB) in {time.perf_counter() - t0:.1f}s",
+        flush=True,
+    )
     return True
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--experts-dir", default=str(Path(_paths.default_store_dir("glm53_store")) / "experts"))
+    ap.add_argument(
+        "--experts-dir", default=str(Path(_paths.default_store_dir("glm53_store")) / "experts")
+    )
     ap.add_argument("--workers", type=int, default=12)
     args = ap.parse_args()
 
@@ -246,7 +302,10 @@ def main():
     for jp in jsons:
         if prepack_one_layer(jp, workers=args.workers):
             done += 1
-    print(f"[PREPACK EP4 DONE] packed {done}/{len(jsons)} layers in {time.perf_counter() - t0:.1f}s", flush=True)
+    print(
+        f"[PREPACK EP4 DONE] packed {done}/{len(jsons)} layers in {time.perf_counter() - t0:.1f}s",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

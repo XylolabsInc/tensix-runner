@@ -167,4 +167,3 @@ def test_gdn_defaults_unquantized_in_proj_ab_to_bf16(monkeypatch):
     assert gdn.ab_fmt == "bf16"
     assert gdn.b_fmt == "bf16"
     assert ((v_heads, dim), "bf16") in seen_fmts
-

@@ -119,6 +119,7 @@ def _cache_dir(layer):
 
 def _load_tp_host(cdir):
     import json
+
     import numpy as np
 
     host = json.loads((cdir / "meta.json").read_text())
@@ -129,6 +130,7 @@ def _load_tp_host(cdir):
 
 def _save_tp_host(cdir, host):
     import json
+
     import numpy as np
 
     cdir.mkdir(parents=True, exist_ok=True)
@@ -241,7 +243,10 @@ def kernel_pack(ex, layer, c, device):
         banks = min(tiles, moe8.resolve_banks(device))
         try:
             kw_c = {
-                "cores_per_bank": min((int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 4), (tiles + banks - 1) // banks),
+                "cores_per_bank": min(
+                    (int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 4),
+                    (tiles + banks - 1) // banks,
+                ),
                 "banks": banks,
                 "kblock": kblock,
                 "gu_bias": gu_bias,
@@ -250,7 +255,7 @@ def kernel_pack(ex, layer, c, device):
             if fmt == "bfp8":
                 kw_c["dtype"] = dtype
             return moe8.pack_cached(device, cdir, **kw_c)
-        except Exception:
+        except Exception:  # noqa: BLE001
             cache_ok = False
     gu = torch.empty((c.experts, c.dim, 2 * c.intermediate), dtype=torch.bfloat16)
     down = torch.empty((c.experts, c.intermediate, c.dim), dtype=torch.bfloat16)
@@ -262,7 +267,13 @@ def kernel_pack(ex, layer, c, device):
         down[e] = down_slice[e]
     tiles = c.dim // TILE
     banks = min(tiles, __import__("moe.moe8", fromlist=["resolve_banks"]).resolve_banks(device))
-    kw = {"gu_bias": gu_bias, "kblock": kblock, "cores_per_bank": min((int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 4), (tiles + banks - 1) // banks)}
+    kw = {
+        "gu_bias": gu_bias,
+        "kblock": kblock,
+        "cores_per_bank": min(
+            (int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 4), (tiles + banks - 1) // banks
+        ),
+    }
     if fmt == "bfp8":
         kw["dtype"] = dtype
     if cache_ok and cdir is not None:
@@ -435,7 +446,12 @@ class Experts:
                 fused_activation=None,
                 mcast_in0=False,
             )
-            if (device is not None and nt_r >= 1 and nt_r <= 4 and os.environ.get("TENSIX_GPTOSS_FAST_ROUTER", "1") != "0")
+            if (
+                device is not None
+                and nt_r >= 1
+                and nt_r <= 4
+                and os.environ.get("TENSIX_GPTOSS_FAST_ROUTER", "1") != "0"
+            )
             else None
         )
         from ..device import chips
@@ -476,7 +492,9 @@ class Experts:
             self.down_bias = tile_tensor(device, bd.reshape(1, 1, c.experts, c.dim))
             self.down_bias_w = (
                 ops.matrix(device, bd.T.contiguous(), "bf16")
-                if kernels.fast_linear_mod() is not None and c.experts % TILE == 0 and c.dim % TILE == 0
+                if kernels.fast_linear_mod() is not None
+                and c.experts % TILE == 0
+                and c.dim % TILE == 0
                 else None
             )
             return
@@ -520,7 +538,11 @@ class Experts:
             memory_config=mc,
             compute_kernel_config=ops.compute_config("hifi4"),
         )
-        out = ttnn.add(y, self.router_bias, memory_config=mc) if (is_dec and self.router_pc is not None) else ttnn.add(y, self.router_bias)
+        out = (
+            ttnn.add(y, self.router_bias, memory_config=mc)
+            if (is_dec and self.router_pc is not None)
+            else ttnn.add(y, self.router_bias)
+        )
         ttnn.deallocate(y)
         return out
 
@@ -584,7 +606,9 @@ class Experts:
 
                     fid = "hifi4" if int(self.pack.get("tb", 576)) != 576 else "hifi3"
                     gu_groups = moe8.gu_groups(self.pack["I"] // TILE, self.pack["banks"])[0]
-                    want_gu_cpb = int(os.environ.get("TENSIX_MOE_GU_CPB", "") or 0) or (PICKS * gu_groups)
+                    want_gu_cpb = int(os.environ.get("TENSIX_MOE_GU_CPB", "") or 0) or (
+                        PICKS * gu_groups
+                    )
                     gu_cpb = moe8._clamp_cpb(x.device(), self.pack["banks"], want_gu_cpb)
                     h = moe_fast.gate_up_fast(
                         x,
@@ -601,7 +625,10 @@ class Experts:
                         memory_config=l1,
                     )
                     dn_ring = 2
-                    fuse_db = os.environ.get("TENSIX_MOE_FUSED_DB", "1") != "0" and self.down_bias is not None
+                    fuse_db = (
+                        os.environ.get("TENSIX_MOE_FUSED_DB", "1") != "0"
+                        and self.down_bias is not None
+                    )
                     mesh_tp = getattr(self, "mesh_tp", False)
                     use_r2n_moe = (
                         mesh_tp
@@ -612,7 +639,9 @@ class Experts:
                         and getattr(self, "mesh_chips", 0) == 2
                         and os.environ.get("TENSIX_TP2_FUSE_R2N", "1") != "0"
                     )
-                    use_dccl_moe = use_r2n_moe and os.environ.get("TENSIX_TP2_DENSE_CCL", "1") != "0"
+                    use_dccl_moe = (
+                        use_r2n_moe and os.environ.get("TENSIX_TP2_DENSE_CCL", "1") != "0"
+                    )
                     use_1c_dn_moe = (
                         not mesh_tp
                         and fuse_db
@@ -632,7 +661,9 @@ class Experts:
                         xrows=2,
                         fidelity=fid,
                         memory_config=l1,
-                        residual=(None if (mesh_tp or use_1c_dn_moe) else (residual if fuse_db else None)),
+                        residual=(
+                            None if (mesh_tp or use_1c_dn_moe) else (residual if fuse_db else None)
+                        ),
                         down_bias=self.down_bias if fuse_db else None,
                         scores=scores if fuse_db else None,
                         dense_out=(use_dccl_moe or use_1c_dn_moe),
@@ -660,7 +691,9 @@ class Experts:
                             from dense_reader import fast_rmsnorm as _frn
 
                             r2n_c = int(os.environ.get("TENSIX_R2N_CORES", "0") or 0) or None
-                            y_all = ttnn.all_gather(y, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
+                            y_all = ttnn.all_gather(
+                                y, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn)
+                            )
                             ttnn.deallocate(y)
                             x_new, h_next = _frn.reduce2_add_rmsnorm(
                                 y_all,
@@ -677,7 +710,13 @@ class Experts:
                             ttnn.deallocate(ids)
                             ttnn.deallocate(scores)
                             return x_new, h_next
-                        if fuse_db and residual is not None and next_norm is not None and next_eps is not None and getattr(self, "mesh_chips", 0) == 4:
+                        if (
+                            fuse_db
+                            and residual is not None
+                            and next_norm is not None
+                            and next_eps is not None
+                            and getattr(self, "mesh_chips", 0) == 4
+                        ):
                             x_new, h_next = ops.reduce_add_rmsnorm_fast(
                                 y, residual, next_norm, next_eps, mc=l1
                             )
@@ -728,7 +767,11 @@ class Experts:
                 ttnn.deallocate(coeffs)
                 ttnn.deallocate(y)
             else:
-                db_t = getattr(self, "down_bias_rep", self.down_bias) if getattr(self, "mesh_tp", False) else self.down_bias
+                db_t = (
+                    getattr(self, "down_bias_rep", self.down_bias)
+                    if getattr(self, "mesh_tp", False)
+                    else self.down_bias
+                )
                 bias_y = ops.linear(coeffs, db_t, mc=l1)
                 ttnn.deallocate(coeffs)
                 out = ttnn.add(y, bias_y, memory_config=l1)
@@ -777,9 +820,13 @@ class Experts:
                 and os.environ.get("TENSIX_MOE_FUSED_DB", "1") != "0"
                 and self.down_bias is not None
             ):
-                return self._kernel(x, None, True, residual=residual, next_norm=next_norm, next_eps=next_eps)
+                return self._kernel(
+                    x, None, True, residual=residual, next_norm=next_norm, next_eps=next_eps
+                )
             logits = self.logits(x)
-            out = self._kernel(x, logits, True, residual=residual, next_norm=next_norm, next_eps=next_eps)
+            out = self._kernel(
+                x, logits, True, residual=residual, next_norm=next_norm, next_eps=next_eps
+            )
             ttnn.deallocate(logits)
             return out
         ys = []

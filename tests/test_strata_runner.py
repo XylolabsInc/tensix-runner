@@ -39,21 +39,25 @@ def test_paths_respect_env_and_overrides(monkeypatch, tmp_path):
 
 def test_stage_specs_across_modes(tmp_path):
     for mod, n_layers in ((qwen38_runner, 48), (ling32_runner, 42), (glm53_runner, 45)):
-        tp4 = mod.build_stage_specs("tp4ep4", cache_dir=str(tmp_path), mgd_override="m1x4.textproto")
+        tp4 = mod.build_stage_specs(
+            "tp4ep4", cache_dir=str(tmp_path), mgd_override="m1x4.textproto"
+        )
         assert len(tp4) == 1
         assert tp4[0]["visible"] == "0,1,2,3"
         assert tp4[0]["layers"] == list(range(n_layers))
         assert tp4[0]["mgd"] == "m1x4.textproto"
         assert Path(tp4[0]["cache"]).parent == tmp_path
 
-        tp2 = mod.build_stage_specs("tp2pp2", cache_dir=str(tmp_path), mgd_override="m1x2.textproto")
+        tp2 = mod.build_stage_specs(
+            "tp2pp2", cache_dir=str(tmp_path), mgd_override="m1x2.textproto"
+        )
         assert len(tp2) == 2
         assert tp2[0]["layers"] + tp2[1]["layers"] == list(range(n_layers))
         assert tp2[0]["has_embed"] and tp2[1]["has_head"]
 
         pp4 = mod.build_stage_specs("pp4", cache_dir=str(tmp_path), mgd_override="m1x1.textproto")
         assert len(pp4) == 4
-        assert sum((s["layers"] for s in pp4), []) == list(range(n_layers))
+        assert [layer for s in pp4 for layer in s["layers"]] == list(range(n_layers))
         assert pp4[0]["has_embed"] and pp4[-1]["has_head"]
 
 
@@ -74,14 +78,24 @@ def test_strata_modules_have_no_hardcoded_tmp_paths():
     for mod in mods:
         txt = Path(mod.__file__).read_text(encoding="utf-8")
         assert '"/tmp/' not in txt and "'/tmp/" not in txt, mod.__name__
-        for placeholder in ("STRATA_ROOT", "STRATA_VENDOR_DIR", "STRATA_KERNELS_DIR", "TENSIX_ROOT"):
+        for placeholder in (
+            "STRATA_ROOT",
+            "STRATA_VENDOR_DIR",
+            "STRATA_KERNELS_DIR",
+            "TENSIX_ROOT",
+        ):
             assert placeholder not in txt, (mod.__name__, placeholder)
 
 
 def test_strata_round6_exports_and_prepack_signature():
     import inspect
 
-    for sym in ("reduce_add_mesh", "all_gather_mesh", "reduce_add_rmsnorm_mesh", "decode_local_max16_host"):
+    for sym in (
+        "reduce_add_mesh",
+        "all_gather_mesh",
+        "reduce_add_rmsnorm_mesh",
+        "decode_local_max16_host",
+    ):
         assert callable(getattr(bh_tp4_ops, sym)), sym
     assert hasattr(bh_kda_mla.BlackholeSinkhornMHC, "inject_reduce4")
     sig = inspect.signature(prepack_bfp4_bh_ep4.prepack_one)

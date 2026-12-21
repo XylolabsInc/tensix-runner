@@ -20,13 +20,13 @@ def kernels_root() -> str:
         root = getattr(_tr_kernels, "_root", None)
         if root:
             return str(root)
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     try:
         import strata as _strata_pkg
 
         return str(Path(_strata_pkg.__file__).resolve().parents[1])
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     sibling = Path(__file__).resolve().parents[3] / "tensix-kernels"
     return str(sibling)
@@ -52,8 +52,10 @@ def mesh_graph_descriptor_dir() -> str:
     try:
         import ttnn
 
-        return str(Path(ttnn.__file__).resolve().parent / "tt_metal" / "fabric" / "mesh_graph_descriptors")
-    except Exception:
+        return str(
+            Path(ttnn.__file__).resolve().parent / "tt_metal" / "fabric" / "mesh_graph_descriptors"
+        )
+    except Exception:  # noqa: BLE001
         return ""
 
 
@@ -75,8 +77,14 @@ def default_1x4_mgd(override: str | None = None) -> str:
 
 def default_cache_dir(name: str, cache_root: str | Path | None = None) -> str:
     """Per-stage TT-NN compile cache directory (override with `--cache-dir` or `TENSIX_STRATA_CACHE`)."""
-    base = Path(cache_root) if cache_root else Path(
-        os.environ.get("TENSIX_STRATA_CACHE", str(Path.home() / ".cache" / "tensix-runner" / "strata"))
+    base = (
+        Path(cache_root)
+        if cache_root
+        else Path(
+            os.environ.get(
+                "TENSIX_STRATA_CACHE", str(Path.home() / ".cache" / "tensix-runner" / "strata")
+            )
+        )
     )
     return str(base / name)
 

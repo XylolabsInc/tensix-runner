@@ -13,7 +13,7 @@ import textwrap
 
 import pytest
 
-import tensix_runner.models as models
+from tensix_runner import models
 
 
 def _model_classes():
@@ -50,9 +50,13 @@ def _self_assigned(cls):
     names = set()
     for klass in cls.__mro__[:-1]:
         for node in ast.walk(ast.parse(inspect.getsource(sys.modules[klass.__module__]))):
-            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
-                if isinstance(node.value, ast.Name) and node.value.id == "self":
-                    names.add(node.attr)
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.ctx, ast.Store)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "self"
+            ):
+                names.add(node.attr)
     return names
 
 

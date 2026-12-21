@@ -286,7 +286,11 @@ def check_matrices(ex, layers, ok, host, device):
                         record(f"layer {i} expert {expert} {kind} ({fmt})", ok(w, fmt))
             else:
                 record(f"layer {i} {proj} ({fmt})", ok(ex.get(name), fmt))
-        if device is not None and kernels.enabled() and ex.formats[i, EXPERT_GU] in ("bfp4", "bfp8"):
+        if (
+            device is not None
+            and kernels.enabled()
+            and ex.formats[i, EXPERT_GU] in ("bfp4", "bfp8")
+        ):
             from .gpt_oss_moe import kernel_pack
 
             kernel_pack(ex, i, c, device)
@@ -319,7 +323,11 @@ class GptOssLayer:
         self.q_fmt = ex.formats[i, "self_attn.q_proj"]
         self.o_fmt = ex.formats[i, "self_attn.o_proj"]
         use_sdpa_sink = False
-        if c.kv_heads > 1 and kernels.enabled() and os.environ.get("TENSIX_GPTOSS_SDPA_SINK", "1") != "0":
+        if (
+            c.kv_heads > 1
+            and kernels.enabled()
+            and os.environ.get("TENSIX_GPTOSS_SDPA_SINK", "1") != "0"
+        ):
             try:
                 from attention import sdpa_sink
 
@@ -343,11 +351,17 @@ class GptOssLayer:
         bqkv_parts = [get(f"self_attn.{n}_proj.bias") for n in "qkv"]
         if self.head_sharded:
             pc_w = [b.chunk(n_chips, dim=0) for b in qkv]
-            w_cat = torch.cat([torch.cat([p[r] for p in pc_w], dim=0) for r in range(n_chips)], dim=0)
+            w_cat = torch.cat(
+                [torch.cat([p[r] for p in pc_w], dim=0) for r in range(n_chips)], dim=0
+            )
             pc_b = [b.chunk(n_chips, dim=0) for b in bqkv_parts]
-            b_cat = torch.cat([torch.cat([p[r] for p in pc_b], dim=0) for r in range(n_chips)], dim=0)
+            b_cat = torch.cat(
+                [torch.cat([p[r] for p in pc_b], dim=0) for r in range(n_chips)], dim=0
+            )
             self.wqkv = ops.matrix(dev, w_cat, self.q_fmt)
-            self.wo = kernels.Weight(dev, get("self_attn.o_proj.weight"), self.o_fmt, interleaved=False, mesh_axis="row")
+            self.wo = kernels.Weight(
+                dev, get("self_attn.o_proj.weight"), self.o_fmt, interleaved=False, mesh_axis="row"
+            )
             self.bqkv = ttnn.as_tensor(
                 b_cat.reshape(1, 1, 1, -1).contiguous(),
                 dtype=ttnn.bfloat16,
@@ -392,7 +406,9 @@ class GptOssLayer:
             )
             self.sink = ttnn.multiply(s_t, 1 / self.scale)
         else:
-            self.sink = ttnn.multiply(tile_tensor(dev, sinks.reshape(1, c.heads, 1, 1)), 1 / self.scale)
+            self.sink = ttnn.multiply(
+                tile_tensor(dev, sinks.reshape(1, c.heads, 1, 1)), 1 / self.scale
+            )
         self.use_sdpa_sink = use_sdpa_sink
         self.grouped_decode = (c.kv_heads > 1) and not use_sdpa_sink
         self.use_grouped_k = False
@@ -425,7 +441,9 @@ class GptOssLayer:
                     cols_all = torch.zeros((n_chips * rows_t, TILE), dtype=torch.bfloat16)
                     for r in range(n_chips):
                         gg = r * self.local_kv_heads + g
-                        cols_all[r * rows_t : r * rows_t + gqa, 0] = sinks[gg * gqa : (gg + 1) * gqa]
+                        cols_all[r * rows_t : r * rows_t + gqa, 0] = sinks[
+                            gg * gqa : (gg + 1) * gqa
+                        ]
                     st = ttnn.as_tensor(
                         cols_all.contiguous(),
                         dtype=ttnn.bfloat16,
@@ -440,7 +458,9 @@ class GptOssLayer:
                     cols = torch.zeros(rows_t, TILE, dtype=torch.bfloat16)
                     cols[:gqa, 0] = sinks[g * gqa : (g + 1) * gqa]
                     self.decode_sinks.append(ttnn.multiply(tile_tensor(dev, cols), 1 / self.scale))
-            self.kvs = [PagedKV(dev, 1, c.head_dim, model.max_seq) for _ in range(self.local_kv_heads)]
+            self.kvs = [
+                PagedKV(dev, 1, c.head_dim, model.max_seq) for _ in range(self.local_kv_heads)
+            ]
             self._kv_table = self.kvs[0].table()
             self.kv = self.kvs[0]
         else:
@@ -472,7 +492,11 @@ class GptOssLayer:
         is_dec = rows_n == 1
         mc = ttnn.L1_MEMORY_CONFIG if is_dec else ttnn.DRAM_MEMORY_CONFIG
         h_given = h_in if h_in is not None else h_pre
-        h = h_given if h_given is not None else ops.rms_norm(x, self.attn_norm, self.model.cfg.eps, mc=mc)
+        h = (
+            h_given
+            if h_given is not None
+            else ops.rms_norm(x, self.attn_norm, self.model.cfg.eps, mc=mc)
+        )
         if getattr(self, "head_sharded", False):
             if is_dec and isinstance(self.wqkv, kernels.Weight):
                 out = self.wqkv(h, ops.fidelity_for(self.q_fmt), mc, residual=self.bqkv)
@@ -501,7 +525,6 @@ class GptOssLayer:
         """Rotate Q and K at their prompt positions and fill this layer's own cache."""
         import ttnn
 
-        c = self.model.cfg
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             self._qkv(x),
             num_heads=self.local_heads,
@@ -573,7 +596,7 @@ class GptOssLayer:
                 k_norm=False,
                 heads_per_core=hpc,
                 col_split=cs,
-                cache=dict(k=self.kv.k, v=self.kv.v, pos=cur, page_table=self.kv.table()),
+                cache={"k": self.kv.k, "v": self.kv.v, "pos": cur, "page_table": self.kv.table()},
                 memory_config=l1,
             )
             if qkv is not x:
@@ -585,7 +608,9 @@ class GptOssLayer:
             is_sliding = c.types[self.i] == "sliding_attention"
             req_splits = int(os.environ.get("TENSIX_GPTOSS_SDPA_SPLITS", "") or 0) or 12
             g_dev = worker_grid(q.device())
-            if isinstance(getattr(g_dev, "x", None), int) and isinstance(getattr(g_dev, "y", None), int):
+            if isinstance(getattr(g_dev, "x", None), int) and isinstance(
+                getattr(g_dev, "y", None), int
+            ):
                 full_splits = min(req_splits, max(1, (g_dev.x * g_dev.y) // lkv))
             else:
                 full_splits = req_splits
@@ -612,6 +637,7 @@ class GptOssLayer:
             use_grouped_k = getattr(self, "use_grouped_k", False)
             if use_grouped_k:
                 from attention import prep as attn_prep
+
                 cos_i = (
                     ops.rows(ttnn.sharded_to_interleaved(cos, l1), 1)
                     if cos.memory_config().is_sharded()
@@ -665,9 +691,14 @@ class GptOssLayer:
                 g_out_mc = mcs.get("group_sdpa_out", mcs["heads"])
                 outs = []
                 for g, kv in enumerate(self.kvs):
-                    qg_s = ttnn.slice(qkv, [0, 0, 0, g * q_grp], [1, 1, 1, (g + 1) * q_grp], memory_config=l1)
+                    qg_s = ttnn.slice(
+                        qkv, [0, 0, 0, g * q_grp], [1, 1, 1, (g + 1) * q_grp], memory_config=l1
+                    )
                     kg_s = ttnn.slice(
-                        qkv, [0, 0, 0, q_tot + g * hd], [1, 1, 1, q_tot + (g + 1) * hd], memory_config=l1
+                        qkv,
+                        [0, 0, 0, q_tot + g * hd],
+                        [1, 1, 1, q_tot + (g + 1) * hd],
+                        memory_config=l1,
                     )
                     vg_s = ttnn.slice(
                         qkv,
@@ -747,7 +778,12 @@ class GptOssLayer:
 
         mc = ttnn.L1_MEMORY_CONFIG if decode else ttnn.DRAM_MEMORY_CONFIG
         h = None
-        if decode and getattr(self, "head_sharded", False) and getattr(self, "bo_sh", None) is not None and isinstance(self.wo, kernels.Weight):
+        if (
+            decode
+            and getattr(self, "head_sharded", False)
+            and getattr(self, "bo_sh", None) is not None
+            and isinstance(self.wo, kernels.Weight)
+        ):
             n_ch = getattr(self.model, "n_chips", 1)
             use_r2n = (
                 n_ch == 2
@@ -755,7 +791,9 @@ class GptOssLayer:
                 and os.environ.get("TENSIX_TP2_FUSE_R2N", "1") != "0"
             )
             use_dccl = use_r2n and os.environ.get("TENSIX_TP2_DENSE_CCL", "1") != "0"
-            y_part = self.wo(o, ops.fidelity_for(self.o_fmt), mc, residual=self.bo_sh, dense_out=use_dccl)
+            y_part = self.wo(
+                o, ops.fidelity_for(self.o_fmt), mc, residual=self.bo_sh, dense_out=use_dccl
+            )
             ttnn.deallocate(o)
             if use_r2n:
                 from dense_reader import fast_rmsnorm as _frn
@@ -886,9 +924,36 @@ class GptOss(Qwen3):
         import ttnn
 
         mcs = self.decode_configs(users)
-        if users == 1 and kernels.enabled() and all(getattr(l, "use_grouped_k", False) or getattr(l, "use_sdpa_sink", False) for l in self.layers.values()):
-            cos = ops.rows(ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)), 1)
-            sin = ops.rows(ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.sin_rows, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)), 1)
+        if (
+            users == 1
+            and kernels.enabled()
+            and all(
+                getattr(l, "use_grouped_k", False) or getattr(l, "use_sdpa_sink", False)
+                for l in self.layers.values()
+            )
+        ):
+            cos = ops.rows(
+                ttnn.unsqueeze_to_4D(
+                    ttnn.embedding(
+                        idx,
+                        self.rope.cos_rows,
+                        layout=ttnn.TILE_LAYOUT,
+                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                    )
+                ),
+                1,
+            )
+            sin = ops.rows(
+                ttnn.unsqueeze_to_4D(
+                    ttnn.embedding(
+                        idx,
+                        self.rope.sin_rows,
+                        layout=ttnn.TILE_LAYOUT,
+                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                    )
+                ),
+                1,
+            )
         else:
             cos, sin, *scale = self.rope.decode(idx, mcs["heads"])
             assert not scale
@@ -963,16 +1028,35 @@ class GptOss(Qwen3):
             ttnn.deallocate(x)
             x = x_l1
             mcs = self.decode_configs(1)
-            if all(getattr(l, "use_grouped_k", False) or getattr(l, "use_sdpa_sink", False) for l in self.layers.values()):
-                cos = ops.rows(ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT, memory_config=l1)), 1)
-                sin = ops.rows(ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.sin_rows, layout=ttnn.TILE_LAYOUT, memory_config=l1)), 1)
+            if all(
+                getattr(l, "use_grouped_k", False) or getattr(l, "use_sdpa_sink", False)
+                for l in self.layers.values()
+            ):
+                cos = ops.rows(
+                    ttnn.unsqueeze_to_4D(
+                        ttnn.embedding(
+                            idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT, memory_config=l1
+                        )
+                    ),
+                    1,
+                )
+                sin = ops.rows(
+                    ttnn.unsqueeze_to_4D(
+                        ttnn.embedding(
+                            idx, self.rope.sin_rows, layout=ttnn.TILE_LAYOUT, memory_config=l1
+                        )
+                    ),
+                    1,
+                )
             else:
                 cos, sin, *scale = self.rope.decode(idx, mcs["heads"])
                 assert not scale
             ids_l = sorted(self.layers)
             h = ops.rms_norm(x, self.layers[ids_l[0]].attn_norm, self.cfg.eps, mc=l1)
             for k, i in enumerate(ids_l):
-                next_w = self.layers[ids_l[k + 1]].attn_norm if k + 1 < len(ids_l) else self.final_norm
+                next_w = (
+                    self.layers[ids_l[k + 1]].attn_norm if k + 1 < len(ids_l) else self.final_norm
+                )
                 res = self.layers[i].decode(x, cos, sin, cur, mcs, h_in=h, next_norm=next_w)
                 ttnn.deallocate(x)
                 ttnn.deallocate(h)
@@ -1019,9 +1103,11 @@ class GptOss(Qwen3):
             import warnings
 
             want_rescore = os.environ.get("TENSIX_GPTOSS_FAST_HEAD_RESCORE", "1") != "0"
-            for use_rescore in ((True, False) if want_rescore else (False,)):
+            for use_rescore in (True, False) if want_rescore else (False,):
                 try:
-                    return None, kernels.FastHead(self.device, w, None, fmt=fmt, rescore=use_rescore)
+                    return None, kernels.FastHead(
+                        self.device, w, None, fmt=fmt, rescore=use_rescore
+                    )
                 except (ImportError, ValueError, RuntimeError, TypeError, MemoryError) as exc:
                     warnings.warn(
                         f"gpt_oss: FastHead(rescore={use_rescore}) failed ({exc}); falling back",

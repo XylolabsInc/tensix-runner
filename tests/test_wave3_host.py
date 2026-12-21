@@ -20,7 +20,11 @@ def test_gpt_oss_grouped_decode_sinks_per_kv_head(monkeypatch):
     monkeypatch.setitem(sys.modules, "ttnn", tt)
     monkeypatch.setattr(ops, "matrix", lambda dev, w, fmt: (w, fmt))
     monkeypatch.setattr(ops, "norm_weight", lambda dev, w: w)
-    monkeypatch.setattr(gpt_oss, "PagedKV", lambda dev, kh, hd, ms: SimpleNamespace(kv_heads=kh, table=lambda: "tbl"))
+    monkeypatch.setattr(
+        gpt_oss,
+        "PagedKV",
+        lambda dev, kh, hd, ms: SimpleNamespace(kv_heads=kh, table=lambda: "tbl"),
+    )
     monkeypatch.setattr(gpt_oss, "Experts", MagicMock())
 
     tc = {
@@ -56,10 +60,14 @@ def test_gpt_oss_grouped_decode_sinks_per_kv_head(monkeypatch):
     sinks[31], sinks[32] = 2.0, -2.0
     ex = SimpleNamespace(
         prefix="model.",
-        get=lambda name: sinks if name.endswith(".sinks") else torch.zeros(32, dtype=torch.bfloat16),
+        get=lambda name: (
+            sinks if name.endswith(".sinks") else torch.zeros(32, dtype=torch.bfloat16)
+        ),
         formats={(0, f"self_attn.{p}_proj"): "bfp8" for p in "qkvo"},
     )
-    model = SimpleNamespace(cfg=c, export=ex, device=None, max_seq=160, expert_programs=(None, None))
+    model = SimpleNamespace(
+        cfg=c, export=ex, device=None, max_seq=160, expert_programs=(None, None)
+    )
     layer = gpt_oss.GptOssLayer(model, 0)
     assert layer.grouped_decode is True
     assert len(layer.kvs) == 8 and all(kv.kv_heads == 1 for kv in layer.kvs)
@@ -82,7 +90,10 @@ def test_speech_stack_traced_step_and_release(monkeypatch):
         clone=lambda x: x.clone(),
         copy=lambda src, dst: (events.append("copy"), dst.copy_(src)),
         to_device=lambda h, dev: h.clone(),
-        copy_host_to_device_tensor=lambda h, d: (events.append(("h2d", int(h.flatten()[0]))), d.copy_(h)),
+        copy_host_to_device_tensor=lambda h, d: (
+            events.append(("h2d", int(h.flatten()[0]))),
+            d.copy_(h),
+        ),
         synchronize_device=lambda dev: events.append("sync"),
         begin_trace_capture=lambda dev, cq_id=0: (events.append("begin_trace"), 77)[1],
         end_trace_capture=lambda dev, tid, cq_id=0: events.append(("end_trace", tid)),
@@ -159,7 +170,7 @@ def test_qwen3_tts_traced_residuals_uses_step_positions_0_to_15(monkeypatch):
     gen.heads = [lambda y, j=j: torch.full_like(y, j + 1) for j in range(15)]
     gen.sampler = SimpleNamespace(pick=lambda h: h)
 
-    codes, frame = gen.residuals(hidden, torch.zeros(1, 1, 1, 1))
+    codes, _frame = gen.residuals(hidden, torch.zeros(1, 1, 1, 1))
     assert codes.flatten().tolist() == list(range(16))
     assert [p for p, _ in seen] == list(range(16))
     assert seen[0] == (0, 6.0) and seen[1] == (1, 20.0)
@@ -194,7 +205,9 @@ def test_minicpm5_moe_fast_residual_and_fast_head(monkeypatch):
             return x + 1
 
     fw = FakeWeight()
-    out_r = minicpm5_moe.router_logits(torch.zeros(1, 1, 1, 32), fw, SimpleNamespace(experts=160, dim=2048))
+    out_r = minicpm5_moe.router_logits(
+        torch.zeros(1, 1, 1, 32), fw, SimpleNamespace(experts=160, dim=2048)
+    )
     assert float(out_r.sum()) == 32.0
     assert called_w == [("hifi4", "DRAM", True)]
 
@@ -226,7 +239,11 @@ def test_minicpm5_moe_fast_residual_and_fast_head(monkeypatch):
     dn_call = next(c for c in calls if isinstance(c, tuple) and c[0] == "dn_fast")
     assert gu_call[1] == 16 and gu_call[2]["cpb"] == 8 and gu_call[2]["compact"] is True
     assert gu_call[2]["fidelity"] == "hifi3" and gu_call[2]["memory_config"] == "L1"
-    assert dn_call[1] == 16 and dn_call[2]["fidelity"] == "hifi3" and dn_call[2]["memory_config"] == "DRAM"
+    assert (
+        dn_call[1] == 16
+        and dn_call[2]["fidelity"] == "hifi3"
+        and dn_call[2]["memory_config"] == "DRAM"
+    )
 
     # 4. SparseMLP.__call__ forwards residual= into self.shared
     smlp = object.__new__(minicpm5_moe.SparseMLP)
@@ -263,7 +280,10 @@ def test_whisper_per_window_trace_capture_replay_and_release(monkeypatch):
         ROW_MAJOR_LAYOUT="RM",
         from_torch=lambda t, **kw: t.clone(),
         to_device=lambda h, dev: h.clone(),
-        copy_host_to_device_tensor=lambda h, d: (events.append(("h2d", int(h.flatten()[0]))), d.copy_(h)),
+        copy_host_to_device_tensor=lambda h, d: (
+            events.append(("h2d", int(h.flatten()[0]))),
+            d.copy_(h),
+        ),
         begin_trace_capture=lambda dev, cq_id=0: (events.append("begin_trace"), 42)[1],
         end_trace_capture=lambda dev, tid, cq_id=0: events.append(("end_trace", tid)),
         execute_trace=lambda dev, tid, cq_id=0, blocking=False: events.append(("exec_trace", tid)),
@@ -340,7 +360,10 @@ def test_flung_denoise_block_per_block_trace_and_rope_cache(monkeypatch):
         zeros_like=lambda x: torch.zeros_like(x),
         allocate_tensor_on_device=lambda shape, *a, **kw: torch.zeros(shape, dtype=torch.bfloat16),
         copy=lambda src, dst: (events.append("copy"), dst.copy_(src)),
-        copy_host_to_device_tensor=lambda h, d: (events.append(("h2d", int(h.flatten()[0]))), d.copy_(h)),
+        copy_host_to_device_tensor=lambda h, d: (
+            events.append(("h2d", int(h.flatten()[0]))),
+            d.copy_(h),
+        ),
         add=lambda a, b: a + b,
         subtract=lambda a, b: a - b,
         multiply=lambda a, b: a * b,
@@ -373,8 +396,12 @@ def test_flung_denoise_block_per_block_trace_and_rope_cache(monkeypatch):
     m._alloc_kv_works = lambda caches, n: ({0: ("k", "v")}, 0)
     rope_calls = []
     m._rope_device_tables = lambda pos: (rope_calls.append(len(pos)), ("cos", "sin"))[1]
-    m.clean_state_from_ids = lambda ids: torch.zeros((1, 1, flung.BLOCK_SIZE, 32), dtype=torch.bfloat16)
-    m._clean_estimate_device = lambda lg, temp, tp: torch.zeros((1, 1, flung.BLOCK_SIZE, 32), dtype=torch.bfloat16)
+    m.clean_state_from_ids = lambda ids: torch.zeros(
+        (1, 1, flung.BLOCK_SIZE, 32), dtype=torch.bfloat16
+    )
+    m._clean_estimate_device = lambda lg, temp, tp: torch.zeros(
+        (1, 1, flung.BLOCK_SIZE, 32), dtype=torch.bfloat16
+    )
 
     fwd_calls = []
 

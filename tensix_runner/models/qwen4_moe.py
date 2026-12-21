@@ -825,7 +825,9 @@ def probe_optional_kernels() -> OptionalKernels:
 # --- DRAM planning ------------------------------------------------------------------------------
 
 
-def check_dram_budget(ex, c: Config, layers, head, max_seq, dev_info, view, *, use_int2_ple: bool, n_chips: int = 1):
+def check_dram_budget(
+    ex, c: Config, layers, head, max_seq, dev_info, view, *, use_int2_ple: bool, n_chips: int = 1
+):
     """Estimate DRAM bytes per bank and fail cleanly before uploading weights if tight."""
     banks = dev_info.dram_banks
     h, hc = c.dim, c.hc_count * c.dim
@@ -1096,7 +1098,9 @@ class HyperConnection:
                     self.mega_router = None
 
         self.mega_k = mega
-        self.mega_supports_dense_branch = "branch_ranks" in inspect.signature(mega.mhc_mega_op).parameters
+        self.mega_supports_dense_branch = (
+            "branch_ranks" in inspect.signature(mega.mhc_mega_op).parameters
+        )
         self.mega_banks, self.mega_cpb = b, cpb
 
     def decode_mega(
@@ -1477,7 +1481,7 @@ class Qwen4GatedAttention(qwen35.GatedAttention):
         # Keep exact BF16 KV cache via qwen35.GatedAttention (which already uses fused
         # attention_prep + gated_join); attn_prep_kv stores BFP8 KV.
         can_fuse = (
-            False
+            False  # noqa: SIM223
             and apkv is not None
             and len(set(fmts)) == 1
             and 1 <= c.heads <= TILE
@@ -1827,7 +1831,9 @@ class Qwen4SparseMLP:
                         self.shared_folded = True
         self.can_use_pre_routed = True
 
-    def _run_pack_decode(self, x, pack, ids, w, k_run: int, *, reduce: bool = True, dense_branch: bool = False):
+    def _run_pack_decode(
+        self, x, pack, ids, w, k_run: int, *, reduce: bool = True, dense_branch: bool = False
+    ):
         import ttnn
 
         moe8 = self.model.moe_kernels[1]
@@ -2006,7 +2012,9 @@ class Qwen4SparseMLP:
                 ttnn.deallocate(sh_h)
                 ttnn.deallocate(routed_p)
                 if use_dccl:
-                    y_all = ttnn.all_gather(y_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
+                    y_all = ttnn.all_gather(
+                        y_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn)
+                    )
                     ttnn.deallocate(y_part)
                     out = frn.reduce2_unpack(y_all, kt=down_dec.n // TILE, memory_config=l1)
                     ttnn.deallocate(y_all)
@@ -2044,7 +2052,9 @@ class Qwen4SparseMLP:
         l1 = ttnn.L1_MEMORY_CONFIG
         routed = self._run_pack_decode(x, self.base_mlp.pack, ids, w, m.k)
         sh_h = self.base_mlp._shared_glu(x)
-        shared = ops.linear(sh_h, self.base_mlp.down, ops.fidelity_for(self.base_mlp.shared_glu_fmt), l1)
+        shared = ops.linear(
+            sh_h, self.base_mlp.down, ops.fidelity_for(self.base_mlp.shared_glu_fmt), l1
+        )
         ttnn.deallocate(sh_h)
         scaled = ttnn.multiply(shared, gate, memory_config=l1)
         ttnn.deallocate(shared)
@@ -2336,7 +2346,11 @@ class PleLayer:
             ple_meta = (self.multipliers, self.vocab_sizes, self.offsets)
             cache_bin = os.environ.get("TENSIX_PLE_CACHE")
             expected_bytes = ceil(tinfo["total_rows"] / PLE_PAGE_ROWS) * PLE_PAGE_BYTES
-            if cache_bin and Path(cache_bin).is_file() and Path(cache_bin).stat().st_size == expected_bytes:
+            if (
+                cache_bin
+                and Path(cache_bin).is_file()
+                and Path(cache_bin).stat().st_size == expected_bytes
+            ):
                 raw = torch.from_file(
                     cache_bin, shared=False, size=expected_bytes // 4, dtype=torch.int32
                 ).reshape(-1, PLE_PAGE_WORDS)
@@ -3183,10 +3197,20 @@ class Qwen4Moe:
             for i in self.layers
         ):
             cos = ttnn.unsqueeze_to_4D(
-                ttnn.embedding(idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
+                ttnn.embedding(
+                    idx,
+                    self.rope.cos_rows,
+                    layout=ttnn.TILE_LAYOUT,
+                    memory_config=ttnn.L1_MEMORY_CONFIG,
+                )
             )
             sin = ttnn.unsqueeze_to_4D(
-                ttnn.embedding(idx, self.rope.sin_rows, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
+                ttnn.embedding(
+                    idx,
+                    self.rope.sin_rows,
+                    layout=ttnn.TILE_LAYOUT,
+                    memory_config=ttnn.L1_MEMORY_CONFIG,
+                )
             )
         else:
             cos, sin = self.rope.decode(idx, self.mcs["rope"])
@@ -3266,7 +3290,9 @@ class Qwen4Moe:
         ids = self.ids([token])
         cur, idx = self.position(pos)
         use_dev_ple = any(
-            l.ple is not None and l.ple.ple_table_k is not None and l.ple.ple_table_k.meta is not None
+            l.ple is not None
+            and l.ple.ple_table_k is not None
+            and l.ple.ple_table_k.meta is not None
             for l in self.layers.values()
         )
         top = self._decode_step(ids, cur, idx, token=None if use_dev_ple else token)
