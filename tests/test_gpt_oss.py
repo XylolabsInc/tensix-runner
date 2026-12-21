@@ -669,7 +669,8 @@ def test_sink_window_and_cached_decode(device, monkeypatch):
             one = moe.tile_tensor(device, fused[:, :, p : p + 1])
             y = model.check_decode(i, one, 0, p)
             # Decode over a single visible key (p 0) is off by up to 2.4% on BH and WH ttsim for
-            # sinks near 1.7; prefill and later decode positions stay within 0.8%.
+            # sinks near 1.7: with 8 query heads a call, TT-NN's decode uses half tiles and the
+            # approximate exponential (docs/models.md, note 4). Prefill and later positions: < 0.8%.
             got = ttnn.to_torch(y).reshape(c.heads, c.head_dim)[:, 0].float()
             compare(got, p, rtol=0.03 if p == 0 else 0.02)
         zeros = torch.zeros_like(fused[:, :, :32])
