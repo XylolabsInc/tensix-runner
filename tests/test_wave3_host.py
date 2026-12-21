@@ -175,7 +175,7 @@ def test_minicpm5_moe_fast_residual_and_fast_head(monkeypatch):
     tt = SimpleNamespace(
         DRAM_MEMORY_CONFIG="DRAM",
         L1_MEMORY_CONFIG="L1",
-        add=lambda a, b: a + b,
+        add=lambda a, b, **kw: (calls.append(("add", kw)), a + b)[1],
         deallocate=lambda t: calls.append("dealloc"),
     )
     monkeypatch.setitem(sys.modules, "ttnn", tt)
@@ -230,14 +230,26 @@ def test_minicpm5_moe_fast_residual_and_fast_head(monkeypatch):
 
     # 4. SparseMLP.__call__ forwards residual= into self.shared
     smlp = object.__new__(minicpm5_moe.SparseMLP)
-    smlp._routed = lambda blk: blk + 2.0
+    smlp._routed = lambda blk, *, mc: (calls.append(("route", mc)), blk + 2.0)[1]
     seen_res = []
-    smlp.shared = lambda x, residual=None: (seen_res.append(residual), x + residual)[1]
+
+    def shared(x, *, residual, mc):
+        seen_res.append(residual)
+        calls.append(("shared", mc))
+        return x + residual
+
+    smlp.shared = shared
     monkeypatch.setattr(ops, "rows", lambda t, n: t)
     res_t = torch.full((1, 1, 1, 32), 5.0)
     out_s = smlp(torch.ones(1, 1, 1, 32), residual=res_t)
     assert seen_res == [res_t]
     assert torch.equal(out_s, torch.full((1, 1, 1, 32), 9.0))
+    assert ("route", None) in calls and ("shared", None) in calls
+    calls.clear()
+    out_l1 = smlp(torch.ones_like(res_t), residual=res_t, mc="L1")
+    assert ("route", "L1") in calls and ("shared", "L1") in calls
+    assert ("add", {"memory_config": "L1"}) in calls
+    assert torch.equal(out_l1, out_s)
 
 
 def test_whisper_per_window_trace_capture_replay_and_release(monkeypatch):
