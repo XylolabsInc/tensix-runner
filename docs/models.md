@@ -37,7 +37,7 @@ All model families supported by `tensix-runner` across Blackhole, Wormhole, and 
 | MiniCPM5 MoE | MiniCPM5-15B-A2.5B (BFP8; BFP4 experts run on layers 0 and 1) | Blackhole, Wormhole | full model on Blackhole, layers (0, 1) on Wormhole |
 | Granite | granite-3.3-8b-instruct (BFP8) | Blackhole | layers |
 | Ministral 3 | Ministral-3-14B-Instruct-2512 (text BFP4) | Blackhole | layers (0, 39) |
-| gpt-oss | gpt-oss-20b (BFP4) | Blackhole | layers (0, 1) |
+| gpt-oss | gpt-oss-20b (BFP4) | Blackhole | layers (0, 1); see note 4 |
 | Nemotron-H | NVIDIA-Nemotron-3-Nano-30B-A3B (BFP4) | Blackhole | layers |
 | Nemotron-H | NVIDIA-Nemotron-3-Nano-4B (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
 | Maxwell MoE | Maxwell-V1-Flash (BFP4 experts) | Blackhole | full model: greedy 8 equal on a Blackhole chip; context up to 2048 |
@@ -75,6 +75,7 @@ Notes on the table:
 1. On Wormhole ttsim, one token of a 208-token document drifts in text layers 10-21 (PCC 0.964). The cause is not known.
 2. On ttsim at 256x256 with 2 steps, the latent PCC is 0.9997 and the RGB PSNR is 43.4 dB against the CPU reference. On a reduced bundle the worker and `image` give identical pixels. On Blackhole silicon, 256x256 runs, and at 1024x1024 the VAE matches its reference at every stage, but the image has a PSNR of 24.8 dB to BF16, below this case's 27.7 dB bar (0.5 dB under the 28.2 dB the same BFP8 weights reach on the host). The gap comes from the DiT latent.
 3. The reduced-copy run reaches an RGBA PSNR of 49.7 dB against the reference. On Blackhole silicon 256x256 reaches an RGBA PSNR of 36.6 dB against the CPU reference. Larger sizes share Z-Image's VAE, which matches its reference at every stage at 1024x1024.
+4. gpt-oss decode with attention sinks runs through TT-NN's `paged_scaled_dot_product_attention_decode` (fp32 accumulation, `math_approx_mode` off). In `tests/test_gpt_oss.py::test_sink_window_and_cached_decode` (64 heads, sinks from -2 to 2, one visible key at position 0), it weights that key 1.2 to 2.4% lower than an fp32 softmax over [sink, q.k] on both Blackhole and Wormhole ttsim (mean -1.36%, every head low). Prefill on the same sinks is within ±0.51% with no bias, and decode with 32 or more visible keys is within 0.72%. The error does not come from the sink formula: an unscaled, twice-scaled or missing sink would be off by tens of percent. The test allows 3% at that one step and 2% elsewhere.
 
 ## Experimental loaders
 
