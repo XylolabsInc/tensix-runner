@@ -18,7 +18,7 @@ from .. import kernels, ops
 from ..device import info, worker_grid
 from ..export import EXPERT_DOWN, EXPERT_GU, FORMATS, ExportError
 from ..kv import PagedKV
-from ..rope import inv_freq
+from ..rope import yarn_inv_freq
 from .gpt_oss_moe import Experts, expert_matrices, expert_programs, tile_tensor
 from .qwen3 import TILE, Config, Qwen3
 
@@ -130,18 +130,15 @@ class GptOssConfig(Config):
 
     def inv_freq(self):
         """Blend the original and interpolated frequencies across the fractional YaRN ramp."""
-
-        def correction(beta):
-            rotations = self.original / (math.tau * beta)
-            return self.head_dim * math.log(rotations) / (2 * math.log(self.theta))
-
-        lo = max(0, correction(self.fast))
-        hi = min(self.head_dim - 1, correction(self.slow))
-        pairs = torch.arange(self.head_dim // 2, dtype=torch.float32)
-        original_weight = 1 - ((pairs - lo) / (hi - lo or 0.001)).clamp(0, 1)
-        original = inv_freq(self.head_dim, self.theta)
-        interpolated = inv_freq(self.head_dim, self.theta, factor=self.factor)
-        return interpolated * (1 - original_weight) + original * original_weight
+        return yarn_inv_freq(
+            self.head_dim,
+            self.theta,
+            self.factor,
+            self.original,
+            self.fast,
+            self.slow,
+            truncate=False,
+        )
 
     def validate(self, ex, layers, head):
         """Check manifest declarations and safetensors headers without reading tensor payloads."""

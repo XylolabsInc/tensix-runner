@@ -57,6 +57,30 @@ def inv_freq(head_dim, theta, rotary_dim=None, *, factor=1.0, factors=None):
     return 1.0 / (factor * periods)
 
 
+def yarn_gain(factor, mscale=1.0):
+    """YaRN's cos and sin scale for a context stretched by factor (1 when it is not stretched)."""
+    return 1.0 if factor <= 1 else 0.1 * mscale * math.log(factor) + 1.0
+
+
+def yarn_inv_freq(head_dim, theta, factor, original, beta_fast=32, beta_slow=1, *, truncate=True):
+    """HF's YaRN inverse frequencies: the interpolated (factor) and original ones, blended over the
+    pairs between beta_fast and beta_slow rotations in the original context. truncate rounds the
+    ends of that range outward, as transformers does by default."""
+
+    def correction(rotations):
+        return head_dim * math.log(original / (rotations * 2 * math.pi)) / (2 * math.log(theta))
+
+    lo, hi = correction(beta_fast), correction(beta_slow)
+    if truncate:
+        lo, hi = math.floor(lo), math.ceil(hi)
+    lo, hi = max(lo, 0), min(hi, head_dim - 1)
+    if lo == hi:
+        hi += 0.001
+    ramp = ((torch.arange(head_dim // 2, dtype=torch.float32) - lo) / (hi - lo)).clamp(0, 1)
+    keep = 1 - ramp
+    return inv_freq(head_dim, theta, factor=factor) * (1 - keep) + inv_freq(head_dim, theta) * keep
+
+
 def tables(head_dim, max_seq, theta, inv=None, *, gain=1.0):
     """Float32 cos and sin [max_seq, head_dim] in HF's layout from the given or default inverse
     frequencies. Apply the model's attention gain before rounding the tables for the device."""

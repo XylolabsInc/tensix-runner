@@ -382,9 +382,42 @@ def _nanbeige_reference(export, layers=None):
     return from_export(cls, export, str(export.root), config=cfg, dtype=torch.float32)
 
 
+def _aion_reference(export, overrides=None, layers=None):
+    """The modeling code the export ships beside config.json (trust_remote_code), float32 on the
+    CPU; for a layer check, the decoder through the last checked layer."""
+    from transformers import AutoConfig, AutoModelForCausalLM
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+    root = str(export.root)
+    cfg = AutoConfig.from_pretrained(root, trust_remote_code=True, local_files_only=True)
+    for key, value in (overrides or {}).items():
+        setattr(cfg, key, value)
+    if layers:
+        depth = max(layers) + 1
+        cfg.num_hidden_layers = depth
+        cfg.layer_types = list(cfg.layer_types[:depth])
+    cfg._attn_implementation = "eager"
+    if getattr(export, "records", None) is None:
+        return AutoModelForCausalLM.from_pretrained(
+            root,
+            config=cfg,
+            trust_remote_code=True,
+            local_files_only=True,
+            dtype=torch.float32,
+            attn_implementation="eager",
+        )
+    cls_ref = (getattr(cfg, "auto_map", None) or {}).get("AutoModelForCausalLM")
+    if not cls_ref:
+        raise NotImplementedError("aion_instruct: a packed export needs auto_map's model class")
+    cls = get_class_from_dynamic_module(cls_ref, root, local_files_only=True)
+    return from_export(cls, export, root, config=cfg, dtype=torch.float32)
+
+
 def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
     """The export in transformers, float32 on the CPU; overrides: text config values to change."""
     model_type = getattr(export, "model_type", None)
+    if model_type == "aion_instruct":
+        return _aion_reference(export, overrides, layers)
     if model_type == "maxwell_moe":
         if overrides:
             raise NotImplementedError("maxwell_moe: reference overrides")
