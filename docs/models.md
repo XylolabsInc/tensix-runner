@@ -42,6 +42,7 @@ All model families supported by `tensix-runner` across Blackhole, Wormhole, and 
 | Nemotron-H | NVIDIA-Nemotron-3-Nano-4B (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
 | Maxwell MoE | Maxwell-V1-Flash (BFP4 experts) | Blackhole | full model: greedy 8 equal on a Blackhole chip; context up to 2048 |
 | Hunyuan dense | Hy-MT3-7B (BFP4) | Blackhole | layers |
+| Aion Instruct | Aion-1.0-Instruct-2.3B (BFP4) | Blackhole, Wormhole | layers (0, 2) |
 | Chronos-3 | chronos-3-tiny (BFP4) | Blackhole | layers |
 | Chronos-3 | chronos-3-tiny (BFP8) | Blackhole | layers |
 | Chronos-3 | chronos-3-mini (BFP4) | Blackhole | layers |
@@ -89,6 +90,10 @@ Text-only support is experimental. It accepts BFP4 and BFP8 exports, decodes gre
 ### LFM3
 
 LFM3-1.7B and LFM3-Omni-2B text paths run eager decode in `run` and `chat`. LFM2 checkpoints (`model_type` `lfm2`, such as KV1-1.2B) use the same loader with full attention only, no sliding window, sandwich norms or attention gate. KV1's trained 2-bit KV cache is not modeled; its export sets `kv1_enabled` to false, so the reference and the device both keep BF16 keys and values. LFM2, LFM3, MiniCPM5 MoE, GigaChat4, and GLM-4.6V sample on device (`--temperature`, `--top-k`, `--seed`, `--top-p` except LFM2 and LFM3, and `--do-sample` for `generation_config.json` defaults); LFM2 and LFM3 also apply the checkpoint's repetition penalty. LFM3 `pcc` needs Transformers 5.25.0 or later; LFM2 `pcc` uses Transformers' native `Lfm2ForCausalLM`. Both compare the mixer and the full layer.
+
+### Aion Instruct
+
+Aion-1.0-Instruct-2.3B mixes sliding-window and full-attention layers, each kind with its own RoPE (YaRN on the full layers). Its `pcc` reference is the export's own `modeling_aion_instruct.py` in float32 (`trust_remote_code`), so run it only on exports you trust. Speculative decoding and MTP are not supported.
 
 ### FLUNG-8B
 

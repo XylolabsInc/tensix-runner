@@ -65,6 +65,7 @@ FAMILIES = {
     "muse_glimmer_text": "muse_glimmer",
     "mixtral": "mixtral",
     "kormo": "kormo",
+    "aion_instruct": "aion",
 }
 
 
@@ -85,6 +86,7 @@ def check_modes(export, *, trace=False, speculative=False):
         "inkling2_loop",
         "inkling2_loop_text",
         "kormo",
+        "aion_instruct",
     ):
         raise NotImplementedError(f"{export.model_type}: speculative decode and MTP")
     if (trace or speculative) and getattr(export, "model_type", None) == "chronos3":
@@ -310,4 +312,8 @@ def load(export, device, **kw):
         from .inkling2_loop import Inkling2Loop
 
         return Inkling2Loop(export, device, **kw)
+    if family == "aion":
+        from .aion import AionInstruct
+
+        return AionInstruct(export, device, **kw)
     raise AssertionError(mt)
