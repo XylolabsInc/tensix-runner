@@ -38,6 +38,7 @@ All model families supported by `tensix-runner` across Blackhole, Wormhole, and 
 | Granite | granite-3.3-8b-instruct (BFP8) | Blackhole | layers |
 | Ministral 3 | Ministral-3-14B-Instruct-2512 (text BFP4) | Blackhole | layers (0, 39) |
 | gpt-oss | gpt-oss-20b (BFP4) | Blackhole | layers (0, 1); see note 4 |
+| flint | flint (BFP4) | Blackhole, Wormhole | layers (0, 2, 5) on Blackhole, layers (0, 2) on Wormhole |
 | Nemotron-H | NVIDIA-Nemotron-3-Nano-30B-A3B (BFP4) | Blackhole | layers |
 | Nemotron-H | NVIDIA-Nemotron-3-Nano-4B (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
 | Maxwell MoE | Maxwell-V1-Flash (BFP4 experts) | Blackhole | full model: greedy 8 equal on a Blackhole chip; context up to 2048 |
@@ -100,6 +101,10 @@ Aion-1.0-Instruct-2.3B mixes sliding-window and full-attention layers, each kind
 ### FLUNG-8B
 
 FLUNG-8B denoises 128-token blocks, so `pcc --greedy N` runs N denoising steps of its first reply block instead. Transformers runs the export's own model and sampler in float32, the device runs the same steps on the recorded inputs, and each step's argmax at the 128 positions (counting ties within one bfloat16 step) and logits PCC are compared. With `--greedy 64`, the device sampler's committed block is compared as well, passing when the block matches and every step's logits PCC meets `--bar`. Because this imports the export's own Python (`FlungModel` and `generation_flung.py`, like `trust_remote_code`), run it only on exports you trust.
+
+### flint
+
+flint's routed experts run on the stock TT-NN path (`ttnn.sparse_matmul` a tile of rows at a time), and decode attends one KV group at a time, each group with its own one-head cache and sink column. On ttsim, layers 0 (full attention, dense MLP), 2 (sliding window, MoE) and 5 (full attention, MoE) of the BFP4 export reach PCC 0.9999 or better on Blackhole in prefill and decode with `--max-seq 64`, layers 0 and 2 reach 0.999 or better on Wormhole, and every token chooses transformers' experts (`--routes`). These runs stay inside the 513-position window; a synthetic export checks prefill and decode past its window. The whole BFP4 export plans to 22.4 GiB of DRAM at `--max-seq 4224` (21.7 GiB of weights), inside one 32 GB Blackhole chip. Trace, `--kernels` and speculative decoding are refused.
 
 ### MiniMax-H3-Image
 

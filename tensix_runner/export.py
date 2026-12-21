@@ -573,6 +573,11 @@ class Export:
                             self.glm4v_projections[key] = info
         if not out:
             raise ExportError(f"{self.root}: quant4.json lists no layers")
+        if self.model_type == "flint":
+            from .models.flint import expert_formats
+
+            # one declaration for every expert's gate and up, one for every down
+            out = expert_formats(out, self.text_config)
         if self.is_qwen35_moe or self.is_qwen4_moe:
             for field in ("online_signs", "online_block"):
                 if self.manifest.get(field):

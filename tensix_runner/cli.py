@@ -993,9 +993,9 @@ def cmd_pcc(a):
             raise NotImplementedError("Qwen3-VL does not support sliding text attention")
         _check_layers(ex, layers)
         if getattr(a, "routes", False) and (
-            ex.model_type not in ("minicpm5_moe", "hy_v3") or not layers
+            ex.model_type not in ("minicpm5_moe", "hy_v3", "flint") or not layers
         ):
-            raise SystemExit("--routes requires a MiniCPM5 MoE or HY-V3 export and --layers")
+            raise SystemExit("--routes requires a MiniCPM5 MoE, HY-V3 or flint export and --layers")
         if a.window and ex.model_type == "hunyuan_v1_dense":
             raise NotImplementedError("Hunyuan does not support a sliding window")
         if a.window and getattr(ex, "is_qwen4_moe", False):
@@ -1100,7 +1100,12 @@ def cmd_pcc(a):
             bad += [k for k, (r, _) in res.items() if not math.isfinite(r) or r < a.bar]
         elif layers:
             if getattr(a, "routes", False):
-                sparse = [i for i in layers if model.cfg.types[i] == "sparse"]
+                is_sparse = getattr(model.cfg, "is_sparse", None)
+                sparse = [
+                    i
+                    for i in layers
+                    if (is_sparse(i) if is_sparse else model.cfg.types[i] == "sparse")
+                ]
                 routes = pcc.check_routes(
                     model, tokens, a.prefill, sparse, lambda s: print(s, flush=True)
                 )
@@ -1959,7 +1964,7 @@ def main(argv=None):
     p.add_argument(
         "--routes",
         action="store_true",
-        help="MiniCPM5 MoE or HY-V3 --layers: each sparse layer's chosen experts for every token "
+        help="MiniCPM5 MoE, HY-V3 or flint --layers: each sparse layer's chosen experts for every token "
         "against transformers' router on the same inputs",
     )
     p.add_argument("--device-id", type=int, default=0, help="device index")

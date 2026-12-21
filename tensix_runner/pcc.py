@@ -254,6 +254,57 @@ def _kormo_reference(export, overrides=None, layers=None):
     return model.eval()
 
 
+def _flint_reference(export, overrides=None, layers=None):
+    """transformers' FlintForCausalLM in FP32 with eager attention and experts, through the last
+    checked layer, from the export's tensors as transformers converts the checkpoint: each
+    layer's experts stacked, gate before up, into gate_up_proj [E, 2I, dim] and down_proj
+    [E, dim, I], and softmax_offset as the sinks. Only the decoder through that layer, the final
+    norm and the head are read."""
+    from transformers import AutoConfig, FlintForCausalLM
+    from transformers.models.flint.modeling_flint import FlintRotaryEmbedding
+
+    from .models.flint import Config, sink_name
+
+    cfg = AutoConfig.from_pretrained(str(export.root), local_files_only=True)
+    for k, v in (overrides or {}).items():
+        setattr(cfg, k, v)
+    if layers:
+        depth = max(layers) + 1
+        cfg.num_hidden_layers = depth
+        cfg.layer_types = list(cfg.layer_types[:depth])
+    Config({**export.text_config, **(overrides or {})})  # what the runner refuses, refused here
+    cfg._attn_implementation = "eager"
+    cfg._experts_implementation = "eager"
+    with torch.device("meta"):
+        model = FlintForCausalLM(cfg)
+    model.model.rotary_emb = FlintRotaryEmbedding(cfg)
+    experts = cfg.num_experts
+    state = {}
+    for key, param in model.state_dict().items():
+        if key == "lm_head.weight":
+            state[key] = export.get(export.head_name).float()
+            continue
+        stem, _, leaf = key.rpartition(".")
+        if leaf == "sinks":
+            state[key] = export.get(sink_name(export, int(key.split(".")[2]))).float()
+            continue
+        if stem.endswith(".mlp.experts") and leaf in ("gate_up_proj", "down_proj"):
+            out = torch.empty(param.shape, dtype=torch.float32)
+            base = export.prefix + stem.removeprefix("model.")
+            for e in range(experts):
+                if leaf == "gate_up_proj":
+                    gate = export.get(f"{base}.{e}.gate_proj.weight")
+                    out[e, : gate.shape[0]] = gate
+                    out[e, gate.shape[0] :] = export.get(f"{base}.{e}.up_proj.weight")
+                else:
+                    out[e] = export.get(f"{base}.{e}.down_proj.weight")
+            state[key] = out
+            continue
+        state[key] = export.get(export.prefix + key.removeprefix("model.")).float()
+    model.load_state_dict(state, strict=True, assign=True)
+    return model.eval()
+
+
 def _glm4v_text_reference(export, overrides, layers):
     """Load the native text decoder and head in BF16 to exercise GLM4V's RMSNorm cast."""
     from transformers.models.glm4v.configuration_glm4v import Glm4vTextConfig
@@ -436,6 +487,8 @@ def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
         return _lfm2_reference(export, overrides, layers)
     if model_type == "kormo":
         return _kormo_reference(export, overrides, layers)
+    if model_type == "flint":
+        return _flint_reference(export, overrides, layers)
     if model_type == "gigachat4":
         from .models.gigachat4_pcc import load_reference
 
@@ -702,6 +755,7 @@ def reference(export, tokens, layers, overrides=None, *, mixers=None, attention=
             "muse_glimmer",
             "muse_glimmer_text",
             "kormo",
+            "flint",
         ):
             m.model(input_ids=torch.tensor([tokens]), use_cache=False)
         else:
