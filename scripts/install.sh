@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 #
-# install.sh [--ttsim bh|wh] [--venv DIR]: a Python 3.12 virtual environment with tensix-runner, ttnn 0.83.0
-# (Linux x86_64 only) and torch for the CPU, then SFPI 7.96.0 unpacked into ttnn's runtime directory (the ttnn
+# install.sh [--ttsim bh|wh] [--venv DIR]: a Python 3.12 virtual environment from uv.lock with tensix-runner,
+# ttnn 0.83.0 (Linux x86_64 only) and torch for the CPU, then SFPI 7.96.0 unpacked into ttnn's runtime directory (the ttnn
 # wheel does not ship it). With --ttsim, also
 # Tenstorrent's simulator for Blackhole (bh) or Wormhole (wh) under ./ttsim/<arch>/, with the SoC descriptor it
 # reads beside it. Then `source scripts/ttsim.sh bh` (or wh) before running anything on the simulator.
@@ -27,16 +27,14 @@ if [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
 	echo "install.sh: ttnn 0.83.0 ships wheels for Linux x86_64 only" >&2
 	exit 1
 fi
-if command -v uv >/dev/null; then
-	[ -x "$venv/bin/python" ] || uv venv --python 3.12 "$venv"  # uv refuses an existing environment
-	pip=(uv pip install --python "$venv/bin/python")
-else
-	python3.12 -m venv "$venv"
-	pip=("$venv/bin/python" -m pip install)
+if ! command -v uv >/dev/null; then
+	echo "install.sh: needs uv (https://docs.astral.sh/uv/) to install the versions uv.lock pins" >&2
+	exit 1
 fi
-# torch for the CPU first, from its own index only (so no other package resolves there), then the rest from PyPI
-"${pip[@]}" torch --index-url https://download.pytorch.org/whl/cpu
-"${pip[@]}" -e ".[ttnn,ref,test]"
+# Every package at the version uv.lock pins (torch and torchvision from PyTorch's CPU index, the
+# rest from PyPI), with tensix-runner itself editable. --locked fails if pyproject.toml and uv.lock
+# disagree. The sync is exact: it removes packages uv.lock does not list from an existing $venv.
+UV_PROJECT_ENVIRONMENT="$venv" uv sync --locked --python 3.12 --extra ttnn --extra ref --extra test
 rt=$("$venv/bin/python" -c 'import os, ttnn; print(os.path.join(os.path.dirname(ttnn.__file__), "runtime"))')
 tmp=$(mktemp -d)
 stage=

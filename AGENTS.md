@@ -55,8 +55,9 @@ Without ttnn, `pytest` runs the host tests and skips the rest.
   notices. Nothing you can't publish under Apache-2.0.
 - **Claims match what ran.** Say what ran where: ttsim (which simulator) or a named card. Never
   write a speed or accuracy figure that nobody measured.
-- **Pinned stack.** ttnn 0.83.0, Python 3.12, ttsim v1.16.0, SFPI 7.96.0. Changing a pin means
-  rerunning the device tests on it.
+- **Pinned stack.** ttnn 0.83.0, Python 3.12, ttsim v1.16.0, SFPI 7.96.0, and every other package
+  at its `uv.lock` version (update it with `uv lock`). Changing a pin means rerunning the device
+  tests on it.
 
 ## Style
 

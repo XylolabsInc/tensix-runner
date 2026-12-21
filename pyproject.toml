@@ -22,7 +22,8 @@ classifiers = [
 dependencies = [
   "torch>=2.6",
   "safetensors>=0.5",
-  "tokenizers>=0.21",
+  # tokenizers 1.0 removes Tokenizer.encode, decode and token_to_id, which the runner calls
+  "tokenizers>=0.23,<1.0",
   "huggingface_hub>=0.30",
   "jinja2>=3.1",
   "numpy",
@@ -45,6 +46,22 @@ packages = ["tensix_runner"]
 
 [tool.hatch.build.targets.sdist]
 include = ["tensix_runner", "scripts", "tests", "tools/zimage", "README.md", "LICENSE", "NOTICE"]
+
+[tool.uv]
+# uv.lock resolves for the one platform install.sh supports (ttnn 0.83.0's wheels)
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.12'"]
+# ttnn 0.83.0 needs numpy<2 and chronos-forecasting 3.0.0 numpy>=2: one environment holds one of them
+conflicts = [[{ extra = "ttnn" }, { extra = "forecast-ref" }]]
+
+# torch and torchvision for the CPU, from PyTorch's index only; everything else from PyPI
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

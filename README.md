@@ -81,9 +81,7 @@ Install the host-only environment from `main` (tag v0.1.3 still pins ttnn 0.81.1
 
 ```sh
 git clone https://github.com/XylolabsInc/tensix-runner.git && cd tensix-runner
-uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu
-uv pip install --python .venv/bin/python -e ".[test]" safetensors==0.8.0 tokenizers==0.23.3 huggingface_hub==2.8.0 jinja2==3.1.6 numpy==2.5.5 pillow==13.0.0 pytest==9.2.0
+uv sync --locked --python 3.12 --extra test   # the versions uv.lock pins; torch from PyTorch's CPU index
 source .venv/bin/activate
 ```
 
@@ -100,7 +98,7 @@ tensix-runner check exports/Qwen3-0.6B-Tenstorrent-Tensix/bfp4-packed --host --l
 Needs the device (or ttsim). These steps install and import ttnn:
 
 ```sh
-scripts/install.sh                 # .venv with tensix-runner, ttnn 0.83.0, torch (CPU), transformers, pytest, SFPI 7.96.0
+scripts/install.sh                 # .venv from uv.lock: tensix-runner, ttnn 0.83.0, torch (CPU), transformers, pytest; SFPI 7.96.0
 source .venv/bin/activate
 tensix-runner info                 # prints "ttnn 0.83.0: " and what the device reports
 tensix-runner download Qwen3-4B-Tenstorrent-Tensix --variant bfp4-mlp-packed
