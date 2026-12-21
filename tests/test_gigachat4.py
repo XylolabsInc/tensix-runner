@@ -687,3 +687,129 @@ def test_streamed_generation_keeps_layer_state(device, monkeypatch, tmp_path):
             got, got_logits = continuation(streamed, prompt)
             assert got == want
             torch.testing.assert_close(got_logits, want_logits, rtol=0, atol=0)
+
+
+def test_eager_gdn_rotates_original_rows_and_reseeds(monkeypatch):
+    from tensix_runner.models.gigachat4 import GigaDeltaNet
+
+    gdn = object.__new__(GigaDeltaNet)
+    gdn.model = SimpleNamespace(cfg=SimpleNamespace(conv=4))
+    gdn.conv_dim = 32
+    gdn.conv_state = [torch.zeros(1, 1, 1, 32, dtype=torch.bfloat16) for _ in range(3)]
+    gdn._convolve = lambda window: torch.cat(window, dim=2)
+    inputs = [torch.full_like(gdn.conv_state[0], i) for i in range(1, 10)]
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace())
+    for i, row in enumerate(inputs):
+        out = gdn._conv_decode(row)
+        assert out[0, 0, :, 0].tolist() == [max(0, j) for j in range(i - 2, i + 2)]
+        assert gdn.conv_state[-1] is row
+    tt = SimpleNamespace(
+        TILE_LAYOUT=0,
+        zeros_like=torch.zeros_like,
+        to_layout=lambda x, layout: x,
+        slice=lambda x, lo, hi: x[:, :, lo[2] : hi[2]],
+        copy=lambda x, dest: dest.copy_(x),
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    gdn._seed_history(torch.full_like(inputs[0], 42), 1)
+    assert gdn._conv_decode(inputs[0])[0, 0, :, 0].tolist() == [0, 0, 42, 1]
+
+
+@pytest.mark.parametrize("planned", [False, True])
+def test_gated_residual_bf16_order_and_placement(monkeypatch, planned):
+    from tensix_runner.models import gigachat4 as g
+
+    mem = []
+    tt = SimpleNamespace(
+        L1_MEMORY_CONFIG="l1",
+        DRAM_MEMORY_CONFIG="dram",
+        float32=torch.float32,
+        bfloat16=torch.bfloat16,
+    )
+
+    def placed(fn):
+        def execute(*args, memory_config):
+            mem.append(memory_config)
+            return fn(*args)
+
+        return execute
+
+    tt.typecast = placed(lambda x, dt: x.to(dt))
+    tt.add, tt.multiply = placed(torch.add), placed(torch.mul)
+    tt.sigmoid, tt.silu = placed(torch.sigmoid), placed(torch.nn.functional.silu)
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    monkeypatch.setattr(g, "decode_planned", lambda: planned)
+    monkeypatch.setattr(g.ops, "rows", lambda x, n: x)
+    monkeypatch.setattr(g.ops, "rms_norm", lambda x, w, eps, mc: mem.append((eps, mc)) or x)
+    monkeypatch.setattr(g.ops, "linear", lambda x, w, mc: mem.append(mc) or (x * w))
+    norm = object.__new__(g.GatedNorm)
+    norm.weight, norm.eps, norm.scale, norm.up, norm.down = None, 3e-6, 1.6875, 0.75, 1.25
+    layer = object.__new__(g.Layer)
+    layer.post_attn = layer.pre_mlp = layer.post_mlp = norm
+    layer.mlp = lambda x: x
+    x = torch.linspace(-3, 3, 256, dtype=torch.bfloat16).reshape(1, 1, 1, -1)
+    y = x.flip(-1) * 0.3125
+
+    def ref(t):
+        gate = (torch.nn.functional.silu(t * norm.up) * norm.down).float().sigmoid().bfloat16()
+        return (t * norm.scale) * gate
+
+    residual = x + ref(y)
+    assert torch.equal(layer.finish(x, y, 1), residual + ref(ref(residual)))
+    mc = "l1" if planned else "dram"
+    assert set(mem) == {mc, (norm.eps, mc)} and mem.count((norm.eps, mc)) == 3
+
+
+@pytest.mark.parametrize("rows,valid", [(1, 1), (32, 32), (32, 17), (64, 33)])
+def test_sparse_chunks_preserve_route_mask_and_expert_order(monkeypatch, rows, valid):
+    from tensix_runner.models import gigachat4_moe as g
+
+    layer = object.__new__(g.MoE)
+    layer.cfg = SimpleNamespace(experts=4, dim=32, expert=32, limit=0)
+    layer.compute = layer.up_plan = layer.down_plan = None
+    layer.ids = torch.arange(4).float().reshape(1, 1, 1, 4)
+    layer.gate, layer.up, layer.down = 1, 2, 3
+    layer.shared = torch.zeros_like
+    layer.route = lambda t: (ids[:, :, : t.shape[2]], scores[:, :, : t.shape[2]])
+    x = torch.ones(1, 1, rows, 32, dtype=torch.bfloat16)
+    ids = torch.tensor([3, 1]).expand(1, 1, 32, 2)
+    scores = torch.tensor([0.125, 0.875]).expand(1, 1, 32, 2)
+    slices = []
+
+    def project(t, w, sparsity, **kw):
+        assert sparsity.flatten().tolist() == [0, 1, 0, 1]
+        return (torch.arange(1, 5).bfloat16().reshape(1, 4, 1, 1) * w).expand(1, 4, 32, 32)
+
+    def cut(t, lo, hi):
+        slices.append((lo, hi))
+        return t[tuple(slice(a, b) for a, b in zip(lo, hi, strict=True))]
+
+    def resize(t, n):
+        return torch.nn.functional.pad(t, (0, 0, 0, n - t.shape[-2]))
+
+    tt = SimpleNamespace(
+        transpose=torch.transpose,
+        typecast=lambda t, dt: t.to(dt),
+        float32=torch.float32,
+        bfloat16=torch.bfloat16,
+        eq=lambda a, b: (a == b).float(),
+        sum=torch.sum,
+        max=torch.amax,
+        to_layout=lambda t, _: t,
+        ROW_MAJOR_LAYOUT=0,
+        sparse_matmul=project,
+        slice=cut,
+        silu=torch.nn.functional.silu,
+        multiply=lambda a, b, **kw: a * b,
+        reshape=torch.reshape,
+        permute=torch.permute,
+        concat=torch.cat,
+        add=torch.add,
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    monkeypatch.setattr(g.ops, "rows", resize)
+    result = layer(x, valid)
+    assert torch.equal(result[:, :, :valid], torch.full_like(x[:, :, :valid], 6.75))
+    assert not result[:, :, valid:].count_nonzero()
+    if valid == rows:
+        assert len(slices) == (1 if rows == 1 else 0)

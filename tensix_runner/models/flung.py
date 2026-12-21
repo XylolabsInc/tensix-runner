@@ -16,7 +16,7 @@ import torch
 import torch.nn.functional as F
 
 from .. import kernels, ops
-from ..device import info
+from ..device import decode_planned, info, planned_decode, prepare_decode, worker_grid
 from ..export import ExportError
 
 TILE = 32
@@ -345,7 +345,10 @@ class FlungBlockDevice:
         p = f"blocks.{i}."
         fmts = model.tensor_formats
 
-        use_fast = os.environ.get("TENSIX_FLUNG_FAST_LINEAR", "0") == "1"
+        use_fast = (
+            os.environ.get("TENSIX_FLUNG_FAST_LINEAR", "0") == "1"
+            and kernels.fast_linear_mod() is not None
+        )
 
         def mat(suffix, *, allow_fast=True):
             name = p + suffix + ".weight"
@@ -370,7 +373,7 @@ class FlungBlockDevice:
         self.q_norm = ops.norm_weight(dev, ex.get(p + "attn.norm.query_norm.scale"))
         self.k_norm = ops.norm_weight(dev, ex.get(p + "attn.norm.key_norm.scale"))
 
-    def _ln_mod(self, x, scale_p1, shift):
+    def _ln_mod(self, x, scale_p1, shift, mc):
         import ttnn
 
         if int(scale_p1.shape[-2]) == 1 and int(shift.shape[-2]) == 1:
@@ -380,25 +383,26 @@ class FlungBlockDevice:
                 weight=scale_p1,
                 bias=shift,
                 compute_kernel_config=ops.compute_config("hifi4"),
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=mc,
             )
         ln = ttnn.layer_norm(
             x,
             epsilon=LN_EPS,
             compute_kernel_config=ops.compute_config("hifi4"),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=mc,
         )
-        return ttnn.add(ttnn.multiply(ln, scale_p1), shift)
+        return ttnn.add(ttnn.multiply(ln, scale_p1, memory_config=mc), shift, memory_config=mc)
 
-    def _res_gate(self, x, y, gate):
+    def _res_gate(self, x, y, gate, mc=None):
         import ttnn
 
+        # Keep FLUNG residual-gate outputs in DRAM; L1 addcmul drifts tokens and slows decode on Blackhole.
         return ttnn.addcmul(x, y, gate, value=1.0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
-    def _mod3(self, c, w, fmt):
+    def _mod3(self, c_act, w, fmt):
         import ttnn
 
-        out = ops.linear(ttnn.silu(c), w, ops.fidelity_for(fmt))
+        out = ops.linear(c_act, w, ops.fidelity_for(fmt))
         d = self.model.cfg.dim
         return (
             out[..., :d],
@@ -412,7 +416,7 @@ class FlungBlockDevice:
         q_chunk = 128 if (sq >= 128 and sq % 128 == 0) else 32
         k_chunk = 128 if (sk >= 128 and sk % 128 == 0) else 32
         return ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=self.model.device.compute_with_storage_grid_size(),
+            compute_with_storage_grid_size=worker_grid(self.model.device),
             q_chunk_size=q_chunk,
             k_chunk_size=k_chunk,
             exp_approx_mode=False,
@@ -421,7 +425,7 @@ class FlungBlockDevice:
     def forward(
         self,
         x,
-        c,
+        c_act,
         rope_tables,
         *,
         past_kv=None,
@@ -436,6 +440,11 @@ class FlungBlockDevice:
 
         heads, hd = self.model.cfg.heads, self.model.cfg.head_dim
         rows = x.shape[-2]
+        mc = (
+            ttnn.L1_MEMORY_CONFIG
+            if decode_planned() and rows <= BLOCK_SIZE
+            else ttnn.DRAM_MEMORY_CONFIG
+        )
         fops = self.model._flung_ops
         if static_step0 and self.i in self.model._mod_step0:
             shift1, scale1_p1, gate1, shift2, scale2_p1, gate2 = self.model._mod_step0[self.i]
@@ -444,10 +453,10 @@ class FlungBlockDevice:
             fops[2](step1_tt, self.model._mod_luts_rm[self.i], slot)
             shift1, scale1_p1, gate1, shift2, scale2_p1, gate2 = slot
         else:
-            shift1, scale1_p1, gate1 = self._mod3(c, self.mod1, self.mod1_fmt)
+            shift1, scale1_p1, gate1 = self._mod3(c_act, self.mod1, self.mod1_fmt)
             shift2 = scale2_p1 = gate2 = None
 
-        h = self._ln_mod(x, scale1_p1, shift1)
+        h = self._ln_mod(x, scale1_p1, shift1, mc)
         qkv = ops.linear(h, self.qkv, ops.fidelity_for(self.qkv_fmt))
         q, k, v = ops.split_qkv(qkv, heads, heads)
         q = ops.rms_norm(q, self.q_norm, LN_EPS)
@@ -475,10 +484,12 @@ class FlungBlockDevice:
             program_config=self._sdpa_cfg(sq, sk),
         )
         o = ops.join_heads(a)
-        x = self._res_gate(x, ops.linear(o, self.proj, ops.fidelity_for(self.proj_fmt)), gate1)
+        proj = ops.linear(o, self.proj, ops.fidelity_for(self.proj_fmt), mc=mc)
+        x = self._res_gate(x, proj, gate1, mc)
+        del proj, h
         if shift2 is None:
-            shift2, scale2_p1, gate2 = self._mod3(c, self.mod2, self.mod2_fmt)
-        h2 = self._ln_mod(x, scale2_p1, shift2)
+            shift2, scale2_p1, gate2 = self._mod3(c_act, self.mod2, self.mod2_fmt)
+        h2 = self._ln_mod(x, scale2_p1, shift2, mc)
         bfp4_lofi = self.model.bfp4_lofi
         if getattr(self, "mlp0_glu", None) is not None:
             act = self.mlp0_glu.call_glu(
@@ -495,8 +506,8 @@ class FlungBlockDevice:
             else:
                 mid = self.model.cfg.mlp_hidden
                 act = ttnn.multiply(ttnn.silu(gu[..., :mid]), gu[..., mid : 2 * mid])
-        m = ops.linear(act, self.mlp2, ops.fidelity_for(self.mlp2_fmt, bfp4_lofi=bfp4_lofi))
-        x = self._res_gate(x, m, gate2)
+        m = ops.linear(act, self.mlp2, ops.fidelity_for(self.mlp2_fmt, bfp4_lofi=bfp4_lofi), mc=mc)
+        x = self._res_gate(x, m, gate2, mc)
         if rows != x.shape[-2]:
             x = ops.rows(x, rows)
         return (x, cur_kv) if return_kv else x
@@ -643,6 +654,9 @@ class Flung:
         self._gen = None
         self._key_masks = {}
         self._top_p_sorts = 0  # denoising steps whose nucleus needed the full sort
+
+        if ops._is_blackhole(device):
+            self._decode_plan = prepare_decode(self, rows=BLOCK_SIZE)
 
     def _key_mask(self, sq, sk):
         """[1, 1, sq, sk] additive mask over the left-pad keys of the prompt, or None without padding.
@@ -1150,7 +1164,7 @@ class Flung:
         need_step_ids = bool(stable_stop)
 
         def _run_traced_step():
-            lg, _, rv = self.forward_block(
+            lg, _, rv = self._denoise_forward(
                 trace_x,
                 None,
                 pos,
@@ -1243,7 +1257,7 @@ class Flung:
                     )
                     t_vec = torch.full((BLOCK_SIZE,), t, dtype=torch.float32)
                     t_ref_vec = torch.full((BLOCK_SIZE,), t_next, dtype=torch.float32)
-                    logits, _, r = self.forward_block(
+                    logits, _, r = self._denoise_forward(
                         x,
                         t_vec,
                         pos,
@@ -1301,7 +1315,7 @@ class Flung:
 
         # Commit clean (t=0) KV cache for the newly finalized 128-token block
         x_clean = self.clean_state_from_ids(committed)
-        _, cur_kvs = self.forward_block(
+        _, cur_kvs = self._denoise_forward(
             x_clean,
             torch.zeros(BLOCK_SIZE, dtype=torch.float32),
             pos,
@@ -1329,6 +1343,10 @@ class Flung:
             self._block_buf = list(self.denoise_block())
         return self._block_buf.pop(0)
 
+    @planned_decode
+    def _denoise_forward(self, *args, **kwargs):
+        return self.forward_block(*args, **kwargs)
+
     def forward_block(
         self,
         x_t,
@@ -1353,7 +1371,7 @@ class Flung:
         use_lut = static_step0 or (
             step1_tt is not None and self._flung_ops is not None and bool(self._mod_luts_rm)
         )
-        c = None if use_lut else self._time_cond(t_tensor, t_ref)
+        c_act = None if use_lut else ttnn.silu(self._time_cond(t_tensor, t_ref))
         rope = rope_tables if rope_tables is not None else self._rope_device_tables(positions)
         cur_kvs = {}
         for i in sorted(self.layers):
@@ -1361,7 +1379,7 @@ class Flung:
             work = kv_works.get(i) if kv_works is not None else None
             h, kv = self.layers[i].forward(
                 h,
-                c,
+                c_act,
                 rope,
                 past_kv=past,
                 kv_work=work,

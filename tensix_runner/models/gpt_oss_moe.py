@@ -136,10 +136,7 @@ def _save_tp_host(cdir, host):
     for k, v in host.items():
         if k in ("gu_data", "dn_data", "table"):
             continue
-        if k == "dtype":
-            meta[k] = "bfp8" if "BFLOAT8" in str(v) or str(v) == "bfp8" else "bfp4"
-        else:
-            meta[k] = v
+        meta[k] = v
     for k in ("gu_data", "dn_data", "table"):
         np.save(cdir / f"{k}.npy", np.ascontiguousarray(host[k]))
     (cdir / "meta.json").write_text(json.dumps(meta))
@@ -160,50 +157,67 @@ def kernel_pack_mesh(ex, layer, c, device, n_chips):
         (int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 4),
         (tiles + banks - 1) // banks,
     )
+    i_loc = math.ceil(c.intermediate / (n_chips * TILE)) * TILE
+    down_name = ex.name(layer, EXPERT_DOWN)
     cdir = _cache_dir(layer)
-    shard_dirs = [cdir / f"tp{n_chips}_s{r}" for r in range(n_chips)] if cdir is not None else None
-    if shard_dirs is not None and all((d / "meta.json").is_file() for d in shard_dirs):
-        hosts = [_load_tp_host(d) for d in shard_dirs]
-        dt_want = "bfp8" if fmt == "bfp8" else "bfp4"
-        if all(str(h.get("dtype", "bfp4")).lower() in (dt_want, str(dtype).lower()) for h in hosts):
-            return moe8.pack_upload_mesh(device, hosts)
+    shard_dirs = None
+    if cdir is not None:
+        # A layer number and a dtype do not identify an export or a bank layout.
+        names = (name, name + "_bias", down_name)
+        files = [ex.root / ex.weight_map[key] for key in names]
+        source = []
+        for path in files:
+            st = path.stat()
+            source.append(
+                [path.name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+            )
+        expected = {
+            "version": moe8.PACK_VERSION,
+            "E": c.experts,
+            "H": c.dim,
+            "I": i_loc,
+            "banks": banks,
+            "cpb": cpb_want,
+            "gu_bias": True,
+            "kblock": kblock,
+            "dtype": fmt,
+            "source": source,
+            "intermediate": c.intermediate,
+        }
+        shard_dirs = [cdir / f"tp{n_chips}_s{r}" for r in range(n_chips)]
+        if all((d / "meta.json").is_file() for d in shard_dirs):
+            hosts = [_load_tp_host(d) for d in shard_dirs]
+            if all(all(h.get(k) == v for k, v in expected.items()) for h in hosts):
+                return moe8.pack_upload_mesh(device, hosts)
+            del hosts
 
     b = ex.get(name + "_bias")
-    gu_bias = torch.cat((b[:, 1::2], b[:, ::2]), dim=-1)
-    gu = torch.empty((c.experts, c.dim, 2 * c.intermediate), dtype=torch.bfloat16)
-    down = torch.empty((c.experts, c.intermediate, c.dim), dtype=torch.bfloat16)
-    stored, down_slice = ex.part(name), ex.part(ex.name(layer, EXPERT_DOWN))
-    for e in range(c.experts):
-        w = stored[e]
-        gu[e, :, : c.intermediate] = w[:, 1::2]
-        gu[e, :, c.intermediate :] = w[:, ::2]
-        down[e] = down_slice[e]
-
-    i_full = c.intermediate
-    i_pad = ((i_full + n_chips * TILE - 1) // (n_chips * TILE)) * (n_chips * TILE)
-    if i_pad > i_full:
-        pad = i_pad - i_full
-        up_p = torch.nn.functional.pad(gu[:, :, :i_full], (0, pad))
-        gt_p = torch.nn.functional.pad(gu[:, :, i_full:], (0, pad))
-        gu = torch.cat([up_p, gt_p], dim=2).contiguous()
-        down = torch.nn.functional.pad(down, (0, 0, 0, pad)).contiguous()
-        ub_p = torch.nn.functional.pad(gu_bias[:, :i_full], (0, pad))
-        gb_p = torch.nn.functional.pad(gu_bias[:, i_full:], (0, pad))
-        gu_bias = torch.cat([ub_p, gb_p], dim=1).contiguous()
-        i_full = i_pad
-    i_loc = i_full // n_chips
-    kw_dt = {"dtype": dtype} if fmt == "bfp8" else {}
+    stored, down_slice = ex.part(name), ex.part(down_name)
     hosts = []
     for r in range(n_chips):
-        lo, hi = r * i_loc, (r + 1) * i_loc
-        gu_r = torch.cat([gu[:, :, lo:hi], gu[:, :, i_full + lo : i_full + hi]], dim=2).contiguous()
-        gb_r = torch.cat([gu_bias[:, lo:hi], gu_bias[:, i_full + lo : i_full + hi]], dim=1).contiguous()
-        dn_r = down[:, lo:hi, :].contiguous()
+        # Keep the original tile boundaries. Read only this rank's [gate, up]
+        # pairs and leave the tail zero in both projections and their biases.
+        lo, hi = r * i_loc, min((r + 1) * i_loc, c.intermediate)
+        valid = max(0, hi - lo)
+        gu_r = torch.zeros((c.experts, c.dim, 2 * i_loc), dtype=torch.bfloat16)
+        dn_r = torch.zeros((c.experts, i_loc, c.dim), dtype=torch.bfloat16)
+        gb_r = b.new_zeros((c.experts, 2 * i_loc))
+        if valid:
+            gb_r[:, :valid] = b[:, 2 * lo + 1 : 2 * hi : 2]
+            gb_r[:, i_loc : i_loc + valid] = b[:, 2 * lo : 2 * hi : 2]
+            for e in range(c.experts):
+                pair = stored[e, :, 2 * lo : 2 * hi]
+                gu_r[e, :, :valid] = pair[:, 1::2]
+                gu_r[e, :, i_loc : i_loc + valid] = pair[:, ::2]
+                dn_r[e, :valid] = down_slice[e, lo:hi, :]
         h_r = moe8.pack_host(
-            gu_r, dn_r, banks, cores_per_bank=cpb_want, gu_bias=gb_r, kblock=kblock, **kw_dt
+            gu_r, dn_r, banks, cores_per_bank=cpb_want, gu_bias=gb_r, kblock=kblock, dtype=dtype
         )
+        del gu_r, dn_r, gb_r
         if shard_dirs is not None:
-            _save_tp_host(shard_dirs[r], h_r)
+            _save_tp_host(
+                shard_dirs[r], dict(h_r, source=source, dtype=fmt, intermediate=c.intermediate)
+            )
         hosts.append(h_r)
     return moe8.pack_upload_mesh(device, hosts)
 

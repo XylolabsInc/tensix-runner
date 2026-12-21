@@ -222,7 +222,7 @@ def decode_collective(op, n_chips):
     return dict(plan.reduce if op == "all_reduce" else plan.gather)
 
 
-def prepare_decode(model):
+def prepare_decode(model, *, rows=1):
     """Snapshot the low L1 frontier after loading weights and persistent state."""
     import ttnn
 
@@ -236,7 +236,12 @@ def prepare_decode(model):
     width = max(c.head_dim, getattr(c, "global_head_dim", 0) or 0)
     shard = 32 * (-(-width // 32) * 32) * 2
     workers = l1.grid[0] * l1.grid[1]
-    vector = -(-c.dim // (32 * workers)) * 2048
+    # FLUNG denoises four tile rows together. Interleaved tiles stripe
+    # linearly over the workers, including a partial final round.
+    if type(rows) is not int or rows < 1:
+        raise ValueError("decode rows must be a positive integer")
+    tiles = (-(-rows // 32)) * (-(-c.dim // 32))
+    vector = -(-tiles // workers) * 2048
     reserve = 8 * (shard + vector)
     span = l1.ordinary - reserve
     if span <= 0:

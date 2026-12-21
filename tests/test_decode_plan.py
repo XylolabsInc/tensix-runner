@@ -54,6 +54,10 @@ def test_planning_uses_low_frontier_and_restores_after_errors(monkeypatch):
     model._decode_plan = plan = device.prepare_decode(model)
     assert plan.l1.ordinary == 1000000 - 32 - 8 * (8192 + 4096)
     assert reads == [0, 1]
+    block = device.prepare_decode(model, rows=128)
+    assert block.l1.ordinary == 1000000 - 32 - 8 * (8192 + 5 * 2048)
+    with pytest.raises(ValueError, match="decode rows"):
+        device.prepare_decode(model, rows=0)
     model.device.get_num_devices = lambda: pytest.fail("live mesh size")
     tt.get_memory_view = lambda *a: pytest.fail("live allocator")
     model.device.compute_with_storage_grid_size = lambda: pytest.fail("live worker grid")

@@ -279,3 +279,44 @@ def test_top_p_on_device_matches_generation_flung(device):
             assert torch.equal(torch.isinf(got), torch.isinf(want)), (top_p, candidates)
             kept = ~torch.isinf(want)
             assert torch.equal(got[kept], logits.float()[kept])
+
+
+@pytest.mark.parametrize("lut", [False, True])
+def test_forward_block_reuses_activated_time_condition(monkeypatch, lut):
+    from contextlib import nullcontext
+
+    from tensix_runner import device
+
+    activations, seen = [], []
+    tt = SimpleNamespace(
+        silu=lambda x: activations.append(x) or torch.nn.functional.silu(x),
+        layer_norm=lambda x, **kw: x,
+        L1_MEMORY_CONFIG="l1",
+        DRAM_MEMORY_CONFIG="dram",
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", tt)
+    monkeypatch.setattr(flung.ops, "compute_config", lambda *a, **kw: None)
+    model = object.__new__(flung.Flung)
+    model.head = None
+    model._embed_inputs = lambda x, _: x
+    model._time_cond = lambda t, _: t
+    model._decode_plan = SimpleNamespace(
+        kernel_scope=lambda n: nullcontext(), l1=SimpleNamespace(ordinary=1234)
+    )
+
+    def layer(h, c_act, rope, **kw):
+        seen.append((device.decode_planned(), c_act))
+        return h, (None, None)
+
+    model.layers = {i: SimpleNamespace(forward=layer) for i in range(34)}
+    cond = torch.randn(1, 1, 1, 64).bfloat16()
+    for planned, fn in enumerate((model.forward_block, model._denoise_forward)):
+        seen.clear()
+        fn(None, cond, None, rope_tables=(), static_step0=lut)
+        assert len(seen) == 34 and all(active == planned and c is seen[0][1] for active, c in seen)
+        if lut:
+            assert not activations and seen[0][1] is None
+        else:
+            assert len(activations) == planned + 1
+            assert torch.equal(seen[0][1], torch.nn.functional.silu(cond))
+        assert not device.decode_planned()

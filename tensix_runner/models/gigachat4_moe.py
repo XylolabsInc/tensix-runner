@@ -5,6 +5,7 @@
 import torch
 
 from .. import ops, weights
+from ..device import decode_planned
 from .gigachat4_export import GLU, TILE
 from .glm47_moe import stock_route
 from .nemotron_h import _sparse_grid
@@ -87,8 +88,13 @@ class MoE:
             )
             logits = ttnn.permute(dot, (0, 3, 1, 2))
         else:
+            mc = ttnn.L1_MEMORY_CONFIG if decode_planned() else ttnn.DRAM_MEMORY_CONFIG
             logits = ttnn.linear(
-                x, self.router, dtype=ttnn.float32, compute_kernel_config=self.compute
+                x,
+                self.router,
+                dtype=ttnn.float32,
+                compute_kernel_config=self.compute,
+                memory_config=mc,
             )
         return stock_route(ops.rows(logits, x.shape[-2]), self.bias, c)
 
@@ -101,7 +107,9 @@ class MoE:
         weights = ttnn.transpose(weights, 1, 3)
         selected = ttnn.eq(self.ids, ids)
         coeff = ttnn.sum(selected * weights, dim=1, keepdim=True)
-        active = ttnn.max(ttnn.max(selected, dim=1, keepdim=True), dim=2, keepdim=True)
+        active = ttnn.max(selected, dim=1, keepdim=True)
+        if rows > 1:
+            active = ttnn.max(active, dim=2, keepdim=True)
         mask = ttnn.to_layout(ttnn.typecast(active, ttnn.bfloat16), ttnn.ROW_MAJOR_LAYOUT)
         kw = {
             "sparsity": mask,
@@ -118,7 +126,8 @@ class MoE:
         down = ttnn.sparse_matmul(
             h, self.down, program_config=self.down_plan, is_input_a_sparse=True, **kw
         )
-        down = ttnn.slice(down, [0, 0, 0, 0], [1, c.experts, rows, c.dim])
+        if rows < TILE or tuple(down.shape) != (1, c.experts, rows, c.dim):
+            down = ttnn.slice(down, [0, 0, 0, 0], [1, c.experts, rows, c.dim])
         scale = ttnn.permute(coeff, (0, 3, 2, 1))
         routed = ttnn.sum(ttnn.multiply(down, scale, dtype=ttnn.float32), dim=1, keepdim=True)
         return ttnn.typecast(routed, ttnn.bfloat16)
@@ -130,7 +139,10 @@ class MoE:
         blocks = []
         for start in range(0, valid, TILE):
             stop = min(valid, start + TILE)
-            routed = self._chunk(ttnn.slice(x, [0, 0, start, 0], [1, 1, stop, width]))
+            block = (
+                x if stop - start == rows else ttnn.slice(x, [0, 0, start, 0], [1, 1, stop, width])
+            )
+            routed = self._chunk(block)
             blocks.append(ops.rows(routed, min(TILE, rows - start)))
         routed = blocks[0] if len(blocks) == 1 else ttnn.concat(blocks, dim=2)
         return ttnn.add(routed, ops.rows(self.shared(x), rows))

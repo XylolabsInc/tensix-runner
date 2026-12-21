@@ -15,7 +15,7 @@ import os
 import torch
 
 from .. import kernels, ops
-from ..device import info
+from ..device import info, worker_grid
 from ..export import EXPERT_DOWN, EXPERT_GU, FORMATS, ExportError
 from ..kv import PagedKV
 from ..rope import inv_freq
@@ -587,7 +587,7 @@ class GptOssLayer:
                 ttnn.deallocate(sin_i)
             is_sliding = c.types[self.i] == "sliding_attention"
             req_splits = int(os.environ.get("TENSIX_GPTOSS_SDPA_SPLITS", "") or 0) or 12
-            g_dev = q.device().compute_with_storage_grid_size()
+            g_dev = worker_grid(q.device())
             if isinstance(getattr(g_dev, "x", None), int) and isinstance(getattr(g_dev, "y", None), int):
                 full_splits = min(req_splits, max(1, (g_dev.x * g_dev.y) // lkv))
             else:

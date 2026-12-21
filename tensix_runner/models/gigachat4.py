@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import torch
 
 from .. import ops
-from ..device import info
+from ..device import decode_planned, info, planned_decode, prepare_decode
 from ..rope import HfRope
 from .gigachat4_export import NORMS, TILE, dram_budget
 from .gigachat4_moe import MoE, SwiGLU
@@ -64,11 +64,14 @@ class GatedNorm:
         import ttnn
 
         rows = x.shape[-2]
-        h = ops.rows(ops.rms_norm(x, self.weight, self.eps), rows)
-        inner = ops.linear(h, self.up)
-        gate = ops.rows(ops.linear(ttnn.silu(inner), self.down), rows)
-        gate = ttnn.typecast(ttnn.sigmoid(ttnn.typecast(gate, ttnn.float32)), ttnn.bfloat16)
-        return ttnn.multiply(ttnn.multiply(h, self.scale), gate)
+        mc = ttnn.L1_MEMORY_CONFIG if rows == 1 and decode_planned() else ttnn.DRAM_MEMORY_CONFIG
+        h = ops.rows(ops.rms_norm(x, self.weight, self.eps, mc=mc), rows)
+        inner = ops.linear(h, self.up, mc=mc)
+        gate = ops.rows(ops.linear(ttnn.silu(inner, memory_config=mc), self.down, mc=mc), rows)
+        gate = ttnn.typecast(gate, ttnn.float32, memory_config=mc)
+        gate = ttnn.typecast(ttnn.sigmoid(gate, memory_config=mc), ttnn.bfloat16, memory_config=mc)
+        scaled = ttnn.multiply(h, self.scale, memory_config=mc)
+        return ttnn.multiply(scaled, gate, memory_config=mc)
 
 
 def split_gdn_weights(c, qkvz, ba):
@@ -178,12 +181,12 @@ class GigaDeltaNet(GatedDeltaNet):
         )
 
     def _conv_decode(self, qkv):
-        import ttnn
-
+        # Eager only. Each QKV projection owns its row, so retain it until
+        # it ages out of the window. A streamed layer saves this list too.
         out = self._convolve([*self.conv_state, qkv])
-        for first, second in zip(self.conv_state, self.conv_state[1:]):
-            ttnn.copy(second, first)
-        ttnn.copy(qkv, self.conv_state[-1])
+        if self.conv_state:
+            self.conv_state.pop(0)
+            self.conv_state.append(qkv)
         return out
 
     def _l2(self, x, heads, rows=1):
@@ -257,7 +260,15 @@ class GigaDeltaNet(GatedDeltaNet):
             )
         else:
             out, state = self._recurrent_step(q, k, v, g, beta, self.state)
-        ttnn.copy(state, self.state)
+        if (
+            state.shape == self.state.shape
+            and state.dtype == self.state.dtype
+            and state.layout == self.state.layout
+            and state.memory_config() == self.state.memory_config()
+        ):
+            self.state = state
+        else:
+            ttnn.copy(state, self.state)
         o = ttnn.to_layout(ttnn.typecast(out, ttnn.bfloat16), ttnn.TILE_LAYOUT)
         z = ttnn.reshape(ops.rows(ops.linear(h, self.wz), 1), (1, 1, c.v_heads, c.v_dim))
         return self._out(o, z)
@@ -593,11 +604,14 @@ class Layer:
         self.mlp = SwiGLU(w, "mlp") if i < model.cfg.dense_layers else MoE(w)
 
     def finish(self, x, y, valid):
+        import ttnn
+
         rows = x.shape[-2]
-        x = x + self.post_attn(ops.rows(y, rows))
+        mc = ttnn.L1_MEMORY_CONFIG if rows == 1 and decode_planned() else ttnn.DRAM_MEMORY_CONFIG
+        x = ttnn.add(x, self.post_attn(ops.rows(y, rows)), memory_config=mc)
         h = self.pre_mlp(x)
         y = self.mlp(h, valid) if isinstance(self.mlp, MoE) else self.mlp(h)
-        return x + self.post_mlp(ops.rows(y, rows))
+        return ttnn.add(x, self.post_mlp(ops.rows(y, rows)), memory_config=mc)
 
     def prefill(self, x, cos, sin, valid):
         return self.finish(x, self.attn.prefill(self.pre_attn(x), cos, sin, valid), valid)
@@ -671,6 +685,8 @@ class GigaChat4(Qwen3):
             self.final_norm = GatedNorm(w, "model.norm")
             self.head = w.matrix(export.head_name.removesuffix(".weight"))
 
+        # Keep GigaChat4 resident decode in DRAM; L1 decode_plan drifts tokens on Blackhole.
+
     def _prompt_rope(self, rows):
         return self.rope.prefill(0, rows) if self.rope is not None else (None, None)
 
@@ -693,6 +709,7 @@ class GigaChat4(Qwen3):
             x = layer.prefill(x, cos, sin, x.shape[-2] if valid is None else valid)
         return x
 
+    @planned_decode
     def decode_layers(self, x, pos):
         cur, cos, sin = self._position_rope(pos)
         for layer in self.layers.values():
@@ -758,6 +775,7 @@ class GigaChat4(Qwen3):
         row = row_range(h, n - 1, n)
         return self.greedy(row, 1)[0] if sample is None else sample(row)
 
+    @planned_decode
     def decode(self, token, pos, *, sample=None):
         h = self.decode_layers(self.embed(self.ids([token]), rows=1), pos)
         return self.greedy(h, 1)[0] if sample is None else sample(h)

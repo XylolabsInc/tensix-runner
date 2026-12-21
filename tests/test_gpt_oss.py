@@ -875,3 +875,91 @@ def test_120b_expert_export(tmp_path, fmt, capsys):
 def test_reject_unsupported_expert_counts(experts):
     with pytest.raises(NotImplementedError, match="num_local_experts"):
         family.GptOssConfig(dict(CONFIG, num_local_experts=experts))
+
+
+@pytest.mark.parametrize("chips,width,fmt", [(4, 2880, "bfp8"), (2, 128, "bfp4"), (4, 96, "bfp4")])
+def test_tp_expert_pack_reads_rank_slices_and_rejects_stale_cache(
+    monkeypatch, tmp_path, chips, width, fmt
+):
+    import numpy as np
+
+    c = SimpleNamespace(experts=2, dim=64, intermediate=width)
+    local = -(-width // (chips * 32)) * 32
+    gu = torch.randn(c.experts, c.dim, 2 * width).bfloat16()
+    down = torch.randn(c.experts, width, c.dim).bfloat16()
+    bias = torch.randn(c.experts, 2 * width).bfloat16()
+    packed = []
+
+    def pack(pair, dn, banks, *, cores_per_bank, gu_bias, kblock, dtype):
+        packed.append((pair, dn, gu_bias))
+        assert dtype == fmt
+        return {
+            "version": 7,
+            "E": 2,
+            "H": 64,
+            "I": local,
+            "banks": banks,
+            "cpb": cores_per_bank,
+            "gu_bias": True,
+            "kblock": kblock,
+            "dtype": dtype,
+            "gu_data": np.zeros(2),
+            "dn_data": np.zeros(2),
+            "table": np.zeros(2),
+        }
+
+    class Part:
+        def __init__(self, src):
+            self.src = src
+
+        def __getitem__(self, index):
+            assert len(index) == 3
+            result = self.src[index]
+            assert result.numel() <= 2 * local * c.dim
+            return result
+
+    monkeypatch.setenv("TENSIX_MOE_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("TENSIX_MOE_PACK_CPB", "1")
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace(bfloat8_b="bfp8", bfloat4_b="bfp4"))
+    m8 = SimpleNamespace(
+        resolve_banks=lambda _: 1,
+        PACK_VERSION=7,
+        pack_host=pack,
+        pack_upload_mesh=lambda d, h: h,
+    )
+    monkeypatch.setitem(sys.modules, "moe", SimpleNamespace(moe8=m8))
+    source = tmp_path / "test.bin"
+    source.write_bytes(b"v1")
+    ex = SimpleNamespace(
+        root=tmp_path,
+        weight_map=dict.fromkeys([EXPERT_GU, EXPERT_GU + "_bias", EXPERT_DOWN], source.name),
+        name=lambda _, key: key,
+        formats={(0, EXPERT_GU): fmt},
+        manifest={"expert_blocks": "inputs"},
+        get=lambda _: bias,
+        part=lambda name: Part(gu if name == EXPERT_GU else down),
+    )
+
+    def run():
+        return moe.kernel_pack_mesh(ex, 0, c, None, chips)
+
+    run()
+    assert len(packed) == chips
+    pad = chips * local - width
+    for data, reference in ((0, gu), (2, bias)):
+        for side in (0, 1):
+            got = torch.cat([parts[data].chunk(2, dim=-1)[side] for parts in packed], dim=-1)
+            assert torch.equal(
+                got, torch.nn.functional.pad(reference[..., 1 - side :: 2], (0, pad))
+            )
+    assert torch.equal(
+        torch.cat([p[1] for p in packed], dim=1), torch.nn.functional.pad(down, (0, 0, 0, pad))
+    )
+    assert all(h["dtype"] == fmt for h in run()) and len(packed) == chips
+    monkeypatch.setenv("TENSIX_MOE_PACK_CPB", "2")
+    assert all(h["cpb"] == 2 for h in run()) and len(packed) == 2 * chips
+    ex.manifest.clear()
+    assert all(not h["kblock"] for h in run()) and len(packed) == 3 * chips
+    source.write_bytes(b"new weights")
+    run()
+    assert len(packed) == 4 * chips
