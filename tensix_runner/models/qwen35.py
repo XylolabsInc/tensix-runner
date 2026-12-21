@@ -145,6 +145,15 @@ class Qwen35Rope(HfRope):
         return out
 
 
+def _make_ternary(model, trits, scales, *, fused_hadamard=True):
+    tc = model.export.ternary_config
+    g = int(tc.get("group_size", 256))
+    fmt = str(tc.get("fmt", "bfp2c"))
+    hb = int(tc.get("hadamard_block", 0) or 0)
+    mask = kernels.hadamard_ones_mask(model.device, int(trits.shape[1])) if hb else None
+    return kernels.TernaryWeight(model.device, trits, scales, g=g, fmt=fmt, hadamard=mask, fused_hadamard=fused_hadamard)
+
+
 def _local_linear(x, w, fmt, mc=None):
     """Call a column-sharded fast_linear Weight locally without all_gather."""
     import ttnn
@@ -181,12 +190,14 @@ class GatedAttention:
             self.loc_heads, self.loc_kv_heads, self._kv_slices = c.heads, c.kv_heads, None
         self.local_heads, self.local_kv_heads = self.loc_heads, self.loc_kv_heads
         self.head_sharded = tp > 1
-        qg = ex.get(p + "q_proj.weight").reshape(c.heads, 2, d, -1)
-        q = permute_heads(qg[:, 0].reshape(c.heads * d, -1), d, perm)
-        gate = qg[:, 1].reshape(c.heads * d, -1).contiguous()
-        k = permute_heads(ex.get(p + "k_proj.weight"), d, perm)
-        v = ex.get(p + "v_proj.weight")
-        qkv = [q, k, v]
+        is_tq = self.qkv_fmt == "tq2" and self.o_fmt == "tq2" and tp == 1 and kernels.ternary_mod() is not None
+        if not is_tq:
+            qg = ex.get(p + "q_proj.weight").reshape(c.heads, 2, d, -1)
+            q = permute_heads(qg[:, 0].reshape(c.heads * d, -1), d, perm)
+            gate = qg[:, 1].reshape(c.heads * d, -1).contiguous()
+            k = permute_heads(ex.get(p + "k_proj.weight"), d, perm)
+            v = ex.get(p + "v_proj.weight")
+            qkv = [q, k, v]
         self.attn_prep_k = None
         self.wqkv_fused = None
         self.q_norm_tile = self.k_norm_tile = None
@@ -203,6 +214,50 @@ class GatedAttention:
                 _aprep = None
             if _aprep is not None and hasattr(_aprep, "attention_prep") and hasattr(_aprep, "gated_join"):
                 self.attn_prep_k = _aprep
+        if is_tq:
+            import ttnn
+
+            qt_raw, qs_raw = ex.get_ternary(p + "q_proj.weight")
+            qgt = qt_raw.reshape(c.heads, 2, d, -1)
+            qgs = qs_raw.reshape(c.heads, 2, d, -1)
+            qt = permute_heads(qgt[:, 0].reshape(c.heads * d, -1), d, perm)
+            qs = permute_heads(qgs[:, 0].reshape(c.heads * d, -1), d, perm)
+            gt = qgt[:, 1].reshape(c.heads * d, -1).contiguous()
+            gs = qgs[:, 1].reshape(c.heads * d, -1).contiguous()
+            kt_raw, ks_raw = ex.get_ternary(p + "k_proj.weight")
+            kt = permute_heads(kt_raw, d, perm)
+            ks = permute_heads(ks_raw, d, perm)
+            vt, vs = ex.get_ternary(p + "v_proj.weight")
+            self.wqkv_fused = _make_ternary(
+                model,
+                torch.cat([qt, gt, kt, vt], dim=0).contiguous(),
+                torch.cat([qs, gs, ks, vs], dim=0).contiguous(),
+                fused_hadamard=True,
+            )
+            self.wqkv = self.wgate = None
+            qn_raw = ex.get(p + "q_norm.weight")[perm]
+            kn_raw = ex.get(p + "k_norm.weight")[perm]
+            self.q_norm = model.offset_norm(qn_raw)
+            self.k_norm = model.offset_norm(kn_raw)
+            if self.attn_prep_k is not None:
+                self.q_norm_tile = ttnn.as_tensor(
+                    (qn_raw.float() + 1.0).to(torch.bfloat16).reshape(1, 1, 1, d).contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=dev,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                self.k_norm_tile = ttnn.as_tensor(
+                    (kn_raw.float() + 1.0).to(torch.bfloat16).reshape(1, 1, 1, d).contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=dev,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+            ot, os_ = ex.get_ternary(p + "o_proj.weight")
+            self.wo = _make_ternary(model, ot, os_, fused_hadamard=True)
+            self.kv = PagedKV(dev, self.loc_kv_heads, d, model.max_seq)
+            return
         if self.attn_prep_k is not None:
             import ttnn
 
@@ -420,7 +475,7 @@ class GatedAttention:
             )
             ttnn.deallocate(a)
             ttnn.deallocate(raw if skip_gate else gate_t)
-            out_mc = ttnn.L1_MEMORY_CONFIG if isinstance(self.wo, kernels.Weight) else None
+            out_mc = ttnn.L1_MEMORY_CONFIG if isinstance(self.wo, (kernels.Weight, kernels.TernaryWeight)) else None
             if (
                 dense_branch
                 and isinstance(self.wo, kernels.Weight)
@@ -564,6 +619,24 @@ class GatedDeltaNet:
                 ab_parts.append(blk)
             self.wab = model.matrix(dev, torch.cat(ab_parts, 0).contiguous(), self.ab_fmt, mesh_axis="col")
             self.wout = model.matrix(dev, g(p + "out_proj.weight"), self.out_fmt, mesh_axis="row")
+        elif self.qkv_fmt == "tq2" and self.z_fmt == "tq2" and self.out_fmt == "tq2" and kernels.ternary_mod() is not None:
+            self.loc_ab_w = 2 * c.v_heads
+            qkvt, qkvs = ex.get_ternary(p + "in_proj_qkv.weight")
+            zt, zs = ex.get_ternary(p + "in_proj_z.weight")
+            self.wqkvz = _make_ternary(
+                model,
+                torch.cat([qkvt, zt], dim=0).contiguous(),
+                torch.cat([qkvs, zs], dim=0).contiguous(),
+                fused_hadamard=True,
+            )
+            self.wqkv = self.wz = None
+            a, b = g(p + "in_proj_a.weight"), g(p + "in_proj_b.weight")
+            if b_fmt != self.ab_fmt or c.v_heads % TILE:
+                self.wab = (model.matrix(dev, a, self.ab_fmt), model.matrix(dev, b, b_fmt))
+            else:
+                self.wab = model.matrix(dev, torch.cat([a, b], 0), self.ab_fmt)
+            ot, os_ = ex.get_ternary(p + "out_proj.weight")
+            self.wout = _make_ternary(model, ot, os_, fused_hadamard=True)
         else:
             self.loc_ab_w = 2 * c.v_heads
             if can_fuse_qkvz:
@@ -932,7 +1005,7 @@ class GatedDeltaNet:
         if b_t is not a_t:
             ttnn.deallocate(b_t)
         y = ttnn.reshape(o, (1, 1, 1, self.vd))
-        out_mc = ttnn.L1_MEMORY_CONFIG if isinstance(self.wout, kernels.Weight) else None
+        out_mc = ttnn.L1_MEMORY_CONFIG if isinstance(self.wout, (kernels.Weight, kernels.TernaryWeight)) else None
         if (
             dense_branch
             and isinstance(self.wout, kernels.Weight)
@@ -1072,6 +1145,19 @@ class Qwen35Layer:
             self.mlp = SparseMLP(model, i)
             return
         f = ex.formats
+        mlp_fmts = [fmt or f[(i, f"mlp.{n}_proj")] for n in ("gate", "up", "down")]
+        if mlp_fmts == ["tq2", "tq2", "tq2"] and model.tp == 1 and kernels.ternary_mod() is not None:
+            tc = ex.ternary_config
+            self.mlp = ops.SwiGLU.ternary(
+                dev,
+                ex.get_ternary(p + "mlp.gate_proj.weight"),
+                ex.get_ternary(p + "mlp.up_proj.weight"),
+                ex.get_ternary(p + "mlp.down_proj.weight"),
+                g=int(tc.get("group_size", 256)),
+                fmt=str(tc.get("fmt", "bfp2c")),
+                hadamard_block=int(tc.get("hadamard_block", 0) or 0),
+            )
+            return
         self.mlp = ops.SwiGLU(
             dev,
             ex.get(p + "mlp.gate_proj.weight"),

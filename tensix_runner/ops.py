@@ -897,6 +897,8 @@ def linear(x, w, fidelity="hifi4", mc=None, *, residual=None, residual2=None, re
     import ttnn
     from .device import chips
 
+    if isinstance(w, kernels.TernaryWeight):
+        return w(x, fidelity, mc, residual=residual, residual2=residual2)
     if isinstance(w, kernels.Weight):
         out_mc = mc or ttnn.DRAM_MEMORY_CONFIG
         if getattr(w, "mesh_split", False):
@@ -1087,6 +1089,8 @@ def decode_program(x, w, out_mc):
 def fidelity_for(fmt, *, bfp4_lofi=False):
     """The matmul fidelity for a weight format: HiFi4 by default; LoFi only for bfp4 when
     bfp4_lofi is explicitly enabled (holding bfp8, bf16, norms, SDPA and routers at HiFi4)."""
+    if fmt == "tq2":
+        return os.environ.get("TENSIX_TERNARY_FIDELITY", "hifi2")
     if bfp4_lofi and fmt == "bfp4":
         return "lofi"
     return "hifi4"
@@ -1176,8 +1180,43 @@ class SwiGLU:
         ttnn.deallocate(a)
         return y_local
 
+    @classmethod
+    def ternary(cls, device, gate_ts, up_ts, down_ts, *, g=256, fmt="bfp2c", hadamard_block=1024):
+        obj = cls.__new__(cls)
+        obj.fmts = ["tq2", "tq2", "tq2"]
+        obj.bfp4_lofi = False
+        obj._glu_weight = None
+        k_in = int(gate_ts[0].shape[1])
+        k_mid = int(down_ts[0].shape[1])
+        m_in = kernels.hadamard_ones_mask(device, k_in) if hadamard_block else None
+        m_mid = kernels.hadamard_ones_mask(device, k_mid) if hadamard_block else None
+        obj.gate = kernels.TernaryWeight(device, gate_ts[0], gate_ts[1], g=g, fmt=fmt, hadamard=m_in, fused_hadamard=False)
+        obj.up = kernels.TernaryWeight(device, up_ts[0], up_ts[1], g=g, fmt=fmt, hadamard=m_in, fused_hadamard=False)
+        obj.down = kernels.TernaryWeight(device, down_ts[0], down_ts[1], g=g, fmt=fmt, hadamard=m_mid, fused_hadamard=True)
+        return obj
+
     def __call__(self, x, *, residual=None, mc=None, reduce=True, dense_out=False):
         import ttnn
+
+        if isinstance(self.gate, kernels.TernaryWeight) and isinstance(self.up, kernels.TernaryWeight):
+            t2 = kernels.ternary_mod()
+            fid = self._fidelity(self.fmts[0])
+            out_mc = ttnn.L1_MEMORY_CONFIG if x.shape[-2] <= TILE else ttnn.DRAM_MEMORY_CONFIG
+            if self.gate.hadamard is not None and not self.gate.fused_hadamard:
+                xh = t2.hadamard(x, self.gate.hadamard, memory_config=ttnn.L1_MEMORY_CONFIG) if x.shape[-2] == 1 else t2.rotate_rows(x, self.gate.hadamard)
+                g = self.gate(xh, fid, out_mc, pre_rotated=True)
+                u = self.up(xh, fid, out_mc, pre_rotated=True)
+                ttnn.deallocate(xh)
+            else:
+                g = self.gate(x, fid, out_mc)
+                u = self.up(x, fid, out_mc)
+            a = self._gated(g, u)
+            ttnn.deallocate(g)
+            ttnn.deallocate(u)
+            kw = {"residual": residual} if residual is not None else {}
+            y = linear(a, self.down, self._fidelity(self.fmts[2]), mc, **kw)
+            ttnn.deallocate(a)
+            return y
 
         if getattr(self, "_glu_weight", None) is not None:
             out_mc = ttnn.L1_MEMORY_CONFIG if x.shape[-2] <= TILE else ttnn.DRAM_MEMORY_CONFIG

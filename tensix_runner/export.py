@@ -19,6 +19,7 @@ from tempfile import NamedTemporaryFile
 from .models import FAMILIES
 
 FORMATS = ("bf16", "bfp8", "bfp4")
+TERNARY_FORMAT = "tq2"
 _SUMMARY_FORMATS = {"bfloat16": "bf16", "bfloat8_b": "bfp8", "bfloat4_b": "bfp4"}
 EXPERT_GU = "mlp.experts.gate_up_proj"
 EXPERT_GATE_UP = EXPERT_GU
@@ -515,9 +516,10 @@ class Export:
                 if i >= layers:
                     raise ExportError(f"{self.root}: packed tensor {name} exceeds layers={layers}")
                 fmt = rec["format"]
-                if fmt not in FORMATS:
+                allowed = (*FORMATS, TERNARY_FORMAT) if self.is_ternary else FORMATS
+                if fmt not in allowed:
                     raise ExportError(
-                        f"layer {layer_str} {proj}: format {fmt!r} is not one of {FORMATS}"
+                        f"layer {layer_str} {proj}: format {fmt!r} is not one of {allowed}"
                     )
                 key = (i, proj.removesuffix(".weight"))
                 if key in out:
@@ -544,9 +546,10 @@ class Export:
                         continue  # calibration counts, not a matrix
                     info = info if isinstance(info, dict) else {"format": info}
                     fmt = info.get("format")
-                    if fmt not in FORMATS:
+                    allowed = (*FORMATS, TERNARY_FORMAT) if self.is_ternary else FORMATS
+                    if fmt not in allowed:
                         raise ExportError(
-                            f"layer {layer} {proj}: format {fmt!r} is not one of {FORMATS}"
+                            f"layer {layer} {proj}: format {fmt!r} is not one of {allowed}"
                         )
                     if info.get("online") and self.speech:
                         raise NotImplementedError(f"layer {layer} {proj}: online weight rotation")
@@ -596,6 +599,22 @@ class Export:
                         out.setdefault((layer, "ple.key_proj"), "bf16")
                         out.setdefault((layer, "ple.value_proj"), "bf16")
         return out
+
+    @property
+    def is_ternary(self):
+        return isinstance(self.manifest, dict) and self.manifest.get("format") == "ternary"
+
+    @property
+    def ternary_config(self):
+        cfg = self.manifest.get("ternary") if isinstance(self.manifest, dict) else None
+        return cfg if isinstance(cfg, dict) else {}
+
+    def _has_tensor(self, name):
+        return (
+            name in self.weight_map
+            or (f"{name}.int8" in self.weight_map and f"{name}.scale" in self.weight_map)
+            or (f"{name}.trits" in self.weight_map and f"{name}.scale" in self.weight_map)
+        )
 
     @property
     def head_format(self):
@@ -655,13 +674,13 @@ class Export:
         ):
             proj = "self_attn.q_proj"
         tails = self._tails(layer, proj)
-        hits = [
+        hits = list(dict.fromkeys(
             key[: -len(tail)]
             for key in self.weight_map
             if "mtp." not in key and not (qwen_moe and "visual." in key)
             for tail in tails
             if key == tail or key.endswith("." + tail)
-        ]
+        ))
         if len(hits) != 1:
             raise ExportError(f"{self.root}: {len(hits)} tensors end in {tails[0]}")
         return hits[0]
@@ -671,19 +690,21 @@ class Export:
         tail = f"layers.{layer}.{proj}"
         if FAMILIES.get(self.model_type) == "gemma4":
             return tail, tail + ".weight"
+        if self.is_ternary and self.formats.get((layer, proj)) == TERNARY_FORMAT:
+            return (tail + ".weight.trits", tail + ".weight")
         return (tail if proj in (EXPERT_GU, EXPERT_DOWN) else tail + ".weight",)
 
     def _find_projections(self):
         """Find two-dimensional weights inside the text decoder layers."""
         by_prefix = {}
         for name in self.weight_map:
-            match = re.fullmatch(r"(.*)layers\.(\d+)\.(.+)\.weight", name)
+            match = re.fullmatch(r"(.*)layers\.(\d+)\.(.+)\.weight(?:\.trits)?", name)
             if match is None:
                 continue
             prefix, layer, proj = match.groups()
             if "mtp." not in prefix and len(self.part(name).get_shape()) == 2:
                 by_prefix.setdefault(prefix, {})[(int(layer), proj)] = name
-        text = [p for p in by_prefix if f"{p}embed_tokens.weight" in self.weight_map]
+        text = [p for p in by_prefix if self._has_tensor(f"{p}embed_tokens.weight")]
         prefixes = text or list(by_prefix)
         if len(prefixes) != 1:
             raise ExportError(f"{self.root}: expected one text decoder with projection weights")
@@ -832,7 +853,7 @@ class Export:
                 f"{self.root}: quant4.json's lm_head_tensor names {declared}, which the "
                 "checkpoint does not hold"
             )
-        if "lm_head.weight" in self.weight_map:
+        if self._has_tensor("lm_head.weight"):
             return "lm_head.weight"
         if self.tied:
             if self.embed_name not in self.weight_map:
@@ -991,6 +1012,14 @@ class Export:
             tensor = decode(name, src, self.records[name], check=name not in self._verified)
             self._verified.add(name)
             return tensor
+        if name not in self.weight_map:
+            if f"{name}.int8" in self.weight_map and f"{name}.scale" in self.weight_map:
+                return self._decode_int8_grouped(name)
+            if f"{name}.trits" in self.weight_map and f"{name}.scale" in self.weight_map:
+                import torch
+                trits, scales = self.get_ternary(name)
+                g = trits.shape[1] // scales.shape[1]
+                return (trits.float() * scales.float().repeat_interleave(g, dim=1)).to(torch.bfloat16)
         try:
             tensor = self._handle(name).get_tensor(name)
         except SafetensorError as e:
@@ -1000,6 +1029,33 @@ class Export:
 
             return unpack(name, tensor, self.records[name])
         return tensor
+
+    def _decode_int8_grouped(self, name):
+        import torch
+
+        q = self._handle(f"{name}.int8").get_tensor(f"{name}.int8")
+        sc = self._handle(f"{name}.scale").get_tensor(f"{name}.scale")
+        n, k = q.shape
+        ng = sc.shape[1]
+        g = k // ng
+        out = torch.empty((n, k), dtype=torch.bfloat16)
+        chunk = 8192
+        for r0 in range(0, n, chunk):
+            r1 = min(n, r0 + chunk)
+            qc = q[r0:r1].reshape(r1 - r0, ng, g).float()
+            out[r0:r1] = (qc * sc[r0:r1].float().unsqueeze(-1)).reshape(r1 - r0, k).to(torch.bfloat16)
+        return out
+
+    def get_ternary(self, name):
+        """Return (trits int8 [-1,0,+1] [N, K], scales float16 [N, K//G]) for a tq2 weight."""
+        import torch
+
+        u8 = self._handle(f"{name}.trits").get_tensor(f"{name}.trits")
+        sc = self._handle(f"{name}.scale").get_tensor(f"{name}.scale")
+        lut = torch.tensor([0, 1, 0, -1], dtype=torch.int8)
+        codes = torch.stack((u8 & 3, (u8 >> 2) & 3, (u8 >> 4) & 3, (u8 >> 6) & 3), dim=-1)
+        trits = lut[codes.long()].reshape(u8.shape[0], u8.shape[1] * 4).contiguous()
+        return trits, sc
 
     def packed_source(self, name):
         """The stored U8 tiles of a packed tensor as a safetensors slice: indexing it reads only

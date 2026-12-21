@@ -167,6 +167,84 @@ def fast_rmsnorm_mod():
 
 
 _BH_FAST_AUX = None
+_HADAMARD_MASKS = {}
+
+
+def ternary_mod():
+    """Return ternary_matmul.t2 when kernels are enabled and available, else None."""
+    root = _STATE["path"]
+    if root is None or not (root / "ternary_matmul" / "t2.py").is_file():
+        return None
+    from ternary_matmul import t2
+
+    return t2
+
+
+def hadamard_ones_mask(device, width: int):
+    """Cached identity (+1) Hadamard sign mask for offline-folded explicit-post ternary weights."""
+    import torch
+
+    key = (id(device), width)
+    mask = _HADAMARD_MASKS.get(key)
+    if mask is not None and hasattr(mask, "is_allocated") and not mask.is_allocated():
+        mask = None
+    if mask is None:
+        t2 = ternary_mod()
+        if t2 is None:
+            raise RuntimeError("ternary_matmul.t2 requires --kernels / TENSIX_KERNELS")
+        mask = _HADAMARD_MASKS[key] = t2.hadamard_signs(device, torch.ones(width))
+    return mask
+
+
+class TernaryWeight:
+    """A ternary [out, in] weight packed in DRAM via ternary_matmul.t2 (bfp2c + group scales)."""
+
+    def __init__(
+        self,
+        device,
+        trits,
+        scales,
+        g: int = 256,
+        *,
+        fmt: str = "bfp2c",
+        hadamard=None,
+        fused_hadamard: bool = True,
+        fidelity: str | None = None,
+    ):
+        t2 = ternary_mod()
+        if t2 is None:
+            raise RuntimeError("TernaryWeight requires --kernels / TENSIX_KERNELS with ternary_matmul")
+        self.n, self.k = int(trits.shape[0]), int(trits.shape[1])
+        self.g = int(g)
+        self.fmt = fmt
+        self.hadamard = hadamard
+        self.fused_hadamard = bool(fused_hadamard)
+        self.fidelity = fidelity
+        factor = t2.HADAMARD_SCALE if hadamard is not None else 1.0
+        self._w = t2.ternary_weight(device, trits, fmt=fmt)
+        self._s = t2.group_scales(device, scales, factor=factor)
+        self.t = self._w["t"]
+        self._fast = None
+        self.mesh_split = False
+        self.mesh_axis = "none"
+
+    def __call__(self, x, fidelity="hifi4", mc=None, *, pre_rotated=False, residual=None, residual2=None, dense_out=False):
+        import ttnn
+
+        t2 = ternary_mod()
+        fid = self.fidelity or os.environ.get("TENSIX_TERNARY_FIDELITY", fidelity or "hifi2")
+        had = None if (pre_rotated or not self.fused_hadamard) else self.hadamard
+        out_mc = mc or ttnn.DRAM_MEMORY_CONFIG
+        y = t2.linear(x, self._w, self._s, self.g, hadamard=had, memory_config=out_mc, fidelity=fid)
+        if residual is not None:
+            z = ttnn.add(residual, y, memory_config=out_mc)
+            ttnn.deallocate(y)
+            y = z
+        if residual2 is not None:
+            z = ttnn.add(residual2, y, memory_config=out_mc)
+            ttnn.deallocate(y)
+            return z
+        return y
 
 
 def bh_fast_aux_mod():
