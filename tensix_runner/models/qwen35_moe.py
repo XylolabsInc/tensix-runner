@@ -382,11 +382,11 @@ def prompt_capacity(ex, c, layers, head, max_seq, info, view, grouped, *, n_chip
     )
 
 
-def _alloc(device, rows, width, dtype):
+def _alloc(device, rows, width, dtype, *, mc=None):
     import ttnn
 
     return ttnn.allocate_tensor_on_device(
-        ttnn.Shape((1, 1, rows, width)), dtype, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+        ttnn.Shape((1, 1, rows, width)), dtype, ttnn.TILE_LAYOUT, device, mc or ttnn.DRAM_MEMORY_CONFIG
     )
 
 
@@ -407,6 +407,7 @@ class SparseMLP:
         self.dr, self.moe8, self.grouped, self.glu = model.moe_kernels
         self.cfg, self.chunk = c.moe, model.moe_rows
         self.grid = model.device_info.grid
+        self.gu_cpb = os.environ.get("TENSIX_MOE_GU_CPB", "").strip()
         # The down reader issues a DRAM request on every assigned core. Give each at least
         # one output tile, including on the least populated bank of a narrow fixture or model.
         tiles = c.dim // TILE
@@ -759,14 +760,15 @@ class SparseMLP:
     def can_call_local_row(self):
         return bool(getattr(self, "mesh_tp", False) and self.can_decode_local(dense_out=False))
 
-    def call_local(self, x, *, mc=None, dense_out=False):
-        """Run fused MoE + shared expert locally in L1 without all-reduce (optionally dense-packed)."""
+    def _route_decode(self, x):
+        """Keep the two routing tiles local for the TensorAccessor readers."""
         import ttnn
 
-        l1 = mc or ttnn.L1_MEMORY_CONFIG
         k_eff = self.cfg.k + 1
-        ids = _alloc(x.device(), 1, k_eff, ttnn.uint16)
-        coeff = _alloc(x.device(), 1, k_eff, ttnn.bfloat16)
+        k_run = k_eff if self.shared_folded else self.cfg.k
+        mc = ttnn.L1_MEMORY_CONFIG if self._can_use_fast_pack(k_run) else ttnn.DRAM_MEMORY_CONFIG
+        ids = _alloc(x.device(), 1, k_eff, ttnn.uint16, mc=mc)
+        coeff = _alloc(x.device(), 1, k_eff, ttnn.bfloat16, mc=mc)
         self.fused_router.moe_router_fused(
             x,
             self.router_sk,
@@ -778,6 +780,15 @@ class SparseMLP:
             banks=self.router_banks,
             cores_per_bank=self.router_cpb,
         )
+        return ids, coeff
+
+    def call_local(self, x, *, mc=None, dense_out=False):
+        """Run fused MoE + shared expert locally in L1 without all-reduce (optionally dense-packed)."""
+        import ttnn
+
+        l1 = mc or ttnn.L1_MEMORY_CONFIG
+        k_eff = self.cfg.k + 1
+        ids, coeff = self._route_decode(x)
         if self.shared_folded:
             out = self._run_decode_pack(x, ids, coeff, k_eff, mc=l1, reduce=False, dense_out=dense_out)
             ttnn.deallocate(ids)
@@ -808,13 +819,12 @@ class SparseMLP:
             it = self.pack["I"] // TILE
             kw_gu = max(v for v in (8, 4, 2, 1) if kt % v == 0)
             kw_dn = max(v for v in (8, 4, 2, 1) if it % v == 0)
-            g = x.device().compute_with_storage_grid_size()
-            max_cpb = (g.x * g.y) // self.pack["banks"]
-            cpb_env = os.environ.get("TENSIX_MOE_GU_CPB", "").strip()
-            if cpb_env:
-                cpb = min(int(cpb_env), k_run, max_cpb)
+            workers = self.grid[0] * self.grid[1]
+            max_cpb = workers // self.pack["banks"]
+            if self.gu_cpb:
+                cpb = min(int(self.gu_cpb), k_run, max_cpb)
             else:
-                cpb = min(k_run, max_cpb) if (g.x * g.y >= 100 and k_run >= 4) else self.pack["cpb"]
+                cpb = min(k_run, max_cpb) if workers >= 100 and k_run >= 4 else self.pack["cpb"]
             split_last = cpb == 2 and (k_run % 2 == 1)
             fid = self.moe_fast_fid
             h = mf.gate_up_fast(
@@ -895,19 +905,7 @@ class SparseMLP:
             self.shared_folded or (self.shared_glu_fast is not None and isinstance(self.down, kernels.Weight))
         ):
             k_eff = self.cfg.k + 1
-            ids = _alloc(x.device(), 1, k_eff, ttnn.uint16)
-            coeff = _alloc(x.device(), 1, k_eff, ttnn.bfloat16)
-            self.fused_router.moe_router_fused(
-                x,
-                self.router_sk,
-                ids,
-                coeff,
-                e=self.cfg.experts,
-                k=self.cfg.k,
-                slot_id=self.cfg.experts,
-                banks=self.router_banks,
-                cores_per_bank=self.router_cpb,
-            )
+            ids, coeff = self._route_decode(x)
             if self.shared_folded:
                 out = self._run_decode_pack(x, ids, coeff, k_eff)
                 ttnn.deallocate(ids)

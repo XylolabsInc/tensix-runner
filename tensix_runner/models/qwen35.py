@@ -631,12 +631,7 @@ class GatedDeltaNet:
         else:
             self.a_neg = row(-log.float().exp(), ttnn.float32)
             self.dt_bias = row(dt_b_raw, ttnn.float32)
-        zeros = {"dtype": ttnn.bfloat16, "layout": ttnn.TILE_LAYOUT, "device": dev}
-        # the conv's last conv - 1 inputs, oldest first, one logical row each (decode)
-        self.conv_state = [
-            ttnn.zeros([1, 1, 1, self.conv_dim], memory_config=ttnn.DRAM_MEMORY_CONFIG, **zeros)
-            for _ in range(c.conv - 1)
-        ]
+        self.folded_decode = None
         self.state = ttnn.zeros(
             [1, getattr(self, "loc_v_heads", c.v_heads), c.k_dim, c.v_dim],
             dtype=ttnn.float32,
@@ -658,30 +653,9 @@ class GatedDeltaNet:
 
                     self.gate_tensor = _gv.pack_gate_tensor(dev, -log.float().exp(), dt_b_raw, mesh_chips=tp)
                     self.a_neg_list = self.dt_bias_list = None
-                    self.conv_taps_k = [
-                        ttnn.as_tensor(
-                            w[:, j].reshape(1, 1, -1).to(torch.bfloat16).contiguous(),
-                            dtype=ttnn.bfloat16,
-                            layout=ttnn.TILE_LAYOUT,
-                            device=dev,
-                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                            mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=-1),
-                        )
-                        for j in range(c.conv)
-                    ]
                 else:
                     self.a_neg_list = (-log.float().exp()).tolist()
                     self.dt_bias_list = dt_b_raw.tolist()
-                    self.conv_taps_k = [
-                        ttnn.as_tensor(
-                            w[:, j].reshape(1, 1, -1).to(torch.bfloat16).contiguous(),
-                            dtype=ttnn.bfloat16,
-                            layout=ttnn.TILE_LAYOUT,
-                            device=dev,
-                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                        )
-                        for j in range(c.conv)
-                    ]
                 self.conv_state_k = ttnn.zeros(
                     [1, c.conv - 1, self.conv_dim],
                     dtype=ttnn.bfloat16,
@@ -689,6 +663,25 @@ class GatedDeltaNet:
                     device=dev,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
+                if isinstance(model, Qwen35):
+                    self.folded_decode = _gd_dec.prepare_folded_decode(
+                        dev, self.state, self.conv_state_k, w,
+                        num_heads=self.loc_k_heads, mesh_chips=tp,
+                    )
+                else:
+                    # Other GDN families still use the general convolution interface.
+                    mapper = {"mesh_mapper": ttnn.ShardTensorToMesh(dev, dim=-1)} if tp > 1 else {}
+                    self.conv_taps_k = [
+                        ttnn.as_tensor(
+                            w[:, j].reshape(1, 1, -1).bfloat16().contiguous(),
+                            dtype=ttnn.bfloat16,
+                            layout=ttnn.TILE_LAYOUT,
+                            device=dev,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                            **mapper,
+                        )
+                        for j in range(c.conv)
+                    ]
                 self.norm_tile = ttnn.as_tensor(
                     g(p + "norm.weight").to(torch.bfloat16).reshape(1, 1, 1, c.v_dim).contiguous(),
                     dtype=ttnn.bfloat16,
@@ -696,6 +689,19 @@ class GatedDeltaNet:
                     device=dev,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
+
+        # Dense verification reads individual rows. MoE only consumes the packed history.
+        rows = 0 if self.folded_decode is not None and c.moe else c.conv - 1
+        self.conv_state = [
+            ttnn.zeros(
+                [1, 1, 1, self.conv_dim],
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for _ in range(rows)
+        ]
 
     def _gates(self, h, n):
         """g and beta [1, n, v_heads] fp32 from h's rows: a and b in one matmul."""
@@ -779,33 +785,7 @@ class GatedDeltaNet:
             gdec, beta = ttnn.multiply(gdec, m), ttnn.multiply(beta, m)
         rm = ttnn.to_layout(qkv, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(qkv)
-        # the conv's state for decode: the last conv - 1 real inputs (zeros before the prompt)
-        for j in range(c.conv - 1):
-            r = n - (c.conv - 1) + j
-            if r >= 0:
-                row = ttnn.slice(rm, [0, 0, r, 0], [1, 1, r + 1, self.conv_dim])
-                ttnn.copy(ttnn.to_layout(row, ttnn.TILE_LAYOUT), self.conv_state[j])
-            else:
-                ttnn.copy(ttnn.zeros_like(self.conv_state[j]), self.conv_state[j])
-        if getattr(self, "gdn_decode_k", None) is not None:
-            k_hist = c.conv - 1
-            if n >= k_hist:
-                tail = ttnn.slice(rm, [0, 0, n - k_hist, 0], [1, 1, n, self.conv_dim])
-            else:
-                zpad = ttnn.zeros(
-                    [1, 1, k_hist - n, self.conv_dim],
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                    device=rm.device(),
-                )
-                real_tail = ttnn.slice(rm, [0, 0, 0, 0], [1, 1, n, self.conv_dim])
-                tail = ttnn.concat([zpad, real_tail], dim=2)
-                ttnn.deallocate(zpad)
-                ttnn.deallocate(real_tail)
-            tail_tile = ttnn.to_layout(ttnn.reshape(tail, (1, k_hist, self.conv_dim)), ttnn.TILE_LAYOUT)
-            ttnn.copy(tail_tile, self.conv_state_k)
-            ttnn.deallocate(tail_tile)
-            ttnn.deallocate(tail)
+        GatedDeltaNet._seed_history(self, rm, n)
         x = self._conv_prefill(rm)
         ttnn.deallocate(rm)
         # q and k to unit L2 norm per head, as decode and verify do
@@ -830,6 +810,38 @@ class GatedDeltaNet:
         o = ttnn.to_layout(ttnn.typecast(o, ttnn.bfloat16), ttnn.TILE_LAYOUT)  # [1, T, HV, V]
         z = ttnn.reshape(z, (1, T, getattr(self, "loc_v_heads", c.v_heads), c.v_dim))
         return self._out(o, z)
+
+    def _seed_history(self, rm, n):
+        """Copy the last real inputs in order, zero-padding a short prompt on the left."""
+        import ttnn
+
+        c = self.model.cfg
+        for j, dest in enumerate(self.conv_state):
+            r = n - (c.conv - 1) + j
+            if r >= 0:
+                row = ttnn.slice(rm, [0, 0, r, 0], [1, 1, r + 1, self.conv_dim])
+                ttnn.copy(ttnn.to_layout(row, ttnn.TILE_LAYOUT), dest)
+            else:
+                ttnn.copy(ttnn.zeros_like(dest), dest)
+        if getattr(self, "gdn_decode_k", None) is not None:
+            k_hist = c.conv - 1
+            if n >= k_hist:
+                tail = ttnn.slice(rm, [0, 0, n - k_hist, 0], [1, 1, n, self.conv_dim])
+            else:
+                zpad = ttnn.zeros(
+                    [1, 1, k_hist - n, self.conv_dim],
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=rm.device(),
+                )
+                real_tail = ttnn.slice(rm, [0, 0, 0, 0], [1, 1, n, self.conv_dim])
+                tail = ttnn.concat([zpad, real_tail], dim=2)
+                ttnn.deallocate(zpad)
+                ttnn.deallocate(real_tail)
+            tail_tile = ttnn.to_layout(ttnn.reshape(tail, (1, k_hist, self.conv_dim)), ttnn.TILE_LAYOUT)
+            ttnn.copy(tail_tile, self.conv_state_k)
+            ttnn.deallocate(tail_tile)
+            ttnn.deallocate(tail)
 
     def _conv_prefill(self, rm):
         """The causal depthwise conv over rm [1, 1, T, C] (row major) from a zero history, then
@@ -879,43 +891,18 @@ class GatedDeltaNet:
             )
             b_t = a_t
             a_col, b_col = 0, getattr(self, "loc_v_heads", c.v_heads)
-        conv_out = None
-        loc_kh = getattr(self, "loc_k_heads", c.k_heads)
-        loc_vh = getattr(self, "loc_v_heads", c.v_heads)
-        gv_mod = getattr(self.gdn_decode_k, "gdn_verify", None)
-        use_fold_conv = (
-            os.environ.get("TENSIX_GDN_FOLD_CONV", "1") != "0"
-            and (
-                loc_vh <= loc_kh
-                or (
-                    gv_mod is not None
-                    and hasattr(gv_mod, "fold_fits")
-                    and gv_mod.fold_fits(qkv.device(), loc_vh, loc_kh, loc_vh, c.k_dim // TILE, c.v_dim // TILE)
-                )
-            )
-        )
-        if not use_fold_conv and getattr(self, "gdn_conv_k", None) is not None:
-            conv_out = self.gdn_conv_k.gated_conv_step(
-                qkv,
-                self.conv_state_k,
-                self.conv_taps_k,
-                None,
-                channels=self.conv_dim,
-                x_col=0,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
-            )
-            gdn_in = conv_out
-            conv_arg = None
-        else:
-            gdn_in = qkv
+        conv_arg = self.folded_decode
+        if conv_arg is None:
             conv_arg = (self.conv_state_k, self.conv_taps_k, None, None)
         g_kw = (
             {"gate_tensor": self.gate_tensor}
             if getattr(self, "gate_tensor", None) is not None
             else {"raw_gates": (self.a_neg_list, self.dt_bias_list)}
         )
+        if self.folded_decode is not None:
+            g_kw["decode_l1_bytes"] = self.model._decode_plan.l1.ordinary
         o = self.gdn_decode_k.gated_delta_decode(
-            gdn_in,
+            qkv,
             a_t,
             b_t,
             self.state,
@@ -935,8 +922,6 @@ class GatedDeltaNet:
             memory_config=ttnn.L1_MEMORY_CONFIG,
             **g_kw,
         )
-        if conv_out is not None:
-            ttnn.deallocate(conv_out)
         ttnn.deallocate(qkv)
         if z is not qkv:
             ttnn.deallocate(z)
