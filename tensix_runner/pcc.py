@@ -448,9 +448,10 @@ def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
     gpt_oss = model_type == "gpt_oss"
     qwen4_moe = getattr(export, "is_qwen4_moe", False)
     minicpm5 = model_type == "minicpm5_moe"
-    if gpt_oss or qwen4_moe or minicpm5 or model_type == "mixtral":
+    hy_v3 = model_type == "hy_v3"
+    if gpt_oss or qwen4_moe or minicpm5 or hy_v3 or model_type == "mixtral":
         kw.update(attn_implementation="eager", experts_implementation="eager")
-    if layers and minicpm5:
+    if layers and (minicpm5 or hy_v3):
         # Later decoder blocks cannot affect the selected layers' inputs or outputs.
         depth = max(layers) + 1
         types = export.text_config.get("mlp_layer_types")
@@ -458,6 +459,8 @@ def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
             dense = export.text_config.get("first_k_dense_replace", 1)
             types = ["dense" if i < dense else "sparse" for i in range(depth)]
         overrides = dict(overrides or {}, num_hidden_layers=depth, mlp_layer_types=types[:depth])
+        if hy_v3:  # a packed export decodes only the tensors the truncated model holds
+            kw["names"] = _names_below(export, depth)
     if layers and (
         gpt_oss
         or getattr(export, "is_qwen35_moe", False)
@@ -522,11 +525,24 @@ def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
     return from_export(cls, export, str(export.root), dtype=torch.float32, **kw)
 
 
-def from_export(cls, export, path, **kw):
+def _names_below(export, depth):
+    """The export's tensor names outside the decoder layers or in layers 0 to depth - 1."""
+    prefix = f"{export.prefix}layers."
+    out = []
+    for name in export.weight_map:
+        if name.startswith(prefix):
+            layer = name.removeprefix(prefix).split(".", 1)[0]
+            if layer.isdecimal() and int(layer) >= depth:
+                continue
+        out.append(name)
+    return out
+
+
+def from_export(cls, export, path, *, names=None, **kw):
     """cls.from_pretrained(path, **kw), or for a packed export (tile bytes in the shards) the same
-    model built from the decoded bf16 tensors `export.get` returns. That load has no path, so an
-    Auto class gives way to the config's own model class: Auto*.from_pretrained looks at the path
-    for remote code and fails on None."""
+    model built from the decoded bf16 tensors `export.get` returns (only `names` where given: a
+    truncated model's tensors). That load has no path, so an Auto class gives way to the config's
+    own model class: Auto*.from_pretrained looks at the path for remote code and fails on None."""
     if getattr(export, "records", None) is None:
         return cls.from_pretrained(path, **kw)
     trust_remote_code = bool(kw.get("trust_remote_code", False))
@@ -541,7 +557,7 @@ def from_export(cls, export, path, **kw):
     cls, kw["config"] = model_class(
         cls, kw["config"], path=path, trust_remote_code=trust_remote_code
     )
-    state = {name: export.get(name) for name in export.weight_map}
+    state = {name: export.get(name) for name in (export.weight_map if names is None else names)}
     return cls.from_pretrained(None, state_dict=state, **kw)
 
 
@@ -927,17 +943,19 @@ def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None, *,
 
 
 def route_reference(export, tokens, layers):
-    """{layer: (MLP inputs [n, dim], chosen experts [n sorted lists])} of transformers' MiniCPM5 MoE
-    on the CPU: each sparse layer's router (float32) run on its MLP input rounded to bf16, the
-    rows the device receives."""
+    """{layer: (MLP inputs [n, dim], chosen experts [n sorted lists])} of transformers' MiniCPM5 or
+    HY-V3 MoE on the CPU: each sparse layer's router (float32) run on its MLP input rounded to
+    bf16, the rows the device receives."""
     m = _hf_model(export, layers=layers)
     m.eval()
     rec = {}
+    hy_v3 = getattr(export, "model_type", None) == "hy_v3"
 
     def hook(i):
         def f(mod, args):
             x = args[0][0].detach().to(torch.bfloat16).float()
-            _, _, ids = mod.gate(x)
+            # HY-V3's router takes the block's expert bias as an argument
+            _, _, ids = mod.gate(x, mod.e_score_correction_bias) if hy_v3 else mod.gate(x)
             rec[i] = (x, [sorted(int(e) for e in row) for row in ids])
 
         return f

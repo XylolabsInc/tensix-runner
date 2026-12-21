@@ -38,6 +38,7 @@ FAMILIES = {
     "gemma4_unified": "gemma4",
     "glm4_moe_lite": "glm47",
     "minicpm5_moe": "minicpm5",
+    "hy_v3": "hy_v3",
     "gigachat4": "gigachat4",
     "glm4v": "glm4v_text",
     "glm4v_text": "glm4v_text",
@@ -91,6 +92,9 @@ def check_modes(export, *, trace=False, speculative=False):
         raise NotImplementedError(f"{export.model_type}: speculative decode and MTP")
     if (trace or speculative) and getattr(export, "model_type", None) == "chronos3":
         raise NotImplementedError("Chronos-3 supports raw singleton forecasting")
+    if (trace or speculative) and getattr(export, "model_type", None) == "hy_v3":
+        mode = "trace" if trace else "speculative decode and MTP"
+        raise NotImplementedError(f"hy_v3: {mode}")
     if (trace or speculative) and getattr(export, "model_type", None) == "maxwell_moe":
         mode = "trace" if trace else "speculative decode and MTP"
         raise NotImplementedError(f"maxwell_moe: {mode}")
@@ -236,6 +240,10 @@ def load(export, device, **kw):
         from .minicpm5 import MiniCPM5
 
         return MiniCPM5(export, device, **kw)
+    if family == "hy_v3":
+        from .hy_v3 import HyV3
+
+        return HyV3(export, device, **kw)
     if family == "gigachat4":
         from .gigachat4 import GigaChat4
         from .gigachat4_stream import StreamedGigaChat4, streamed_layers

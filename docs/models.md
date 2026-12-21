@@ -43,6 +43,7 @@ All model families supported by `tensix-runner` across Blackhole, Wormhole, and 
 | Maxwell MoE | Maxwell-V1-Flash (BFP4 experts) | Blackhole | full model: greedy 8 equal on a Blackhole chip; context up to 2048 |
 | Hunyuan dense | Hy-MT3-7B (BFP4) | Blackhole | layers |
 | Aion Instruct | Aion-1.0-Instruct-2.3B (BFP4) | Blackhole, Wormhole | layers (0, 2) |
+| HY-V3 MoE | Hy-MT3-30B-A3B (`bfp4m-packed`) | Blackhole, Wormhole | layers (0 dense, 1 sparse; routes 34 of 34) |
 | Chronos-3 | chronos-3-tiny (BFP4) | Blackhole | layers |
 | Chronos-3 | chronos-3-tiny (BFP8) | Blackhole | layers |
 | Chronos-3 | chronos-3-mini (BFP4) | Blackhole | layers |

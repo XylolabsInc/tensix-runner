@@ -316,7 +316,12 @@ def uses_kernels(export, layer, cfg):
 
 
 class SparseMLP:
-    """The routed experts and the shared expert of one layer; both read the same normed rows."""
+    """The routed experts and the shared expert of one layer; both read the same normed rows.
+    The class attributes name the router, its bias and the shared expert after `mlp.`."""
+
+    router_name = "gate.weight"
+    bias_name = "gate.e_score_correction_bias"
+    shared_name = "shared_experts"
 
     def __init__(self, model, layer):
         import ttnn
@@ -325,8 +330,8 @@ class SparseMLP:
         self.cfg, self.device = c, dev
         p = f"{ex.prefix}layers.{layer}.mlp."
         fast_router = bool(kernels.enabled() and kernels.fast_linear_mod() is not None)
-        self.router = ops.matrix(dev, ex.get(p + "gate.weight"), "bf16", kernel=fast_router)
-        bias = ex.get(p + "gate.e_score_correction_bias").float().reshape(1, 1, 1, c.experts)
+        self.router = ops.matrix(dev, ex.get(p + self.router_name), "bf16", kernel=fast_router)
+        bias = ex.get(p + self.bias_name).float().reshape(1, 1, 1, c.experts)
         self.bias = ttnn.as_tensor(
             bias,
             dtype=ttnn.float32,
@@ -334,11 +339,11 @@ class SparseMLP:
             device=dev,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        s = p + "shared_experts."
+        s = f"{p}{self.shared_name}."
         self.shared = ops.SwiGLU(
             dev,
             *(ex.get(s + proj + ".weight") for proj in GLU),
-            [ex.formats[(layer, f"mlp.shared_experts.{proj}")] for proj in GLU],
+            [ex.formats[(layer, f"mlp.{self.shared_name}.{proj}")] for proj in GLU],
         )
         if uses_kernels(ex, layer, c):
             self.experts, self.kernel = KernelExperts(model, layer, self.bias), True
