@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-"""LFM3 text with causal short convolution, full attention and sliding attention."""
+"""LFM3 text with causal short convolution, full attention and sliding attention.
+
+LFM2 checkpoints (model_type lfm2) run on the same blocks: full attention only, no sliding window,
+no sandwich norms and no per-head attention gate, with q_layernorm, k_layernorm and out_proj."""
 
 import math
 
@@ -16,30 +19,72 @@ CONV, FULL, SLIDING = "conv", "full_attention", "sliding_attention"
 TILE = ops.TILE
 
 
+def _lfm2_types(tc):
+    """LFM2's layer_types, or the kinds its older configs give as full_attn_idxs."""
+    if tc.get("layer_types") is not None:
+        return tuple(tc["layer_types"])
+    idxs = tc.get("full_attn_idxs")
+    if idxs is None:
+        raise ExportError("LFM2 needs layer_types or full_attn_idxs")
+    return tuple(FULL if i in set(idxs) else CONV for i in range(tc["num_hidden_layers"]))
+
+
+def _lfm2_intermediate(tc):
+    """The feed-forward width LFM2 builds from intermediate_size (transformers' Lfm2MLP)."""
+    width = tc["intermediate_size"]
+    if tc.get("block_auto_adjust_ff_dim", False):
+        width = int(2 * width / 3)
+        multiplier = tc.get("block_ffn_dim_multiplier")
+        if multiplier is not None:
+            width = int(multiplier * width)
+        multiple = tc["block_multiple_of"]
+        width = multiple * ((width + multiple - 1) // multiple)
+    return width
+
+
 class Config:
     def __init__(self, tc):
-        self.types = tuple(tc["layer_types"])
+        self.lfm2 = tc.get("model_type") == "lfm2"
+        family = "LFM2" if self.lfm2 else "LFM3"
+        self.types = _lfm2_types(tc) if self.lfm2 else tuple(tc["layer_types"])
         self.layers = tc["num_hidden_layers"]
-        if len(self.types) != self.layers or set(self.types) - {CONV, FULL, SLIDING}:
-            raise ExportError("LFM3 layer_types must name every decoder layer")
+        kinds = {CONV, FULL} if self.lfm2 else {CONV, FULL, SLIDING}
+        if len(self.types) != self.layers or set(self.types) - kinds:
+            raise ExportError(f"{family} layer_types must name every decoder layer")
         self.dim = tc["hidden_size"]
-        self.intermediate = tc["intermediate_size"]
+        self.intermediate = _lfm2_intermediate(tc) if self.lfm2 else tc["intermediate_size"]
         self.heads = tc["num_attention_heads"]
         self.kv_heads = tc["num_key_value_heads"]
-        self.head_dim = tc["head_dim"]
+        if self.lfm2:
+            self.head_dim = tc.get("head_dim") or self.dim // self.heads
+        else:
+            self.head_dim = tc["head_dim"]
         self.eps = tc["norm_eps"]
         self.pad_id = tc.get("pad_token_id") or 0
         self.vocab = tc["vocab_size"]
         self.max_positions = tc["max_position_embeddings"]
-        self.window = tc["sliding_window"]
+        self.window = tc.get("sliding_window") if self.lfm2 else tc["sliding_window"]
         self.taps = tc["conv_L_cache"]
-        self.sandwich = tc.get("use_sandwich_norm", True)
+        self.sandwich = False if self.lfm2 else tc.get("use_sandwich_norm", True)
+        # LFM2 projects attention straight out; LFM3 gates each head first.
+        self.gate = not self.lfm2
         self.qk_norm = True
         self.attention_scale = self.head_dim**-0.5
         if self.dim % TILE or self.head_dim % TILE or not 1 <= self.kv_heads <= self.heads <= TILE:
-            raise ExportError("LFM3 needs tile-aligned channels and at most 32 query heads")
+            raise ExportError(f"{family} needs tile-aligned channels and at most 32 query heads")
         if self.heads % self.kv_heads or self.taps < 1 or SLIDING in self.types and self.window < 1:
-            raise ExportError("invalid LFM3 attention groups, sliding window or convolution width")
+            raise ExportError(
+                f"invalid {family} attention groups, sliding window or convolution width"
+            )
+        if self.lfm2:
+            if tc.get("conv_bias") or tc.get("attention_bias") or tc.get("use_sandwich_norm"):
+                raise NotImplementedError("LFM2 requires bias-free mixers without sandwich norms")
+            if tc.get("kv1_enabled") and tc.get("kv_cache_quant"):
+                raise NotImplementedError("LFM2: KV1's 2-bit KV cache is not supported")
+            rope = tc.get("rope_parameters") or tc.get("rope_scaling") or {}
+            rope = {"rope_type": "default", "rope_theta": tc.get("rope_theta", 1e6), **rope}
+            self.rope = {FULL: self._rope_parameters(FULL, rope)} if FULL in self.types else {}
+            return
         if (
             tc.get("conv_bias")
             or tc.get("attention_bias")
@@ -54,8 +99,9 @@ class Config:
 
     def _rope_parameters(self, kind, rope):
         """The checkpoint uses a full-width frequency progression with an unrotated tail."""
-        if rope["rope_type"] not in ("default", "proportional"):
-            raise NotImplementedError(f"LFM3 RoPE type {rope['rope_type']!r}")
+        kinds = ("default",) if self.lfm2 else ("default", "proportional")
+        if rope.get("rope_type", rope.get("type")) not in kinds:
+            raise NotImplementedError(f"LFM RoPE type {rope.get('rope_type')!r}")
         factor = rope.get("partial_rotary_factor", 1.0)
         theta = rope["rope_theta"]
         if not 0 < factor <= 1 or not 0 < theta < math.inf or rope.get("factor", 1.0) != 1.0:
@@ -351,14 +397,19 @@ class Attention(Qwen3Layer):
             return ex.formats[layer, name]
 
         self.wqkv = self._load_qkv(prefix, fmt)
-        self.o_fmt = fmt("self_attn.o_proj")
-        self.wo = ops.matrix(dev, ex.get(prefix + "self_attn.o_proj.weight"), self.o_fmt)
-        gate = "self_attn.gate_proj"
-        if prefix + gate + ".weight" not in ex.weight_map:
-            gate = "self_attn.g_proj"
-        self.gate = ops.matrix(dev, ex.get(prefix + gate + ".weight"), fmt(gate), kernel=False)
-        self.q_norm = _norm_weight(dev, ex.get(prefix + "self_attn.q_norm.weight"))
-        self.k_norm = _norm_weight(dev, ex.get(prefix + "self_attn.k_norm.weight"))
+        # LFM2 names the output projection out_proj and the head norms q_layernorm, k_layernorm.
+        out = "self_attn.out_proj" if cfg.lfm2 else "self_attn.o_proj"
+        norms = ("q_layernorm", "k_layernorm") if cfg.lfm2 else ("q_norm", "k_norm")
+        self.o_fmt = fmt(out)
+        self.wo = ops.matrix(dev, ex.get(prefix + out + ".weight"), self.o_fmt)
+        self.gate = None
+        if cfg.gate:
+            gate = "self_attn.gate_proj"
+            if prefix + gate + ".weight" not in ex.weight_map:
+                gate = "self_attn.g_proj"
+            self.gate = ops.matrix(dev, ex.get(prefix + gate + ".weight"), fmt(gate), kernel=False)
+        self.q_norm = _norm_weight(dev, ex.get(prefix + f"self_attn.{norms[0]}.weight"))
+        self.k_norm = _norm_weight(dev, ex.get(prefix + f"self_attn.{norms[1]}.weight"))
         cache_args = (dev, cfg.kv_heads, cfg.head_dim, model.max_seq)
         self.kv = (
             PagedKV(*cache_args) if self.window is None else SlidingKV(*cache_args, self.window)
@@ -372,6 +423,8 @@ class Attention(Qwen3Layer):
     def _project_out(self, h, joined):
         import ttnn
 
+        if self.gate is None:
+            return ops.rows(ops.linear(joined, self.wo, ops.fidelity_for(self.o_fmt)), h.shape[-2])
         g_lin = ops.linear(h, self.gate)
         gate = ttnn.sigmoid(g_lin)
         ttnn.deallocate(g_lin)

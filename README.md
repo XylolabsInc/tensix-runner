@@ -78,7 +78,7 @@ Other subcommands (`embed`, `image`, `act`, `forecast`, `transcribe`, `speak`, `
 
 ## Supported models
 
-Covers 50+ exports across dense and MoE LLMs (Qwen3/3.5/3.6/2.5, Gemma 4, Llama 3.1, Nanbeige4.3, Mistral, Phi-4, GLM-4.7/4.6V, MiniCPM5, Granite, Ministral 3, gpt-oss, Nemotron-H, Maxwell, LFM3, GigaChat4, Hunyuan), multimodal VLMs and embeddings (Qwen3-VL, Granite Embedding Vision), speech (Whisper, Granite Speech, Cohere Transcribe 2.0, Parakeet TDT, Qwen3-TTS), vision/diffusion (Z-Image-Turbo, Ming-Image, Kandinsky ImageSR 2.0), robotics (GR00T), and forecasting (Chronos-3). See [docs/models.md](docs/models.md) for the full chip and `ttsim` matrix.
+Covers 50+ exports across dense and MoE LLMs (Qwen3/3.5/3.6/2.5, Gemma 4, Llama 3.1, Nanbeige4.3, Mistral, Phi-4, GLM-4.7/4.6V, MiniCPM5, Granite, Ministral 3, gpt-oss, Nemotron-H, Maxwell, LFM2, LFM3, GigaChat4, Hunyuan), multimodal VLMs and embeddings (Qwen3-VL, Granite Embedding Vision), speech (Whisper, Granite Speech, Cohere Transcribe 2.0, Parakeet TDT, Qwen3-TTS), vision/diffusion (Z-Image-Turbo, Ming-Image, Kandinsky ImageSR 2.0), robotics (GR00T), and forecasting (Chronos-3). See [docs/models.md](docs/models.md) for the full chip and `ttsim` matrix.
 
 For 4-chip Blackhole `TP4+EP4` / `TP2+PP2` / `PP4` Strata stores (using `strata` kernels from [tensix-kernels](https://github.com/XylolabsInc/tensix-kernels)):
 

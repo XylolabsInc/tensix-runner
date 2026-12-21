@@ -920,7 +920,7 @@ def cmd_pcc(a):
             return whisper_pcc.check(ex, a)
         finally:
             ex.close()
-    _check_pcc_args(a, lfm3=checkpoint_model_type(a.export) in ("lfm3", "lfm3_omni"))
+    _check_pcc_args(a, lfm3=checkpoint_model_type(a.export) in ("lfm2", "lfm3", "lfm3_omni"))
     if a.image:
         if checkpoint_model_type(a.export) in (
             "gemma4",

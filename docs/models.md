@@ -60,6 +60,7 @@ All model families supported by `tensix-runner` across Blackhole, Wormhole, and 
 | Qwen3-TTS | Qwen3-TTS-12Hz-0.6B-CustomVoice (BFP8) | Blackhole | layers |
 | LFM3 | LFM3-1.7B (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
 | LFM3 | LFM3-Omni-2B text decoder (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
+| LFM2 | KV1-1.2B (BFP4) | Blackhole | layers (0, 2) |
 | Granite Embedding Vision (`embed`: texts, images, `--multi-vector`) | granite-embedding-748m-vision-r2 (BFP8) | Blackhole | full model for texts; images with 4 of 27 vision layers (see note 1) |
 | Z-Image-Turbo (`image`, worker `image_generate`) | Z-Image-Turbo (BFP8) | Blackhole | full pipeline at 256x256 with 2 steps; on silicon, 1024x1024 falls below the PSNR bar (see note 2) |
 | GigaChat4 | GigaChat4-37B-A4B (BFP4 routed experts) | Blackhole | full model: greedy 8 equal on 5 of 8 prompts, the other 3 split at ties |
@@ -86,7 +87,7 @@ Text-only support is experimental. It accepts BFP4 and BFP8 exports, decodes gre
 
 ### LFM3
 
-LFM3-1.7B and LFM3-Omni-2B text paths run eager decode in `run` and `chat`. LFM3, MiniCPM5 MoE, GigaChat4, and GLM-4.6V sample on device (`--temperature`, `--top-k`, `--seed`, `--top-p` except LFM3, and `--do-sample` for `generation_config.json` defaults); LFM3 also applies the checkpoint's repetition penalty. LFM3 `pcc` needs Transformers 5.25.0 or later and compares both the mixer and the full layer.
+LFM3-1.7B and LFM3-Omni-2B text paths run eager decode in `run` and `chat`. LFM2 checkpoints (`model_type` `lfm2`, such as KV1-1.2B) use the same loader with full attention only, no sliding window, sandwich norms or attention gate. KV1's trained 2-bit KV cache is not modeled; its export sets `kv1_enabled` to false, so the reference and the device both keep BF16 keys and values. LFM2, LFM3, MiniCPM5 MoE, GigaChat4, and GLM-4.6V sample on device (`--temperature`, `--top-k`, `--seed`, `--top-p` except LFM2 and LFM3, and `--do-sample` for `generation_config.json` defaults); LFM2 and LFM3 also apply the checkpoint's repetition penalty. LFM3 `pcc` needs Transformers 5.25.0 or later; LFM2 `pcc` uses Transformers' native `Lfm2ForCausalLM`. Both compare the mixer and the full layer.
 
 ### FLUNG-8B
 

@@ -301,7 +301,8 @@ def check_k(k, kernels_head=False):
 class Sampling:
     """A request's device sampling settings: logits / temperature, then the top_k largest (0: the
     whole vocabulary), then the smallest set of those holding top_p of the probability, and a draw
-    seeded from seed (1 through MAX_SEED). LFM3 also applies the export's repetition penalty."""
+    seeded from seed (1 through MAX_SEED). LFM2 and LFM3 also apply the export's repetition
+    penalty."""
 
     temperature: float
     top_k: int
@@ -318,6 +319,7 @@ class Sampling:
 # top_k 0 keeps the whole vocabulary; None as the largest means the vocabulary size.
 SAMPLING_FAMILIES = {
     "lfm3": (0, MAX_TOP_K, 0, False),
+    "lfm2": (0, MAX_TOP_K, 0, False),
     "granite_speech": (0, MAX_TOP_K, 0, False),
     "minicpm5_moe": (0, None, 50, True),
     "gigachat4": (0, None, 50, True),

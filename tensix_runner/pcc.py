@@ -55,7 +55,7 @@ def prompt_tokens(export, n, explicit=None):
     )
     bos = generate.template_bos(export, tok)
     passage = tok.encode(text, add_special_tokens=False).ids
-    if getattr(export, "model_type", None) == "lfm3" and passage:
+    if getattr(export, "model_type", None) in ("lfm2", "lfm3") and passage:
         passage *= max(1, -(-(n - len(bos)) // len(passage)))
     ids = bos + passage
     assert len(ids) >= n, f"the text has {len(ids)} tokens, fewer than {n}"
@@ -167,6 +167,38 @@ def _lfm3_reference(export, overrides=None, layers=None):
         state[key] = export.get(name).float()
     target.load_state_dict(state, strict=True, assign=True)
     model._tensix_suppressed_ids = suppressed_ids(export.config)
+    return model.eval()
+
+
+def _lfm2_reference(export, overrides=None, layers=None):
+    """LFM2 in transformers' native class. KV1's export keeps the same weights and sets
+    kv1_enabled false, so its own class runs this plain full-precision cache too."""
+    from transformers import Lfm2Config, Lfm2ForCausalLM
+    from transformers.models.lfm2.modeling_lfm2 import Lfm2RotaryEmbedding
+
+    from .models.lfm3 import _lfm2_types
+
+    raw = {**export.text_config, **(overrides or {})}
+    if raw.get("kv1_enabled") and raw.get("kv_cache_quant"):
+        raise NotImplementedError("LFM2 PCC: KV1's 2-bit KV cache (kv1_enabled) is not modeled")
+    if layers:
+        depth = max(layers) + 1
+        raw.update(num_hidden_layers=depth, layer_types=list(_lfm2_types(raw))[:depth])
+        raw.pop("full_attn_idxs", None)
+    cfg = Lfm2Config.from_dict(raw)
+    cfg._attn_implementation = "sdpa"
+    with torch.device("meta"):
+        model = Lfm2ForCausalLM(cfg)
+    model.model.rotary_emb = Lfm2RotaryEmbedding(cfg)
+    target = model.model if layers else model
+    state = {}
+    for key in target.state_dict():
+        if key == "lm_head.weight":
+            name = export.head_name
+        else:
+            name = export.prefix + key.removeprefix("model.")
+        state[key] = export.get(name).float()
+    target.load_state_dict(state, strict=True, assign=True)
     return model.eval()
 
 
@@ -313,6 +345,8 @@ def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
         return _nemotron_reference(export, None if layers is None else max(layers))
     if model_type == "lfm3":
         return _lfm3_reference(export, overrides, layers)
+    if model_type == "lfm2":
+        return _lfm2_reference(export, overrides, layers)
     if model_type == "gigachat4":
         from .models.gigachat4_pcc import load_reference
 
@@ -556,7 +590,7 @@ def reference(export, tokens, layers, overrides=None, *, mixers=None, attention=
             mixer = block.self_attn if block.is_attention_layer else block.conv
             hs.append(mixer.register_forward_hook(capture(i)))
     with torch.no_grad():
-        if model_type in ("nemotron_h", "lfm3", "muse_glimmer", "muse_glimmer_text"):
+        if model_type in ("nemotron_h", "lfm2", "lfm3", "muse_glimmer", "muse_glimmer_text"):
             m.model(input_ids=torch.tensor([tokens]), use_cache=False)
         else:
             m(input_ids=torch.tensor([tokens]))
@@ -619,6 +653,7 @@ def _greedy_reference(export, tokens, n, overrides=None):
     m = _hf_model(export, overrides)
     cache_name = getattr(export, "model_type", None) in (
         "nemotron_h",
+        "lfm2",
         "lfm3",
         "muse_glimmer",
         "muse_glimmer_text",
@@ -745,7 +780,7 @@ def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None, *,
     """
     import ttnn
 
-    if getattr(model.export, "model_type", None) == "lfm3":
+    if getattr(model.export, "model_type", None) in ("lfm2", "lfm3"):
         ref = lfm3_layer_reference(model.export, tokens, layers, overrides)
         return check_lfm3_layers(model, tokens, prefill_n, ref, log)
 
