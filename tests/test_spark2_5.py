@@ -282,9 +282,9 @@ def _host(monkeypatch):
     monkeypatch.setattr(ops, "user_grid", lambda *args: (0, 0))
     monkeypatch.setattr(ops, "compute_config", lambda *args: None)
     monkeypatch.setattr(ops, "sdpa_config", lambda *args: None)
-    monkeypatch.setattr(ops, "linear", lambda x, w, *args: x @ w)
+    monkeypatch.setattr(ops, "linear", lambda x, w, *args, mc=None: x @ w)
     monkeypatch.setattr(
-        ops, "rms_norm", lambda x, w, eps: F.rms_norm(x, (x.shape[-1],), w.flatten(), eps)
+        ops, "rms_norm", lambda x, w, eps, mc=None: F.rms_norm(x, (x.shape[-1],), w.flatten(), eps)
     )
     return SimpleNamespace(dram_grid_size=lambda: SimpleNamespace(x=8))
 

@@ -894,12 +894,11 @@ class Qwen3:
         cur, idx = self.position(pos)
         return self._decode_layers(x, cur, idx)
 
-    def _decode_layers(self, x, cur, idx, users=1):
+    def _decode_rotary(self, idx, mcs):
         import ttnn
 
-        mcs = self.decode_configs(users)
         if (
-            users == 1
+            mcs["users"] == 1
             and self.layers
             and isinstance(self.rope, HfRope) and not getattr(self.rope, "fp32", False)
             and all(
@@ -917,11 +916,16 @@ class Qwen3:
             l1_opt = {"memory_config": ttnn.L1_MEMORY_CONFIG} if kernels.enabled() else {}
             cos = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT, **l1_opt))
             sin = ttnn.unsqueeze_to_4D(ttnn.embedding(idx, self.rope.sin_rows, layout=ttnn.TILE_LAYOUT, **l1_opt))
-            scale = ()
-        else:
-            cos, sin, *scale = self._decode_position(idx, mcs["rope"])
+            return cos, sin
+        return self._decode_position(idx, mcs["rope"])
+
+    def _decode_layers(self, x, cur, idx, users=1, *, rotary=None):
         from ..device import chips
 
+        mcs = self.decode_configs(users)
+        if rotary is None:
+            rotary = Qwen3._decode_rotary(self, idx, mcs)
+        cos, sin, *scale = rotary
         order = sorted(self.layers)
         if (
             users == 1

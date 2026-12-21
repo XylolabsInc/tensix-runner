@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from tensix_runner import kernels, ops
+from tensix_runner.models.qwen4_moe import Qwen4Moe, SigmoidGatedDeltaNet
 from tensix_runner.models.qwen35 import GatedDeltaNet, Qwen35
 from tensix_runner.models.qwen35_moe import SparseMLP
 
@@ -89,13 +90,22 @@ def test_routing_keeps_expert_order_and_the_shared_slot(monkeypatch, folded, fas
     assert allocations == [(torch.uint16, mc), (torch.bfloat16, mc)] * len(outputs)
 
 
-@pytest.mark.parametrize("moe", [True, False])
-def test_folded_gdn_uses_loaded_weights_and_only_required_histories(monkeypatch, moe):
+@pytest.mark.parametrize(
+    "family,mixer,moe,gate",
+    [
+        (Qwen35, GatedDeltaNet, True, "silu"),
+        (Qwen35, GatedDeltaNet, False, "silu"),
+        (Qwen4Moe, SigmoidGatedDeltaNet, True, "sigmoid"),
+    ],
+)
+def test_folded_gdn_uses_loaded_weights_and_only_required_histories(
+    monkeypatch, family, mixer, moe, gate
+):
     copied, prepared = [], []
     rng = torch.Generator().manual_seed(42)
     width = 128
     weights = torch.randn(width, 4, generator=rng)
-    model = object.__new__(Qwen35)
+    model = object.__new__(family)
     model.cfg = SimpleNamespace(k_heads=1, v_heads=2, k_dim=32, v_dim=32, conv=4, moe=moe, eps=1e-6)
     model.device = SimpleNamespace(
         get_num_devices=forbidden, compute_with_storage_grid_size=forbidden
@@ -121,11 +131,11 @@ def test_folded_gdn_uses_loaded_weights_and_only_required_histories(monkeypatch,
         prepared.append((state, hist))
         return sentinel
 
-    def launch(qkv, a, b, state, **kw):
+    def launch(qkv, a, b, state, *, output_gate_type, **kw):
         assert state is prepared[0][0] and kw["conv"] is sentinel
         assert kw["decode_l1_bytes"] == 980000 and kw["cols"] == (0, 1, 2)
         assert kw["gate"] is qkv and kw["gate_col"] == 4
-        assert kw["output_gate_type"] == "silu"
+        assert output_gate_type == gate
         return qkv[..., 64:128]
 
     gd = SimpleNamespace(prepare_folded_decode=prepare, gated_delta_decode=launch)
@@ -156,7 +166,7 @@ def test_folded_gdn_uses_loaded_weights_and_only_required_histories(monkeypatch,
     monkeypatch.setattr(ops, "norm_weight", lambda d, t: t)
     monkeypatch.setattr(ops, "linear", lambda x, *a, **kw: x)
     monkeypatch.setattr(ops, "rows", lambda x, n: x)
-    mix = GatedDeltaNet(model, 0)
+    mix = mixer(model, 0)
     assert len(mix.conv_state) == (0 if moe else 3)
     assert len(prepared) == 1 and prepared[0][1] is mix.conv_state_k
     tt.as_tensor = forbidden

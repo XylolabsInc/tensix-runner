@@ -494,6 +494,9 @@ class GatedAttention:
 class GatedDeltaNet:
     _gdn_output_gate_type = "silu"
 
+    def _can_prepare_decode(self, gd):
+        return isinstance(self.model, Qwen35)
+
     def __init__(self, model, i):
         import ttnn
 
@@ -663,7 +666,7 @@ class GatedDeltaNet:
                     device=dev,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
-                if isinstance(model, Qwen35):
+                if self._can_prepare_decode(_gd_dec):
                     self.folded_decode = _gd_dec.prepare_folded_decode(
                         dev, self.state, self.conv_state_k, w,
                         num_heads=self.loc_k_heads, mesh_chips=tp,

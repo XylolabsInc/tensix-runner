@@ -6,7 +6,7 @@ import math
 
 import torch
 
-from .. import ops
+from .. import kernels, ops
 from ..bfp import on_grid
 from ..export import FORMATS, ExportError
 from ..kv import PagedKV
@@ -192,7 +192,9 @@ class SparkLayer(Qwen3Layer):
         c = self.model.cfg
         n = x.shape[-2]
         decode = pos is not None
-        h = ops.rows(self._input_norm(x), n)
+        mc = ttnn.L1_MEMORY_CONFIG if decode and n == 1 and kernels.enabled() else None
+        placement = {"memory_config": mc} if mc is not None else {}
+        h = ops.rows(ops.rms_norm(x, self.attn_norm, c.eps, mc=mc), n)
         qkv = ops.rows(self._project_qkv(h, decode), n)
         logits = ops.linear(h, self.gate)
         if logits.shape[-2] != n or logits.shape[-1] != c.heads:
@@ -223,25 +225,25 @@ class SparkLayer(Qwen3Layer):
             sharded = ttnn.to_memory_config(gated, mcs["sdpa_out"])
             joined = ops.join_heads(sharded, c.heads)
             ttnn.deallocate(sharded)
-            joined = ops.rows(ttnn.to_memory_config(joined, ttnn.DRAM_MEMORY_CONFIG), n)
+            joined = ops.rows(ttnn.to_memory_config(joined, mc or ttnn.DRAM_MEMORY_CONFIG), n)
         else:
             joined = ops.join_heads(gated)
         ttnn.deallocate(gated)
-        y = ops.rows(ops.linear(joined, self.wo), n)
+        y = ops.rows(ops.linear(joined, self.wo, mc=mc), n)
         ttnn.deallocate(joined)
-        residual = ttnn.add(x, y)
+        residual = ttnn.add(x, y, **placement)
         ttnn.deallocate(x)
         ttnn.deallocate(y)
-        h = ops.rms_norm(residual, self.mlp_norm, c.eps)
+        h = ops.rms_norm(residual, self.mlp_norm, c.eps, mc=mc)
         activated = ttnn.gelu(ops.linear(h, self.w_gate), variant=ttnn.GeluVariant.Accurate)
         up = ops.linear(h, self.w_up)
         ttnn.deallocate(h)
         product = ttnn.multiply(activated, up)
         ttnn.deallocate(activated)
         ttnn.deallocate(up)
-        branch = ops.rows(ops.linear(product, self.w_down), n)
+        branch = ops.rows(ops.linear(product, self.w_down, mc=mc), n)
         ttnn.deallocate(product)
-        out = ttnn.add(residual, branch)
+        out = ttnn.add(residual, branch, **placement)
         ttnn.deallocate(residual)
         ttnn.deallocate(branch)
         return out

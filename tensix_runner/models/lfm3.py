@@ -7,7 +7,7 @@ import math
 import torch
 
 from .. import kernels, ops
-from ..device import info
+from ..device import decode_planned, info, planned_decode, prepare_decode
 from ..export import ExportError
 from ..kv import BLOCK, PagedKV, SlidingKV
 from .qwen3 import Qwen3, Qwen3Layer, head_for, head_logits
@@ -491,25 +491,29 @@ class Layer:
         import ttnn
 
         n = x.shape[-2]
-        h_op = _norm(x, self.operator_norm, self.eps)
+        mc = ttnn.L1_MEMORY_CONFIG if n == 1 and decode_planned() and kernels.enabled() else None
+        placement = {"memory_config": mc} if mc is not None else {}
+        h_op = _norm(x, self.operator_norm, self.eps, mc)
         a = ops.rows(mix(h_op, *args, **kw), n)
         ttnn.deallocate(h_op)
         if record_mixer is not None:
             record_mixer(a)
         if self.post_operator is not None:
-            a_post = _norm(a, self.post_operator, self.eps)
+            a_post = _norm(a, self.post_operator, self.eps, mc)
             ttnn.deallocate(a)
             a = a_post
-        mid = ttnn.add(x, a)
+        mid = ttnn.add(x, a, **placement)
         ttnn.deallocate(a)
-        h_ffn = _norm(mid, self.ffn_norm, self.eps)
-        f = ops.rows(self.ffn(h_ffn), n)
+        h_ffn = _norm(mid, self.ffn_norm, self.eps, mc)
+        # Preserve the row-parallel reduction and the BF16 boundary before each add.
+        down_mc = None if getattr(self.ffn.down, "mesh_axis", None) == "row" else mc
+        f = ops.rows(self.ffn(h_ffn, mc=down_mc), n)
         ttnn.deallocate(h_ffn)
         if self.post_ffn is not None:
-            f_post = _norm(f, self.post_ffn, self.eps)
+            f_post = _norm(f, self.post_ffn, self.eps, mc)
             ttnn.deallocate(f)
             f = f_post
-        out = ttnn.add(mid, f)
+        out = ttnn.add(mid, f, **placement)
         ttnn.deallocate(mid)
         ttnn.deallocate(f)
         return out
@@ -590,6 +594,9 @@ class Lfm3(Qwen3):
                     device, export.get(export.head_name), export.head_format, kernel=False
                 )
 
+        if trace or kernels.enabled() or ops._is_blackhole(device):
+            self._decode_plan = prepare_decode(self)
+
     def check_context(self, positions):
         if positions > self.max_seq:
             raise ValueError(f"{positions} LFM3 positions exceed max_seq {self.max_seq}")
@@ -662,6 +669,7 @@ class Lfm3(Qwen3):
             x = layer.prefill(x, n, rotary.get(layer.kind))
         return x
 
+    @planned_decode
     def decode_layers(self, x, pos):
         rotary = {kind: rope.rows(pos, 1) for kind, rope in self.ropes.items()}
         for layer in self.layers.values():
@@ -734,6 +742,11 @@ class Lfm3(Qwen3):
         ttnn.deallocate(x)
         return top
 
+    def _decode_step(self, ids, cur, idx):
+        # Without page rotation, sliding and full attention share the same position.
+        return self._decode_step_traced(ids, idx, cur, cur)
+
+    @planned_decode
     def decode_traced(self, token, pos):
         """Trace-replayed greedy decode over ShortConv, full attention, and sliding attention."""
         import ttnn
@@ -743,23 +756,21 @@ class Lfm3(Qwen3):
         for rope in self.ropes.values():
             rope.prepare_table(self.max_seq)
         slide_blocks = self._sliding_blocks()
+        if slide_blocks is None or slide_blocks * BLOCK >= self.max_seq:
+            return super().decode_traced(token, pos)
         ids_h = self.ids([token], device=False)
         full_cur_h, idx_h = self.position(pos, device=False)
-        if slide_blocks is not None:
-            rel, phase, page_ids = self._sliding_position_plan(pos, slide_blocks)
-            slide_cur_h = ttnn.from_torch(torch.tensor([rel], dtype=torch.int32))
+        rel, phase, page_ids = self._sliding_position_plan(pos, slide_blocks)
+        slide_cur_h = ttnn.from_torch(torch.tensor([rel], dtype=torch.int32))
+        if self._trace is None or phase != self._trace_slide_phase:
             slide_table_h = ttnn.from_torch(
                 torch.tensor([page_ids], dtype=torch.int32),
                 dtype=ttnn.int32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
             )
-        else:
-            phase = slide_cur_h = slide_table_h = None
 
         if self._trace is None:
-            host = [ids_h, idx_h, full_cur_h]
-            if slide_blocks is not None:
-                host.extend([slide_cur_h, slide_table_h])
+            host = [ids_h, idx_h, full_cur_h, slide_cur_h, slide_table_h]
             self._trace_in = [ttnn.to_device(h, self.device) for h in host]
             self._trace_slide_phase = phase
             top = self._decode_step_traced(*self._trace_in)
@@ -775,11 +786,10 @@ class Lfm3(Qwen3):
         ttnn.copy_host_to_device_tensor(ids_h, self._trace_in[0])
         ttnn.copy_host_to_device_tensor(idx_h, self._trace_in[1])
         ttnn.copy_host_to_device_tensor(full_cur_h, self._trace_in[2])
-        if slide_blocks is not None:
-            ttnn.copy_host_to_device_tensor(slide_cur_h, self._trace_in[3])
-            if phase != self._trace_slide_phase:
-                ttnn.copy_host_to_device_tensor(slide_table_h, self._trace_in[4])
-                self._trace_slide_phase = phase
+        ttnn.copy_host_to_device_tensor(slide_cur_h, self._trace_in[3])
+        if phase != self._trace_slide_phase:
+            ttnn.copy_host_to_device_tensor(slide_table_h, self._trace_in[4])
+            self._trace_slide_phase = phase
         ttnn.execute_trace(self.device, self._trace, cq_id=0, blocking=False)
         return self._read_top1(self._trace_out)
 
@@ -843,6 +853,7 @@ class Lfm3(Qwen3):
         ttnn.deallocate(x)
         return out
 
+    @planned_decode
     def decode(self, token, pos, *, sampling=None):
         import ttnn
 

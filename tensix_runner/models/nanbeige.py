@@ -85,9 +85,11 @@ class Nanbeige(Qwen3):
     def _decode_layers(self, x, cur, idx, users=1):
         import ttnn
 
+        # The KV pages change between loops, the absolute rotary position does not.
+        rotary = self._decode_rotary(idx, self.decode_configs(users))
         for loop_idx in range(self.num_loops):
             self._bind_loop_kv(loop_idx)
-            x = super()._decode_layers(x, cur, idx, users=users)
+            x = super()._decode_layers(x, cur, idx, users=users, rotary=rotary)
             if not self.skip_loop_final_norm and loop_idx < self.num_loops - 1:
                 xn = self._norm_final(x)
                 ttnn.deallocate(x)

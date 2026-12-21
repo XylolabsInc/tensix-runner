@@ -27,7 +27,7 @@ from pathlib import Path
 import torch
 
 from .. import kernels, ops, weights
-from ..device import chips, info
+from ..device import chips, info, planned_decode, prepare_decode
 from ..export import EXPERT_DOWN, EXPERT_GATE_UP, ExportError
 from . import qwen35, qwen35_moe
 from .qwen3 import TILE, Qwen3, head_for
@@ -1377,6 +1377,12 @@ class SigmoidGatedDeltaNet(qwen35.GatedDeltaNet):
 
     _gdn_output_gate_type = "sigmoid"
 
+    def _can_prepare_decode(self, gd):
+        # An older launcher falls back to the per-row history for sigmoid gating.
+        return hasattr(gd, "prepare_folded_decode") and _has_param(
+            gd.gated_delta_decode, "output_gate_type"
+        )
+
     def __init__(self, model, i: int):
         super().__init__(model, i)
         import ttnn
@@ -1836,13 +1842,13 @@ class Qwen4SparseMLP:
             kt = pack["H"] // TILE
             it = pack["I"] // TILE
             kw_dn = max(v for v in (4, 2, 1) if it % v == 0)
-            g = x.device().compute_with_storage_grid_size()
-            max_cpb = (g.x * g.y) // pack["banks"]
-            cpb_env = os.environ.get("TENSIX_MOE_GU_CPB", "").strip()
+            workers = math.prod(self.base_mlp.grid)
+            max_cpb = workers // pack["banks"]
+            cpb_env = self.base_mlp.gu_cpb
             if cpb_env:
                 cpb = min(int(cpb_env), k_run, max_cpb)
             else:
-                cpb = min(k_run, max_cpb) if (g.x * g.y >= 100 and k_run >= 4) else pack["cpb"]
+                cpb = min(k_run, max_cpb) if (workers >= 100 and k_run >= 4) else pack["cpb"]
             kw_gu = 4 if (cpb >= 8 and kt % 4 == 0) else max(v for v in (8, 4, 2, 1) if kt % v == 0)
             split_last = cpb == 2 and (k_run % 2 == 1)
             fid = "hifi3" if int(pack.get("tb", 576)) == 576 else "hifi4"
@@ -2588,8 +2594,9 @@ class PleLayer:
             if self.ple_table_k is not None and self.ple_table_k.meta is not None:
                 self.ple_table_k.reset_history(self.prev_context)
             emb = ops.rows(self._gather(row_ids, 1), 1)
-        key_flat = ops.rows(ops.linear(emb, self.key_proj, ops.fidelity_for(self.key_fmt)), 1)
-        val_row = ops.rows(ops.linear(emb, self.value_proj, ops.fidelity_for(self.val_fmt)), 1)
+        mc = ttnn.L1_MEMORY_CONFIG if self.ple_fused_k is not None else ttnn.DRAM_MEMORY_CONFIG
+        key_flat = ops.rows(ops.linear(emb, self.key_proj, ops.fidelity_for(self.key_fmt), mc), 1)
+        val_row = ops.rows(ops.linear(emb, self.value_proj, ops.fidelity_for(self.val_fmt), mc), 1)
         ttnn.deallocate(emb)
 
         if self.ple_fused_k is not None:
@@ -2605,7 +2612,7 @@ class PleLayer:
                 self.conv_taps_4h,
                 self.conv_ring,
                 eps=self.eps,
-                out_mem=ttnn.DRAM_MEMORY_CONFIG,
+                out_mem=mc,
             )
             ttnn.deallocate(val_row)
             ttnn.deallocate(sig_g)
@@ -3015,6 +3022,8 @@ class Qwen4Moe:
             else:
                 self.head, self.khead = head_for(self, ex, device)
 
+        self._decode_plan = prepare_decode(self)
+
     def offset_norm(self, w):
         """Zero-centered `(1 + w)` RMSNorm scale sticks on device."""
         import ttnn
@@ -3247,6 +3256,7 @@ class Qwen4Moe:
         ttnn.deallocate(mixed)
         return top
 
+    @planned_decode
     def decode(self, token, pos):
         """Decode one token at `pos` and return the greedy next token id."""
         import ttnn

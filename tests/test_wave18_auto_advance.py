@@ -10,7 +10,11 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from tensix_runner.models.lfm3 import SLIDING, Lfm3
+from tensix_runner.models.nanbeige import Nanbeige
 from tensix_runner.models.qwen3 import Qwen3
+from tensix_runner.models.qwen4_moe import Qwen4Moe
+from tensix_runner.models.spark2_5 import Spark2_5
 
 
 def _make_fake_ttnn():
@@ -39,7 +43,8 @@ def _make_fake_ttnn():
     return t
 
 
-def test_traced_auto_advance_single_and_teacher_forced(monkeypatch):
+@pytest.mark.parametrize("family", [Qwen3, Qwen4Moe, Nanbeige, Spark2_5, Lfm3])
+def test_traced_auto_advance_single_and_teacher_forced(monkeypatch, family):
     t = _make_fake_ttnn()
     monkeypatch.setitem(sys.modules, "ttnn", t)
 
@@ -52,7 +57,7 @@ def test_traced_auto_advance_single_and_teacher_forced(monkeypatch):
     monkeypatch.setitem(sys.modules, "ple", fake_ple)
     monkeypatch.setitem(sys.modules, "ple.tok_ring", fake_tr)
 
-    m = Qwen3.__new__(Qwen3)
+    m = object.__new__(family)
     m.device = object()
     m.n_chips = 1
     m.max_seq = 128
@@ -61,7 +66,17 @@ def test_traced_auto_advance_single_and_teacher_forced(monkeypatch):
     seq = iter([101, 102, 103, 104])
     pick_buf = SimpleNamespace(dtype=t.uint32, data=torch.zeros(32, 32, dtype=torch.int32))
     m.khead = SimpleNamespace(pick_device=lambda h, r: pick_buf, read_pick=lambda p, r: [next(seq)])
-    m._decode_step = lambda ids, cur, idx: pick_buf
+    if family is Lfm3:
+        m.ropes = {}
+        m.layers = {0: SimpleNamespace(kind=SLIDING, mixer=SimpleNamespace(kv=SimpleNamespace(blocks=4)))}
+
+        def step(ids, idx, cur, slide):
+            assert cur is slide and idx.dtype == t.uint32 and cur.dtype == t.int32
+            return pick_buf
+
+        m._decode_step_traced = step
+    else:
+        m._decode_step = lambda ids, cur, idx: pick_buf
 
     # Step 0: warmup + capture
     out0 = m.decode_traced(10, 5)

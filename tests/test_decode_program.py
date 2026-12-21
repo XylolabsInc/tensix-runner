@@ -208,20 +208,22 @@ def test_unset_mode_finds_blackhole_on_device(monkeypatch):
         ttnn.close_device(dev)
 
 
-def test_planned_stock_program_matches_auto_without_device_reads(tt, monkeypatch):
+@pytest.mark.parametrize("buffer", ["dram", "l1"])
+@pytest.mark.parametrize("k,n", [(9728, 2560), (10752, 3072), (4096, 2048)])
+def test_planned_stock_program_matches_auto_without_device_reads(tt, monkeypatch, k, n, buffer):
     from tensix_runner import device, kernels
 
     monkeypatch.setattr(ops, "DECODE_MODE", "auto")
     monkeypatch.setattr(kernels, "enabled", lambda: False)
-    x, w = _operands(32, 9728, 2560)
+    x, w = _operands(32, k, n, x_mc=_mc(buffer=buffer))
     dev = x.device()
     dev.arch = lambda: "Arch.BLACKHOLE"
-    expected = ops.decode_program(x, w, _mc())
+    expected = ops.decode_program(x, w, _mc(buffer=buffer))
     assert expected.in0_block_w == 2
     ops._DECODE_PROGRAMS.clear()
     budget = device.ProgramL1(1200000, 1200000, 1140000, 64, (11, 10), "blackhole")
     monkeypatch.setattr(device, "program_l1", lambda d: budget)
-    model = SimpleNamespace(device=dev, cfg=SimpleNamespace(head_dim=128, dim=2560))
+    model = SimpleNamespace(device=dev, cfg=SimpleNamespace(head_dim=128, dim=n))
     model._decode_plan = device.prepare_decode(model)
     dev.arch = lambda: pytest.fail("live architecture")
     dev.compute_with_storage_grid_size = lambda: pytest.fail("live grid")
@@ -229,7 +231,7 @@ def test_planned_stock_program_matches_auto_without_device_reads(tt, monkeypatch
 
     @device.planned_decode
     def run(model):
-        return ops.decode_program(x, w, _mc())
+        return ops.decode_program(x, w, _mc(buffer=buffer))
 
     actual = run(model)
     assert actual == expected and run(model) is actual
