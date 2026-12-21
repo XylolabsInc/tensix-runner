@@ -530,3 +530,35 @@ def test_layer0(export_dir, device):
     res = pcc.check_layers(model, pcc.prompt_tokens(ex, 33), 32, [0], log=lambda s: None)
     assert set(res) == {(0, "prefill"), (0, 32)}
     assert all(r >= 0.99 for r, _ in res.values()), res
+
+
+@pytest.mark.parametrize("field,tag", [("rope_parameters", "rope_type"), ("rope_scaling", "type")])
+def test_dense_qwen3_uses_declared_linear_frequencies(monkeypatch, field, tag):
+    from types import SimpleNamespace
+
+    from tensix_runner.rope import inv_freq
+
+    tc = dict(MISTRAL, model_type="qwen3")
+    tc[field] = {tag: "linear", "factor": 3.5, "rope_theta": 500000}
+    seen = []
+    monkeypatch.setattr(Qwen3, "_load", lambda self, *args, inv: seen.append(inv))
+    Qwen3(SimpleNamespace(text_config=tc), None)
+    assert torch.equal(seen[0], inv_freq(128, 500000) / 3.5)
+    tc[field] = {tag: "default", "rope_theta": 500000}
+    assert Config(tc).theta == 500000 and Config(tc).rope_scaling is None
+
+
+@pytest.mark.parametrize(
+    "spec,err",
+    [
+        ({"partial_rotary_factor": 0.5}, NotImplementedError),
+        ({"rope_parameters": []}, TypeError),
+        ({"rope_parameters": {"partial_rotary_factor": 0.25}}, NotImplementedError),
+        ({"rope_scaling": {"type": "dynamic"}}, NotImplementedError),
+        ({"rope_parameters": {"rope_type": "linear", "factor": 0}}, ValueError),
+        ({"rope_parameters": {"rope_theta": 10}, "rope_scaling": {"rope_theta": 20}}, ValueError),
+    ],
+)
+def test_dense_qwen3_refuses_incompatible_rope_before_load(spec, err):
+    with pytest.raises(err, match="Qwen3"):
+        Config(dict(MISTRAL, **spec))

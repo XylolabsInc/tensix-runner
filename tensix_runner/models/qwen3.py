@@ -613,6 +613,40 @@ def _llama_rope(tc):
     return rope.get("rope_theta", tc.get("rope_theta") or 1e6), rope if kind != "default" else None
 
 
+def _qwen3_rope(tc):
+    """Read both text export layouts. Only full-head, fixed frequencies fit these tables."""
+    params = {}
+    for field in ("rope_scaling", "rope_parameters"):
+        spec = tc.get(field)
+        if spec is None:
+            continue
+        if not isinstance(spec, dict):
+            raise TypeError(f"Qwen3 requires a mapping for {field}")
+        for key, value in spec.items():
+            key = "rope_type" if key == "type" else key
+            if key not in ("rope_type", "rope_theta", "partial_rotary_factor", "factor"):
+                raise NotImplementedError(f"Qwen3 does not support {field}.{key}")
+            if key in params and params[key] != value:
+                raise ValueError(f"Qwen3 conflicting {key} values")
+            params[key] = value
+    for source in (tc, params):
+        partial = source.get("partial_rotary_factor")
+        if partial is not None and (type(partial) not in (int, float) or partial != 1):
+            raise NotImplementedError("Qwen3 requires partial_rotary_factor=1")
+    theta = params.get("rope_theta", tc.get("rope_theta", 1e6))
+    if type(theta) not in (int, float) or not 0 < theta < math.inf:
+        raise ValueError("Qwen3 rope_theta must be finite and positive")
+    kind = params.get("rope_type", tc.get("rope_type", "default"))
+    if kind == "default" and "factor" not in params:
+        return theta, None
+    if kind != "linear":
+        raise NotImplementedError(f"Qwen3 unsupported rope_type or scaling parameters for {kind!r}")
+    factor = params.get("factor")
+    if type(factor) not in (int, float) or not 0 < factor < math.inf:
+        raise ValueError("Qwen3 linear RoPE requires a finite positive factor")
+    return theta, {"rope_type": kind, "factor": factor}
+
+
 class Config:
     attention_multiplier = None
     residual_multiplier = 1.0
@@ -652,6 +686,8 @@ class Config:
     def _rope_config(self, tc, llama):
         if llama:
             return _llama_rope(tc)
+        if type(self) is Config:
+            return _qwen3_rope(tc)
         rope = tc.get("rope_parameters") or {}
         return tc.get("rope_theta") or rope.get("rope_theta", 1e6), None
 
@@ -673,8 +709,10 @@ class Config:
         return rope["long_factor" if extend else "short_factor"]
 
     def inv_freq(self, max_seq=None):
-        """Compute the inverse frequencies for default, Llama 3, or fixed LongRoPE tables."""
+        """Compute inverse frequencies for fixed RoPE tables."""
         f = inv_freq(self.head_dim, self.theta, factors=self.longrope_factors(max_seq))
+        if self.rope_type == "linear":
+            return f / self.rope_scaling["factor"]
         if self.rope_type != "llama3":
             return f
         rope = self.rope_scaling
@@ -752,7 +790,7 @@ class Qwen3:
         if c.phi4:
             layers = range(c.layers) if layers is None else tuple(dict.fromkeys(layers))
             self._memory = LlamaMemory.for_load(device, export, c, max_seq, layers, head)
-        inv = c.inv_freq(max_seq) if llama else None
+        inv = c.inv_freq(max_seq) if llama or c.rope_scaling is not None else None
         self._load(export, device, max_seq, layers, head, trace, c, inv=inv)
 
     def _load(self, export, device, max_seq, layers, head, trace, config, inv=None):
