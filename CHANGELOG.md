@@ -4,6 +4,7 @@
 
 ### Added
 
+- `hy_v3`: Tencent HY-V3 MoE (Hy-MT3-30B-A3B) on one chip: Qwen3's attention, a dense first layer, and MiniCPM5's sigmoid router with HY-V3's `expert_bias`, `router.gate` and `shared_mlp` names, a DRAM budget check before upload, `pcc --routes`, and a transformers `HYV3ForCausalLM` reference that decodes only the truncated model's tensors.
 - `kormo`: KORMo's text decoder (KORMo-Web-11B, a LLaVA-OneVision checkpoint) on the shared Llama decoder with its `pre_attention_layernorm`/`pre_mlp_layernorm` names and `language_model.lm_head`, and a Transformers Llama PCC reference with the norms renamed. The vision tower is not loaded.
 - `lfm3`: LFM2 checkpoints (`model_type` `lfm2`, KV1-1.2B) on the LFM3 blocks: full attention without the per-head gate, `q_layernorm`/`k_layernorm`/`out_proj` names, LFM2's feed-forward width rule, device sampling, and a native `Lfm2ForCausalLM` PCC reference.
 - `tensix_runner.strata`: added `FABRIC_1D_RING` support, fused hardware-FPU KDA recurrence (`bh_kda_fast`), dual-NOC `reduce_add_rmsnorm_v2` / `reduce4` mesh reductions, `mhc_inject_reduce4`, MLA Q/KV prep/pack, fused clamped SwiGLU and `gated_add`, per-chip vocabulary argmax (`local_max16`), direct-logits group routing, and `gu_ps` gate-up split prepacking across `bh_tp4_ops`, `bh_kda_mla`, `qwen38_runner`, `ling32_runner`, `glm53_runner`, and `prepack_bfp4_bh_ep4`.
