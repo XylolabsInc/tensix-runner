@@ -6,22 +6,22 @@
 ## Get an export
 
 ```sh
-tensix-runner download Qwen3-4B-Tenstorrent-Tensix --variant bfp4
+tensix-runner download Qwen3-4B-Tenstorrent-Tensix --variant bfp4-mlp-packed
 tensix-runner download NAME --repo ORG/NAME --dir DIR
 ```
 
-A Hugging Face repo holds one export at its root or one per format in subfolders such as `bfp4/` and `bfp8/`; `--variant` picks a subfolder. Root exports land in `exports/<repo name>` (or `--dir`), and subfolder exports land under that directory. `scripts/download.sh` takes the same flags (`PYTHON` selects the interpreter, default `.venv/bin/python`).
+A Hugging Face repo holds one export at its root or one per format in subfolders such as `bfp4-packed/` and `bfp8-packed/`; `--variant` picks a subfolder. Root exports land in `exports/<repo name>` (or `--dir`), and subfolder exports land under that directory. `scripts/download.sh` takes the same flags (`PYTHON` selects the interpreter, default `.venv/bin/python`).
 
 An export's `quant4.json` names each projection's format and, in `lm_head_tensor`, the LM head tensor. Without `lm_head_tensor`, the head defaults to `lm_head.weight`, or the embedding when `config.json` sets `tie_word_embeddings` (top level or in `text_config`).
 
 ## Run, chat, and bench
 
 ```sh
-tensix-runner run exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 "What is the capital of France?"
+tensix-runner run exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed "What is the capital of France?"
 tensix-runner run exports/Qwen3.5-4B-Tenstorrent-Tensix/bfp4-packed "Describe this image." --image photo.png
 tensix-runner run exports/gemma-4-E2B-it-Tenstorrent-Tensix/bfp4-mlp-packed "Transcribe this clip." --audio clip.wav
-tensix-runner chat exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --system "You are concise."
-tensix-runner bench exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --pp 512 --tg 128 --depth 0
+tensix-runner chat exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --system "You are concise."
+tensix-runner bench exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --pp 512 --tg 128 --depth 0
 ```
 
 - `run` and `chat` apply the checkpoint's chat template (`--think` enables thinking when present) and decode greedily. `run --raw` skips the template while prepending a BOS token if the template or tokenizer expects one. `--max-seq` must be a multiple of 32.
@@ -52,7 +52,7 @@ At `256x256`, Z-Image-Turbo runs on Blackhole silicon. At `1024x1024`, the VAE m
 ## Kernels and decode matmul programs
 
 ```sh
-tensix-runner run exports/gemma-4-E2B-it-Tenstorrent-Tensix/bfp4-mlp "Hello" --kernels ../tensix-kernels
+tensix-runner run exports/gemma-4-E2B-it-Tenstorrent-Tensix/bfp4-mlp-packed "Hello" --kernels ../tensix-kernels
 export TENSIX_KERNELS=../tensix-kernels   # applies to pcc, run, chat, and bench
 ```
 
@@ -71,7 +71,7 @@ For stock decode matmuls that narrow or moderately widen the row (attention outp
 ```sh
 D=$(python -c 'import pathlib, ttnn; print(pathlib.Path(ttnn.__file__).parent)')/tt_metal/fabric/mesh_graph_descriptors
 TT_VISIBLE_DEVICES=2,3 TT_MESH_GRAPH_DESC_PATH=$D/p300_mesh_graph_descriptor.textproto \
-  tensix-runner bench exports/gemma-4-31B-Tenstorrent-Tensix/bfp8 --chips 2 --trace
+  tensix-runner bench exports/gemma-4-31B-Tenstorrent-Tensix/bfp8-packed --chips 2 --trace
 ```
 
 Two chips (`--chips 2`) opens two visible chips on one p300c board as a 1 x 2 mesh over 1D fabric. Matrices split output columns across chips in whole tiles (preserving exact BFP block packing), products all-gather over Ethernet, and embeddings, norms, attention, KV cache, and sampling replicate. Matrices whose width does not split in whole tiles stay whole on both chips. `--kernels` is single-chip only and MoE expert weights do not split yet.
@@ -93,10 +93,10 @@ Set `TENSIX_KERNELS` and pass `--store DIR`, `--cache-dir DIR`, `--mgd FILE`, `-
 ## Compare with transformers (`pcc`) and check exports
 
 ```sh
-tensix-runner pcc exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --layers 0,17,35 --prefill 32 --decode 2
-tensix-runner pcc exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --greedy 8
-tensix-runner pcc exports/gemma-4-E2B-it-Tenstorrent-Tensix/bfp4-mlp --drift
-tensix-runner pcc exports/Qwen3.5-4B-Tenstorrent-Tensix/bfp4 --spec 8
+tensix-runner pcc exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --layers 0,17,35 --prefill 32 --decode 2
+tensix-runner pcc exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --greedy 8
+tensix-runner pcc exports/gemma-4-E2B-it-Tenstorrent-Tensix/bfp4-mlp-packed --drift
+tensix-runner pcc exports/Qwen3.5-4B-Tenstorrent-Tensix/bfp4-packed --spec 8
 ```
 
 | Check | Compares |
@@ -120,9 +120,9 @@ The reference embeds a digest of the export (config plus each shard's header and
 Export grid checks:
 
 ```sh
-tensix-runner check exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --host     # torch only: every matrix on its grid
-tensix-runner check exports/Qwen3-4B-Tenstorrent-Tensix/bfp4            # through ttnn's packer
-tensix-runner check exports/Qwen3-4B-Tenstorrent-Tensix/bfp4 --device   # through device DRAM and back
+tensix-runner check exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --host     # torch only: every matrix on its grid
+tensix-runner check exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed            # through ttnn's packer
+tensix-runner check exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --device   # through device DRAM and back
 ```
 
 `check` passes when every matrix (including the LM head) round-trips bit-for-bit at its format. Only `--host` covers bf16 matrices; `--layers 0,1` filters layers only. Exports packed by `tensix_bfp.packed` (`tensix_pack.json` with U8 tile records; a packed Qwen3-0.6B BFP4 export is 58% of its bf16-grid size) load for every family except `inkling2_loop`, Cohere Transcribe, and Kandinsky-ImageSR. Each record is hash-matched and decoded band-by-band (`-0.0` loads as `+0.0`); Chronos-3's `pcc` reference refuses packed exports.
