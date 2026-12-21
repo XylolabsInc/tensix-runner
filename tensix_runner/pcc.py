@@ -202,6 +202,58 @@ def _lfm2_reference(export, overrides=None, layers=None):
     return model.eval()
 
 
+def _kormo_reference(export, overrides=None, layers=None):
+    """KORMo's text model as transformers' Llama in FP32: the same decoder with its norms renamed.
+    KORMo multiplies by the norm weight before casting back, which FP32 makes the same."""
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding
+
+    from .models.kormo import check_config
+
+    tc = {**export.text_config, **(overrides or {})}
+    check_config(export.config, tc)
+    rope = tc.get("rope_parameters") or {}
+    cfg = LlamaConfig(
+        vocab_size=tc["vocab_size"],
+        hidden_size=tc["hidden_size"],
+        intermediate_size=tc["intermediate_size"],
+        num_hidden_layers=max(layers) + 1 if layers else tc["num_hidden_layers"],
+        num_attention_heads=tc["num_attention_heads"],
+        num_key_value_heads=tc["num_key_value_heads"],
+        head_dim=tc.get("head_dim"),
+        hidden_act=tc.get("hidden_act", "silu"),
+        max_position_embeddings=tc["max_position_embeddings"],
+        rms_norm_eps=tc["rms_norm_eps"],
+        rope_parameters={
+            "rope_type": rope.get("rope_type", "default"),
+            "rope_theta": rope.get("rope_theta", tc.get("rope_theta")),
+        },
+        tie_word_embeddings=False,
+        attention_bias=False,
+        mlp_bias=False,
+    )
+    cfg._attn_implementation = "sdpa"
+    with torch.device("meta"):
+        model = LlamaForCausalLM(cfg)
+    model.model.rotary_emb = LlamaRotaryEmbedding(cfg)
+    renames = {
+        ".input_layernorm.": ".pre_attention_layernorm.",
+        ".post_attention_layernorm.": ".pre_mlp_layernorm.",
+    }
+    target = model.model if layers else model
+    state = {}
+    for key in target.state_dict():
+        if key == "lm_head.weight":
+            name = export.head_name
+        else:
+            name = export.prefix + key.removeprefix("model.")
+            for ours, theirs in renames.items():
+                name = name.replace(ours, theirs)
+        state[key] = export.get(name).float()
+    target.load_state_dict(state, strict=True, assign=True)
+    return model.eval()
+
+
 def _glm4v_text_reference(export, overrides, layers):
     """Load the native text decoder and head in BF16 to exercise GLM4V's RMSNorm cast."""
     from transformers.models.glm4v.configuration_glm4v import Glm4vTextConfig
@@ -347,6 +399,8 @@ def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
         return _lfm3_reference(export, overrides, layers)
     if model_type == "lfm2":
         return _lfm2_reference(export, overrides, layers)
+    if model_type == "kormo":
+        return _kormo_reference(export, overrides, layers)
     if model_type == "gigachat4":
         from .models.gigachat4_pcc import load_reference
 
@@ -590,7 +644,14 @@ def reference(export, tokens, layers, overrides=None, *, mixers=None, attention=
             mixer = block.self_attn if block.is_attention_layer else block.conv
             hs.append(mixer.register_forward_hook(capture(i)))
     with torch.no_grad():
-        if model_type in ("nemotron_h", "lfm2", "lfm3", "muse_glimmer", "muse_glimmer_text"):
+        if model_type in (
+            "nemotron_h",
+            "lfm2",
+            "lfm3",
+            "muse_glimmer",
+            "muse_glimmer_text",
+            "kormo",
+        ):
             m.model(input_ids=torch.tensor([tokens]), use_cache=False)
         else:
             m(input_ids=torch.tensor([tokens]))
@@ -657,6 +718,7 @@ def _greedy_reference(export, tokens, n, overrides=None):
         "lfm3",
         "muse_glimmer",
         "muse_glimmer_text",
+        "kormo",
     )
     suppressed = getattr(m, "_tensix_suppressed_ids", ())
     ids, past, want, rows = torch.tensor([tokens]), None, [], []

@@ -28,6 +28,7 @@ All model families supported by `tensix-runner` across Blackhole, Wormhole, and 
 | Gemma 4 (text and image prompts) | gemma-4-26B-A4B (BFP4) | Blackhole | layers (0, 5) with stock TT-NN |
 | Llama | Llama-3.1-8B-Instruct | Blackhole, Wormhole | layers |
 | Llama | Nanbeige4.3-33B (BFP4) | Blackhole | layers (0, 51) |
+| KORMo (text) | KORMo-Web-11B text decoder (BFP8) | Blackhole | layers (0, 1) |
 | Nanbeige (looped Llama) | Nanbeige4.3-3B (BFP4, BFP8) | Blackhole | full model (traced, `--kernels`) |
 | Mistral | Mistral-7B-Instruct-v0.3 | Blackhole, Wormhole | layers |
 | Phi-4 | Phi-4-mini-instruct (BFP4) | Blackhole | layers (0, 31) with `--max-seq 4128` |

@@ -64,6 +64,7 @@ FAMILIES = {
     "muse_glimmer": "muse_glimmer",
     "muse_glimmer_text": "muse_glimmer",
     "mixtral": "mixtral",
+    "kormo": "kormo",
 }
 
 
@@ -83,6 +84,7 @@ def check_modes(export, *, trace=False, speculative=False):
         "spark2_5",
         "inkling2_loop",
         "inkling2_loop_text",
+        "kormo",
     ):
         raise NotImplementedError(f"{export.model_type}: speculative decode and MTP")
     if (trace or speculative) and getattr(export, "model_type", None) == "chronos3":
@@ -300,6 +302,10 @@ def load(export, device, **kw):
         from .mixtral import Mixtral
 
         return Mixtral(export, device, **kw)
+    if family == "kormo":
+        from .kormo import Kormo
+
+        return Kormo(export, device, **kw)
     if family == "inkling2_loop":
         from .inkling2_loop import Inkling2Loop
 

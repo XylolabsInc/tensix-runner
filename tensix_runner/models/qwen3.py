@@ -37,6 +37,7 @@ TILE = 32
 class Qwen3Layer:
     _pack_options = MappingProxyType({})
     _qk_norm_names = ("self_attn.q_norm", "self_attn.k_norm")
+    _norm_names = ("input_layernorm", "post_attention_layernorm")
     _norm_after_rope = False
     # The speech decoder scales each branch before its residual add and bounds its context.
     attn_scale = mlp_scale = window = None
@@ -84,8 +85,10 @@ class Qwen3Layer:
                 self.wo = ops.matrix(dev, o_w, self.o_fmt, **self._pack_options)
         else:
             self.wo = ops.matrix(dev, o_w, self.o_fmt, **self._pack_options)
-        self.attn_norm = ops.norm_weight(dev, g(p + "input_layernorm.weight"))
-        self.mlp_norm = ops.norm_weight(dev, g(p + "post_attention_layernorm.weight"))
+        # A model may rename the two norms and keep this exact layer type (and its fast paths).
+        attn_norm, mlp_norm = getattr(model, "layer_norm_names", None) or self._norm_names
+        self.attn_norm = ops.norm_weight(dev, g(f"{p}{attn_norm}.weight"))
+        self.mlp_norm = ops.norm_weight(dev, g(f"{p}{mlp_norm}.weight"))
         self.q_norm_tile = self.k_norm_tile = None
         if c.qk_norm:
             q_name, k_name = self._qk_norm_names
