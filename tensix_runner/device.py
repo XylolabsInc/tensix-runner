@@ -197,14 +197,36 @@ class DecodePlan:
     l1: ProgramL1
     chips: int
     kernel_scope: Callable[[int], AbstractContextManager]
+    grid: object
+    gather: tuple
+    reduce: tuple
 
 
 _active = ContextVar("decode_plan", default=None)
 
 
+def decode_planned():
+    return _active.get() is not None
+
+
+def worker_grid(device):
+    plan = _active.get()
+    return plan.grid if plan is not None else device.compute_with_storage_grid_size()
+
+
+def decode_collective(op, n_chips):
+    """Return a fresh kwargs dictionary for the current full-mesh collective."""
+    plan = _active.get()
+    if plan is None or (n_chips is not None and n_chips != plan.chips):
+        return None
+    return dict(plan.reduce if op == "all_reduce" else plan.gather)
+
+
 def prepare_decode(model):
     """Snapshot the low L1 frontier after loading weights and persistent state."""
-    from . import kernels
+    import ttnn
+
+    from . import kernels, ops
 
     l1 = program_l1(model.device)
     # Allow eight simultaneous 32-row BF16 head shards on the busiest worker
@@ -220,7 +242,22 @@ def prepare_decode(model):
     if span <= 0:
         raise ValueError(f"decode needs {reserve} bytes per worker, {l1.ordinary} available")
     limit = replace(l1, physical=span, ordinary=span, streaming_limit=span * 95 // 100)
-    return DecodePlan(limit, chips(model.device), kernels.decode_scope())
+    n = chips(model.device)
+
+    def collective(op):
+        if n == 1:
+            return ()
+        kw = ops._ccl_kwargs(ttnn, op=op, n_chips=n, device=model.device)
+        return tuple(kw.items())
+
+    return DecodePlan(
+        limit,
+        n,
+        kernels.decode_scope(model.device),
+        model.device.compute_with_storage_grid_size(),
+        collective("all_gather"),
+        collective("all_reduce"),
+    )
 
 
 def planned_decode(fn):

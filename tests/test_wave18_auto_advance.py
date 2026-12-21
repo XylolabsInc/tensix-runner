@@ -7,6 +7,7 @@ import types
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 import torch
 
 from tensix_runner.models.qwen3 import Qwen3
@@ -122,7 +123,13 @@ def test_traced_auto_advance_skips_custom_position_subclass(monkeypatch):
     assert fake_tr.advance.call_count == 0
 
 
-def test_traced_auto_advance_mesh(monkeypatch):
+@pytest.mark.parametrize("chips,links", [(2, None), (4, 2), (4, 1)])
+def test_traced_auto_advance_mesh(monkeypatch, chips, links):
+    monkeypatch.delenv("TENSIX_CCL_LINKS", raising=False)
+    monkeypatch.delenv("TENSIX_CCL_TOPOLOGY", raising=False)
+    if links == 1:
+        monkeypatch.setenv("TENSIX_CCL_LINKS", "1")
+        monkeypatch.setenv("TENSIX_CCL_TOPOLOGY", "linear")
     t = _make_fake_ttnn()
     monkeypatch.setitem(sys.modules, "ttnn", t)
 
@@ -130,6 +137,7 @@ def test_traced_auto_advance_mesh(monkeypatch):
     wins = iter([5001, 5002, 5003])
 
     def _merge(cur, idx, ids, hist, limit, pick_all, shard_v, *, out=None, do_advance=True):
+        assert pick_all.data.shape[-1] == 32 * chips
         merge_calls.append((shard_v, limit))
         if len(merge_calls) == 1:
             out.data[0, 0] = next(wins)
@@ -143,14 +151,19 @@ def test_traced_auto_advance_mesh(monkeypatch):
     monkeypatch.setitem(sys.modules, "ple.tok_ring", fake_tr)
 
     m = Qwen3.__new__(Qwen3)
-    m.device = SimpleNamespace(get_num_devices=lambda: 2)
+    m.device = SimpleNamespace(get_num_devices=lambda: chips, arch=lambda: "blackhole")
+    t.Topology = SimpleNamespace(Ring="ring", Linear="linear")
+    t.all_gather.side_effect = lambda x, **kw: SimpleNamespace(
+        data=torch.cat([x.data] * chips, dim=-1), dtype=t.uint32, layout="RM"
+    )
+    t.get_memory_view.side_effect = AssertionError("allocator in capture")
     # Intentionally omit m.n_chips (like subclasses that don't set it) to prove _chips(device) is used!
     m.max_seq = 128
     m.cfg = SimpleNamespace(pad_id=0)
     m._trace = None
     pick_buf = SimpleNamespace(dtype=t.uint32, data=torch.zeros(1, 1, 32, 32, dtype=torch.int32))
     m.khead = SimpleNamespace(
-        n_chips=2,
+        n_chips=chips,
         pick_device=lambda h, r: pick_buf,
         read_pick=lambda p, r: [0],
         head=SimpleNamespace(shard_vocab=65536),
@@ -164,6 +177,10 @@ def test_traced_auto_advance_mesh(monkeypatch):
 
     assert m.decode_traced(10, 5) == 5001
     assert m._trace_aa == "mesh"
+    opts = {"num_links": links, "topology": "ring" if links == 2 else "linear"} if links else {}
+    assert [call.kwargs for call in t.all_gather.call_args_list] == [
+        {"dim": 3, "memory_config": t.DRAM_MEMORY_CONFIG, **opts}
+    ] * 2
     assert m._trace_next == (5001, 6)
     assert t.copy_host_to_device_tensor.call_count == 0
 

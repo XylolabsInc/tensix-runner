@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 
 from .. import kernels, ops, weights
+from ..device import worker_grid
 from ..export import ExportError
 from .glm47_export import GLU, TILE
 
@@ -33,7 +34,7 @@ class PromptGLU(ops.SwiGLU):
         from prefill_glu import glu_matmul
 
         dev, width = x.device(), self.gate.n
-        grid = dev.compute_with_storage_grid_size()
+        grid = worker_grid(dev)
         per_col = math.ceil(width / (TILE * grid.x))
         per_row = math.ceil(x.shape[-2] / (TILE * grid.y))
         pc = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
@@ -176,7 +177,7 @@ def pack_experts(model, specs, layer=None, dtype=None):
     dev = model.device
     n_chips = chips(dev)
     banks = dram_banks(dev)
-    grid = dev.compute_with_storage_grid_size()
+    grid = worker_grid(dev)
     cpb = min(3, max(1, grid.x * grid.y // banks))
     dt = ttnn.bfloat8_b if dtype in ("bfp8", ttnn.bfloat8_b) else ttnn.bfloat4_b
     dt_name = "bfp8" if dt == ttnn.bfloat8_b else "bfp4"
@@ -385,7 +386,7 @@ class SparseMLP:
                     it = self.pack["I"] // TILE
                     kw_gu = max(v for v in (8, 4, 2, 1) if kt % v == 0)
                     kw_dn = max(v for v in (8, 4, 2, 1) if it % v == 0)
-                    g_grid = self.device.compute_with_storage_grid_size()
+                    g_grid = worker_grid(self.device)
                     max_cpb = max(1, (g_grid.x * g_grid.y) // self.pack["banks"])
                     cpb_gu = min(c.k, max_cpb) if (g_grid.x * g_grid.y >= 100 and c.k >= 4) else self.pack["cpb"]
                     g_cnt = moe8.gu_groups(it, self.pack["banks"])[0]

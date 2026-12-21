@@ -187,7 +187,14 @@ class Layer:
         self.cache = LatentCache(model)
 
     def project(self, x, cos, sin, decode):
-        """Compute low-rank Q and KV, rotating only the channel suffix of Q and the shared key."""
+        """Join query components for prefill and expanded attention."""
+        import ttnn
+
+        content, rotary, latent, kr = self._project_parts(x, cos, sin, decode)
+        return ttnn.concat([content, rotary], dim=3), latent, kr
+
+    def _project_parts(self, x, cos, sin, decode):
+        """Keep the content and rotary channels separate for absorbed MLA."""
         import ttnn
 
         c = self.cfg
@@ -217,7 +224,7 @@ class Layer:
 
         qr = rotate(columns(q, c.content, c.head_dim))
         kr = rotate(columns(kv, c.kv_rank, c.cache_dim))
-        return ttnn.concat([columns(q, 0, c.content), qr], dim=3), latent, kr
+        return columns(q, 0, c.content), qr, latent, kr
 
     def expand(self, latent, rotary_key):
         """Expand kv_b's consecutive [content key, value] heads and attach the shared rotary key."""
@@ -260,23 +267,23 @@ class Layer:
         import ttnn
 
         c = self.cfg
-        q, latent, kr = self.project(x, cos, sin, True)
+        w_uk = getattr(self, "w_uk", None)
+        w_uv = getattr(self, "w_uv", None)
+        mla_fn = getattr(ttnn.transformer, "paged_flash_multi_latent_attention_decode", None)
+        absorbed = w_uk is not None and w_uv is not None and mla_fn is not None
+        if absorbed:
+            q_c, q_r, latent, kr = self._project_parts(x, cos, sin, True)
+        else:
+            q, latent, kr = self.project(x, cos, sin, True)
         dealloc = getattr(ttnn, "deallocate", None)
         row = ttnn.concat([latent, kr], dim=3)
         if dealloc is not None:
             dealloc(latent)
             dealloc(kr)
-        w_uk = getattr(self, "w_uk", None)
-        w_uv = getattr(self, "w_uv", None)
-        mla_fn = getattr(ttnn.transformer, "paged_flash_multi_latent_attention_decode", None)
-        if w_uk is not None and w_uv is not None and mla_fn is not None:
+        if absorbed:
             self.cache.update_in_place(row, pos)
             if dealloc is not None:
                 dealloc(row)
-            q_c = columns(q, 0, c.content)
-            q_r = columns(q, c.content, c.head_dim)
-            if dealloc is not None:
-                dealloc(q)
             hifi4 = ops.compute_config("hifi4")
             q_ct = ttnn.transpose(q_c, 1, 2)
             if dealloc is not None:
@@ -317,12 +324,11 @@ class Layer:
             o_b = ttnn.matmul(at, w_uv, compute_kernel_config=hifi4)
             if dealloc is not None:
                 dealloc(at)
-            o_h = ttnn.transpose(o_b, 1, 2)
+            # [1, local_heads, 1, value] has the same logical row order as
+            # [1, 1, local_heads, value]. Untilize before flattening the padded rows.
+            rm = ttnn.to_layout(o_b, ttnn.ROW_MAJOR_LAYOUT)
             if dealloc is not None:
                 dealloc(o_b)
-            rm = ttnn.to_layout(o_h, ttnn.ROW_MAJOR_LAYOUT)
-            if dealloc is not None:
-                dealloc(o_h)
             o = ttnn.to_layout(ttnn.reshape(rm, (1, 1, 1, lh * c.value)), ttnn.TILE_LAYOUT)
             if dealloc is not None:
                 dealloc(rm)
@@ -425,12 +431,13 @@ class Glm47(Qwen3):
             else:
                 self.head = ops.matrix(device, w, export.head_format, kernel=False)
 
-        if trace or kernels.enabled():
+        if trace or kernels.enabled() or ops._is_blackhole(device):
             self._decode_plan = prepare_decode(self)
 
     def check_prefill(self, i, x, tokens):
         return self.layers[i].prefill(x, *self.rope.prefill(0, x.shape[-2]), len(tokens))
 
+    @planned_decode
     def check_decode(self, i, x, token, p):
         pos, idx = self.position(p)
         return self.layers[i].decode(x, *self.rope.decode(idx, self.rope_shard), pos, p)

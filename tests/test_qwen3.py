@@ -119,11 +119,18 @@ def ministral3_device_stub(monkeypatch):
     ttnn = MagicMock()
     view = SimpleNamespace(num_banks=8, total_bytes_free_per_bank=2 << 30)
     ttnn.device.get_memory_view.return_value = view
+    ttnn.get_memory_view.return_value = SimpleNamespace(
+        total_bytes_per_bank=1400000, block_table=[]
+    )
+    ttnn.get_allocator_base_address.return_value = 0
+    ttnn.get_dram_alignment.return_value = 64
+    ttnn.device.get_max_worker_l1_unreserved_size.return_value = 1499136
     monkeypatch.setitem(sys.modules, "ttnn", ttnn)
     monkeypatch.setattr(ops, "matrix", lambda dev, w, fmt, kernel=True: (w.T, fmt))
     device = SimpleNamespace(
         arch=lambda: ttnn.device.Arch.BLACKHOLE,
-        compute_with_storage_grid_size=lambda: SimpleNamespace(x=1, y=1),
+        compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10),
+        dram_grid_size=lambda: SimpleNamespace(x=8, y=1),
     )
     return device, view, ttnn
 

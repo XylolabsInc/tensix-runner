@@ -16,8 +16,10 @@ it accumulates in fp32 where ttnn.linear here accumulates in bf16, so it is the 
 import inspect
 import os
 import sys
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
+
+from .device import worker_grid
 
 HEAD_ROWS = 8  # the head's rows a call (rows * k <= 64 per core, with k = 8)
 
@@ -130,11 +132,14 @@ def _dense_launchers(root):
     )
 
 
-def decode_scope():
+def decode_scope(device):
     """Resolve the kernel checkout's per-step budget binding at model load."""
     from contextlib import nullcontext
 
-    return _STATE["dr"].dev.decode_l1 if enabled() else nullcontext
+    if not enabled():
+        return nullcontext
+    dev = _STATE["dr"].dev
+    return partial(dev.decode_l1, topology=dev.decode_topology(device))
 
 
 def fast_linear_mod():
@@ -183,7 +188,7 @@ def attn_hpc(device, heads, kv_heads=0, head_dim=128, gate="none"):
     """Smallest heads_per_core >= 1 that fits attention_prep on device (bit-identical output)."""
     import math
 
-    g = device.compute_with_storage_grid_size()
+    g = worker_grid(device)
     max_cores = g.x * g.y
     nt = max(1, head_dim // 32)
     ng = min(heads * nt, max(1, (heads * nt) // 8)) if gate != "none" else 0
@@ -203,7 +208,7 @@ def attn_col_split(device, heads, kv_heads=0, head_dim=128, *, rotary_dim=None, 
     units = (rt // 2) + (nt - rt)
     if units <= 1:
         return 1
-    g = device.compute_with_storage_grid_size()
+    g = worker_grid(device)
     max_cores = g.x * g.y
     ng = min(heads * nt, max(1, (heads * nt) // 8)) if gate != "none" else 0
 

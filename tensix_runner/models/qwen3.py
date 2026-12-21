@@ -26,7 +26,7 @@ from types import MappingProxyType
 import torch
 
 from .. import kernels, ops
-from ..device import planned_decode, prepare_decode
+from ..device import planned_decode, prepare_decode, worker_grid
 from ..kv import PagedKV
 from ..rope import HfRope, inv_freq, longrope_gain
 from .llama_memory import LlamaMemory
@@ -354,7 +354,7 @@ class Qwen3Layer:
             if sin_i is not sin:
                 ttnn.deallocate(sin_i)
             if sdpa_mod is not None:
-                grid = self.model.device.compute_with_storage_grid_size()
+                grid = worker_grid(self.model.device)
                 max_sp = max(1, (grid.x * grid.y) // lkv)
                 sp_env = int(os.environ.get("TENSIX_QWEN3_SDPA_SPLITS", "0") or 0)
                 splits = min(sp_env if sp_env > 0 else 12, max_sp)
@@ -423,7 +423,7 @@ class Qwen3Layer:
                 )
                 if q_l1 is not q:
                     ttnn.deallocate(q)
-                grid = self.model.device.compute_with_storage_grid_size()
+                grid = worker_grid(self.model.device)
                 max_sp = max(1, (grid.x * grid.y) // lkv)
                 sp_env = int(os.environ.get("TENSIX_QWEN3_SDPA_SPLITS", "0") or 0)
                 splits = min(sp_env if sp_env > 0 else (1 if self.window else 12), max_sp)
@@ -784,7 +784,9 @@ class Qwen3:
             if not self._embedding_only:
                 self.head, self.khead = self._load_head()
 
-        if trace or kernels.enabled():
+        if not self._embedding_only and (
+            trace or kernels.enabled() or ops._is_blackhole(device)
+        ):
             self._decode_plan = prepare_decode(self)
 
     def _load_rope(self, inv, *, amplitude=None):
@@ -967,6 +969,7 @@ class Qwen3:
             memory.check_prefill(self.device, x.shape[-2], layer_only=True)
         return self.layers[i].prefill(x, *self._prefill_position(x.shape[-2]))
 
+    @planned_decode
     def check_decode(self, i, x, token, p):
         """Layer i's decode step of x [1, 1, 1, dim] (the row of token) at position p."""
         cur, idx = self.position(p)
@@ -1268,7 +1271,9 @@ class Qwen3:
                         device=self.device,
                         memory_config=ttnn.DRAM_MEMORY_CONFIG,
                     )
-                    ccl_kw = ops._ccl_kwargs(ttnn)
+                    ccl_kw = ops._ccl_kwargs(
+                        ttnn, op="all_gather", n_chips=n_ch, device=self.device
+                    )
                     pick_all = ttnn.all_gather(
                         top, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ccl_kw
                     )

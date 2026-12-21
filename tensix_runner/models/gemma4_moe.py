@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 
 from .. import kernels, ops, weights
+from ..device import worker_grid
 from ..export import ROUTER_VECTORS, ExportError
 
 GU, DOWN = "experts.gate_up_proj", "experts.down_proj"
@@ -373,7 +374,7 @@ def sparse_program(device, width):
     """Spread one token's output tiles over the available multicast grid."""
     import ttnn
 
-    grid = device.compute_with_storage_grid_size()
+    grid = worker_grid(device)
     tiles = width // TILE
     per_core = math.ceil(tiles / (grid.x * grid.y))
     return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
@@ -791,7 +792,7 @@ class RoutedExperts:
                     kw_dn_env = int(os.environ.get("TENSIX_GEMMA4_KW_DN", "0") or 0)
                     kw_dn = min(kw_dn_env, it) if kw_dn_env > 0 else next(v for v in (11, 8, 6, 4, 3, 2, 1) if it % v == 0)
                     use_compact = os.environ.get("TENSIX_GEMMA4_MOE_COMPACT", "0") == "1"
-                    g = self.device.compute_with_storage_grid_size()
+                    g = worker_grid(self.device)
                     max_cpb = (g.x * g.y) // pack["banks"]
                     cpb_env = os.environ.get("TENSIX_MOE_GU_CPB", "").strip()
                     if cpb_env:

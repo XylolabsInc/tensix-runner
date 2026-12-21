@@ -1332,7 +1332,7 @@ class Qwen35:
             else:
                 self.head, self.khead = head_for(self, ex, device)
 
-        if trace or kernels.enabled():
+        if trace or kernels.enabled() or ops._is_blackhole(device):
             self._decode_plan = prepare_decode(self)
 
     def offset_norm(self, w):

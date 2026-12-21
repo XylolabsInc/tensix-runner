@@ -48,7 +48,7 @@ import os
 import torch
 
 from .. import kernels, ops
-from ..device import planned_decode, prepare_decode
+from ..device import planned_decode, prepare_decode, worker_grid
 from ..export import ExportError
 from ..kv import PagedKV
 from ..rope import HfRope, inv_freq
@@ -274,7 +274,7 @@ def _norm_shard(device, dim):
     import ttnn
 
     tiles = dim // TILE
-    grid = device.compute_with_storage_grid_size()
+    grid = worker_grid(device)
     cores = max(n for n in range(1, min(grid.x, tiles) + 1) if tiles % n == 0)
     return ttnn.create_sharded_memory_config(
         shape=(TILE, dim // cores),
@@ -654,7 +654,7 @@ class Gemma4Layer:
             if sdpa_mod is not None:
                 lkv_src = self.local_kv_heads if self.kv is not None else self.model.layers[self.src].local_kv_heads
                 win = int(self.window or 0)
-                g_dev = q_dram.device().compute_with_storage_grid_size()
+                g_dev = worker_grid(q_dram.device())
                 max_sp = max(1, (g_dev.x * g_dev.y) // lkv_src)
                 if win > 0:
                     splits = min(int(os.environ.get("TENSIX_GEMMA4_SDPA_SLIDE_SPLITS", "") or 0) or 4, max_sp)
@@ -1282,7 +1282,7 @@ class Gemma4(Qwen3):
                 else:
                     self.head, self.khead = head_for(self, ex, device)
 
-        if trace or kernels.enabled():
+        if trace or kernels.enabled() or ops._is_blackhole(device):
             self._decode_plan = prepare_decode(self)
 
     def _narrow(self, x):
@@ -1637,6 +1637,7 @@ class Gemma4(Qwen3):
         cos, sin = self.ropes[layer.type].prefill(0, x.shape[-2])
         return layer.prefill(x, cos, sin, ple)
 
+    @planned_decode
     def check_decode(self, i, x, token, p):
         layer = self.layers[i]
         ple = self._layer_input(i, [token], 1)

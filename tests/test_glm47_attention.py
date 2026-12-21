@@ -336,3 +336,95 @@ def test_single_row_projection_and_residual_keep_bf16_bits(monkeypatch):
     calls.clear()
     layer.project(x, cos, sin, False)
     assert all(c[1] is None for c in calls)
+
+
+@pytest.mark.parametrize("chips", [1, 2, 4])
+def test_absorbed_decode_matches_join_and_split_on_permuted_pages(monkeypatch, chips):
+    """Exercise each local head count, the partial head tile and both sides of a page seam."""
+    tt = torch_ops(monkeypatch)
+    calls = []
+    gen = torch.Generator().manual_seed(291)
+    cfg = SimpleNamespace(
+        heads=20,
+        head_dim=96,
+        content=32,
+        value=64,
+        kv_rank=32,
+        cache_dim=96,
+        eps=1e-5,
+    )
+    lh = cfg.heads // chips
+    layer = object.__new__(Layer)
+    layer.cfg, layer.local_heads = cfg, lh
+    table = torch.tensor([[1, 0, 2]])
+    layer.model = SimpleNamespace(
+        cfg=cfg,
+        device=None,
+        max_seq=96,
+        table=table,
+        cache_shard=None,
+        rope_shard=None,
+        sdpa=object(),
+    )
+    layer.cache = LatentCache(layer.model)
+
+    def rand(*dims):
+        return (torch.randn(dims, generator=gen) / 4).bfloat16()
+
+    layer.attn_norm, layer.q_norm, layer.kv_norm = rand(64), rand(32), rand(32)
+    layer.q_a, layer.q_b, layer.kv_a = rand(64, 32), rand(32, lh * 96), rand(64, 96)
+    layer.w_uk, layer.w_uv = rand(1, lh, 32, 32), rand(1, lh, 32, 64)
+    layer.finish = lambda x, o, *args: o
+    pages = layer.cache.pages
+    pages.fill_(torch.nan)
+    pages[1, 0, :31] = rand(31, cfg.cache_dim)
+    expected = pages.clone()
+
+    def config(fidelity):
+        assert fidelity == "hifi4"
+        return "hifi4"
+
+    monkeypatch.setattr(ops, "compute_config", config)
+    tt.get_memory_view = tt.to_torch = lambda *a: pytest.fail("host query during MLA")
+    tt.deallocate = lambda x: None
+    tt.concat = lambda xs, dim: calls.append("concat") or torch.cat(xs, dim)
+    tt.transpose = lambda x, i, j: calls.append("transpose") or x.transpose(i, j).contiguous()
+    orig_slice = tt.slice
+    tt.slice = lambda *a: calls.append("slice") or orig_slice(*a).contiguous()
+
+    def matmul(x, w, *, compute_kernel_config):
+        assert compute_kernel_config == "hifi4"
+        return x @ w
+
+    def attention(q, cache, p):
+        seq = cache[table[0]].reshape(1, 1, -1, cfg.cache_dim)[:, :, : p + 1]
+        return ((q @ seq.transpose(-1, -2)) * cfg.head_dim**-0.5).softmax(-1) @ seq[
+            ..., : cfg.kv_rank
+        ]
+
+    def mla(q, cache, **kw):
+        assert kw["cur_pos_tensor"] is pos and kw["page_table_tensor"] is table
+        assert kw["compute_kernel_config"] == "hifi4" and kw["is_causal"]
+        assert kw["head_dim_v"] == cfg.kv_rank and kw["scale"] == cfg.head_dim**-0.5
+        assert kw["program_config"] is layer.model.sdpa and cache is pages
+        a = attention(q, cache, int(pos[0]))
+        return F.pad(a, (0, 0, 0, 32 - lh), value=float("nan"))
+
+    tt.matmul = matmul
+    tt.transformer.paged_flash_multi_latent_attention_decode = mla
+    for p in (31, 32, 33):
+        pos = torch.tensor([p], dtype=torch.int32)
+        x, cos, sin = [rand(1, 1, 1, 64) for _ in range(3)]
+        q, latent, kr = layer.project(x, cos, sin, True)
+        expected[table[0, p // 32], 0, p % 32] = torch.cat((latent, kr), 3).flatten()
+        content, rotary = q.split((cfg.content, 64), -1)
+        projected = (content.transpose(1, 2) @ layer.w_uk).transpose(1, 2)
+        a = attention(torch.cat((projected, rotary), 3), expected, p)
+        old = (a.transpose(1, 2) @ layer.w_uv).transpose(1, 2).reshape(1, 1, 1, lh * cfg.value)
+        calls.clear()
+        out = layer.decode(x, cos, sin, pos)
+        assert torch.equal(out.view(torch.int16), old.view(torch.int16))
+        assert torch.equal(pages.view(torch.int16), expected.view(torch.int16))
+        assert calls.count("concat") == 2
+        assert calls.count("transpose") == 3
+        assert calls.count("slice") == 5

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import torch
 
 from . import kernels, weights
-from .device import program_l1
+from .device import decode_collective, decode_planned, program_l1, worker_grid
 
 TILE = 32
 _BF16_TILE = TILE * TILE * 2
@@ -56,7 +56,7 @@ def user_grid(device, users):
     ValueError when there are more users than cores."""
     import ttnn
 
-    grid = device.compute_with_storage_grid_size()
+    grid = worker_grid(device)
     if users < 1 or users > grid.x * grid.y:
         raise ValueError(f"{users} users do not fit the {grid.x} x {grid.y} compute grid")
     full, rest = divmod(users, grid.x)
@@ -77,7 +77,7 @@ def sdpa_config(device, k_chunk=32):
     import ttnn
 
     return ttnn.SDPAProgramConfig(
-        compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+        compute_with_storage_grid_size=worker_grid(device),
         q_chunk_size=32,
         k_chunk_size=k_chunk,
         exp_approx_mode=False,
@@ -664,7 +664,9 @@ def rms_norm(x, w, eps, mc=None):
     reserved = None
     try:
         output_l1 = l1
-        if mc.buffer_type in (ttnn.BufferType.L1, ttnn.BufferType.L1_SMALL):
+        # The decode reservation already includes the output. A probe allocation
+        # would return the same bound and record an unnecessary allocation in capture.
+        if not decode_planned() and mc.buffer_type in (ttnn.BufferType.L1, ttnn.BufferType.L1_SMALL):
             reserved = ttnn.empty_like(x, memory_config=mc)
             output_l1 = program_l1(x.device())
         native = not mc.is_sharded() and required <= output_l1.physical
@@ -734,7 +736,10 @@ def _is_blackhole(device) -> bool:
         return False
 
 
-def _ccl_kwargs(ttnn, *, op="all_gather", n_chips=1, device=None):
+def _ccl_kwargs(ttnn, *, op="all_gather", n_chips=None, device=None):
+    planned = decode_collective(op, n_chips)
+    if planned is not None:
+        return planned
     kw = {}
     links_s = os.environ.get("TENSIX_CCL_LINKS", "").strip()
     if links_s:
@@ -1029,7 +1034,9 @@ def decode_program(x, w, out_mc):
     import ttnn
 
     mode = DECODE_MODE
-    if mode == "auto":
+    if mode == "auto" and decode_planned():
+        mode = "exact" if program_l1(x.device()).arch == "blackhole" else "off"
+    elif mode == "auto":
         arch = getattr(x.device(), "arch", None)
         mode = "exact" if arch is not None and "blackhole" in str(arch()).lower() else "off"
     cap = DECODE_K_BLOCK.get(mode)
@@ -1053,7 +1060,7 @@ def decode_program(x, w, out_mc):
     kt = k // TILE
     if mode == "exact" and kt % cap:
         return None  # bit-exactness was checked for K blocks of 2 only
-    grid = x.device().compute_with_storage_grid_size()
+    grid = worker_grid(x.device())
     key = (k, n, grid.x, grid.y, cap)
     if key not in _DECODE_PROGRAMS:
         nt = n // TILE
