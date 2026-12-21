@@ -855,6 +855,9 @@ class Export:
             )
         if self._has_tensor("lm_head.weight"):
             return "lm_head.weight"
+        if self.model_type == "kormo" and self._has_tensor("language_model.lm_head.weight"):
+            # LLaVA-OneVision's older layout keeps the text model's head under language_model
+            return "language_model.lm_head.weight"
         if self.tied:
             if self.embed_name not in self.weight_map:
                 raise ExportError(f"{self.root}: no tied embedding tensor {self.embed_name}")
