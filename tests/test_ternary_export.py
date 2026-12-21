@@ -130,3 +130,36 @@ def test_tq2_fidelity_defaults_hifi2_and_honors_env(monkeypatch):
     assert ops.fidelity_for("bfp8") == "hifi4"
     monkeypatch.setenv("TENSIX_TERNARY_FIDELITY", "hifi4")
     assert ops.fidelity_for("tq2") == "hifi4"
+
+
+def test_qwen35_layer_takes_the_ternary_mlp_on_one_chip(monkeypatch):
+    """A tq2 MLP on one chip builds SwiGLU.ternary; the check reads the model's tp_chips (the
+    model has no tp attribute, so reading one raised AttributeError for every tq2 export)."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from tensix_runner import kernels, ops
+    from tensix_runner.models import qwen35
+
+    monkeypatch.setattr(qwen35, "GatedAttention", MagicMock(name="GatedAttention"))
+    monkeypatch.setattr(kernels, "ternary_mod", lambda: object())
+    ternary = MagicMock(name="SwiGLU.ternary")
+    monkeypatch.setattr(ops.SwiGLU, "ternary", ternary)
+    formats = {(0, f"mlp.{n}_proj"): "tq2" for n in ("gate", "up", "down")}
+    export = SimpleNamespace(
+        prefix="model.",
+        formats=formats,
+        get=lambda name: name,
+        get_ternary=lambda name: name,
+        ternary_config={"group_size": 32, "fmt": "bfp2c", "hadamard_block": 1024},
+    )
+    model = SimpleNamespace(
+        export=export,
+        device=None,
+        cfg=SimpleNamespace(types=[qwen35.ATTN], moe=False),
+        offset_norm=lambda w: w,
+        tp_chips=1,
+    )
+    layer = qwen35.Qwen35Layer(model, 0)
+    assert layer.mlp is ternary.return_value
+    assert ternary.call_args.kwargs == {"g": 32, "fmt": "bfp2c", "hadamard_block": 1024}

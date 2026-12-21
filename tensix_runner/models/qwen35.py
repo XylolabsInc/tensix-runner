@@ -1280,7 +1280,7 @@ class Qwen35Layer:
         mlp_fmts = [fmt or f[(i, f"mlp.{n}_proj")] for n in ("gate", "up", "down")]
         if (
             mlp_fmts == ["tq2", "tq2", "tq2"]
-            and model.tp == 1
+            and getattr(model, "tp_chips", 1) == 1
             and kernels.ternary_mod() is not None
         ):
             tc = ex.ternary_config
