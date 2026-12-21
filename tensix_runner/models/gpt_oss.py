@@ -410,9 +410,8 @@ class GptOssLayer:
                 tile_tensor(dev, sinks.reshape(1, c.heads, 1, 1)), 1 / self.scale
             )
         self.use_sdpa_sink = use_sdpa_sink
-        self.grouped_decode = (c.kv_heads > 1) and not use_sdpa_sink
         self.use_grouped_k = False
-        if self.grouped_decode and kernels.enabled():
+        if c.kv_heads > 1 and not use_sdpa_sink and kernels.enabled():
             try:
                 from attention import prep as attn_prep
 
@@ -421,6 +420,10 @@ class GptOssLayer:
                 )
             except ImportError:
                 self.use_grouped_k = False
+        # tensix-kernels' attention_prep_grouped writes one cache per KV head, so that path
+        # attends one KV group a call. Stock decode attends all query heads in one call: with
+        # 16 or fewer query heads TT-NN's decode uses half tiles and the approximate exponential.
+        self.grouped_decode = self.use_grouped_k
         if self.use_sdpa_sink:
             from attention import sdpa_sink
 
@@ -464,12 +467,28 @@ class GptOssLayer:
             self._kv_table = self.kvs[0].table()
             self.kv = self.kvs[0]
         else:
-            cols = torch.zeros(math.ceil(c.heads / TILE) * TILE, TILE, dtype=torch.bfloat16)
-            cols[: c.heads, 0] = sinks
-            self.decode_sink = ttnn.multiply(tile_tensor(dev, cols), 1 / self.scale)
+            lh = self.local_heads
+            rows_t = math.ceil(lh / TILE) * TILE
+            if self.head_sharded:
+                cols_all = torch.zeros((n_chips * rows_t, TILE), dtype=torch.bfloat16)
+                for r in range(n_chips):
+                    cols_all[r * rows_t : r * rows_t + lh, 0] = sinks[r * lh : (r + 1) * lh]
+                st = ttnn.as_tensor(
+                    cols_all.contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=dev,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=ttnn.ShardTensorToMesh(dev, dim=0),
+                )
+                self.decode_sink = ttnn.multiply(st, 1 / self.scale)
+            else:
+                cols = torch.zeros(rows_t, TILE, dtype=torch.bfloat16)
+                cols[: c.heads, 0] = sinks
+                self.decode_sink = ttnn.multiply(tile_tensor(dev, cols), 1 / self.scale)
             self.kvs = None
             self._kv_table = None
-            self.kv = PagedKV(dev, c.kv_heads, c.head_dim, model.max_seq)
+            self.kv = PagedKV(dev, self.local_kv_heads, c.head_dim, model.max_seq)
         self.experts = Experts(ex, i, dev, c, model.expert_programs)
 
     def _attention_args(self):
@@ -632,120 +651,61 @@ class GptOssLayer:
             ttnn.deallocate(q)
             return self._rest(x, o, True, next_norm=next_norm)
         if self.grouped_decode:
-            l1 = ttnn.L1_MEMORY_CONFIG
-            gqa = c.heads // c.kv_heads
-            use_grouped_k = getattr(self, "use_grouped_k", False)
-            if use_grouped_k:
-                from attention import prep as attn_prep
+            from attention import prep as attn_prep
 
-                cos_i = (
-                    ops.rows(ttnn.sharded_to_interleaved(cos, l1), 1)
-                    if cos.memory_config().is_sharded()
-                    else (cos if cos.shape[-2] == 1 else ops.rows(cos, 1))
+            l1 = ttnn.L1_MEMORY_CONFIG
+            cos_i = (
+                ops.rows(ttnn.sharded_to_interleaved(cos, l1), 1)
+                if cos.memory_config().is_sharded()
+                else (cos if cos.shape[-2] == 1 else ops.rows(cos, 1))
+            )
+            sin_i = (
+                ops.rows(ttnn.sharded_to_interleaved(sin, l1), 1)
+                if sin.memory_config().is_sharded()
+                else (sin if sin.shape[-2] == 1 else ops.rows(sin, 1))
+            )
+            q_list = attn_prep.attention_prep_grouped(
+                ops.rows(qkv, 1),
+                cos_i,
+                sin_i,
+                heads=self.local_heads,
+                kv_heads=self.local_kv_heads,
+                head_dim=c.head_dim,
+                rotary_dim=c.head_dim,
+                caches=[(kv.k, kv.v) for kv in self.kvs],
+                pos=cur,
+                page_table=self._kv_table,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            if qkv is not x:
+                ttnn.deallocate(qkv)
+            if cos_i is not cos:
+                ttnn.deallocate(cos_i)
+            if sin_i is not sin:
+                ttnn.deallocate(sin_i)
+            ags = []
+            for g, kv in enumerate(self.kvs):
+                opts["attention_sink"] = self.decode_sinks[g]
+                ag = ttnn.transformer.paged_scaled_dot_product_attention_decode(
+                    q_list[g],
+                    kv.k,
+                    kv.v,
+                    page_table_tensor=self._kv_table,
+                    cur_pos_tensor=cur,
+                    **opts,
                 )
-                sin_i = (
-                    ops.rows(ttnn.sharded_to_interleaved(sin, l1), 1)
-                    if sin.memory_config().is_sharded()
-                    else (sin if sin.shape[-2] == 1 else ops.rows(sin, 1))
-                )
-                q_list = attn_prep.attention_prep_grouped(
-                    ops.rows(qkv, 1),
-                    cos_i,
-                    sin_i,
-                    heads=self.local_heads,
-                    kv_heads=self.local_kv_heads,
-                    head_dim=c.head_dim,
-                    rotary_dim=c.head_dim,
-                    caches=[(kv.k, kv.v) for kv in self.kvs],
-                    pos=cur,
-                    page_table=self._kv_table,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                )
-                if qkv is not x:
-                    ttnn.deallocate(qkv)
-                if cos_i is not cos:
-                    ttnn.deallocate(cos_i)
-                if sin_i is not sin:
-                    ttnn.deallocate(sin_i)
-                ags = []
-                for g, kv in enumerate(self.kvs):
-                    opts["attention_sink"] = self.decode_sinks[g]
-                    ag = ttnn.transformer.paged_scaled_dot_product_attention_decode(
-                        q_list[g],
-                        kv.k,
-                        kv.v,
-                        page_table_tensor=self._kv_table,
-                        cur_pos_tensor=cur,
-                        **opts,
-                    )
-                    ttnn.deallocate(q_list[g])
-                    ags.append(ag)
-                o = attn_prep.gated_join_grouped(
-                    ags, heads=self.local_heads, head_dim=c.head_dim, memory_config=l1
-                )
-                for ag in ags:
-                    ttnn.deallocate(ag)
-            else:
-                q_tot, kv_tot = self.local_heads * c.head_dim, self.local_kv_heads * c.head_dim
-                q_grp, hd = gqa * c.head_dim, c.head_dim
-                g_out_mc = mcs.get("group_sdpa_out", mcs["heads"])
-                outs = []
-                for g, kv in enumerate(self.kvs):
-                    qg_s = ttnn.slice(
-                        qkv, [0, 0, 0, g * q_grp], [1, 1, 1, (g + 1) * q_grp], memory_config=l1
-                    )
-                    kg_s = ttnn.slice(
-                        qkv,
-                        [0, 0, 0, q_tot + g * hd],
-                        [1, 1, 1, q_tot + (g + 1) * hd],
-                        memory_config=l1,
-                    )
-                    vg_s = ttnn.slice(
-                        qkv,
-                        [0, 0, 0, q_tot + kv_tot + g * hd],
-                        [1, 1, 1, q_tot + kv_tot + (g + 1) * hd],
-                        memory_config=l1,
-                    )
-                    qkv_g = ttnn.concat([qg_s, kg_s, vg_s], dim=3, memory_config=l1)
-                    ttnn.deallocate(qg_s)
-                    ttnn.deallocate(kg_s)
-                    ttnn.deallocate(vg_s)
-                    qg, kg, vg = ttnn.experimental.nlp_create_qkv_heads_decode(
-                        qkv_g, num_heads=gqa, num_kv_heads=1, memory_config=mcs["heads"]
-                    )
-                    ttnn.deallocate(qkv_g)
-                    qg = ttnn.experimental.rotary_embedding_hf(qg, cos, sin, is_decode_mode=True)
-                    kg = ttnn.experimental.rotary_embedding_hf(kg, cos, sin, is_decode_mode=True)
-                    kv.update(kg, vg, cur, page_table=self._kv_table)
-                    ttnn.deallocate(kg)
-                    ttnn.deallocate(vg)
-                    opts["attention_sink"] = self.decode_sinks[g]
-                    ag = ttnn.transformer.paged_scaled_dot_product_attention_decode(
-                        qg,
-                        kv.k,
-                        kv.v,
-                        page_table_tensor=self._kv_table,
-                        cur_pos_tensor=cur,
-                        **opts,
-                    )
-                    ttnn.deallocate(qg)
-                    ag_sh = ttnn.to_memory_config(ag, g_out_mc)
-                    ttnn.deallocate(ag)
-                    og = ttnn.experimental.nlp_concat_heads_decode(ag_sh, num_heads=gqa)
-                    ttnn.deallocate(ag_sh)
-                    og_l1 = ops.rows(ttnn.to_memory_config(og, l1), 1)
-                    ttnn.deallocate(og)
-                    outs.append(og_l1)
-                if qkv is not x:
-                    ttnn.deallocate(qkv)
-                o = ttnn.concat(outs, dim=3, memory_config=l1)
-                for og_l1 in outs:
-                    ttnn.deallocate(og_l1)
+                ttnn.deallocate(q_list[g])
+                ags.append(ag)
+            o = attn_prep.gated_join_grouped(
+                ags, heads=self.local_heads, head_dim=c.head_dim, memory_config=l1
+            )
+            for ag in ags:
+                ttnn.deallocate(ag)
         else:
             q, k, v = ttnn.experimental.nlp_create_qkv_heads_decode(
                 qkv,
-                num_heads=c.heads,
-                num_kv_heads=c.kv_heads,
+                num_heads=self.local_heads,
+                num_kv_heads=self.local_kv_heads,
                 memory_config=mcs["heads"],
             )
             if qkv is not x:
@@ -767,7 +727,7 @@ class GptOssLayer:
             ttnn.deallocate(q)
             a_sh = ttnn.to_memory_config(a, mcs["sdpa_out"])
             ttnn.deallocate(a)
-            o_sh = ttnn.experimental.nlp_concat_heads_decode(a_sh, num_heads=c.heads)
+            o_sh = ttnn.experimental.nlp_concat_heads_decode(a_sh, num_heads=self.local_heads)
             ttnn.deallocate(a_sh)
             o = ops.rows(ttnn.to_memory_config(o_sh, ttnn.L1_MEMORY_CONFIG), 1)
             ttnn.deallocate(o_sh)
@@ -1075,23 +1035,6 @@ class GptOss(Qwen3):
 
     def _load_rope(self, inv):
         return super()._load_rope(inv, amplitude=self.cfg.gain)
-
-    def decode_configs(self, users=1):
-        mcs = super().decode_configs(users)
-        if "group_sdpa_out" not in mcs:
-            import ttnn
-
-            c = self.cfg
-            gqa = c.heads // c.kv_heads
-            grid = ops.user_grid(self.device, users)
-            mcs["group_sdpa_out"] = ttnn.create_sharded_memory_config(
-                shape=(math.ceil(gqa / TILE) * TILE, c.head_dim),
-                core_grid=grid,
-                strategy=ttnn.ShardStrategy.HEIGHT,
-                orientation=ttnn.ShardOrientation.ROW_MAJOR,
-                use_height_and_width_as_shard_shape=True,
-            )
-        return mcs
 
     def _load_head(self):
         """Load the untied head and configure its 32-bit device pick for the real vocabulary."""

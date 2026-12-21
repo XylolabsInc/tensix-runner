@@ -3,17 +3,26 @@
 """Host-only unit tests for Wave 3 optimizations (GptOss grouped sinks/trace, Qwen3-TTS traced stack)."""
 
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 import torch
 
 from tensix_runner import ops
 from tensix_runner.models import gpt_oss, qwen3_tts
 
 
-def test_gpt_oss_grouped_decode_sinks_per_kv_head(monkeypatch):
-    """Verify 64 Q / 8 KV heads splits sinks into 8 exact per-KV-group decode_sink tensors."""
+@pytest.mark.parametrize("grouped_k", [False, True])
+def test_gpt_oss_decode_sinks_and_caches(monkeypatch, grouped_k):
+    """64 Q / 8 KV heads: stock decode keeps one 8-head cache and one 64-row sink tensor for its
+    single SDPA call; the tensix-kernels grouped path keeps one cache and sink tensor per KV head."""
+    if grouped_k:
+        prep = SimpleNamespace(attention_prep_grouped=None, gated_join_grouped=None)
+        attention = ModuleType("attention")
+        attention.prep = prep
+        monkeypatch.setitem(sys.modules, "attention", attention)
+        monkeypatch.setattr(gpt_oss.kernels, "enabled", lambda: True)
     tt = MagicMock()
     tt.multiply.side_effect = torch.mul
     tt.as_tensor.side_effect = lambda w, **kw: w
@@ -69,7 +78,13 @@ def test_gpt_oss_grouped_decode_sinks_per_kv_head(monkeypatch):
         cfg=c, export=ex, device=None, max_seq=160, expert_programs=(None, None)
     )
     layer = gpt_oss.GptOssLayer(model, 0)
-    assert layer.grouped_decode is True
+    assert layer.use_sdpa_sink is False
+    assert layer.grouped_decode is grouped_k and layer.use_grouped_k is grouped_k
+    if not grouped_k:
+        assert layer.kvs is None and layer.kv.kv_heads == 8
+        assert torch.equal(layer.decode_sink[:, 0], 8 * sinks)
+        assert not layer.decode_sink[:, 1:].any()
+        return
     assert len(layer.kvs) == 8 and all(kv.kv_heads == 1 for kv in layer.kvs)
     assert len(layer.decode_sinks) == 8
     # Head 31 is group 3 row 7; head 32 is group 4 row 0 (scaled by 1/scale = sqrt(64) = 8)
