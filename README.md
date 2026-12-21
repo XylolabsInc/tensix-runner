@@ -40,6 +40,30 @@ Batch 1, plain decode (MTP off), default exact decode program, mean of 3 runs (`
 | [gemma-4-26B-A4B](https://huggingface.co/Xylolabs/gemma-4-26B-A4B-Tenstorrent-Tensix) | `bfp4-packed` (`--kernels`) | 1 | eager | 1,719 | 19.0 | 45.6 |
 | [gemma-4-31B](https://huggingface.co/Xylolabs/gemma-4-31B-Tenstorrent-Tensix) | `bfp8` | 2 (TP2) | traced | 1,232 | 12.2 | 128.7 |
 
+### TT-NN ops vs `--kernels`
+
+The same runner on the same chips, once with TT-NN's own ops only and once
+with our [tensix-kernels](https://github.com/XylolabsInc/tensix-kernels)
+(`--kernels`): traced decode, batch 1, tg128 at depth 0, MTP off, chip power
+from the `hwmon` sensors at 4 Hz.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/stock-vs-ours-blackhole-dark.png">
+  <img src="docs/img/stock-vs-ours-blackhole-light.png" alt="Blackhole decode throughput, TT-NN ops only vs tensix-kernels" width="100%">
+</picture>
+
+| Model | Chips, chip limit, weights | Decode, tok/s (TT-NN ops / `--kernels`) | Energy, J/token |
+|---|---|---:|---:|
+| gemma-4-31B | 4, 125 W, bfp4 | 15.86 / 35.65 | 13.963 / 7.010 |
+| Llama-3.1-8B | 1, 125 W, bfp4 | 32.6 / 56.96 | 1.92 / 1.279 |
+| gemma-4-31B | 1, 125 W, bfp4 | 9.8 / 14.26 | 7.34 / 5.199 |
+| LFM3-1.7B | 1, 180 W, bfp4 | 69.13 / 96.71 | 0.613 / 0.487 |
+| LFM3-1.7B | 1, 180 W, bfp8 | 68.55 / 85.81 | 0.709 / 0.559 |
+| LFM3-Omni-2B | 1, 180 W, bfp8 | 68.51 / 77.92 | 0.674 / 0.623 |
+
+Runner commits and dates for each row are in
+[npu-benchmarks](https://github.com/XylolabsInc/npu-benchmarks/blob/main/data/stock-vs-ours.csv).
+
 ## Quickstart (for agents)
 
 Prerequisites:
