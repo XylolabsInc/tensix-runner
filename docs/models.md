@@ -62,7 +62,7 @@ All model families supported by `tensix-runner` across Blackhole, Wormhole, and 
 | Qwen3-TTS | Qwen3-TTS-12Hz-0.6B-CustomVoice (BFP8) | Blackhole | layers |
 | LFM3 | LFM3-1.7B (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
 | LFM3 | LFM3-Omni-2B text decoder (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
-| LFM2 | KV1-1.2B (BFP4) | Blackhole | layers (0, 2) |
+| LFM2 | KV1-1.2B (BFP4, BFP8) | Blackhole | layers (0, 2); full model (BFP8): greedy 4 equal |
 | Granite Embedding Vision (`embed`: texts, images, `--multi-vector`) | granite-embedding-748m-vision-r2 (BFP8) | Blackhole | full model for texts; images with 4 of 27 vision layers (see note 1) |
 | Z-Image-Turbo (`image`, worker `image_generate`) | Z-Image-Turbo (BFP8) | Blackhole | full pipeline at 256x256 with 2 steps; on silicon, 1024x1024 falls below the PSNR bar (see note 2) |
 | GigaChat4 | GigaChat4-37B-A4B (BFP4 routed experts) | Blackhole | full model: greedy 8 equal on 5 of 8 prompts, the other 3 split at ties |
