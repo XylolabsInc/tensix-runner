@@ -18,9 +18,13 @@ def checked_config(tc):
             raise NotImplementedError(f"PaddleOCR-VL: {field}")
     c = Config(tc, llama=True)
     rope = tc.get("rope_scaling") or {}
-    kind = rope.get("rope_type", rope.get("type", "default"))
-    if kind != "default":
-        raise NotImplementedError(f"PaddleOCR-VL: rope_type {kind!r}")
+    # Upstream's config lets "type" override "rope_type" and reads its "mrope" as "default".
+    # The shared Llama code also reads rope_parameters, which must not scale the RoPE either.
+    other = tc.get("rope_parameters") or {}
+    kinds = [r[key] for r in (rope, other) for key in ("type", "rope_type") if key in r]
+    plain = all(kind in ("default", "mrope") for kind in kinds)
+    if not plain or "mrope" in (rope.get("rope_type"), other.get("rope_type")):
+        raise NotImplementedError(f"PaddleOCR-VL: rope_type {kinds}")
     sections = rope.get("mrope_section")
     if not isinstance(sections, list) or len(sections) != 3 or 2 * sum(sections) != c.head_dim:
         raise NotImplementedError(

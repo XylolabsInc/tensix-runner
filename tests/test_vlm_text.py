@@ -252,6 +252,29 @@ def test_published_configs_are_accepted():
         ({"rope_scaling": {"mrope_section": [16, 24, 23], "type": "default"}}, "mrope_section"),
         ({"rope_scaling": {"mrope_section": [16, 24, 24], "rope_type": "linear"}}, "rope_type"),
         ({"rope_scaling": {"mrope_section": [16, 24, 24], "type": "linear"}}, "rope_type"),
+        (
+            {
+                "rope_scaling": {
+                    "mrope_section": [16, 24, 24],
+                    "rope_type": "default",
+                    "type": "linear",
+                    "factor": 2,
+                }
+            },
+            "rope_type",
+        ),
+        (
+            {
+                "rope_scaling": {
+                    "mrope_section": [16, 24, 24],
+                    "rope_type": "llama3",
+                    "type": "mrope",
+                    "factor": 8,
+                }
+            },
+            "rope_type",
+        ),
+        ({"rope_parameters": {"rope_type": "llama3", "factor": 8}}, "rope_type"),
         ({"rope_scaling": None}, "mrope_section"),
     ],
 )
