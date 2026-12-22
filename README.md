@@ -162,7 +162,7 @@ For 4-chip Blackhole `TP4+EP4` / `TP2+PP2` / `PP4` Strata stores (using `strata`
 ## Tests
 
 ```sh
-pytest                               # host tests; device tests need ttnn and a card or ttsim
+pytest                               # host tests, installed with --extra test --extra ref; device tests need ttnn and a card or ttsim
 TENSIX_RUNNER_EXPORT=exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed TENSIX_RUNNER_LAYERS=all pytest -m export
 uvx ruff@0.17.4 check .              # All checks passed!
 uvx ruff@0.17.4 format --check .     # every file already formatted
