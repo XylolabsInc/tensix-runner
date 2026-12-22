@@ -249,4 +249,4 @@ The fixture root's `SHA256SUMS` covers both cases and their metadata files.
 [randn]: https://github.com/tenstorrent/tt-metal/blob/v0.83.0/ttnn/cpp/ttnn/operations/randn/device/randn_program_factory.cpp
 [soc]: https://github.com/tenstorrent/tt-metal/blob/v0.83.0/tt_metal/soc_descriptors/blackhole_140_arch.yaml
 [sdpa]: https://github.com/tenstorrent/tt-metal/blob/v0.83.0/ttnn/cpp/ttnn/operations/transformer/sdpa/device/sdpa_device_operation.cpp
-[pack]: https://github.com/XylolabsInc/tensix-bfp-gptq/blob/8f14491d36cd3c3400031e4102f03035cac9dc05/tensix_bfp/packed.py
+[pack]: https://github.com/XylolabsInc/tensix-bfp-gptq/blob/v0.5.0/tensix_bfp/packed.py
