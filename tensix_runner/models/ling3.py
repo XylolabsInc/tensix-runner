@@ -128,7 +128,7 @@ class Config(Qwen3Config):
         groups, keep = self.groups
         if groups < 1 or self.experts % groups or not 1 <= keep <= groups:
             raise NotImplementedError(f"bailing_hybrid: expert groups {self.groups}")
-        if not 1 <= self.k <= min(16, keep * (self.experts // groups)):
+        if not 2 <= self.k <= min(16, keep * (self.experts // groups)):
             raise NotImplementedError(f"bailing_hybrid: num_experts_per_tok={self.k!r}")
         if type(self.period) is not int or self.period < 1:
             raise NotImplementedError(f"bailing_hybrid: layer_group_size={self.period!r}")

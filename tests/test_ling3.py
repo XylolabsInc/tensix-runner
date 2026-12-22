@@ -220,6 +220,7 @@ def test_published_config():
         {"topk_group": 9},
         {"n_group": 7},
         {"num_experts_per_tok": 17},
+        {"num_experts_per_tok": 1},  # upstream does not normalize a single expert's weight
         {"moe_intermediate_size": 500},
         {"norm_topk_prob": False},
         {"expert_swiglu_limit_list": [1.0]},
