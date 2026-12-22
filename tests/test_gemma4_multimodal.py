@@ -31,6 +31,8 @@ from tensix_runner.models.gemma4_audio import (
 )
 from tensix_runner.models.gemma4_vision import Gemma4VisionConfig, Gemma4VisionTower
 
+NEEDS_TRANSFORMERS = "needs transformers; install the ref extra (uv sync --extra test --extra ref)"
+
 PNG = Path(__file__).parent / "data/tensor.png"
 GEMMA4_IDS = {
     "boi_token_id": 200,
@@ -288,6 +290,7 @@ def _mock_export(tmp_path, *, has_vision=True, has_audio=True):
 
 
 def test_gemma4_image_patches_match_transformers_processor():
+    pytest.importorskip("transformers", reason=NEEDS_TRANSFORMERS)
     from transformers.models.gemma4.image_processing_pil_gemma4 import Gemma4ImageProcessorPil
 
     proc = Gemma4ImageProcessorPil(patch_size=16, pooling_kernel_size=3, max_soft_tokens=280)
@@ -307,6 +310,7 @@ def test_gemma4_image_patches_match_transformers_processor():
 
 
 def test_gemma4_audio_features_match_transformers_extractor(fake_ttnn, tmp_path):
+    pytest.importorskip("transformers", reason=NEEDS_TRANSFORMERS)
     from transformers.models.gemma4.feature_extraction_gemma4 import Gemma4AudioFeatureExtractor
 
     fe = Gemma4AudioFeatureExtractor()
@@ -398,6 +402,7 @@ def test_gemma4_multimodal_prompt_expansion_and_refusals(tmp_path):
 def test_gemma4_vision_tower_matches_transformers(
     fake_ttnn, width, heads, head_dim, inter, clipped, standardize
 ):
+    pytest.importorskip("transformers", reason=NEEDS_TRANSFORMERS)
     from transformers.models.gemma4.configuration_gemma4 import Gemma4Config
     from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration
 
@@ -481,6 +486,7 @@ def test_gemma4_vision_tower_matches_transformers(
 
 
 def test_gemma4_audio_tower_matches_transformers(fake_ttnn, tmp_path):
+    pytest.importorskip("transformers", reason=NEEDS_TRANSFORMERS)
     from transformers.models.gemma4.configuration_gemma4 import Gemma4Config
     from transformers.models.gemma4.feature_extraction_gemma4 import Gemma4AudioFeatureExtractor
     from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration
@@ -570,6 +576,7 @@ def test_gemma4_audio_tower_matches_transformers(fake_ttnn, tmp_path):
 
 @pytest.mark.parametrize("mode", ["e2b_omni_ple", "large_bidir_vision"])
 def test_gemma4_multimodal_inputs_and_sliding_mask_match_transformers(fake_ttnn, tmp_path, mode):
+    pytest.importorskip("transformers", reason=NEEDS_TRANSFORMERS)
     from transformers.models.gemma4.configuration_gemma4 import Gemma4Config
     from transformers.models.gemma4.feature_extraction_gemma4 import Gemma4AudioFeatureExtractor
     from transformers.models.gemma4.modeling_gemma4 import (
