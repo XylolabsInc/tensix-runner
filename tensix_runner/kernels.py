@@ -327,6 +327,17 @@ def pack_moe(device, gate_up, down, **kwargs):
     return moe8.pack(device, gate_up, down, banks=banks, cores_per_bank=cpb, **kwargs)
 
 
+def _ready_tiles(fl, fmt, n_chips, w, up=None):
+    """pack_weight's tiles arguments when w (and up) still are an export's own tiles (Export.get), at fmt
+    and for one chip, and the tensix-kernels checkout takes them; else none, and the values are packed."""
+    ready = [getattr(t, "packed_tiles", (None, None)) for t in ((w,) if up is None else (w, up))]
+    if n_chips != 1 or any(f != fmt for f, _ in ready):
+        return {}
+    if "tiles" not in inspect.signature(fl.pack_weight).parameters:
+        return {}
+    return dict(zip(("tiles", "glu_tiles"), (t for _, t in ready), strict=False))
+
+
 class Weight:
     """A PyTorch [out, in] matrix as a dense-reader weight [1, 1, in, out] at fmt, DRAM
     width-sharded by default (subblock-major fast_linear when available), or interleaved with the
@@ -359,7 +370,9 @@ class Weight:
                     if n_chips > 1
                     else {}
                 )
-                self._fast = fl.pack_weight(device, w, dtype, **kw)
+                self._fast = fl.pack_weight(
+                    device, w, dtype, **kw, **_ready_tiles(fl, fmt, n_chips, w)
+                )
                 self.t = self._fast["w"]
                 self.mesh_split = bool(self._fast.get("mesh_split", False))
                 self.mesh_axis = self._fast.get("mesh_axis", "none")
@@ -381,7 +394,9 @@ class Weight:
         kw = {"mesh_chips": n_chips} if n_chips > 1 else {}
         weight = cls.__new__(cls)
         weight.n = gate.shape[0]
-        weight._fast = fl.pack_weight(device, gate, dtype, glu_up=up, **kw)
+        weight._fast = fl.pack_weight(
+            device, gate, dtype, glu_up=up, **kw, **_ready_tiles(fl, fmt, n_chips, gate, up)
+        )
         weight.t = weight._fast["w"]
         weight.mesh_split = bool(weight._fast.get("mesh_split", False))
         return weight

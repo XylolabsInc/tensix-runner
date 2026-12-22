@@ -522,3 +522,70 @@ def test_component_readers_refuse_tile_records(tmp_path, module, monkeypatch):
     (tmp_path / "tensix_pack.json").write_text("{}")
     with pytest.raises(NotImplementedError, match="tensix_pack.json"):
         cls(tmp_path, MagicMock())
+
+
+def test_get_carries_the_checked_tiles(twin):
+    """The tile bytes come with the tensor they were checked as, and only with that very tensor."""
+    ex = Export(twin)
+    try:
+        name = next(n for n, r in ex.records.items() if len(r["stored_shape"]) == 2)
+        rec = ex.records[name]
+        w = ex.get(name)
+        fmt, tiles = w.packed_tiles
+        assert fmt == rec["format"] and list(tiles.shape[:2]) == rec["tiles"]
+        assert torch.equal(tiles.reshape(-1), ex.packed_source(name)[:].reshape(-1))
+        for other in (
+            w.T,
+            w[:],
+            w.float(),
+            w.clone(),
+            torch.cat((w, w)),
+            w + 0,
+            w.contiguous().detach(),
+        ):
+            assert not hasattr(other, "packed_tiles")
+        # A second read is not hashed again, so its bytes are not vouched for.
+        assert not hasattr(ex.get(name), "packed_tiles")
+    finally:
+        ex.close()
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_kernel_weights_pass_the_tiles_on(twin, monkeypatch, supported):
+    from types import SimpleNamespace
+
+    from tensix_runner import device, kernels
+
+    ttnn = SimpleNamespace(bfloat16="bf16", bfloat8_b="bfp8", bfloat4_b="bfp4")
+    monkeypatch.setitem(__import__("sys").modules, "ttnn", ttnn)
+    seen, n_chips = [], [1]
+
+    def with_tiles(_dev, w, dtype, *, tiles=None, glu_tiles=None, glu_up=None, mesh_chips=1):
+        seen.append((dtype, tiles, glu_tiles))
+        return {"w": None}
+
+    def without(_dev, w, dtype, *, glu_up=None, mesh_chips=1):
+        seen.append((dtype, None, None))
+        return {"w": None}
+
+    fl = SimpleNamespace(pack_weight=with_tiles if supported else without)
+    monkeypatch.setattr(kernels, "fast_linear_mod", lambda: fl)
+    monkeypatch.setattr(device, "chips", lambda _d: n_chips[0])
+    w = torch.zeros(64, 32, dtype=torch.bfloat16)
+    w.packed_tiles = ("bfp4", torch.zeros(1, 2, 576, dtype=torch.uint8))
+    u = torch.zeros(64, 32, dtype=torch.bfloat16)
+    u.packed_tiles = ("bfp4", torch.ones(1, 2, 576, dtype=torch.uint8))
+
+    kernels.Weight(None, w, "bfp4")
+    kernels.Weight.glu_fused(None, w, u, "bfp4")
+    if supported:
+        assert seen[0][1] is w.packed_tiles[1] and seen[0][2] is None
+        assert seen[1][1] is w.packed_tiles[1] and seen[1][2] is u.packed_tiles[1]
+    else:
+        assert seen == [("bfp4", None, None)] * 2
+    seen.clear()
+    kernels.Weight(None, w, "bfp8")  # another format: packed from the values
+    kernels.Weight.glu_fused(None, w, u.clone(), "bfp4")  # one half was changed
+    n_chips[0] = 2
+    kernels.Weight(None, w, "bfp4")  # a mesh splits the matrix
+    assert [s[1:] for s in seen] == [(None, None)] * 3
