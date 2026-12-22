@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Packed exports load without unpacking and repacking their matrices, on one chip and with a tensix-kernels checkout
+  that takes ready tiles. Two Muse-Glimmer-30B layers load in 5.5 s instead of 14.5 s; the uploaded bytes are the same.
+
+### Fixed
+
+- `inkling2_loop` (Inkling-2-Mini, Tess-4.5-26B-A3B) swapped the gate and up columns of every expert and gave wrong
+  text. The exports store the up columns first and need no change.
+
 ## 0.2.0 (2026-12-22)
 
 ### Added

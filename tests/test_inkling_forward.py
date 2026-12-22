@@ -58,8 +58,9 @@ def _grid(x, bits):
     return bfp(F.pad(x, (0, -x.size(-1) % 16)), bits)[..., : x.size(-1)]
 
 
-def _export(path, variant):
-    """Keep the original tensors for the reference, separate from the loader."""
+def _export(path, variant, *, clear_routes=False):
+    """Keep the original tensors for the reference, separate from the loader. clear_routes spaces
+    the routers' biases so that the device's rounding cannot turn a near tie into another expert."""
     rng = torch.Generator().manual_seed(137)
     layer_queries = variant in ("tess", "varloop")
     manifest = {"format": f"{variant}-upload-grid-v1", "files": []}
@@ -129,6 +130,8 @@ def _export(path, variant):
             "mlp.experts.gate_up": rand(E, H, 2 * I),
             "mlp.experts.down": rand(E, I, H),
         }
+        if clear_routes:
+            layer["mlp.gate.bias"] = 0.5 * torch.randperm(E, generator=rng).float()
         if i % 2 == 0:
             layer["attn_norm.weight"] = norm()
             for role in ("k", "v"):
@@ -231,7 +234,8 @@ def _experts(w, x):
     ids = (scores + w["mlp.gate.bias"]).argsort(-1, descending=True)[:, :TOP_K]
     weights = F.normalize(scores.gather(-1, ids), p=1, dim=-1)
     selected = w["mlp.experts.gate_up"][ids]
-    gate, up = torch.einsum("th,tkhi->tki", x, selected).chunk(2, -1)
+    # The exports store each expert's up columns before its gate columns.
+    up, gate = torch.einsum("th,tkhi->tki", x, selected).chunk(2, -1)
     activation = gate.sigmoid() * (1.1 * (gate / 1.1).tanh()) * (1.5 * (up / 1.5).tanh())
     result = torch.einsum("tk,tki,tkih->th", weights, activation, w["mlp.experts.down"][ids])
     return _conv(2 * result, w["mlp_sconv.weight"])
@@ -445,7 +449,7 @@ def _check_cache(model, reference, length):
                 buf[0].transpose(0, 1)[positions % slots],
                 target[positions],
                 rtol=2e-4,
-                atol=2e-5,
+                atol=2e-4,  # five passes amplify float32 rounding to about 1e-4
             )
 
 
@@ -569,8 +573,10 @@ def test_full_sequence_oracle_matches_transformers(tmp_path, variant):
         params[prefix + "mlp_input.query"] = layer.get(
             "mlp_q", top.get(f"attn_res.mlp_queries.{i}")
         )
-        for k in ("gate_up", "down"):
-            params[prefix + f"mlp.experts.{k}_proj"] = layer[f"mlp.experts.{k}"].mT
+        # Transformers puts the gate rows first, the exports the up columns.
+        up, gate = layer["mlp.experts.gate_up"].mT.chunk(2, 1)
+        params[prefix + "mlp.experts.gate_up_proj"] = torch.cat((gate, up), 1)
+        params[prefix + "mlp.experts.down_proj"] = layer["mlp.experts.down"].mT
     ref.load_state_dict(params, strict=True)
     ids = [2, 5, 7, 10, 29, 11, 31]
     expected, _ = _reference((top, layers), ids)
@@ -578,6 +584,31 @@ def test_full_sequence_oracle_matches_transformers(tmp_path, variant):
         actual = ref(torch.tensor([ids]), use_cache=False).logits[0]
     torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
     assert torch.equal(actual.argmax(-1), expected.argmax(-1))
+
+
+@pytest.mark.device
+@pytest.mark.parametrize("variant", ["inkling", "tess"])
+def test_device_matches_full_sequence(tmp_path, device, variant):
+    """The graph on Blackhole: the logits of a stream of single-token steps."""
+    ttnn = pytest.importorskip("ttnn")
+    if device.arch() != ttnn.device.Arch.BLACKHOLE:
+        pytest.skip("inkling2_loop runs on Blackhole only")
+    weights = _export(tmp_path, variant, clear_routes=True)
+    tokens = [2, 5, 7, 10, 29, 11, 31]
+    expected, _ = _reference(weights, tokens)
+    with closing(Export(tmp_path)) as ex:
+        model = models.load(ex, device, max_seq=32)
+    got = torch.stack(
+        [
+            ttnn.to_torch(model._step(*model._inputs(token, p), logits=True)).flatten()[:VOCAB]
+            for p, token in enumerate(tokens)
+        ]
+    )
+    pcc = [
+        torch.corrcoef(torch.stack([a.double(), b.double()]))[0, 1].item()
+        for a, b in zip(got, expected, strict=True)
+    ]
+    assert min(pcc) >= 0.99, pcc
 
 
 @pytest.mark.parametrize("position", [0, 31, 32, 46, 63])

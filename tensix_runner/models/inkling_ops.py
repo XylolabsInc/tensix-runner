@@ -248,8 +248,10 @@ class Experts:
             ops.rows(x, ops.TILE), self.gate_up, program_config=model.up_plan, **options
         )
         pair = ttnn.reshape(pair, (1, c.k, ops.TILE, 2 * c.intermediate))
-        g = fp32(ttnn.slice(pair, [0, 0, 0, 0], [1, c.k, ops.TILE, c.intermediate]))
-        u = ttnn.slice(pair, [0, 0, 0, c.intermediate], [1, c.k, ops.TILE, 2 * c.intermediate])
+        # The exports store the up columns first, then the gate columns.
+        u = ttnn.slice(pair, [0, 0, 0, 0], [1, c.k, ops.TILE, c.intermediate])
+        g = ttnn.slice(pair, [0, 0, 0, c.intermediate], [1, c.k, ops.TILE, 2 * c.intermediate])
+        g = fp32(g)
         gate = ttnn.multiply(softcap(g, c.mlp_gate_softcap), ttnn.sigmoid(g))
         hidden = bf16(ttnn.multiply(gate, softcap(u, c.mlp_up_softcap)))
         out = ttnn.sparse_matmul(
