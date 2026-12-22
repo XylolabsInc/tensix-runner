@@ -23,6 +23,7 @@ from tensix_runner.models import inkling_ops
 H, HEADS, KV, D, REL = 32, 4, 2, 32, 16
 E, TOP_K, I, RANK = 32, 2, 32, 32
 WINDOW, VOCAB = 4, 50
+TIE = 0.01  # router scores this close may change places on the device; ttsim shows up to 0.0035
 CONFIG = {
     "model_type": "inkling2_loop_text",
     "hidden_size": H,
@@ -229,10 +230,22 @@ def _attention(w, qx, kx, vx, local):
     return _conv(out, w["attn_sconv.weight"]), (k, v)
 
 
-def _experts(w, x):
+def _experts(w, x, routed=None):
+    """routed: the device's (experts, weights) [tokens, k]. The experts are used here if each is
+    within TIE of the best k, and the weights must be those of these experts."""
     scores = F.linear(x, w["mlp.gate.weight"]).sigmoid()
-    ids = (scores + w["mlp.gate.bias"]).argsort(-1, descending=True)[:, :TOP_K]
+    ranked = scores + w["mlp.gate.bias"]
+    ids = ranked.argsort(-1, descending=True)[:, :TOP_K]
+    if routed is not None:
+        chosen, given = routed
+        assert all(len(set(row)) == TOP_K for row in chosen.tolist())
+        gap = ranked.gather(-1, ids).amin(-1) - ranked.gather(-1, chosen).amin(-1)
+        assert gap.max() <= TIE, f"an expert ranks {gap.max():.4f} below the chosen k"
+        ids = chosen
     weights = F.normalize(scores.gather(-1, ids), p=1, dim=-1)
+    if routed is not None:
+        off = (given - weights).abs().max()
+        assert off <= TIE, f"a routing weight is off by {off:.4f}"
     selected = w["mlp.experts.gate_up"][ids]
     # The exports store each expert's up columns before its gate columns.
     up, gate = torch.einsum("th,tkhi->tki", x, selected).chunk(2, -1)
@@ -241,10 +254,12 @@ def _experts(w, x):
     return _conv(2 * result, w["mlp_sconv.weight"])
 
 
-def _reference(weights, ids, passes=3):
-    """Run whole sequences with a causal mask, without cache slots or streaming histories."""
+def _reference(weights, ids, passes=3, routes=None):
+    """Run whole sequences with a causal mask, without cache slots or streaming histories.
+    routes: the device's experts and weights for each block visit in order, checked and used."""
     top, layers = weights
     cache = {}
+    visits = iter(routes) if routes is not None else None
 
     def block(i, x, bank, step=0, previous=None):
         w = layers[i]
@@ -286,7 +301,8 @@ def _reference(weights, ids, passes=3):
             x = x + attn
         query = w.get("mlp_q", top.get(f"attn_res.mlp_queries.{i}"))
         (h,) = _mix(query, [*bank, x])
-        return x + _experts(w, project("mlp", h, "mlp_norm"))
+        routed = next(visits) if visits is not None else None
+        return x + _experts(w, project("mlp", h, "mlp_norm"), routed)
 
     bank = []
     x = _rms(top["embed.weight"][ids]) * top["embed_norm.weight"]
@@ -609,6 +625,65 @@ def test_device_matches_full_sequence(tmp_path, device, variant):
         for a, b in zip(got, expected, strict=True)
     ]
     assert min(pcc) >= 0.99, pcc
+
+
+@pytest.mark.device
+def test_device_routes_follow_the_scores(tmp_path, device, monkeypatch):
+    """Experts picked by the input, not by spaced biases: each choice is within TIE of the best
+    k, and the logits match a reference that uses the same experts."""
+    ttnn = pytest.importorskip("ttnn")
+    if device.arch() != ttnn.device.Arch.BLACKHOLE:
+        pytest.skip("inkling2_loop runs on Blackhole only")
+    weights = _export(tmp_path, "inkling")
+    tokens = [2, 5, 7, 10, 29, 11, 31]
+    route, picked = inkling_ops.moe.route, []
+
+    def record(*args):
+        ids, w = route(*args)
+        host = [ttnn.to_torch(t).flatten()[:TOP_K] for t in (ids, w)]
+        picked.append((host[0].long(), host[1].float()))
+        return ids, w
+
+    monkeypatch.setattr(inkling_ops.moe, "route", record)
+    with closing(Export(tmp_path)) as ex:
+        model = models.load(ex, device, max_seq=32)
+    picked.clear()
+    got = torch.stack(
+        [
+            ttnn.to_torch(model._step(*model._inputs(token, p), logits=True)).flatten()[:VOCAB]
+            for p, token in enumerate(tokens)
+        ]
+    )
+    # Four layers run once and four run three times: 16 routed visits a token.
+    ids, given = (
+        torch.stack(rows).view(len(tokens), 16, TOP_K).transpose(0, 1)
+        for rows in zip(*picked, strict=True)
+    )
+    varied = [len({tuple(sorted(row)) for row in visit.tolist()}) > 1 for visit in ids]
+    assert sum(varied) >= 12, "the biases alone pick the experts"
+    expected, _ = _reference(weights, tokens, routes=zip(ids, given, strict=True))
+    pcc = [
+        torch.corrcoef(torch.stack([a.double(), b.double()]))[0, 1].item()
+        for a, b in zip(got, expected, strict=True)
+    ]
+    assert min(pcc) >= 0.99, pcc
+
+
+def test_routes_far_from_the_ranking_fail(tmp_path):
+    """The check above refuses the experts just below the best k and those of a missing bias."""
+    weights = _export(tmp_path, "inkling")
+    x = torch.randn(7, H, generator=torch.Generator().manual_seed(3))
+    w = weights[1][0]
+    scores = F.linear(x, w["mlp.gate.weight"]).sigmoid()
+    order = (scores + w["mlp.gate.bias"]).argsort(-1, descending=True)
+    best = order[:, :TOP_K]
+    given = F.normalize(scores.gather(-1, best), p=1, dim=-1)
+    assert torch.equal(_experts(w, x, (best, given)), _experts(w, x))
+    for wrong in (order[:, TOP_K : 2 * TOP_K], scores.argsort(-1, descending=True)[:, :TOP_K]):
+        with pytest.raises(AssertionError, match="below the chosen k"):
+            _experts(w, x, (wrong, given))
+    with pytest.raises(AssertionError, match="routing weight"):
+        _experts(w, x, (best, given.flip(-1)))
 
 
 @pytest.mark.parametrize("position", [0, 31, 32, 46, 63])
