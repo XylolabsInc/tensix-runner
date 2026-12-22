@@ -137,8 +137,8 @@ def check_modes(export, *, trace=False, speculative=False):
 
 
 def min_trace_mb(export):
-    """Minimum device trace region (MiB) required by multi-loop decode traces."""
-    if getattr(export, "model_type", None) in ("inkling2_loop", "inkling2_loop_text"):
+    """Minimum device trace region (MiB) for families whose decode trace outgrows the 64 MiB default."""
+    if getattr(export, "model_type", None) in ("inkling2_loop", "inkling2_loop_text", "gpt_oss"):
         return 256
     return 0
 

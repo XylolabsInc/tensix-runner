@@ -972,3 +972,10 @@ def test_tp_expert_pack_reads_rank_slices_and_rejects_stale_cache(
     source.write_bytes(b"new weights")
     run()
     assert len(packed) == 4 * chips
+
+
+def test_min_trace_mb_covers_the_decode_trace():
+    """One chip's traced decode took 170 MB on Blackhole (24 layers), over the 64 MiB default."""
+    from tensix_runner.models import min_trace_mb
+
+    assert min_trace_mb(SimpleNamespace(model_type="gpt_oss")) == 256

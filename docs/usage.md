@@ -27,7 +27,7 @@ tensix-runner bench exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --pp 512
 - `run` and `chat` apply the checkpoint's chat template (`--think` enables thinking when present) and decode greedily. `run --raw` skips the template while prepending a BOS token if the template or tokenizer expects one. `--max-seq` must be a multiple of 32.
 - `--image` runs the vision encoder on device for Qwen3-VL, Qwen3.5, Qwen3.6, Qwen4 MoE, and Gemma 4 exports with vision weights. `--audio` runs the log-mel frontend and Conformer encoder on device for Gemma 4 exports with audio weights and combines with `--image`.
 - `bench` times prefill (`pp`) and decode (`tg`) in `llama-bench` terms. Each `--pp` and `--depth` must fit within the prompt tokens, and both `--pp` and `--depth` (at least 1) plus `--tg` must fit `--max-seq`.
-- `--trace` replays decode from a device trace (requires hardware; unsupported on Qwen3.5).
+- `--trace` replays decode from a device trace (requires hardware; unsupported on Qwen3.5). gpt-oss and Inkling-2 reserve at least 256 MiB for it, whatever `--trace-mb` says.
 - `python -m tensix_runner.serve_worker` starts a stdin/stdout protocol 1 worker ([worker protocol](worker-protocol.md)).
 
 ## Embed text
