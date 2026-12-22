@@ -29,7 +29,7 @@ Qwen3-4B with packed BFP4 MLP weights decoded [44.9 tokens/s](#results-on-a-tt-q
 
 ## How to start with agents
 
-Start Claude Code, Codex, Gemini CLI or another coding agent in an empty folder and paste this:
+Start Claude Code, Codex, Antigravity or another coding agent in an empty folder and paste this:
 
 ```text
 Set up https://github.com/XylolabsInc/tensix-runner for me.
