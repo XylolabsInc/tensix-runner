@@ -799,6 +799,7 @@ class Qwen3:
     _dense_l1_decode = True
     _memory = None
     _embedding_only = False
+    _final_norm_name = "norm.weight"
 
     def __init__(
         self,
@@ -851,7 +852,7 @@ class Qwen3:
                 device=device,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
-            self.final_norm = self._load_final_norm(ex.get(f"{ex.prefix}norm.weight"))
+            self.final_norm = self._load_final_norm(ex.get(ex.prefix + self._final_norm_name))
             if not self._embedding_only:
                 self.head, self.khead = self._load_head()
 

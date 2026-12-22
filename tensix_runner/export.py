@@ -613,13 +613,14 @@ class Export:
         listed = self.manifest["formats"]
         if not isinstance(listed, dict):
             raise ExportError(f"{self.root}: expected formats in quant4.json to be an object")
+        embedding = "tok_embeddings" if self.model_type == "mobilellm_r2" else "embed_tokens"
         out = {}
         for name, fmt in listed.items():
             match = re.fullmatch(r"(.*)layers\.(\d+)\.(.+)\.weight", name)
             if (
                 match
                 and "mtp." not in match[1]
-                and self._has_tensor(f"{match[1]}embed_tokens.weight")
+                and self._has_tensor(f"{match[1]}{embedding}.weight")
             ):
                 out.setdefault(match[2], {})[match[3]] = fmt
         count = self.text_config.get("num_hidden_layers")
@@ -836,6 +837,8 @@ class Export:
             return f"{self.prefix}embedding.weight"
         if self.model_type == "bailing_hybrid":
             return f"{self.prefix}word_embeddings.weight"
+        if self.model_type == "mobilellm_r2":
+            return f"{self.prefix}tok_embeddings.weight"
         if self.model_type == "flung":
             return "embed_table.weight"
         if self.inkling is not None:

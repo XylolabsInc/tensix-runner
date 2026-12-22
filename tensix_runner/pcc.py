@@ -500,6 +500,36 @@ def _aion_reference(export, overrides=None, layers=None):
     return from_export(cls, export, root, config=cfg, dtype=torch.float32)
 
 
+def _mobilellm_r2_reference(export, overrides=None, layers=None):
+    """The modeling code the export ships beside config.json (trust_remote_code), float32 on the
+    CPU with its float32 attention scores; for a layer check, the decoder through the last checked
+    layer."""
+    from transformers import AutoConfig
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+    root = str(export.root)
+    cfg = AutoConfig.from_pretrained(root, trust_remote_code=True, local_files_only=True)
+    for key, value in (overrides or {}).items():
+        setattr(cfg, key, value)
+    depth = max(layers) + 1 if layers else cfg.n_layers
+    cfg.n_layers = cfg.num_hidden_layers = depth
+    cls = get_class_from_dynamic_module(
+        cfg.auto_map["AutoModelForCausalLM"], root, local_files_only=True
+    )
+    state = {name: export.get(name) for name in _names_below(export, depth)}
+    model, info = cls.from_pretrained(
+        None,
+        config=cfg,
+        state_dict=state,
+        dtype=torch.float32,
+        attn_implementation="eager",
+        output_loading_info=True,
+    )
+    if any(info.values()):
+        raise RuntimeError(f"mobilellm_r2: the reference did not load every tensor: {info}")
+    return model
+
+
 def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
     """The export in transformers, float32 on the CPU; overrides: text config values to change."""
     model_type = getattr(export, "model_type", None)
@@ -531,6 +561,8 @@ def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
         from .models.ling3_pcc import load_reference
 
         return load_reference(export, overrides, layers)
+    if model_type == "mobilellm_r2":
+        return _mobilellm_r2_reference(export, overrides, layers)
     if model_type == "gigachat4":
         from .models.gigachat4_pcc import load_reference
 
@@ -744,7 +776,24 @@ def _glm_reference(export, tokens, layers):
     return result
 
 
-def reference(export, tokens, layers, overrides=None, *, mixers=None, attention=None):
+def _hook_branches(block, i, rec):
+    """Record what each branch of a MobileLLM-R2 block adds to the stream, before its weight."""
+
+    def hook(kind):
+        def f(module, args, out):
+            rec[i, kind] = out[0].detach().clone()
+
+        return f
+
+    return [
+        block.post_attn_norm.register_forward_hook(hook("attention")),
+        block.post_ffn_norm.register_forward_hook(hook("mlp")),
+    ]
+
+
+def reference(
+    export, tokens, layers, overrides=None, *, mixers=None, attention=None, branches=None
+):
     """{layer: (input [n, dim], output [n, dim], per-layer input [n, d] or None)} from
     Transformers on the CPU. Overrides are text config values to change (pcc's --window)."""
     model_type = getattr(export, "model_type", None)
@@ -756,7 +805,7 @@ def reference(export, tokens, layers, overrides=None, *, mixers=None, attention=
         attention.attach_reference(m)
     rec = {}
     # the decoder layers: model.layers (text models) or model.language_model.layers (multimodal)
-    inner = m.model
+    inner = getattr(m, "model", m)
     blocks = inner.layers if hasattr(inner, "layers") else inner.language_model.layers
 
     def hook(i):
@@ -764,6 +813,8 @@ def reference(export, tokens, layers, overrides=None, *, mixers=None, attention=
             x = kwargs.get("hidden_states", args[0] if args else None)
             # Gemma 4's layers take their per-layer input second
             ple = args[1] if len(args) > 1 and torch.is_tensor(args[1]) else None
+            if ple is not None and ple.is_complex():  # MobileLLM-R2's rotary table
+                ple = None
             ple = kwargs.get("per_layer_input", ple)
             y = out[0] if isinstance(out, tuple) else out
             if i not in rec:
@@ -776,6 +827,9 @@ def reference(export, tokens, layers, overrides=None, *, mixers=None, attention=
         return f
 
     hs = [blocks[i].register_forward_hook(hook(i), with_kwargs=True) for i in layers]
+    if branches is not None:
+        for i in layers:
+            hs += _hook_branches(blocks[i], i, branches)
     if mixers is not None:
 
         def capture(i):
@@ -887,6 +941,8 @@ def _greedy_reference(export, tokens, n, overrides=None):
             want.append(int(rows[-1].argmax()))
             ids = torch.tensor([[want[-1]]])
     cap = export.text_config.get("final_logit_softcapping")
+    if cap is None:
+        cap = export.text_config.get("output_soft_cap_temp")
     mult = export.text_config.get("output_multiplier")
     logits = []
     for row in rows:
@@ -999,6 +1055,9 @@ def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None, *,
 
     run = sorted(set(layers) | {model.kv_source(i) for i in layers})
     options = {"attention": attention} if attention is not None else {}
+    branches = {} if getattr(model.export, "model_type", None) == "mobilellm_r2" else None
+    if branches is not None:
+        options["branches"] = branches
     ref = reference(model.export, tokens, run, reference_overrides(model, overrides), **options)
     out = {}
 
@@ -1009,8 +1068,23 @@ def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None, *,
             f"({time.monotonic() - t0:.0f} s)"
         )
 
+    def record_branches(i, step, start, stop):
+        """Compare each branch the next step of layer i adds with the reference's rows."""
+        layer = model.layers[i]
+
+        def wrap(kind, *args):
+            y = type(layer)._branch(layer, kind, *args)
+            want = branches[i, kind][start:stop]
+            got = ttnn.to_torch(y).float().reshape(-1, want.shape[-1])[: len(want)]
+            record((i, f"{kind} {step}"), got, want, time.monotonic(), f"{kind} branch {step}")
+            return y
+
+        layer._branch = wrap
+
     for i in run:
         x, y, ple = ref[i]
+        if branches is not None:
+            record_branches(i, "prefill", 0, prefill_n)
         track = attention is not None and i in attention.layers
         if ple is not None:
             t0 = time.monotonic()
@@ -1027,6 +1101,8 @@ def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None, *,
             out[i, "prefill attention"] = (attention.compare(i, prefill_n - 1, log), 0.0)
         for p in range(prefill_n, len(tokens)):
             t0 = time.monotonic()
+            if branches is not None:
+                record_branches(i, f"decode at {p}", p, p + 1)
             xd = to_device(model.device, x[p : p + 1], logical=1)
             ctx = attention.observe(model.layers[i].attn, i, p) if track else nullcontext()
             with ctx:
@@ -1035,6 +1111,8 @@ def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None, *,
             record((i, p), got, y[p : p + 1], t0, f"decode at {p}")
             if track:
                 out[i, f"decode attention at {p}"] = (attention.compare(i, p, log), 0.0)
+        if branches is not None:
+            del model.layers[i]._branch  # back to the class's method
     if getattr(model.export, "model_type", None) == "maxwell_moe":
         moe = [i for i in sorted(set(layers)) if model.cfg.is_moe(i)]
         if moe:

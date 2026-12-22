@@ -9,6 +9,7 @@
   read: the vision tower, projectors and MTP layers stay unloaded.
 - `Export` reads a `quant4.json` that lists its matrices by tensor name under `formats`.
 - `ling3`: Ling-3.0-tiny (`model_type` `bailing_hybrid`) on one chip, on the stock TT-NN path: Kimi Delta Attention with a decay per key channel as batched float32 matmuls (`models/kda.py`), GLM-4.7-Flash's latent attention with a gate per head and values narrower than the keys, and MiniCPM5's experts behind a group-limited router with float32 logits. The two latent-attention matrices whose BFP blocks were formed in another row order are reordered at load and in `check`. The PCC reference is a float32 PyTorch restatement of the export's modeling code and flash-linear-attention 0.4.2. Trace, `--kernels`, multi-chip and speculative decoding are refused.
+- `mobilellm_r2`: MobileLLM-R2-2.5B and its base model (`model_type` `mobilellm_r2`) on one chip, on the stock TT-NN path: the fused q, k, v and output-gate matrix, RMSNorms without a scale over each head, gated residuals, interleaved rotary pairs, and decode attention with float32 scores (TT-NN's decode op keeps them in bf16). The PCC reference is the export's own modeling code. Trace, `--kernels`, multi-chip and speculative decoding are refused.
 
 ### Changed
 

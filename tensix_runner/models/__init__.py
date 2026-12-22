@@ -72,6 +72,7 @@ FAMILIES = {
     "aion_instruct": "aion",
     "flint": "flint",
     "bailing_hybrid": "ling3",
+    "mobilellm_r2": "mobilellm_r2",
 }
 
 
@@ -96,6 +97,7 @@ def check_modes(export, *, trace=False, speculative=False):
         "aion_instruct",
         "flint",
         "bailing_hybrid",
+        "mobilellm_r2",
     ):
         raise NotImplementedError(f"{export.model_type}: speculative decode and MTP")
     if (trace or speculative) and getattr(export, "model_type", None) == "chronos3":
@@ -138,6 +140,7 @@ def check_modes(export, *, trace=False, speculative=False):
         "modernvbertr2_granite_naflex_qformer",
         "flint",
         "bailing_hybrid",
+        "mobilellm_r2",
     ):
         mode = "trace" if trace else "speculative decode and MTP"
         raise NotImplementedError(f"{export.model_type}: {mode}")
@@ -338,6 +341,10 @@ def load(export, device, **kw):
         from .ling3 import Ling3
 
         return Ling3(export, device, **kw)
+    if family == "mobilellm_r2":
+        from .mobilellm_r2 import MobileLLMR2
+
+        return MobileLLMR2(export, device, **kw)
     if family == "inkling2_loop":
         from .inkling2_loop import Inkling2Loop
 

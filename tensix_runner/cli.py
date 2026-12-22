@@ -965,6 +965,7 @@ def cmd_pcc(a):
             "flung",
             "inkling2_loop",
             "inkling2_loop_text",
+            "mobilellm_r2",
         ):
             raise NotImplementedError(f"{ex.model_type} does not support --window")
         if getattr(ex, "model_type", None) == "nemotron_h":
