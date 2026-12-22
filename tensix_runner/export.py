@@ -573,7 +573,7 @@ class Export:
                             self.glm4v_projections[key] = info
         if not out:
             raise ExportError(f"{self.root}: quant4.json lists no layers")
-        if self.model_type == "flint":
+        if self.model_type in ("flint", "bailing_hybrid"):
             from .models.flint import expert_formats
 
             # one declaration for every expert's gate and up, one for every down
@@ -810,6 +810,8 @@ class Export:
             return f"{self.prefix}embeddings.weight"
         if self.model_type == "spark2_5":
             return f"{self.prefix}embedding.weight"
+        if self.model_type == "bailing_hybrid":
+            return f"{self.prefix}word_embeddings.weight"
         if self.model_type == "flung":
             return "embed_table.weight"
         if self.inkling is not None:
@@ -950,6 +952,11 @@ class Export:
             from .models.spark2_5 import qkv_weight
 
             yield f"{label} {proj}", qkv_weight(self, layer)
+            return
+        if self.model_type == "bailing_hybrid":
+            from .models.ling3 import Config, device_rows
+
+            yield f"{label} {proj}", device_rows(Config(self.text_config), proj, self.get(name))
             return
         if self.model_type in ("glm4v", "glm4v_text"):
             from .models.glm4v_text import Glm4vConfig, legacy_qk, legacy_qk_order, permute_heads

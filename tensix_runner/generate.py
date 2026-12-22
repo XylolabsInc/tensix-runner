@@ -322,6 +322,7 @@ SAMPLING_FAMILIES = {
     "lfm2": (0, MAX_TOP_K, 0, False),
     "granite_speech": (0, MAX_TOP_K, 0, False),
     "minicpm5_moe": (0, None, 50, True),
+    "bailing_hybrid": (0, None, 50, True),
     "gigachat4": (0, None, 50, True),
     "glm4v": (1, 32, 2, True),
     "glm4v_text": (1, 32, 2, True),

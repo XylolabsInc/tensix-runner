@@ -68,6 +68,7 @@ FAMILIES = {
     "kormo": "kormo",
     "aion_instruct": "aion",
     "flint": "flint",
+    "bailing_hybrid": "ling3",
 }
 
 
@@ -90,6 +91,7 @@ def check_modes(export, *, trace=False, speculative=False):
         "kormo",
         "aion_instruct",
         "flint",
+        "bailing_hybrid",
     ):
         raise NotImplementedError(f"{export.model_type}: speculative decode and MTP")
     if (trace or speculative) and getattr(export, "model_type", None) == "chronos3":
@@ -131,6 +133,7 @@ def check_modes(export, *, trace=False, speculative=False):
         "parakeet_tdt",
         "modernvbertr2_granite_naflex_qformer",
         "flint",
+        "bailing_hybrid",
     ):
         mode = "trace" if trace else "speculative decode and MTP"
         raise NotImplementedError(f"{export.model_type}: {mode}")
@@ -323,6 +326,10 @@ def load(export, device, **kw):
         from .flint import Flint
 
         return Flint(export, device, **kw)
+    if family == "ling3":
+        from .ling3 import Ling3
+
+        return Ling3(export, device, **kw)
     if family == "inkling2_loop":
         from .inkling2_loop import Inkling2Loop
 

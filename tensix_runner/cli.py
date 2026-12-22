@@ -993,9 +993,11 @@ def cmd_pcc(a):
             raise NotImplementedError("Qwen3-VL does not support sliding text attention")
         _check_layers(ex, layers)
         if getattr(a, "routes", False) and (
-            ex.model_type not in ("minicpm5_moe", "hy_v3", "flint") or not layers
+            ex.model_type not in ("minicpm5_moe", "hy_v3", "flint", "bailing_hybrid") or not layers
         ):
-            raise SystemExit("--routes requires a MiniCPM5 MoE, HY-V3 or flint export and --layers")
+            raise SystemExit(
+                "--routes requires a MiniCPM5 MoE, HY-V3, flint or Ling-3.0 export and --layers"
+            )
         if a.window and ex.model_type == "hunyuan_v1_dense":
             raise NotImplementedError("Hunyuan does not support a sliding window")
         if a.window and getattr(ex, "is_qwen4_moe", False):
@@ -1964,8 +1966,8 @@ def main(argv=None):
     p.add_argument(
         "--routes",
         action="store_true",
-        help="MiniCPM5 MoE, HY-V3 or flint --layers: each sparse layer's chosen experts for every token "
-        "against transformers' router on the same inputs",
+        help="MiniCPM5 MoE, HY-V3, flint or Ling-3.0 --layers: each sparse layer's chosen experts for "
+        "every token against the reference's router on the same inputs",
     )
     p.add_argument("--device-id", type=int, default=0, help="device index")
     _kernel_args(p)

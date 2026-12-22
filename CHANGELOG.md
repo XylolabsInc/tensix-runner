@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `ling3`: Ling-3.0-tiny (`model_type` `bailing_hybrid`) on one chip, on the stock TT-NN path: Kimi Delta Attention with a decay per key channel as batched float32 matmuls (`models/kda.py`), GLM-4.7-Flash's latent attention with a gate per head and values narrower than the keys, and MiniCPM5's experts behind a group-limited router with float32 logits. The two latent-attention matrices whose BFP blocks were formed in another row order are reordered at load and in `check`. The PCC reference is a float32 PyTorch restatement of the export's modeling code and flash-linear-attention 0.4.2. Trace, `--kernels`, multi-chip and speculative decoding are refused.
+
 ### Changed
 
 - Packed exports load without unpacking and repacking their matrices, on one chip and with a tensix-kernels checkout

@@ -197,6 +197,10 @@ class Layer:
         content, rotary, latent, kr = self._project_parts(x, cos, sin, decode)
         return ttnn.concat([content, rotary], dim=3), latent, kr
 
+    def _normed(self, x, **kw):
+        """The input norm of x's rows, which every attention projection reads."""
+        return ops.rows(ops.rms_norm(x, self.attn_norm, self.cfg.eps, **kw), x.shape[-2])
+
     def _project_parts(self, x, cos, sin, decode):
         """Keep the content and rotary channels separate for absorbed MLA."""
         import ttnn
@@ -207,7 +211,7 @@ class Layer:
         # Keep their inputs and the normalized query local until the head split.
         local = decode and n == 1 and isinstance(self.q_a, kernels.Weight)
         kw = {"mc": ttnn.L1_MEMORY_CONFIG} if local else {}
-        h = ops.rows(ops.rms_norm(x, self.attn_norm, c.eps, **kw), n)
+        h = self._normed(x, **kw)
         q_low = ops.linear(h, self.q_a, **kw)
         q_latent = ops.rows(ops.rms_norm(q_low, self.q_norm, 1e-6, **kw), n)
         del q_low

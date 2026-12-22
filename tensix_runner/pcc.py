@@ -489,6 +489,10 @@ def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
         return _kormo_reference(export, overrides, layers)
     if model_type == "flint":
         return _flint_reference(export, overrides, layers)
+    if model_type == "bailing_hybrid":
+        from .models.ling3_pcc import load_reference
+
+        return load_reference(export, overrides, layers)
     if model_type == "gigachat4":
         from .models.gigachat4_pcc import load_reference
 
@@ -756,6 +760,7 @@ def reference(export, tokens, layers, overrides=None, *, mixers=None, attention=
             "muse_glimmer_text",
             "kormo",
             "flint",
+            "bailing_hybrid",
         ):
             m.model(input_ids=torch.tensor([tokens]), use_cache=False)
         else:

@@ -39,6 +39,7 @@ All model families supported by `tensix-runner` across Blackhole, Wormhole, and 
 | Ministral 3 | Ministral-3-14B-Instruct-2512 (text BFP4) | Blackhole | layers (0, 39) |
 | gpt-oss | gpt-oss-20b (BFP4) | Blackhole | layers (0, 1); see note 4 |
 | flint | flint (BFP4) | Blackhole, Wormhole | layers (0, 2, 5) on Blackhole, layers (0, 2) on Wormhole |
+| Ling-3.0 | Ling-3.0-tiny (BFP4) | Blackhole, Wormhole | full model on Blackhole (greedy 4 equal), layers (0, 1, 3) on Wormhole |
 | Nemotron-H | NVIDIA-Nemotron-3-Nano-30B-A3B (BFP4) | Blackhole | layers |
 | Nemotron-H | NVIDIA-Nemotron-3-Nano-4B (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
 | Maxwell MoE | Maxwell-V1-Flash (BFP4 experts) | Blackhole | full model: greedy 8 equal on a Blackhole chip; context up to 2048 |
@@ -105,6 +106,12 @@ FLUNG-8B denoises 128-token blocks, so `pcc --greedy N` runs N denoising steps o
 ### flint
 
 flint's routed experts run on the stock TT-NN path (`ttnn.sparse_matmul` a tile of rows at a time), and decode attends one KV group at a time, each group with its own one-head cache and sink column. On ttsim, layers 0 (full attention, dense MLP), 2 (sliding window, MoE) and 5 (full attention, MoE) of the BFP4 export reach PCC 0.9999 or better on Blackhole in prefill and decode with `--max-seq 64`, layers 0 and 2 reach 0.999 or better on Wormhole, and every token chooses transformers' experts (`--routes`). These runs stay inside the 513-position window; a synthetic export checks prefill and decode past its window. The whole BFP4 export plans to 22.4 GiB of DRAM at `--max-seq 4224` (21.7 GiB of weights), inside one 32 GB Blackhole chip. Trace, `--kernels` and speculative decoding are refused.
+
+### Ling-3.0-tiny
+
+Three of every four layers use Kimi Delta Attention (KDA), whose recurrence decays each key channel at its own rate. TT-NN's gated-delta ops take one rate per head, so `models/kda.py` builds the recurrence from batched float32 matmuls: 16 prompt rows at a time, or one decode row. The fourth layer uses GLM-4.7-Flash's latent attention with a sigmoid gate per head. Routed experts run on the stock TT-NN path, behind a router that first keeps 4 of 8 expert groups.
+
+The export's modeling code needs flash-linear-attention's CUDA kernels, so `pcc` compares with a plain float32 PyTorch version of it (`models/ling3_pcc.py`). On ttsim with `--prefill 32 --decode 2 --max-seq 64`, layers 0 (KDA, dense MLP), 1 (KDA, MoE) and 3, 7 and 11 (latent attention, MoE) of the BFP4 export reach PCC 0.9999 or better on Blackhole, layers 0, 1 and 3 reach 0.9996 or better on Wormhole, and every token chooses the reference's experts (`--routes`). A 256-token prompt gives 0.99997 or better on layers 0 and 3 on Blackhole. The full model on Blackhole matches the reference on 4 of 4 greedy steps after a 32-token prompt; with each layer fed the device's own previous layer, PCC falls to 0.9969 at layer 12 and ends at 0.9995 (`--drift`). The whole export plans to 5.6 GiB of DRAM at `--max-seq 4096` (4.6 GiB of weights and caches). Decode steps must follow the prompt in order, since each one advances KDA's state. Trace, `--kernels`, more than one chip and speculative decoding are refused.
 
 ### MiniMax-H3-Image
 
