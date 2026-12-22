@@ -1503,7 +1503,7 @@ wheels = [
 
 [[package]]
 name = "tensix-runner"
-version = "0.1.3"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "huggingface-hub", marker = "(python_full_version < '3.13' and platform_machine == 'x86_64' and sys_platform == 'linux') or (python_full_version >= '3.13' and extra == 'extra-13-tensix-runner-forecast-ref' and extra == 'extra-13-tensix-runner-ttnn') or (platform_machine != 'x86_64' and extra == 'extra-13-tensix-runner-forecast-ref' and extra == 'extra-13-tensix-runner-ttnn') or (sys_platform != 'linux' and extra == 'extra-13-tensix-runner-forecast-ref' and extra == 'extra-13-tensix-runner-ttnn')" },

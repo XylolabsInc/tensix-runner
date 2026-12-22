@@ -1,12 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-22)
 
 ### Added
 
+- Text decoders: Nanbeige4.3-3B (`nanbeige`, a looped Llama with a KV cache per loop), Muse-Glimmer-30B and 1.5-30B
+  (`muse_glimmer`), Mixtral (`mixtral`, softmax-routed experts in BFP4 or BFP8), Spark-X2.6 (`spark2_5`) and
+  Qwen2.5-1M's dual-chunk attention (`qwen2`). `gpt_oss` loads 128-expert gpt-oss-120b exports.
+- Image prompts (`--image`) for Qwen3.5, Qwen3.6, Qwen4 MoE and Gemma 4 exports that carry vision weights, and audio
+  prompts (`--audio`) for Gemma 4 exports with audio weights.
+- `tensix-runner minimax-h3-image` for the pruned MiniMax-H3-Image DiT and its ViT VAE. It has run on the host and
+  against a mock TT-NN only.
+- `whisper` takes the 80-mel tiny, base, small and medium checkpoints.
+- `lfm3` decodes with a captured trace (`--trace`).
+- `qwen35` runs ternary (`tq2`) projections, with an optional Hadamard rotation, through tensix-kernels.
+- `generate` reads `tiktoken.model` when an export has no `tokenizer.json`.
+- `uv.lock` pins every package for Linux x86_64 with Python 3.12, and `scripts/install.sh` installs from it.
 - `aion`: Aion Instruct (`aion_instruct`, Aion-1.0-Instruct-2.3B) on Qwen3's decoder layer with sliding-window and full-attention layers, one RoPE table set per layer kind (YaRN with its attention factor on the full layers), a shared `rope.yarn_inv_freq` that GPT-OSS now uses too, and a PCC reference from the export's own modeling code.
 - `hy_v3`: Tencent HY-V3 MoE (Hy-MT3-30B-A3B) on one chip: Qwen3's attention, a dense first layer, and MiniCPM5's sigmoid router with HY-V3's `expert_bias`, `router.gate` and `shared_mlp` names, a DRAM budget check before upload, `pcc --routes`, and a transformers `HYV3ForCausalLM` reference that decodes only the truncated model's tensors.
-- `flint`: flint (`model_type` `flint`) on one chip: Qwen3-style attention with learned per-head sinks, RoPE and a sliding window on `sliding_attention` layers and no positional encoding on `full_attention` layers, a dense SwiGLU in `mlp_only_layers` and elsewhere a sigmoid top-k MoE (no expert bias, renormalized) with an ungated shared expert, on the stock TT-NN path. The packed export's `mlp.experts.gate_up_proj`/`mlp.experts.down_proj` declarations apply to each expert's stored matrices. The PCC reference is Transformers' native `FlintForCausalLM` in FP32, truncated to the checked layers; `pcc --routes` checks flint's routers. Trace, `--kernels` and speculative decoding are refused.
+- `flint`: flint (`model_type` `flint`) on one chip: Qwen3-style attention with learned per-head sinks, RoPE and a sliding window on `sliding_attention` layers and no positional encoding on `full_attention` layers, a dense SwiGLU in `mlp_only_layers` and elsewhere a sigmoid top-k MoE (no expert bias, renormalized) with an ungated shared expert, on the stock TT-NN path. The packed export's `mlp.experts.gate_up_proj`/`mlp.experts.down_proj` declarations apply to each expert's stored matrices. The PCC reference is Transformers' native `FlintForCausalLM` in FP32, truncated to the layers under test; `pcc --routes` checks flint's routers. Trace, `--kernels` and speculative decoding are refused.
 - `kormo`: KORMo's text decoder (KORMo-Web-11B, a LLaVA-OneVision checkpoint) on the shared Llama decoder with its `pre_attention_layernorm`/`pre_mlp_layernorm` names and `language_model.lm_head`, and a Transformers Llama PCC reference with the norms renamed. The vision tower is not loaded.
 - `lfm3`: LFM2 checkpoints (`model_type` `lfm2`, KV1-1.2B) on the LFM3 blocks: full attention without the per-head gate, `q_layernorm`/`k_layernorm`/`out_proj` names, LFM2's feed-forward width rule, device sampling, and a native `Lfm2ForCausalLM` PCC reference.
 - `tensix_runner.strata`: added `FABRIC_1D_RING` support, fused hardware-FPU KDA recurrence (`bh_kda_fast`), dual-NOC `reduce_add_rmsnorm_v2` / `reduce4` mesh reductions, `mhc_inject_reduce4`, MLA Q/KV prep/pack, fused clamped SwiGLU and `gated_add`, per-chip vocabulary argmax (`local_max16`), direct-logits group routing, and `gu_ps` gate-up split prepacking across `bh_tp4_ops`, `bh_kda_mla`, `qwen38_runner`, `ling32_runner`, `glm53_runner`, and `prepack_bfp4_bh_ep4`.
@@ -138,7 +150,8 @@
   denoising schedules, paired 1-axis RoPE, deterministic SDE backtrack + Euler jump sampling, and optional
   `tensix-kernels` (`flung_kv_write`, `flung_swiglu_split`, `flung_mod_split6`) integration.
 - Inkling-2 / Varloop (`inkling2_loop`, `inkling2_loop_text`): `export.json` loading, matrix checks and the host
-  building blocks (block attention residuals, cross-pass controllers, `--passes`); no device forward yet.
+  building blocks (block attention residuals, cross-pass controllers, `--passes`). The looped text model runs on
+  Blackhole through `run`, `chat`, `bench` and the worker.
 - A stdin/stdout worker (protocol 1) with model loading, token streaming and cancellation.
 - The Llama family (Llama 3.x, Mistral): the Qwen3 decoder without q/k norms, with Llama 3 RoPE scaling where the
   config declares it.
@@ -168,6 +181,9 @@
 
 ### Changed
 
+- `scripts/install.sh` needs uv and syncs `.venv` to `uv.lock` exactly, so packages the lock does not list are removed
+  from an existing `.venv`.
+- `tokenizers` must be 0.23 or newer and below 1.0, which drops the calls the runner uses.
 - Decode matmul programs are on by default on Blackhole in a bit-exact mode: `TENSIX_DECODE_PROGRAM` unset or `exact`
   takes K in blocks of 2 tiles, the blocking of TT-NN's own program for these matrices, so the outputs equal TT-NN's bit
   for bit (largest difference 0 over 12 matrix shapes in both formats, 24 cases, on Blackhole; Qwen3-4B's greedy tokens,
@@ -199,6 +215,12 @@
 
 ### Fixed
 
+- `qwen3` applies the text config's RoPE scaling before it builds its tables, and `qwen2` shards the q/k/v weights and
+  biases across chips under `--chips`.
+- gpt-oss attends all query heads in one decode call without `--kernels`. The 8-head calls it made before used TT-NN's
+  approximate exponential; on ttsim the single-key decode error goes from 2.4 % to 0.59 %.
+- gpt-oss reserves at least 256 MiB for its decode trace. `--trace` failed at the 64 MiB default.
+- GLM-4.7-Flash keeps its MoE router replicated under `--chips 2` and `--chips 4`.
 - Z-Image-Turbo's VAE (shared by Ming-Image) decodes 1024x1024 correctly on Blackhole silicon. With 32-row height
   slices and the activation block height left to TT-NN, the decoder's first convolution (16 to 512 channels on a
   128x128 map) gave wrong output (PCC 0.48 against PyTorch; 0.99999 with a block height of 32 or 8-row slices), so
@@ -208,8 +230,6 @@
   decoder stage by stage and one convolution against PyTorch.
 - `pcc` builds the transformers reference of a packed Qwen3.5 export: a text-only model class now gets the text part
   of a composite config, as `Auto*.from_pretrained` gives it (before, `Qwen3_5Config` had no `vocab_size`).
-- Inkling-2 / Varloop exports are refused with a plain message by `run`, `chat`, `bench`, `pcc` and the worker, since
-  the runner has no device forward for them yet; before, `bench` stopped with an AttributeError on `prefill`.
 - Chronos-3 exports load whatever shard layout their index describes. A repacked release (every Chronos-3 `*-packed`
   folder) keeps its tensors but moves them to new shard names, and the loader refused it for not using the original
   names; a shard must still hold exactly the tensors the index puts in it.
