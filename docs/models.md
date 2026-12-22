@@ -39,6 +39,8 @@ All model families supported by `tensix-runner` across Blackhole, Wormhole, and 
 | Ministral 3 | Ministral-3-14B-Instruct-2512 (text BFP4) | Blackhole | layers (0, 39) |
 | gpt-oss | gpt-oss-20b (BFP4) | Blackhole | layers (0, 1); see note 4 |
 | flint | flint (BFP4) | Blackhole, Wormhole | layers (0, 2, 5) on Blackhole, layers (0, 2) on Wormhole |
+| PaddleOCR-VL (text prompts only) | PaddleOCR-VL-1.8 text decoder (BFP4, BFP8) | Blackhole | synthetic two-layer export |
+| Granite Docling v2, Granite Vision 5.0 (text prompts only) | text decoders of granite-docling-v2-2b, -500m and granite-vision-5.0-4b (BFP4, BFP8) | Blackhole | synthetic two-layer export |
 | Ling-3.0 | Ling-3.0-tiny (BFP4) | Blackhole, Wormhole | full model on Blackhole (greedy 4 equal), layers (0, 1, 3) on Wormhole |
 | Nemotron-H | NVIDIA-Nemotron-3-Nano-30B-A3B (BFP4) | Blackhole | layers |
 | Nemotron-H | NVIDIA-Nemotron-3-Nano-4B (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
@@ -106,6 +108,10 @@ FLUNG-8B denoises 128-token blocks, so `pcc --greedy N` runs N denoising steps o
 ### flint
 
 flint's routed experts run on the stock TT-NN path (`ttnn.sparse_matmul` a tile of rows at a time), and decode attends one KV group at a time, each group with its own one-head cache and sink column. On ttsim, layers 0 (full attention, dense MLP), 2 (sliding window, MoE) and 5 (full attention, MoE) of the BFP4 export reach PCC 0.9999 or better on Blackhole in prefill and decode with `--max-seq 64`, layers 0 and 2 reach 0.999 or better on Wormhole, and every token chooses transformers' experts (`--routes`). These runs stay inside the 513-position window; a synthetic export checks prefill and decode past its window. The whole BFP4 export plans to 22.4 GiB of DRAM at `--max-seq 4224` (21.7 GiB of weights), inside one 32 GB Blackhole chip. Trace, `--kernels` and speculative decoding are refused.
+
+### PaddleOCR-VL, Granite Docling v2 and Granite Vision 5.0
+
+Only the text decoders run, on text prompts. The runner does not read images or documents, so a speed measured here says nothing about document reading. PaddleOCR-VL uses the Llama decoder and the two Granite models use the Granite decoder, which refuses `--kernels`. PaddleOCR-VL and Granite Docling have 16 query heads; at that count TT-NN's decode attention uses an approximate exponential, so decode steps are less exact than prefill.
 
 ### Ling-3.0-tiny
 

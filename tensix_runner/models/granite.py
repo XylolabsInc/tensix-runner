@@ -2,6 +2,9 @@
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Granite dense (3.0, 3.3 and 4.2) on one chip, using the shared Llama decoder.
 
+The text decoders of Granite Docling v2 and Granite Vision 5.0 are the same model; their vision, projector and MTP
+tensors are not loaded. Granite Vision adds image features inside some layers, which a text prompt has none of.
+
 The embedding multiplier scales gathered rows. The attention multiplier sets the full score
 scale for causal attention. The residual multiplier scales both branch outputs before their
 adds. Numerical logits divide by logits_scaling, and greedy decoding uses the raw head output.
@@ -13,6 +16,7 @@ from .. import kernels, ops
 from ..device import info as device_info
 from .qwen3 import TILE, Config, Qwen3, _checked_rope, head_logits
 
+TEXT_TYPES = ("granite", "granite_docling_text", "granite4_vision_text")
 _TILE_BYTES = {"bfp4": 576, "bfp8": 1088, "bf16": 2048}
 
 
@@ -21,7 +25,7 @@ class GraniteConfig(Config):
 
     def __init__(self, tc):
         if (
-            tc.get("model_type", "granite") != "granite"
+            tc.get("model_type", "granite") not in TEXT_TYPES
             or any(a != "GraniteForCausalLM" for a in tc.get("architectures") or ())
             or any(tc.get(k) for k in ("num_local_experts", "num_experts", "num_experts_per_tok"))
             or any(kind != "full_attention" for kind in tc.get("layer_types") or ())

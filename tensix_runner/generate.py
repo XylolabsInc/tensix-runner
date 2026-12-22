@@ -177,6 +177,13 @@ def chat_template(export):
 
 def chat_prompt(export, messages, thinking=False):
     """The text the chat template makes of messages, ending with the assistant's turn."""
+    if getattr(export, "model_type", None) == "paddleocr_vl":  # its template walks a list of parts
+        messages = [
+            {**m, "content": [{"type": "text", "text": m["content"]}]}
+            if isinstance(m.get("content"), str)
+            else m
+            for m in messages
+        ]
     cfg = json.loads((Path(export.root) / "tokenizer_config.json").read_text())
     return render_chat_template(
         chat_template(export),

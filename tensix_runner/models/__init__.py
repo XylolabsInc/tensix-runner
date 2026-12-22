@@ -21,6 +21,9 @@ FAMILIES = {
     "lfm2": "lfm3",
     "mistral": "llama",
     "granite": "granite",
+    "granite_docling_text": "granite",
+    "granite4_vision_text": "granite",
+    "paddleocr_vl": "paddleocr_vl",
     "granite_speech": "granite_speech",
     "ministral3": "llama",
     "gpt_oss": "gpt_oss",
@@ -89,6 +92,7 @@ def check_modes(export, *, trace=False, speculative=False):
         "inkling2_loop",
         "inkling2_loop_text",
         "kormo",
+        "paddleocr_vl",
         "aion_instruct",
         "flint",
         "bailing_hybrid",
@@ -318,6 +322,10 @@ def load(export, device, **kw):
         from .mixtral import Mixtral
 
         return Mixtral(export, device, **kw)
+    if family == "paddleocr_vl":
+        from .paddleocr_vl import PaddleOCRVL
+
+        return PaddleOCRVL(export, device, **kw)
     if family == "kormo":
         from .kormo import Kormo
 

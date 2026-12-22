@@ -491,6 +491,8 @@ class Export:
         nemotron = self.model_type == "nemotron_h"
         seen_layers = set()
         layers = self.manifest.get("layers", {})
+        if "layers" not in self.manifest and "formats" in self.manifest:
+            layers = self._listed_layers()
         if self.manifest.get("format") == "tensix-packed" and type(layers) is int:
             if layers <= 0:
                 raise ExportError(f"{self.root}: quant4.json lists no layers")
@@ -603,6 +605,28 @@ class Export:
                     if (layer + 1) in ple_ids:
                         out.setdefault((layer, "ple.key_proj"), "bf16")
                         out.setdefault((layer, "ple.value_proj"), "bf16")
+        return out
+
+    def _listed_layers(self):
+        """The `layers` table of a quant4.json that lists every matrix by tensor name under `formats`: the entries of
+        the text decoder, which is the one with a token embedding (vision and MTP layers have none)."""
+        listed = self.manifest["formats"]
+        if not isinstance(listed, dict):
+            raise ExportError(f"{self.root}: expected formats in quant4.json to be an object")
+        out = {}
+        for name, fmt in listed.items():
+            match = re.fullmatch(r"(.*)layers\.(\d+)\.(.+)\.weight", name)
+            if (
+                match
+                and "mtp." not in match[1]
+                and self._has_tensor(f"{match[1]}embed_tokens.weight")
+            ):
+                out.setdefault(match[2], {})[match[3]] = fmt
+        count = self.text_config.get("num_hidden_layers")
+        if out and type(count) is int:
+            for layer in range(count):
+                if str(layer) not in out:
+                    raise ExportError(f"{self.root}: quant4.json lists no format for layer {layer}")
         return out
 
     @property

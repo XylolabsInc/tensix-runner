@@ -205,13 +205,46 @@ def _lfm2_reference(export, overrides=None, layers=None):
 def _kormo_reference(export, overrides=None, layers=None):
     """KORMo's text model as transformers' Llama in FP32: the same decoder with its norms renamed.
     KORMo multiplies by the norm weight before casting back, which FP32 makes the same."""
-    from transformers import LlamaConfig, LlamaForCausalLM
-    from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding
-
     from .models.kormo import check_config
 
     tc = {**export.text_config, **(overrides or {})}
     check_config(export.config, tc)
+    renames = {
+        ".input_layernorm.": ".pre_attention_layernorm.",
+        ".post_attention_layernorm.": ".pre_mlp_layernorm.",
+    }
+    return _llama_reference(export, tc, layers, renames)
+
+
+def _paddleocr_reference(export, overrides=None, layers=None):
+    """PaddleOCR-VL's text decoder as transformers' Llama in FP32; on text its three-axis RoPE is plain RoPE."""
+    from .models.paddleocr_vl import checked_config
+
+    tc = {**export.text_config, **(overrides or {})}
+    checked_config(tc)
+    return _llama_reference(export, tc, layers, {})
+
+
+def _granite_text_reference(export, overrides=None, layers=None):
+    """The text decoder of Granite Docling or Granite Vision as transformers' Granite in FP32: the same attention,
+    residual, embedding and logit scales, without the image features that a text prompt has none of."""
+    from transformers import GraniteConfig, GraniteForCausalLM
+
+    from .models.granite import GraniteConfig as Checked
+
+    tc = {**export.text_config, **(overrides or {})}
+    Checked(tc)
+    if layers:
+        tc["num_hidden_layers"] = max(layers) + 1
+    skip = ("model_type", "architectures", "dtype", "torch_dtype", "tie_word_embeddings")
+    cfg = GraniteConfig(**{k: v for k, v in tc.items() if k not in skip}, tie_word_embeddings=False)
+    return _renamed_reference(export, GraniteForCausalLM, cfg, layers, {})
+
+
+def _llama_reference(export, tc, layers, renames):
+    """transformers' Llama with the export's text config and tensors, its norms renamed."""
+    from transformers import LlamaConfig, LlamaForCausalLM
+
     rope = tc.get("rope_parameters") or {}
     cfg = LlamaConfig(
         vocab_size=tc["vocab_size"],
@@ -232,14 +265,15 @@ def _kormo_reference(export, overrides=None, layers=None):
         attention_bias=False,
         mlp_bias=False,
     )
+    return _renamed_reference(export, LlamaForCausalLM, cfg, layers, renames)
+
+
+def _renamed_reference(export, cls, cfg, layers, renames):
+    """cls(cfg) in FP32 with the export's text tensors, through the last checked layer or whole with its head."""
     cfg._attn_implementation = "sdpa"
     with torch.device("meta"):
-        model = LlamaForCausalLM(cfg)
-    model.model.rotary_emb = LlamaRotaryEmbedding(cfg)
-    renames = {
-        ".input_layernorm.": ".pre_attention_layernorm.",
-        ".post_attention_layernorm.": ".pre_mlp_layernorm.",
-    }
+        model = cls(cfg)
+    model.model.rotary_emb = type(model.model.rotary_emb)(cfg)
     target = model.model if layers else model
     state = {}
     for key in target.state_dict():
@@ -487,6 +521,10 @@ def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
         return _lfm2_reference(export, overrides, layers)
     if model_type == "kormo":
         return _kormo_reference(export, overrides, layers)
+    if model_type == "paddleocr_vl":
+        return _paddleocr_reference(export, overrides, layers)
+    if model_type in ("granite_docling_text", "granite4_vision_text"):
+        return _granite_text_reference(export, overrides, layers)
     if model_type == "flint":
         return _flint_reference(export, overrides, layers)
     if model_type == "bailing_hybrid":
@@ -759,6 +797,9 @@ def reference(export, tokens, layers, overrides=None, *, mixers=None, attention=
             "muse_glimmer",
             "muse_glimmer_text",
             "kormo",
+            "paddleocr_vl",
+            "granite_docling_text",
+            "granite4_vision_text",
             "flint",
             "bailing_hybrid",
         ):
