@@ -33,9 +33,9 @@ Start Claude Code, Codex, Gemini CLI or another coding agent in an empty folder 
 
 ```text
 Set up https://github.com/XylolabsInc/tensix-runner for me.
-1. Read its README.md and AGENTS.md, then follow "Quickstart (for agents)" in the README.
+1. Read its README.md and AGENTS.md on GitHub first; the quickstart clones the repository itself.
 2. Run the prerequisite checks and tell me what is missing before you install anything.
-3. Follow the quickstart with the release it names: use the host-only environment. Note: the smoke test downloads 0.9 GB; do not import ttnn yet.
+3. Follow "Quickstart (for agents)" in the README with the release it names: use the host-only environment. Note: the smoke test downloads 0.9 GB; do not import ttnn yet.
 4. Run the smoke test. It should end with:
    bfp4-packed: 8 of 8 matrices exact (torch's grid check)
 5. Show me the real output, say whether it matches, and list what you installed and where.
@@ -47,7 +47,7 @@ Then ask for what you need, for example:
 - "Install ttnn and run Qwen3-4B on my Blackhole card."
 - "Benchmark that model with a 512-token prompt and 128 generated tokens."
 
-The first check needs no card. Running a model needs a Blackhole or Wormhole chip that nothing else is using, or ttsim, and the agent asks first. [AGENTS.md](AGENTS.md) has the build, test and safety rules for working on the code.
+The first check needs no card. Running a model needs a Blackhole or Wormhole chip that nothing else is using, or ttsim, and the agent asks first. While cloning a release, git may warn that the tag "is not a commit"; that is harmless. [AGENTS.md](AGENTS.md) has the rules for working on the code.
 
 ## Results on a TT-QuietBox 2 (Blackhole)
 
