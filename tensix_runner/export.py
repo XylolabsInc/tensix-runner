@@ -1049,6 +1049,8 @@ class Export:
         from safetensors import SafetensorError
 
         if self.records is not None and name in self.records and not self.unpacks_records:
+            import torch
+
             from .packed_export import decode
 
             # Decoded band by band from the shard; the hash is checked until it has passed once.
@@ -1057,16 +1059,22 @@ class Export:
                 self.records[name],
                 name not in self._verified,
             )
-            keep = check and len(rec["stored_shape"]) == 2 and rec["orientation"] == "transposed"
+            keep = (
+                check
+                and len(rec["stored_shape"]) == 2
+                and rec["orientation"] == "transposed"
+                and not torch.is_inference_mode_enabled()  # its tensors have no version
+            )
             if keep:
                 src = src[:]  # one read: the bytes kept below are the ones whose values are checked
             tensor = decode(name, src, rec, check=check)
             self._verified.add(name)
             if keep:
                 # For kernels.Weight, which then need not pack the values again. Every torch op that
-                # makes a new tensor drops the attribute, so it never outlives a change of w; do not
-                # edit a tensor from get() in place.
-                tensor.packed_tiles = (rec["format"], src.reshape(*rec["tiles"], -1))
+                # makes a new tensor drops the attribute; an edit in place changes the version, except
+                # through .data or NumPy: do not do that.
+                tiles = src.reshape(*rec["tiles"], -1)
+                tensor.packed_tiles = (rec["format"], tiles, tensor._version)
             return tensor
         if name not in self.weight_map:
             if f"{name}.int8" in self.weight_map and f"{name}.scale" in self.weight_map:

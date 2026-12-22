@@ -330,12 +330,15 @@ def pack_moe(device, gate_up, down, **kwargs):
 def _ready_tiles(fl, fmt, n_chips, w, up=None):
     """pack_weight's tiles arguments when w (and up) still are an export's own tiles (Export.get), at fmt
     and for one chip, and the tensix-kernels checkout takes them; else none, and the values are packed."""
-    ready = [getattr(t, "packed_tiles", (None, None)) for t in ((w,) if up is None else (w, up))]
-    if n_chips != 1 or any(f != fmt for f, _ in ready):
+    halves = (w,) if up is None else (w, up)
+    ready = [getattr(t, "packed_tiles", (None, None, None)) for t in halves]
+    if n_chips != 1 or any(f != fmt for f, _, _ in ready):
         return {}
+    if any(t._version != v for t, (_, _, v) in zip(halves, ready, strict=True)):
+        return {}  # edited in place since it was read
     if "tiles" not in inspect.signature(fl.pack_weight).parameters:
         return {}
-    return dict(zip(("tiles", "glu_tiles"), (t for _, t in ready), strict=False))
+    return dict(zip(("tiles", "glu_tiles"), (t for _, t, _ in ready), strict=False))
 
 
 class Weight:

@@ -531,7 +531,8 @@ def test_get_carries_the_checked_tiles(twin):
         name = next(n for n, r in ex.records.items() if len(r["stored_shape"]) == 2)
         rec = ex.records[name]
         w = ex.get(name)
-        fmt, tiles = w.packed_tiles
+        fmt, tiles, version = w.packed_tiles
+        assert version == w._version
         assert fmt == rec["format"] and list(tiles.shape[:2]) == rec["tiles"]
         assert torch.equal(tiles.reshape(-1), ex.packed_source(name)[:].reshape(-1))
         for other in (
@@ -546,6 +547,13 @@ def test_get_carries_the_checked_tiles(twin):
             assert not hasattr(other, "packed_tiles")
         # A second read is not hashed again, so its bytes are not vouched for.
         assert not hasattr(ex.get(name), "packed_tiles")
+    finally:
+        ex.close()
+    ex = Export(twin)
+    try:
+        with torch.inference_mode():  # edits there leave no trace, so no tiles
+            first = ex.get(name)
+            assert torch.equal(first, w) and not hasattr(first, "packed_tiles")
     finally:
         ex.close()
 
@@ -572,9 +580,9 @@ def test_kernel_weights_pass_the_tiles_on(twin, monkeypatch, supported):
     monkeypatch.setattr(kernels, "fast_linear_mod", lambda: fl)
     monkeypatch.setattr(device, "chips", lambda _d: n_chips[0])
     w = torch.zeros(64, 32, dtype=torch.bfloat16)
-    w.packed_tiles = ("bfp4", torch.zeros(1, 2, 576, dtype=torch.uint8))
+    w.packed_tiles = ("bfp4", torch.zeros(1, 2, 576, dtype=torch.uint8), w._version)
     u = torch.zeros(64, 32, dtype=torch.bfloat16)
-    u.packed_tiles = ("bfp4", torch.ones(1, 2, 576, dtype=torch.uint8))
+    u.packed_tiles = ("bfp4", torch.ones(1, 2, 576, dtype=torch.uint8), u._version)
 
     kernels.Weight(None, w, "bfp4")
     kernels.Weight.glu_fused(None, w, u, "bfp4")
@@ -588,4 +596,7 @@ def test_kernel_weights_pass_the_tiles_on(twin, monkeypatch, supported):
     kernels.Weight.glu_fused(None, w, u.clone(), "bfp4")  # one half was changed
     n_chips[0] = 2
     kernels.Weight(None, w, "bfp4")  # a mesh splits the matrix
-    assert [s[1:] for s in seen] == [(None, None)] * 3
+    n_chips[0] = 1
+    w.add_(1)  # edited in place: the tiles no longer hold its values
+    kernels.Weight(None, w, "bfp4")
+    assert [s[1:] for s in seen] == [(None, None)] * 4
