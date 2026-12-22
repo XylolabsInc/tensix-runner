@@ -29,7 +29,7 @@ Qwen3-4B with packed BFP4 MLP weights decoded [44.9 tokens/s](#results-on-a-tt-q
 
 ## Results on a TT-QuietBox 2 (Blackhole)
 
-Batch 1, plain decode (MTP off), default exact decode program, mean of 3 runs (`tensix-runner bench FOLDER --pp 512 --tg 128 --depth 0,4096 --max-seq 4224 --repeat 3`), `ttnn` 0.83.0, KMD 2.12.0, firmware 19.15.0 (11 x 10 grid, 125 W chip limit), commits [f46e7e1](https://github.com/XylolabsInc/tensix-runner/tree/f46e7e1c998196e3cef4bb003921c764799c7c52) and [5fd3503](https://github.com/XylolabsInc/tensix-runner/tree/5fd350392f5354d3226a7308a6cccb6106af653b). Power is mean chip power over a 512-token decode (summed across chips for 2-chip rows). All 32 greedy tokens agree with `transformers` on the same weights (within 1 bf16 step for ties).
+Batch 1, plain decode (MTP off), default exact decode program, mean of 3 runs (`tensix-runner bench FOLDER --pp 512 --tg 128 --depth 0,4096 --max-seq 4224 --repeat 3`), `ttnn` 0.83.0, KMD 2.12.0, firmware 19.15.0 (11 x 10 grid, 125 W chip limit), measured on 2026-12-12 with development builds before v0.2.0. Power is mean chip power over a 512-token decode (summed across chips for 2-chip rows). All 32 greedy tokens agree with `transformers` on the same weights (within 1 bf16 step for ties).
 
 | Model | Folder | Chips | Decode | Prefill pp512 (tok/s) | Decode tg128 (tok/s) | Decode power (W) |
 |---|---|---:|---|---:|---:|---:|
