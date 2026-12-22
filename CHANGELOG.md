@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 (2026-12-22)
 
 ### Added
 
@@ -13,13 +13,19 @@
 
 ### Changed
 
-- Packed exports load without unpacking and repacking their matrices, on one chip and with a tensix-kernels checkout
-  that takes ready tiles. Two Muse-Glimmer-30B layers load in 5.5 s instead of 14.5 s; the uploaded bytes are the same.
+- With `--kernels` on one chip and a tensix-kernels checkout newer than v0.2.0, a packed matrix can upload its stored
+  tiles instead of being packed again. This applies when its values are used as stored and its tiles were checked on that
+  read; gate and up matrices that the kernels fuse are included. Matrices joined or changed on the host, loaded in another
+  format or read again are packed as before. Two Muse-Glimmer-30B layers
+  load in 5.5 s instead of 14.5 s; the uploaded bytes are the same.
 
 ### Fixed
 
 - `inkling2_loop` (Inkling-2-Mini, Tess-4.5-26B-A3B) swapped the gate and up columns of every expert and gave wrong
-  text. The exports store the up columns first and need no change.
+  text. The exports store the up columns first and need no change. The same code runs TML-d24-varloop-research. The fix
+  is checked on Blackhole ttsim with small random models of the first two; real weights have not run on a chip since.
+- `ling3` refuses exports with one expert per token, whose weight upstream does not normalize.
+- `paddleocr_vl` refuses a config if any of its RoPE fields asks for a scaled RoPE.
 
 ## 0.2.0 (2026-12-22)
 

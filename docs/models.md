@@ -39,6 +39,8 @@ All model families supported by `tensix-runner` across Blackhole, Wormhole, and 
 | Ministral 3 | Ministral-3-14B-Instruct-2512 (text BFP4) | Blackhole | layers (0, 39) |
 | gpt-oss | gpt-oss-20b (BFP4) | Blackhole | layers (0, 1); see note 4 |
 | flint | flint (BFP4) | Blackhole, Wormhole | layers (0, 2, 5) on Blackhole, layers (0, 2) on Wormhole |
+| Inkling-2 (looped MoE) | Inkling-2-Mini, Tess-4.5-26B-A3B (BFP4 experts) | Blackhole | synthetic eight-layer exports; no run with real weights on a device yet |
+| Inkling-2 (looped MoE) | TML-d24-varloop-research (BFP4 experts) | none | host tests only |
 | PaddleOCR-VL (text prompts only) | PaddleOCR-VL-1.8 text decoder (BFP4, BFP8) | Blackhole | synthetic two-layer export |
 | Granite Docling v2, Granite Vision 5.0 (text prompts only) | text decoders of granite-docling-v2-2b, -500m and granite-vision-5.0-4b (BFP4, BFP8) | Blackhole | synthetic two-layer export |
 | Ling-3.0 | Ling-3.0-tiny (BFP4) | Blackhole, Wormhole | full model on Blackhole (greedy 4 equal), layers (0, 1, 3) on Wormhole |

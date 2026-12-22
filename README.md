@@ -99,10 +99,10 @@ cat /sys/module/tenstorrent/version                           # needs the device
 cat '/sys/class/tenstorrent/tenstorrent!0/tt_fw_bundle_ver'   # needs the device: firmware bundle, 19.15.0.0 for the results above
 ```
 
-Install the host-only environment from the v0.2.0 tag. It has no ttnn and opens no device:
+Install the host-only environment from the v0.2.1 tag. It has no ttnn and opens no device:
 
 ```sh
-git clone --branch v0.2.0 --depth 1 https://github.com/XylolabsInc/tensix-runner.git && cd tensix-runner
+git clone --branch v0.2.1 --depth 1 https://github.com/XylolabsInc/tensix-runner.git && cd tensix-runner
 uv sync --locked --python 3.12 --extra test   # the versions uv.lock pins; torch from PyTorch's CPU index
 source .venv/bin/activate
 ```
