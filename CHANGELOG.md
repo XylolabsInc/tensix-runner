@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `raon1`: Raon-1-nano (`raon1_nano`), on the stock TT-NN path, checked on ttsim only and not yet on a chip: four residual streams mixed per token around every branch, per-layer embeddings, delta attention with a separate write gate and a low-rank decay on `models/kda.py`'s recurrence, and latent attention without position encoding. The PCC reference is the export's own modeling code in float32. The code also covers Raon-1-mini (`raon1_mini`: SiTU gating, 128 routed experts, the reasoning-effort vector) in its `bfp4m-packed` export; an export without a `quant4.json` is refused. Trace, `--kernels`, multi-chip and speculative decoding are refused.
+- `kda`: prompts run 512 rows at a time, so the float32 scratch no longer grows with the prompt.
+
 ## 0.2.1 (2026-12-22)
 
 ### Added

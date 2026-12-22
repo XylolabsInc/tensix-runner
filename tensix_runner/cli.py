@@ -994,7 +994,8 @@ def cmd_pcc(a):
             raise NotImplementedError("Qwen3-VL does not support sliding text attention")
         _check_layers(ex, layers)
         if getattr(a, "routes", False) and (
-            ex.model_type not in ("minicpm5_moe", "hy_v3", "flint", "bailing_hybrid") or not layers
+            ex.model_type not in ("minicpm5_moe", "hy_v3", "flint", "bailing_hybrid", "raon1_mini")
+            or not layers
         ):
             raise SystemExit(
                 "--routes requires a MiniCPM5 MoE, HY-V3, flint or Ling-3.0 export and --layers"
@@ -1404,8 +1405,24 @@ def _text_prompt(ex, tok, a):
     return tok.encode(text, add_special_tokens=False).ids
 
 
+def _check_effort(ex, a):
+    """Refuse an effort the model or the prompt cannot use before the weights load."""
+    effort = getattr(a, "effort", None)
+    if not effort:
+        return
+    if ex.model_type != "raon1_mini":
+        raise NotImplementedError(f"{ex.model_type}: --effort")
+    if not a.think:
+        raise ValueError("--effort applies with --think")
+    from .models.raon1 import Config
+
+    Config(ex.text_config).effort_scale(effort)
+
+
 def _text_sampling(ex, a):
     from .generate import sampling_options
+
+    _check_effort(ex, a)
 
     sampling = sampling_options(
         ex,
@@ -1479,6 +1496,8 @@ def cmd_run(a):
             ex.close()
             raise
     ex, dev, model = _open_model(a, ex)
+    if getattr(a, "effort", None):
+        model.set_reasoning_effort(a.effort)
 
     try:
         if image is not None or audio is not None:
@@ -1508,6 +1527,8 @@ def cmd_chat(a):
         ex.close()
         raise
     ex, dev, model = _open_model(a, ex)
+    if getattr(a, "effort", None):
+        model.set_reasoning_effort(a.effort)
     msgs = [{"role": "system", "content": a.system}] if a.system else []
 
     try:
@@ -2118,6 +2139,11 @@ def main(argv=None):
             p.add_argument("--system", help="a system message")
         p.add_argument(
             "--think", action="store_true", help="the template's thinking mode, where it has one"
+        )
+        p.add_argument(
+            "--effort",
+            help="Raon-1-mini with --think: the reasoning effort (low, medium, high, xhigh, max; "
+            "default: the export's)",
         )
         p.add_argument("--max-new", type=int, default=256, help="maximum new tokens")
         p.add_argument(

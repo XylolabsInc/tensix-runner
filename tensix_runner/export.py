@@ -277,6 +277,8 @@ class Export:
                     raise ExportError(f"{self.root}: invalid weight index")
                 if not (self.root / path).is_file():
                     raise ExportError(f"{self.root}: missing weight shard {shard}")
+            if model_type == "raon1_mini":  # its experts' bytes do not say what they pack at
+                raise ExportError(f"{self.root}: raon1_mini requires quant4.json")
             if self.is_qwen4_moe:
                 from .models.qwen4_moe import default_formats
 
@@ -352,6 +354,8 @@ class Export:
             self.gigachat4 = Layout(self)
         else:
             self.prefix = self._prefix()
+        if self.records and FAMILIES.get(model_type) == "raon1":
+            self._check_raon_packed_formats()
         if self.speech:
             from .speech_export import declarations, read_records
 
@@ -580,6 +584,10 @@ class Export:
 
             # one declaration for every expert's gate and up, one for every down
             out = expert_formats(out, self.text_config)
+        if FAMILIES.get(self.model_type) == "raon1":
+            from .models.raon1 import complete_formats
+
+            out = complete_formats(out, self.text_config)
         if self.is_qwen35_moe or self.is_qwen4_moe:
             for field in ("online_signs", "online_block"):
                 if self.manifest.get(field):
@@ -606,6 +614,29 @@ class Export:
                         out.setdefault((layer, "ple.key_proj"), "bf16")
                         out.setdefault((layer, "ple.value_proj"), "bf16")
         return out
+
+    def _check_raon_packed_formats(self):
+        """Check the declared format of each packed Raon-1 matrix before decoding its tiles."""
+
+        def check(name, fmt):
+            rec = self.records.get(name)
+            if rec is not None and rec["format"] != fmt:
+                raise ExportError(
+                    f"{name}: quant4.json ({fmt}) disagrees with tensix_pack.json ({rec['format']})"
+                )
+
+        for (layer, proj), fmt in self.formats.items():
+            check(self.name(layer, proj), fmt)
+        for field in ("formats", "extra"):
+            for name, spec in (self.manifest.get(field) or {}).items():
+                if name in self.records:
+                    check(name, spec.get("format") if isinstance(spec, dict) else spec)
+        try:
+            head = self.head_name
+        except ExportError:
+            return  # a layer-only export can omit its head
+        if head in self.records:
+            check(head, self.head_format)
 
     def _listed_layers(self):
         """The `layers` table of a quant4.json that lists every matrix by tensor name under `formats`: the entries of
@@ -673,7 +704,7 @@ class Export:
                 packed_fmt = self.records[self.head_name]["format"]
                 if fmt is not None and fmt != packed_fmt:
                     raise ExportError(
-                        f"lm_head: quant4.json ({fmt}) disagrees with "
+                        f"{self.head_name}: quant4.json ({fmt}) disagrees with "
                         f"tensix_pack.json ({packed_fmt})"
                     )
                 fmt = packed_fmt
@@ -722,6 +753,8 @@ class Export:
         tail = f"layers.{layer}.{proj}"
         if FAMILIES.get(self.model_type) == "gemma4":
             return tail, tail + ".weight"
+        if self.model_type == "raon1_nano" and proj.startswith("per_layer_input_gate."):
+            return (tail,)
         if self.is_ternary and self.formats.get((layer, proj)) == TERNARY_FORMAT:
             return (tail + ".weight.trits", tail + ".weight")
         return (tail if proj in (EXPERT_GU, EXPERT_DOWN) else tail + ".weight",)
@@ -1014,7 +1047,17 @@ class Export:
                 else:
                     yield f"{label} expert {expert} {proj}", part[expert]
         else:
-            yield f"{label} {proj}", self.get(name)
+            w = self.get(name)
+            if (
+                self.model_type == "raon1_mini"
+                and w.shape[0] % 16
+                and self.formats[layer, proj] != "bf16"
+            ):
+                from .models.raon1 import RDA_GATES, pad_gate
+
+                if proj in RDA_GATES:
+                    w = pad_gate(w)
+            yield f"{label} {proj}", w
 
     def _open_shard(self, shard):
         from safetensors import SafetensorError, safe_open
@@ -1091,11 +1134,30 @@ class Export:
             tensor = self._handle(name).get_tensor(name)
         except SafetensorError as e:
             raise ExportError(f"{self.root}: cannot read indexed tensor {name}: {e}") from e
+        if (
+            str(tensor.dtype) == "torch.float8_e4m3fn"
+            and self.model_type == "raon1_mini"
+            and f"{name}_scale_inv" in self.weight_map
+        ):
+            return self._decode_mxfp8(tensor, self._handle(f"{name}_scale_inv"), name)
         if self.records is not None and name in self.records:
             from .speech_export import unpack
 
             return unpack(name, tensor, self.records[name])
         return tensor
+
+    @staticmethod
+    def _decode_mxfp8(tensor, handle, name):
+        """An MXFP8 matrix as bf16: E4M3 values times 2^(e - 127), one exponent byte e per 32
+        inputs. Both factors are exact in bf16, and so is the product."""
+        import torch
+
+        # stored as uint8 or as float8_e8m0fnu: the byte is the exponent either way
+        power = handle.get_tensor(f"{name}_scale_inv").view(torch.uint8).int() - 127
+        if power.shape != (tensor.shape[0], tensor.shape[1] // 32) or tensor.shape[1] % 32:
+            raise ExportError(f"{name}: expected one scale per 32 inputs")
+        scale = torch.ldexp(torch.ones(power.shape), power).repeat_interleave(32, 1)
+        return (tensor.float() * scale).to(torch.bfloat16)
 
     def _decode_int8_grouped(self, name):
         import torch

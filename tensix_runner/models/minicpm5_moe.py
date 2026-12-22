@@ -25,6 +25,11 @@ TILE = ops.TILE
 GLU = ("gate_proj", "up_proj", "down_proj")
 
 
+def module(cfg):
+    """The sparse MLP's name in a decoder layer: `mlp`, or what the family's config names."""
+    return getattr(cfg, "moe_module", "mlp")
+
+
 def router_logits(x, router, cfg):
     """float32 logits [1, 1, R, E] of the bf16 rows x [1, 1, R, dim] and the router [dim, E]."""
     import ttnn
@@ -63,7 +68,7 @@ def route(logits, bias, cfg):
 def stacked(export, layer, proj, cfg):
     """One projection of every routed expert as [1, E, in, out] bf16 (each expert's [out, in]
     matrix transposed, in expert order)."""
-    name = f"{export.prefix}layers.{layer}.mlp.experts.{{}}.{proj}.weight"
+    name = f"{export.prefix}layers.{layer}.{module(cfg)}.experts.{{}}.{proj}.weight"
     first = export.get(name.format(0))
     out = torch.empty((1, cfg.experts, first.shape[1], first.shape[0]), dtype=torch.bfloat16)
     for e in range(cfg.experts):
@@ -76,10 +81,11 @@ def stacked(export, layer, proj, cfg):
 
 def expert_format(export, layer, proj, cfg):
     """The one format quant4.json gives a projection of every routed expert of a layer."""
-    fmts = {export.formats.get((layer, f"mlp.experts.{e}.{proj}")) for e in range(cfg.experts)}
+    name = f"{module(cfg)}.experts"
+    fmts = {export.formats.get((layer, f"{name}.{e}.{proj}")) for e in range(cfg.experts)}
     if len(fmts) != 1 or None in fmts:
         raise NotImplementedError(
-            f"layer {layer} mlp.experts.*.{proj}: one format for every expert, found {fmts}"
+            f"layer {layer} {name}.*.{proj}: one format for every expert, found {fmts}"
         )
     return fmts.pop()
 
@@ -147,6 +153,11 @@ class StockExperts:
         self.up_plan, self.down_plan = plan(c.expert), plan(c.dim)
         self.compute = ops.compute_config("hifi4", matmul=True, device=dev)
 
+    def _gated(self, g, u):
+        import ttnn
+
+        return ttnn.multiply(g, u, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
+
     def __call__(self, x, ids, w):
         """x [1, 1, R, dim] (R <= 32), ids and float32 weights [1, 1, R, k]: the weighted sum of
         each row's experts [1, 1, R, dim] bf16."""
@@ -168,7 +179,7 @@ class StockExperts:
         padded = ops.rows(x, TILE)
         g = ttnn.sparse_matmul(padded, self.gate, program_config=self.up_plan, **kw)
         u = ttnn.sparse_matmul(padded, self.up, program_config=self.up_plan, **kw)
-        h = ttnn.multiply(g, u, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
+        h = self._gated(g, u)
         ttnn.deallocate(g)
         ttnn.deallocate(u)
         h = ttnn.reshape(h, (1, c.experts, TILE, c.expert))
@@ -322,13 +333,14 @@ class SparseMLP:
     router_name = "gate.weight"
     bias_name = "gate.e_score_correction_bias"
     shared_name = "shared_experts"
+    glu, stock = ops.SwiGLU, StockExperts
 
     def __init__(self, model, layer):
         import ttnn
 
         c, ex, dev = model.cfg, model.export, model.device
         self.cfg, self.device = c, dev
-        p = f"{ex.prefix}layers.{layer}.mlp."
+        p = f"{ex.prefix}layers.{layer}.{module(c)}."
         fast_router = bool(kernels.enabled() and kernels.fast_linear_mod() is not None)
         self.router = ops.matrix(dev, ex.get(p + self.router_name), "bf16", kernel=fast_router)
         bias = ex.get(p + self.bias_name).float().reshape(1, 1, 1, c.experts)
@@ -340,15 +352,15 @@ class SparseMLP:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         s = f"{p}{self.shared_name}."
-        self.shared = ops.SwiGLU(
+        self.shared = self.glu(
             dev,
             *(ex.get(s + proj + ".weight") for proj in GLU),
-            [ex.formats[(layer, f"mlp.{self.shared_name}.{proj}")] for proj in GLU],
+            [ex.formats[(layer, f"{module(c)}.{self.shared_name}.{proj}")] for proj in GLU],
         )
         if uses_kernels(ex, layer, c):
             self.experts, self.kernel = KernelExperts(model, layer, self.bias), True
         else:
-            self.experts, self.kernel = StockExperts(model, layer), False
+            self.experts, self.kernel = self.stock(model, layer), False
 
     def logits(self, x):
         return router_logits(x, self.router, self.cfg)

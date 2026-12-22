@@ -201,6 +201,15 @@ class Layer:
         """The input norm of x's rows, which every attention projection reads."""
         return ops.rows(ops.rms_norm(x, self.attn_norm, self.cfg.eps, **kw), x.shape[-2])
 
+    def _rotate(self, t, cos, sin, decode):
+        """Rotary embedding of the query's or key's rotary channels."""
+        import ttnn
+
+        if decode:
+            t = ttnn.interleaved_to_sharded(t, self.model.rope_shard)
+        t = ttnn.experimental.rotary_embedding_hf(t, cos, sin, is_decode_mode=decode)
+        return ttnn.to_memory_config(t, ttnn.DRAM_MEMORY_CONFIG) if decode else t
+
     def _project_parts(self, x, cos, sin, decode):
         """Keep the content and rotary channels separate for absorbed MLA."""
         import ttnn
@@ -224,14 +233,8 @@ class Layer:
         del h, q_latent
         latent = ops.rows(ops.rms_norm(columns(kv, 0, c.kv_rank), self.kv_norm, 1e-6), n)
 
-        def rotate(t):
-            if decode:
-                t = ttnn.interleaved_to_sharded(t, self.model.rope_shard)
-            t = ttnn.experimental.rotary_embedding_hf(t, cos, sin, is_decode_mode=decode)
-            return ttnn.to_memory_config(t, ttnn.DRAM_MEMORY_CONFIG) if decode else t
-
-        qr = rotate(columns(q, c.content, c.head_dim))
-        kr = rotate(columns(kv, c.kv_rank, c.cache_dim))
+        qr = self._rotate(columns(q, c.content, c.head_dim), cos, sin, decode)
+        kr = self._rotate(columns(kv, c.kv_rank, c.cache_dim), cos, sin, decode)
         return columns(q, 0, c.content), qr, latent, kr
 
     def expand(self, latent, rotary_key):
@@ -306,18 +309,35 @@ class Layer:
             if dealloc is not None:
                 dealloc(q_abs)
                 dealloc(q_r)
-            a = mla_fn(
-                q_mla,
-                self.cache.pages,
-                head_dim_v=c.kv_rank,
-                page_table_tensor=self.model.table,
-                cur_pos_tensor=pos,
-                is_causal=True,
-                scale=c.head_dim**-0.5,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                compute_kernel_config=hifi4,
-                program_config=self.model.sdpa,
-            )
+
+            def attend(q):
+                return mla_fn(
+                    q,
+                    self.cache.pages,
+                    head_dim_v=c.kv_rank,
+                    page_table_tensor=self.model.table,
+                    cur_pos_tensor=pos,
+                    is_causal=True,
+                    scale=c.head_dim**-0.5,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    compute_kernel_config=hifi4,
+                    program_config=self.model.sdpa,
+                )
+
+            if q_mla.shape[-2] <= TILE:
+                a = attend(q_mla)
+            else:
+                # Two tiles of heads overflow a core's L1. The heads share the cache, so a tile
+                # of them attends at a time. The last tile's padding rows attend as heads too: with
+                # 16 heads or fewer the op takes an approximate exponential.
+                whole = ops.rows(q_mla, math.ceil(q_mla.shape[-2] / TILE) * TILE)
+                a = ttnn.concat(
+                    [
+                        attend(ttnn.slice(whole, [0, 0, k, 0], [1, 1, k + TILE, whole.shape[-1]]))
+                        for k in range(0, whole.shape[-2], TILE)
+                    ],
+                    dim=2,
+                )
             if dealloc is not None:
                 dealloc(q_mla)
             lh = getattr(self, "local_heads", c.heads)

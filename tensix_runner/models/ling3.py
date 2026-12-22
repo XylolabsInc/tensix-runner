@@ -34,7 +34,7 @@ from ..rope import HfRope
 from . import glm47
 from . import minicpm5_moe as moe
 from .glm47_export import BLOCK_ROWS
-from .kda import KDA, Masks
+from .kda import KDA, SEGMENT, Masks
 from .minicpm5 import MiniCPM5
 from .qwen3 import TILE
 from .qwen3 import Config as Qwen3Config
@@ -338,7 +338,8 @@ def dram_plan(c, fmt, layers, head, max_seq, banks):
         # projections, the convolution's shifted copies and sum, the heads, the joined output,
         # and one tile of rows in float32 beside two copies of the state
         block = [TILE * 5 * q * 4] * 4 + [c.heads * c.head_dim**2 * 4] * 4
-        phases.append(stream + [seq * 3 * q * 4] * 5 + [seq * 5 * q * 4] * 3 + block)
+        part = min(seq, SEGMENT)
+        phases.append(stream + [part * 3 * q * 4] * 5 + [part * 5 * q * 4] * 3 + block)
     if any(c.is_mla(i) for i in layers):
         phases.append(stream + [seq * w * 2 for w in (qk, qk, qk, kv, kv, qk, qk, qk, qk)])
     if any(not c.is_sparse(i) for i in layers):
@@ -508,18 +509,30 @@ class KDALayer(_Block):
         return self._add(x, self.mix.decode(h))
 
 
+def require_paged_mla():
+    """Latent decode has no other path here; a prompt runs without the op."""
+    import ttnn
+
+    if not hasattr(ttnn.transformer, "paged_flash_multi_latent_attention_decode"):
+        raise NotImplementedError("latent attention needs TT-NN's paged flash MLA decode")
+
+
 class MLALayer(_Block, glm47.Layer):
     def __init__(self, model, i):
+        self._load_block(model, i)
+        self.cfg = model.cfg.mla
+        p = f"{model.export.prefix}layers.{i}.attention."
+        self._load_latent(p, [f"attention.{proj}" for proj in MLA_PROJ])
+
+    def _load_latent(self, p, names):
+        """The latent norms, the six matrices in MLA_PROJ's order and the absorbed kv_b."""
         import ttnn
 
-        self._load_block(model, i)
-        self.cfg = c = model.cfg.mla
-        ex, dev = model.export, model.device
-        p = f"{ex.prefix}layers.{i}.attention."
+        c, ex, dev = self.cfg, self.model.export, self.model.device
         self.q_norm = ops.norm_weight(dev, ex.get(p + "q_a_layernorm.weight"))
         self.kv_norm = ops.norm_weight(dev, ex.get(p + "kv_a_layernorm.weight"))
         self.q_a, self.q_b, self.kv_a, self.kv_b, self.w_gate, self.o_proj = (
-            self._matrix(f"attention.{proj}") for proj in MLA_PROJ
+            self._matrix(name) for name in names
         )
         kv_b = ex.get(p + "kv_b_proj.weight").reshape(c.heads, c.content + c.value, c.kv_rank)
 
@@ -533,20 +546,23 @@ class MLALayer(_Block, glm47.Layer):
             )
 
         self.w_uk, self.w_uv = put(kv_b[:, : c.content]), put(kv_b[:, c.content :].mT)
-        self.cache = glm47.LatentCache(model)
+        self.cache = glm47.LatentCache(self.model)
         self._gate = None
 
     def _normed(self, x, **kw):
         """The normed rows; their output gate is kept for finish."""
+        h = super()._normed(x, **kw)
+        self._gate = self._output_gate(h)
+        return h
+
+    def _output_gate(self, h):
+        """Each head's sigmoid gate on all of its channels: [1, 1, n, heads * value]."""
         import ttnn
 
-        h = super()._normed(x, **kw)
         gate = ttnn.sigmoid(ops.linear(h, self.w_gate))  # [1, 1, n, heads]
-        # each head's gate on all of its channels
-        self._gate = ttnn.matmul(
+        return ttnn.matmul(
             gate, self.model.spread, compute_kernel_config=ops.compute_config("hifi4")
         )
-        return h
 
     def prefill(self, x, cos, sin, valid=None):
         """Attend causally from position zero, overwriting the old prompt's pages. ttnn's SDPA
@@ -575,6 +591,7 @@ class MLALayer(_Block, glm47.Layer):
         return self.finish(x, o, n, False)
 
     def decode(self, x, cos, sin, pos, mcs):
+        require_paged_mla()
         return super().decode(x, cos, sin, pos)
 
     def finish(self, x, o, valid, decode):

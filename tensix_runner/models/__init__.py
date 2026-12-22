@@ -73,6 +73,8 @@ FAMILIES = {
     "flint": "flint",
     "bailing_hybrid": "ling3",
     "mobilellm_r2": "mobilellm_r2",
+    "raon1_nano": "raon1",
+    "raon1_mini": "raon1",
 }
 
 
@@ -98,6 +100,8 @@ def check_modes(export, *, trace=False, speculative=False):
         "flint",
         "bailing_hybrid",
         "mobilellm_r2",
+        "raon1_nano",
+        "raon1_mini",
     ):
         raise NotImplementedError(f"{export.model_type}: speculative decode and MTP")
     if (trace or speculative) and getattr(export, "model_type", None) == "chronos3":
@@ -141,6 +145,8 @@ def check_modes(export, *, trace=False, speculative=False):
         "flint",
         "bailing_hybrid",
         "mobilellm_r2",
+        "raon1_nano",
+        "raon1_mini",
     ):
         mode = "trace" if trace else "speculative decode and MTP"
         raise NotImplementedError(f"{export.model_type}: {mode}")
@@ -345,6 +351,10 @@ def load(export, device, **kw):
         from .mobilellm_r2 import MobileLLMR2
 
         return MobileLLMR2(export, device, **kw)
+    if family == "raon1":
+        from .raon1 import Raon1
+
+        return Raon1(export, device, **kw)
     if family == "inkling2_loop":
         from .inkling2_loop import Inkling2Loop
 

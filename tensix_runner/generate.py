@@ -331,6 +331,7 @@ SAMPLING_FAMILIES = {
     "minicpm5_moe": (0, None, 50, True),
     "bailing_hybrid": (0, None, 50, True),
     "mobilellm_r2": (0, None, 50, True),
+    "raon1_nano": (0, None, 50, True),
     "gigachat4": (0, None, 50, True),
     "glm4v": (1, 32, 2, True),
     "glm4v_text": (1, 32, 2, True),

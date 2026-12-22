@@ -18,6 +18,8 @@ from types import SimpleNamespace
 
 import torch
 
+RAON = ("raon1_nano", "raon1_mini")
+
 
 def pcc(a, b):
     a, b = a.double().flatten(), b.double().flatten()
@@ -557,6 +559,10 @@ def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
         return _granite_text_reference(export, overrides, layers)
     if model_type == "flint":
         return _flint_reference(export, overrides, layers)
+    if model_type in ("raon1_nano", "raon1_mini"):
+        from .models.raon1_pcc import load_reference
+
+        return load_reference(export, overrides, layers)
     if model_type == "bailing_hybrid":
         from .models.ling3_pcc import load_reference
 
@@ -792,14 +798,27 @@ def _hook_branches(block, i, rec):
 
 
 def reference(
-    export, tokens, layers, overrides=None, *, mixers=None, attention=None, branches=None
+    export,
+    tokens,
+    layers,
+    overrides=None,
+    *,
+    mixers=None,
+    attention=None,
+    branches=None,
+    prefill_n=None,
 ):
     """{layer: (input [n, dim], output [n, dim], per-layer input [n, d] or None)} from
-    Transformers on the CPU. Overrides are text config values to change (pcc's --window)."""
+    Transformers on the CPU. Overrides are text config values to change (pcc's --window).
+    For Mini, prefill_n marks the end of the prompt when tokens also include decode rows."""
     model_type = getattr(export, "model_type", None)
     if model_type == "glm4_moe_lite":
         return _glm_reference(export, tokens, layers)
     m = _hf_model(export, overrides, layers=layers)
+    if model_type == "raon1_mini":
+        from .models.raon1 import prompt_effort
+
+        m.set_reasoning_effort(prompt_effort(export, tokens[:prefill_n]))
     m.eval()
     if attention is not None:
         attention.attach_reference(m)
@@ -817,6 +836,8 @@ def reference(
                 ple = None
             ple = kwargs.get("per_layer_input", ple)
             y = out[0] if isinstance(out, tuple) else out
+            if x.dim() == 4:  # Raon-1's residual streams [batch, T, streams, dim]: one row a token
+                x, y = x.flatten(2), y.flatten(2)
             if i not in rec:
                 rec[i] = (
                     x[0].detach().clone(),
@@ -828,8 +849,13 @@ def reference(
 
     hs = [blocks[i].register_forward_hook(hook(i), with_kwargs=True) for i in layers]
     if branches is not None:
-        for i in layers:
-            hs += _hook_branches(blocks[i], i, branches)
+        if model_type in RAON:
+            from .models.raon1_pcc import record_branches
+
+            hs += record_branches(m, layers, branches)
+        else:
+            for i in layers:
+                hs += _hook_branches(blocks[i], i, branches)
     if mixers is not None:
 
         def capture(i):
@@ -856,6 +882,8 @@ def reference(
             "granite4_vision_text",
             "flint",
             "bailing_hybrid",
+            "raon1_nano",
+            "raon1_mini",
         ):
             m.model(input_ids=torch.tensor([tokens]), use_cache=False)
         else:
@@ -884,12 +912,17 @@ def export_id(export):
 
 
 def _reference_key(export, tokens, n, overrides):
-    return {
+    key = {
         "export": export_id(export),
         "tokens": [int(t) for t in tokens],
         "n": int(n),
         "overrides": json.dumps(overrides, sort_keys=True, default=str),
     }
+    if getattr(export, "model_type", None) == "raon1_mini":
+        from .models.raon1 import prompt_effort
+
+        key["reasoning_effort"] = prompt_effort(export, tokens)
+    return key
 
 
 def greedy_reference(export, tokens, n, overrides=None, cache=None):
@@ -917,6 +950,10 @@ def greedy_reference(export, tokens, n, overrides=None, cache=None):
 
 def _greedy_reference(export, tokens, n, overrides=None):
     m = _hf_model(export, overrides)
+    if hasattr(m, "set_reasoning_effort"):
+        from .models.raon1 import prompt_effort
+
+        m.set_reasoning_effort(prompt_effort(export, tokens))
     cache_name = getattr(export, "model_type", None) in (
         "nemotron_h",
         "lfm2",
@@ -1055,9 +1092,13 @@ def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None, *,
 
     run = sorted(set(layers) | {model.kv_source(i) for i in layers})
     options = {"attention": attention} if attention is not None else {}
-    branches = {} if getattr(model.export, "model_type", None) == "mobilellm_r2" else None
+    model_type = getattr(model.export, "model_type", None)
+    branches = {} if model_type in (*RAON, "mobilellm_r2") else None
     if branches is not None:
         options["branches"] = branches
+    if model_type == "raon1_mini":
+        options["prefill_n"] = prefill_n
+        model.set_prompt_effort(tokens[:prefill_n])
     ref = reference(model.export, tokens, run, reference_overrides(model, overrides), **options)
     out = {}
 
@@ -1068,51 +1109,68 @@ def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None, *,
             f"({time.monotonic() - t0:.0f} s)"
         )
 
-    def record_branches(i, step, start, stop):
-        """Compare each branch the next step of layer i adds with the reference's rows."""
+    def watch(i, step, a, b):
+        """Record layer i's branch outputs for rows a to b - 1 as the device computes them."""
+        if branches is None:
+            return
         layer = model.layers[i]
 
-        def wrap(kind, *args):
+        def probe(kind, y):
+            want = (branches[i][kind] if model_type in RAON else branches[i, kind])[a:b]
+            rows = ttnn.to_torch(y).float().reshape(-1, want.shape[-1])[: b - a]
+            record((i, f"{kind} {step}"), rows, want, time.monotonic(), f"{kind} branch {step}")
+
+        def branch(kind, *args):
             y = type(layer)._branch(layer, kind, *args)
-            want = branches[i, kind][start:stop]
-            got = ttnn.to_torch(y).float().reshape(-1, want.shape[-1])[: len(want)]
-            record((i, f"{kind} {step}"), got, want, time.monotonic(), f"{kind} branch {step}")
+            probe(kind, y)
             return y
 
-        layer._branch = wrap
+        if model_type in RAON:
+            layer.probe = probe
+        else:
+            layer._branch = branch
 
-    for i in run:
-        x, y, ple = ref[i]
-        if branches is not None:
-            record_branches(i, "prefill", 0, prefill_n)
-        track = attention is not None and i in attention.layers
-        if ple is not None:
+    try:
+        for i in run:
+            x, y, ple = ref[i]
+            track = attention is not None and i in attention.layers
+            if ple is not None:
+                t0 = time.monotonic()
+                got = model.per_layer_input(i, tokens[:prefill_n])
+                record((i, "per-layer input"), got, ple[:prefill_n], t0, "per-layer input")
             t0 = time.monotonic()
-            got = model.per_layer_input(i, tokens[:prefill_n])
-            record((i, "per-layer input"), got, ple[:prefill_n], t0, "per-layer input")
-        t0 = time.monotonic()
-        ctx = attention.observe(model.layers[i].attn, i, prefill_n - 1) if track else nullcontext()
-        with ctx:
-            got = model.check_prefill(i, to_device(model.device, x[:prefill_n]), tokens[:prefill_n])
-        got = ttnn.to_torch(got)
-        got = got.reshape(-1, got.shape[-1])[:prefill_n].float()
-        record((i, "prefill"), got, y[:prefill_n], t0, f"prefill {prefill_n}")
-        if track:
-            out[i, "prefill attention"] = (attention.compare(i, prefill_n - 1, log), 0.0)
-        for p in range(prefill_n, len(tokens)):
-            t0 = time.monotonic()
-            if branches is not None:
-                record_branches(i, f"decode at {p}", p, p + 1)
-            xd = to_device(model.device, x[p : p + 1], logical=1)
-            ctx = attention.observe(model.layers[i].attn, i, p) if track else nullcontext()
+            ctx = (
+                attention.observe(model.layers[i].attn, i, prefill_n - 1)
+                if track
+                else nullcontext()
+            )
+            watch(i, f"prefill {prefill_n}", 0, prefill_n)
             with ctx:
-                got = ttnn.to_torch(model.check_decode(i, xd, tokens[p], p))
-            got = got.reshape(-1, got.shape[-1])[:1].float()
-            record((i, p), got, y[p : p + 1], t0, f"decode at {p}")
+                got = model.check_prefill(
+                    i, to_device(model.device, x[:prefill_n]), tokens[:prefill_n]
+                )
+            got = ttnn.to_torch(got)
+            got = got.reshape(-1, got.shape[-1])[:prefill_n].float()
+            record((i, "prefill"), got, y[:prefill_n], t0, f"prefill {prefill_n}")
             if track:
-                out[i, f"decode attention at {p}"] = (attention.compare(i, p, log), 0.0)
-        if branches is not None:
-            del model.layers[i]._branch  # back to the class's method
+                out[i, "prefill attention"] = (attention.compare(i, prefill_n - 1, log), 0.0)
+            for p in range(prefill_n, len(tokens)):
+                t0 = time.monotonic()
+                xd = to_device(model.device, x[p : p + 1], logical=1)
+                ctx = attention.observe(model.layers[i].attn, i, p) if track else nullcontext()
+                watch(i, f"decode at {p}", p, p + 1)
+                with ctx:
+                    got = ttnn.to_torch(model.check_decode(i, xd, tokens[p], p))
+                got = got.reshape(-1, got.shape[-1])[:1].float()
+                record((i, p), got, y[p : p + 1], t0, f"decode at {p}")
+                if track:
+                    out[i, f"decode attention at {p}"] = (attention.compare(i, p, log), 0.0)
+    finally:
+        for i in run if branches is not None else ():
+            if model_type in RAON:
+                model.layers[i].probe = None
+            else:
+                vars(model.layers[i]).pop("_branch", None)  # back to the class's method
     if getattr(model.export, "model_type", None) == "maxwell_moe":
         moe = [i for i in sorted(set(layers)) if model.cfg.is_moe(i)]
         if moe:
@@ -1120,27 +1178,35 @@ def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None, *,
     return out
 
 
-def route_reference(export, tokens, layers):
+def route_reference(export, tokens, layers, prefill_n=None):
     """{layer: (MLP inputs [n, dim], chosen experts [n sorted lists])} of transformers' MiniCPM5 or
     HY-V3 MoE on the CPU: each sparse layer's router (float32) run on its MLP input rounded to
-    bf16, the rows the device receives."""
+    bf16, the rows the device receives. For Mini, prefill_n marks the end of the prompt."""
     m = _hf_model(export, layers=layers)
+    if getattr(export, "model_type", None) == "raon1_mini":
+        from .models.raon1 import prompt_effort
+
+        m.set_reasoning_effort(prompt_effort(export, tokens[:prefill_n]))
     m.eval()
     rec = {}
     hy_v3 = getattr(export, "model_type", None) == "hy_v3"
+    raon = getattr(export, "model_type", None) == "raon1_mini"
 
     def hook(i):
         def f(mod, args):
             x = args[0][0].detach().to(torch.bfloat16).float()
             # HY-V3's router takes the block's expert bias as an argument
-            _, _, ids = mod.gate(x, mod.e_score_correction_bias) if hy_v3 else mod.gate(x)
+            out = mod.gate(x, mod.e_score_correction_bias) if hy_v3 else mod.gate(x)
+            ids = out[0] if raon else out[2]
             rec[i] = (x, [sorted(int(e) for e in row) for row in ids])
 
         return f
 
-    hs = [m.model.layers[i].mlp.register_forward_pre_hook(hook(i)) for i in layers]
+    blocks = {i: m.model.layers[i].moe if raon else m.model.layers[i].mlp for i in layers}
+    hs = [block.register_forward_pre_hook(hook(i)) for i, block in blocks.items()]
     with torch.no_grad():
-        m(input_ids=torch.tensor([tokens]))
+        # Raon-1's cache cannot be asked for its length before a layer with latent attention
+        m(input_ids=torch.tensor([tokens]), **({"use_cache": False} if raon else {}))
     for h in hs:
         h.remove()
     return rec
@@ -1151,7 +1217,7 @@ def check_routes(model, tokens, prefill_n, layers, log=print):
     bf16 MLP inputs, for every token: the first prefill_n rows a tile of 32 at a time (as a prompt
     routes them), each later row alone (as a decode step routes it). Returns {(layer, "routes"):
     (equal tokens, tokens, the first differing (position, device, transformers) or None)}."""
-    ref = route_reference(model.export, tokens, layers)
+    ref = route_reference(model.export, tokens, layers, prefill_n)
     out = {}
     for i in layers:
         x, want = ref[i]
@@ -1188,7 +1254,8 @@ def check_drift(model, tokens, n, log=print, overrides=None):
 
         def wrap(*args, _i=i, _f=layer.prefill, **kw):
             y = _f(*args, **kw)
-            t = ttnn.to_torch(y).float()
+            rows = model.stream_rows(y) if hasattr(model, "stream_rows") else y
+            t = ttnn.to_torch(rows).float()
             got[_i] = t.reshape(-1, t.shape[-1])[:n]
             return y
 

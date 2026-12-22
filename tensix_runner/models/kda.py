@@ -34,6 +34,14 @@ from .. import ops
 
 TILE = ops.TILE
 CHUNK = 16
+SEGMENT = 512  # prompt rows a mixer runs at once
+
+
+def prefill_segments(rows, valid):
+    """The start, stop and valid row count of each segment of a tile-padded prompt."""
+    for start in range(0, rows, SEGMENT):
+        end = min(start + SEGMENT, rows)
+        yield start, end, min(valid, end) - start
 
 
 class Masks:
@@ -179,20 +187,18 @@ class KDA:
     """One layer's KDA: [q | k | v] and [f | g | b] as one matrix each, the 4-tap causal depthwise
     convolution with SiLU on q, k and v, the recurrence, RMSNorm times sigmoid(g), o_proj."""
 
+    module = "attention"  # the mixer's name in the checkpoint
+    unit = staticmethod(unit)
+
     def __init__(self, model, i):
         import ttnn
 
         ex, dev, c = model.export, model.device, model.cfg
         self.cfg, self.device, self.masks = c, dev, model.masks
-        p = f"{ex.prefix}layers.{i}.attention."
-
-        def fused(names):
-            w = torch.cat([ex.get(f"{p}{n}_proj.weight") for n in names])
-            return ops.matrix(dev, w, ex.formats[(i, f"attention.{names[0]}_proj")])
-
-        # b_proj comes last: its 16 (or 32, ...) outputs pad to whole tiles
-        self.wqkv, self.wfgb = fused("qkv"), fused("fgb")
-        self.wo = ops.matrix(dev, ex.get(p + "o_proj.weight"), ex.formats[(i, "attention.o_proj")])
+        p = f"{ex.prefix}layers.{i}.{self.module}."
+        self.wqkv = self._fused(ex, i, "qkv")
+        self._load_sides(ex, i)
+        self.wo = self._fused(ex, i, "o")
         self.norm = ops.norm_weight(dev, ex.get(p + "o_norm.weight"))
         self.width = c.heads * c.head_dim
 
@@ -214,6 +220,34 @@ class KDA:
         bias = ex.get(p + "dt_bias").float()
         self.bias = put(bias.reshape(1, c.heads, 1, c.head_dim), ttnn.float32)
         self.state, self.history = self._zero_state(), None
+
+    def _fused(self, ex, i, names):
+        """The [out, in] matrices `{name}_proj` as one, at the first one's format."""
+        p = f"{self.module}."
+        w = [ex.get(f"{ex.prefix}layers.{i}.{p}{n}_proj.weight") for n in names]
+        return ops.matrix(self.device, torch.cat(w), ex.formats[(i, f"{p}{names[0]}_proj")])
+
+    def _load_sides(self, ex, i):
+        # b_proj comes last: its 16 (or 32, ...) outputs pad to whole tiles
+        self.wfgb = self._fused(ex, i, "fgb")
+
+    def _sides(self, h):
+        """The decay, output gate and update gate inputs [f | g | b] of the normed rows h."""
+        return _project(h, self.wfgb)
+
+    def _update(self, b, v, gate):
+        """(v, beta) for the recurrence from the update gate's inputs."""
+        import ttnn
+
+        return v, ttnn.sigmoid(gate(b, 0))
+
+    def _gate_columns(self, fgb, n):
+        """b as [1, H, n, 1]."""
+        import ttnn
+
+        c, w = self.cfg, self.width
+        b = ttnn.slice(fgb, [0, 0, 0, 2 * w], [1, 1, n, 2 * w + c.heads])
+        return ttnn.permute(b, (0, 3, 2, 1))
 
     def _zero_state(self):
         import ttnn
@@ -245,8 +279,7 @@ class KDA:
         c, n, w = self.cfg, qkv.shape[-2], self.width
         both = ttnn.concat([qkv, ttnn.slice(fgb, [0, 0, 0, 0], [1, 1, n, 2 * w])], dim=3)
         qkv, f, g = ops.split_qkv(both, 3 * c.heads, c.heads)
-        b = ttnn.slice(fgb, [0, 0, 0, 2 * w], [1, 1, n, 2 * w + c.heads])
-        return qkv, f, g, ttnn.permute(b, (0, 3, 2, 1))
+        return qkv, f, g, self._gate_columns(fgb, n)
 
     def _inputs(self, qkv, f, b, start):
         """The recurrence's float32 q, k, v, g and beta for the tile of rows at start."""
@@ -259,12 +292,13 @@ class KDA:
 
         q, k, v = (part(qkv, j * h, d) for j in range(3))
         g = ttnn.sigmoid(ttnn.multiply(ttnn.add(part(f, 0, d), self.bias), self.scale))
+        v, beta = self._update(b, v, lambda t, first: part(t, first, 1))
         return (
-            ttnn.multiply(unit(q), 1 / math.sqrt(d)),
-            unit(k),
+            ttnn.multiply(self.unit(q), 1 / math.sqrt(d)),
+            self.unit(k),
             v,
             ttnn.multiply(g, float(self.cfg.lower_bound)),
-            ttnn.sigmoid(part(b, 0, 1)),
+            beta,
         )
 
     def _output(self, o, g):
@@ -277,36 +311,51 @@ class KDA:
 
     def prefill(self, h, valid):
         """The mixer over the normed rows h [1, 1, T, dim] (T whole tiles) from an empty state,
-        of which the first `valid` count; leaves the state and history after them."""
+        of which the first `valid` count; leaves the state and history after them. SEGMENT rows
+        run at a time, which bounds the float32 scratch of a long prompt."""
+        import ttnn
+
+        n, past = h.shape[-2], self.cfg.conv - 1
+        assert n % TILE == 0 and n - TILE < valid <= n, (n, valid)
+        self.state = self._zero_state()
+        before = ttnn.zeros(
+            (1, 1, past, 3 * self.width),
+            dtype=ttnn.float32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.device,
+        )
+        outs = []
+        for start, end, count in prefill_segments(n, valid):
+            part = h if end - start == n else h[:, :, start:end, :]
+            y, before = self._segment(ops.rows(part, end - start), count, before)
+            outs.append(y)
+        return ops.rows(_join(outs), n)
+
+    def _segment(self, h, valid, before):
+        """prefill's step over up to SEGMENT rows, on the state and the row-major inputs `before`
+        them: (the output, the inputs before the next segment)."""
         import ttnn
 
         n, w, past = h.shape[-2], 3 * self.width, self.cfg.conv - 1
-        assert n % TILE == 0 and n - TILE < valid <= n, (n, valid)
         rows = ttnn.to_layout(ops.rows(_project(h, self.wqkv), n), ttnn.ROW_MAJOR_LAYOUT)
-        before = ttnn.zeros(
-            (1, 1, past, w), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device
-        )
         rows = ttnn.concat([before, rows], dim=2)
 
         def taken(start, count):
-            return ttnn.to_layout(
-                ttnn.slice(rows, [0, 0, start, 0], [1, 1, start + count, w]), ttnn.TILE_LAYOUT
-            )
+            return ttnn.slice(rows, [0, 0, start, 0], [1, 1, start + count, w])
 
-        qkv = self._convolve(taken(j, n) for j in range(past + 1))
-        self.history = [taken(valid + j, 1) for j in range(past)]
-        qkv, f, g, b = self._heads(qkv, ops.rows(_project(h, self.wfgb), n))
-        state, outs = self._zero_state(), []
+        qkv = self._convolve(ttnn.to_layout(taken(j, n), ttnn.TILE_LAYOUT) for j in range(past + 1))
+        self.history = [ttnn.to_layout(taken(valid + j, 1), ttnn.TILE_LAYOUT) for j in range(past)]
+        qkv, f, g, b = self._heads(qkv, ops.rows(self._sides(h), n))
+        outs = []
         for start in range(0, n, TILE):
             parts = self._inputs(qkv, f, b, start)
             out = None
             for lo in range(0, min(TILE, valid - start), CHUNK):
                 hi = min(lo + CHUNK, valid - start)
-                o, state = chunk(state, *parts, lo, hi, self.masks)
+                o, self.state = chunk(self.state, *parts, lo, hi, self.masks)
                 out = o if out is None else ttnn.add(out, o)
             outs.append(out)
-        self.state = state
-        return ops.rows(self._output(_join(outs), g), n)
+        return ops.rows(self._output(_join(outs), g), n), taken(n, past)
 
     def decode(self, h):
         """The mixer on the next normed row h [1, 1, 1, dim]."""
@@ -323,6 +372,6 @@ class KDA:
         row = ops.rows(_project(h, self.wqkv), 1)
         qkv = self._convolve([*self.history, row])
         self.history = [*self.history[1:], row]
-        qkv, f, g, b = self._heads(whole(qkv), whole(_project(h, self.wfgb)))
+        qkv, f, g, b = self._heads(whole(qkv), whole(self._sides(h)))
         o, self.state = step(self.state, *self._inputs(qkv, f, b, 0), self.masks)
         return ops.rows(self._output(o, g), 1)
