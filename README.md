@@ -17,7 +17,7 @@
   <a href="docs/usage.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-Run BFP4 and BFP8 models on Tenstorrent Blackhole or Wormhole through TT-NN. After [downloading a model](#quickstart), pass its export directory to the runner.
+Run BFP4 and BFP8 models on Tenstorrent Blackhole or Wormhole through TT-NN. After [downloading a model](#quickstart-for-humans), pass its export directory to the runner.
 
 ```sh
 tensix-runner run exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed "What causes tides?"
@@ -26,6 +26,51 @@ tensix-runner run exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed "What caus
 Qwen3-4B with packed BFP4 MLP weights decoded [44.9 tokens/s](#results-on-a-tt-quietbox-2-blackhole) on one Blackhole chip, traced at batch 1 with MTP off. The figure is the mean of three runs.
 
 [Hugging Face collection](https://huggingface.co/collections/Xylolabs/tenstorrent-tensix-bfp4-bfp8-6b043e4d8a67f2e9f58155cb) · [Xylolabs](https://xylolabs.com)
+
+## Quickstart for humans
+
+These steps are for Ubuntu or Debian on x86-64. They install the runner and TT-NN with [uv](https://docs.astral.sh/uv/), download Qwen3-0.6B (0.9 GB) and check its first layer on the CPU, so you can do this before you have a card:
+
+```sh
+sudo apt install -y curl git libatomic1 libmpc3 xz-utils
+curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+git clone --branch v0.2.1 --depth 1 https://github.com/XylolabsInc/tensix-runner.git
+cd tensix-runner
+./scripts/install.sh
+source .venv/bin/activate
+tensix-runner download Qwen3-0.6B-Tenstorrent-Tensix --variant bfp4-packed
+tensix-runner check exports/Qwen3-0.6B-Tenstorrent-Tensix/bfp4-packed --host --layers 0
+```
+
+```text
+bfp4-packed: 8 of 8 matrices exact (torch's grid check) in 3 s
+```
+
+That means the 8 weight matrices of the first layer are exactly in the chip's BFP format.
+
+With a Blackhole or Wormhole card, install Tenstorrent's driver and firmware with [tt-installer](https://github.com/tenstorrent/tt-installer), then ask the model something:
+
+```sh
+tensix-runner info
+tensix-runner run exports/Qwen3-0.6B-Tenstorrent-Tensix/bfp4-packed "What causes tides?"
+```
+
+`chat` and `bench` take the same folder. Without a card, `./scripts/install.sh --ttsim bh` adds Tenstorrent's Blackhole simulator (`wh` for Wormhole); run `source scripts/ttsim.sh bh` before you use it. It is slow: loading this model alone takes about a minute. [docs/usage.md](docs/usage.md) has every option, and [docs/models.md](docs/models.md) says which models run on which chips.
+
+## Quickstart for agents
+
+Start Claude Code, Codex or another coding agent in an empty folder and paste this:
+
+```text
+Set up https://github.com/XylolabsInc/tensix-runner for me.
+Read README.md, AGENTS.md and docs/agent-quickstart.md there first, then follow
+docs/agent-quickstart.md. Show me the real output of the smoke test. It should end with:
+bfp4-packed: 8 of 8 matrices exact (torch's grid check)
+Ask me before you use sudo, install a driver or open a card.
+```
+
+[docs/agent-quickstart.md](docs/agent-quickstart.md) has the host checks, install steps with fixed versions and fixes for common errors.
 
 ## Results on a TT-QuietBox 2 (Blackhole)
 
@@ -63,24 +108,6 @@ from the `hwmon` sensors at 4 Hz.
 
 Runner commits and dates for each row are in
 [npu-benchmarks](https://github.com/XylolabsInc/npu-benchmarks/blob/main/data/stock-vs-ours.csv).
-
-## Quickstart
-
-tensix-runner runs Xylolabs' BFP4 and BFP8 exports from Hugging Face on a Tenstorrent Blackhole or Wormhole card through TT-NN. The host tokenizes and schedules; the embedding lookup, the LM head and argmax run on the chip.
-
-```sh
-git clone --branch v0.2.1 --depth 1 https://github.com/XylolabsInc/tensix-runner.git
-cd tensix-runner
-```
-
-1. Install Tenstorrent's driver and firmware with [tt-installer](https://github.com/tenstorrent/tt-installer).
-2. With [uv](https://docs.astral.sh/uv/) installed, `scripts/install.sh` builds `.venv` with ttnn 0.83.0, a CPU build of torch, and SFPI 7.96.0 (the kernel compiler, which the ttnn wheel leaves out). Activate it with `source .venv/bin/activate`. With no card, `--ttsim bh` (or `wh`) adds the simulator.
-3. `tensix-runner download NAME --variant FOLDER` fetches one export folder into `exports/`, for example `tensix-runner download Qwen3-4B-Tenstorrent-Tensix --variant bfp4-mlp-packed`.
-4. `tensix-runner run`, `chat` and `bench` take that folder, as in the example at the top.
-
-Every subcommand and option is in [docs/usage.md](docs/usage.md), and each model's chip coverage is in [docs/models.md](docs/models.md).
-
-[docs/agent-quickstart.md](docs/agent-quickstart.md) has a prompt for coding agents, the host checks and the common failures.
 
 ## Supported models
 

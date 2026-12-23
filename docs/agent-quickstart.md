@@ -52,7 +52,7 @@ tensix-runner check exports/Qwen3-0.6B-Tenstorrent-Tensix/bfp4-packed --host --l
 # expected: bfp4-packed: 8 of 8 matrices exact (torch's grid check)
 ```
 
-`--layers 0` takes about 30 s; without it, all 197 matrices take about 10 minutes on one CPU core.
+`--layers 0` takes 3 to 30 s, depending on the CPU; without it, all 197 matrices take about 10 minutes on one CPU core.
 
 Needs the device (or ttsim). These steps install and import ttnn:
 
@@ -81,6 +81,7 @@ One process holds a chip at a time; check for other holders with `tt-smi` before
 
 Common failures:
 
+- `ImportError: libatomic.so.1` from `import ttnn`, or `libmpc.so.3: cannot open shared object file` when a kernel compiles → `sudo apt install libatomic1 libmpc3` (Debian and Ubuntu).
 - `AttributeError: module 'torch._C' has no attribute '_dlpack_exchange_api'` → another torch is on `LD_LIBRARY_PATH` or `PYTHONPATH`; `unset LD_LIBRARY_PATH PYTHONPATH`.
 - `ModuleNotFoundError: No module named 'ttnn'` → `info`, `run`, `chat`, `bench`, `pcc` and `check` without `--host` need `scripts/install.sh`.
 - `Unknown variant 'bfp4'. Available export folders are bfp4-mlp-packed, bfp4-packed, bfp8-packed.` → pass one of the listed folders to `--variant`.
