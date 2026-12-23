@@ -74,9 +74,9 @@ cd tensix-runner
 ```
 
 1. Install Tenstorrent's driver and firmware with [tt-installer](https://github.com/tenstorrent/tt-installer).
-2. `scripts/install.sh` builds `.venv` with ttnn 0.83.0, a CPU build of torch, and SFPI 7.96.0 (the kernel compiler, which the ttnn wheel leaves out). Activate it with `source .venv/bin/activate`. With no card, `--ttsim bh` (or `wh`) adds the simulator.
+2. With [uv](https://docs.astral.sh/uv/) installed, `scripts/install.sh` builds `.venv` with ttnn 0.83.0, a CPU build of torch, and SFPI 7.96.0 (the kernel compiler, which the ttnn wheel leaves out). Activate it with `source .venv/bin/activate`. With no card, `--ttsim bh` (or `wh`) adds the simulator.
 3. `tensix-runner download NAME --variant FOLDER` fetches one export folder into `exports/`, for example `tensix-runner download Qwen3-4B-Tenstorrent-Tensix --variant bfp4-mlp-packed`.
-4. `tensix-runner run`, `chat` and `bench` take that folder.
+4. `tensix-runner run`, `chat` and `bench` take that folder, as in the example at the top.
 
 Every subcommand and option is in [docs/usage.md](docs/usage.md), and each model's chip coverage is in [docs/models.md](docs/models.md).
 
