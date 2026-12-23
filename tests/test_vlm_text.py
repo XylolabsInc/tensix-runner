@@ -227,6 +227,58 @@ def test_format_list_problems_are_named(tmp_path):
             Export(path)
 
 
+@pytest.mark.parametrize("entry", ["bfp8", "bfloat8_b", {"format": "bfp8"}])
+def test_head_listed_by_tensor_name(tmp_path, entry):
+    """A manifest that lists every matrix under `formats` can list the head there too."""
+    path = build(tmp_path / "x", "paddle")
+    manifest = json.loads((path / "quant4.json").read_text())
+    for name, table in (("lm_head.weight", "formats"), ("lm_head.weight", "extra")):
+        listed = {**manifest, table: {**manifest.get(table, {}), name: entry}}
+        (path / "quant4.json").write_text(json.dumps(listed))
+        ex = Export(path)
+        assert ex.head_name == name and ex.head_format == "bfp8"
+        ex.close()
+    (path / "quant4.json").write_text(json.dumps({**listed, "lm_head": "bfp4"}))
+    ex = Export(path)
+    assert ex.head_format == "bfp4"  # the head's own field comes first
+    ex.close()
+
+
+@pytest.mark.parametrize(
+    "entry,match",
+    [
+        ("bfp2", "bfp2"),
+        ("", "format ''"),
+        ({}, "None"),
+        ({"format": ["bfp8"]}, "not a format name"),
+        (["bfp8"], "not a format name"),
+        ({"format": "bfp8", "online": True}, "online rotation"),
+    ],
+)
+def test_bad_head_entry_is_named(tmp_path, entry, match):
+    path = build(tmp_path / "x", "paddle")
+    manifest = json.loads((path / "quant4.json").read_text())
+    (path / "quant4.json").write_text(json.dumps({**manifest, "extra": {"lm_head.weight": entry}}))
+    ex = Export(path)
+    with pytest.raises(ExportError, match=match):
+        _ = ex.head_format
+    ex.close()
+
+
+def test_tied_head_listed_by_tensor_name(tmp_path):
+    path = build(tmp_path / "x", "docling-tied")
+    manifest = json.loads((path / "quant4.json").read_text())
+    ex = Export(path)
+    name = ex.head_name
+    ex.close()
+    assert name.endswith("embed_tokens.weight")
+    manifest["formats"][name] = "bfp8"
+    (path / "quant4.json").write_text(json.dumps(manifest))
+    ex = Export(path)
+    assert ex.head_format == "bfp8"
+    ex.close()
+
+
 def test_published_configs_are_accepted():
     c = paddleocr_vl.checked_config(PADDLE)
     assert (c.dim, c.heads, c.kv_heads, c.head_dim, c.theta) == (1024, 16, 2, 128, 500000)

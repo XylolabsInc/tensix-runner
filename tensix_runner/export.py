@@ -711,10 +711,31 @@ class Export:
             if fmt is None:
                 fmt = default
         else:
-            fmt = default
+            fmt = self._listed_head_format()
+            fmt = default if fmt is None else fmt
         if fmt not in FORMATS:
             raise ExportError(f"lm_head: format {fmt!r} is not one of {FORMATS}")
         return fmt
+
+    def _listed_head_format(self):
+        """The head's format where quant4.json lists it by tensor name, under `formats` or `extra`."""
+        try:
+            name = self.head_name
+        except ExportError:  # a layer-only export can omit its head
+            return None
+        for field in ("formats", "extra"):
+            listed = self.manifest.get(field)
+            if isinstance(listed, dict) and name in listed:
+                spec = listed[name]
+                fmt = spec.get("format") if isinstance(spec, dict) else spec
+                if not isinstance(fmt, str):
+                    raise ExportError(f"{name}: format {fmt!r} in quant4.json is not a format name")
+                if isinstance(spec, dict) and spec.get("online"):
+                    raise ExportError(
+                        f"{name}: an online rotation, which this runner does not apply"
+                    )
+                return _SUMMARY_FORMATS.get(fmt, fmt)
+        return None
 
     def _prefix(self):
         """The text model's tensor prefix: "model." (Qwen3) or "model.language_model." (the
