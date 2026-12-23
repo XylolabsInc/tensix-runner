@@ -63,7 +63,7 @@ For stock decode matmuls that narrow or moderately widen the row (attention outp
 | Value | K blocks | Output | Qwen3-4B tg128 on Blackhole p300c (`bfp4-packed` / `bfp8-packed`, tok/s) |
 |---|---|---|---|
 | `exact` (default on Blackhole) | 2 tiles, matching TT-NN | bit-for-bit TT-NN | 44.8 / 42.2 |
-| `fast` | up to 8 tiles | different rounding order (see CHANGELOG) | 56.2 / 49.2 |
+| `fast` | up to 8 tiles | different rounding order | 56.2 / 49.2 |
 | `off` (default elsewhere) | TT-NN's program | TT-NN's | 38.8 / 38.4 |
 
 ## Multi-chip (two and four chips)
