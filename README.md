@@ -17,7 +17,7 @@
   <a href="docs/usage.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-Run language, vision, speech and other models on Tenstorrent Blackhole or Wormhole chips. The weights are in BFP4 or BFP8, the chips' 4-bit and 8-bit formats, and TT-NN, Tenstorrent's library, runs them. Qwen3-4B with packed BFP4 MLP weights decodes at [44.9 tokens/s](#results-on-a-tt-quietbox-2-blackhole) on one Blackhole chip (batch 1, traced, MTP off, mean of three runs).
+Run language, vision, speech and other models on Tenstorrent Blackhole or Wormhole chips. The weights are in BFP4 or BFP8, the chips' 4-bit and 8-bit formats, and TT-NN, Tenstorrent's library, runs them. Qwen3-4B with packed BFP4 MLP weights decodes at [105.0 tokens/s](#results-on-a-tt-quietbox-2-blackhole) on one Blackhole chip with our [kernels](https://github.com/XylolabsInc/tensix-kernels) (batch 1, traced, 180 W limit, MTP off).
 
 [Hugging Face collection](https://huggingface.co/collections/Xylolabs/tenstorrent-tensix-bfp4-bfp8-6b043e4d8a67f2e9f58155cb) · [Xylolabs](https://xylolabs.com)
 
@@ -62,16 +62,16 @@ tensix-runner run exports/Qwen3-0.6B-Tenstorrent-Tensix/bfp4-packed "What causes
 
 ## Results on a TT-QuietBox 2 (Blackhole)
 
-Batch 1, plain decode (MTP off), default exact decode program, mean of 3 runs (`tensix-runner bench FOLDER --pp 512 --tg 128 --depth 0,4096 --max-seq 4224 --repeat 3`, adding `--trace`, `--chips 2`, or `--kernels PATH` / `TENSIX_KERNELS` where noted), `ttnn` 0.83.0, KMD 2.12.0, firmware 19.15.0 (11 x 10 grid, 125 W chip limit), measured on 2026-12-12 with development builds before v0.2.0. Power is mean chip power over a 512-token decode (summed across chips for 2-chip rows). All 32 greedy tokens agree with `transformers` on the same weights (within 1 bf16 step for ties).
+Batch 1, plain traced decode (MTP off) with [tensix-kernels](https://github.com/XylolabsInc/tensix-kernels) in the exact decode program (`tensix-runner bench FOLDER --pp 512 --tg 128 --max-seq 4224 --trace --kernels PATH`, with `--chips 2` for the last row), `ttnn` 0.83.0, KMD 2.12.0, firmware 19.15.0 (11 x 10 grid, 180 W limit per chip), measured from 2026-12-15 to 2026-12-21 with development builds before v0.2.0. Power is mean chip power over a 512-token decode, for the 2-chip row the sum of both chips. The [Blackhole page of npu-benchmarks](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/tenstorrent-blackhole.md) has the date, energy and greedy-token check of each row and the runs with TT-NN's own ops.
 
-| Model | Folder | Chips | Decode | Prefill pp512 (tok/s) | Decode tg128 (tok/s) | Decode power (W) |
+| Model | Folder | Chips | Kernels, limit per chip | Prefill pp512 (tok/s) | Decode tg128 (tok/s) | Decode power (W) |
 |---|---|---:|---|---:|---:|---:|
-| [Qwen3-4B](https://huggingface.co/Xylolabs/Qwen3-4B-Tenstorrent-Tensix) | `bfp4-mlp-packed` | 1 | traced | 7,197 | 44.9 | 64.3 |
-| [Llama-3.1-8B](https://huggingface.co/Xylolabs/Llama-3.1-8B-Tenstorrent-Tensix) | `bfp8-packed` | 1 | traced | 4,662 | 32.0 | 71.9 |
-| [Qwen3.5-9B](https://huggingface.co/Xylolabs/Qwen3.5-9B-Tenstorrent-Tensix) | `bfp4-packed` | 1 | eager | 3,267 | 20.3 | 52.0 |
-| [gemma-4-12B](https://huggingface.co/Xylolabs/gemma-4-12B-Tenstorrent-Tensix) | `bfp4-packed` | 1 | traced | 2,675 | 18.5 | 61.3 |
-| [gemma-4-26B-A4B](https://huggingface.co/Xylolabs/gemma-4-26B-A4B-Tenstorrent-Tensix) | `bfp4-packed` (`--kernels`) | 1 | eager | 1,719 | 19.0 | 45.6 |
-| [gemma-4-31B](https://huggingface.co/Xylolabs/gemma-4-31B-Tenstorrent-Tensix) | `bfp8` | 2 (TP2) | traced | 1,232 | 12.2 | 128.7 |
+| [Qwen3-4B](https://huggingface.co/Xylolabs/Qwen3-4B-Tenstorrent-Tensix) | `bfp4-mlp-packed` | 1 | tensix-kernels, 180 W | 5,928 | 105.0 | 77.8 |
+| [Llama-3.1-8B](https://huggingface.co/Xylolabs/Llama-3.1-8B-Tenstorrent-Tensix) | `bfp8-packed` | 1 | tensix-kernels, 180 W | 3,594 | 54.1 | 84.4 |
+| [Qwen3.5-9B](https://huggingface.co/Xylolabs/Qwen3.5-9B-Tenstorrent-Tensix) | `bfp4-packed` | 1 | tensix-kernels, 180 W | 3,038 | 60.5 | 74.3 |
+| [gemma-4-12B](https://huggingface.co/Xylolabs/gemma-4-12B-Tenstorrent-Tensix) | `bfp4-packed` | 1 | tensix-kernels, 180 W | 2,476 | 46.3 | 81.9 |
+| [gemma-4-26B-A4B](https://huggingface.co/Xylolabs/gemma-4-26B-A4B-Tenstorrent-Tensix) | `bfp4-packed` | 1 | tensix-kernels, 180 W | 2,520 | 89.3 | 62.4 |
+| [gemma-4-31B](https://huggingface.co/Xylolabs/gemma-4-31B-Tenstorrent-Tensix) | `bfp8-packed` | 2 (TP2) | tensix-kernels, 180 W | 679 | 22.4 | 152.6 |
 
 ### TT-NN ops vs `--kernels`
 
