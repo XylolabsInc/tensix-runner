@@ -49,7 +49,7 @@ tensix-runner check exports/Qwen3-0.6B-Tenstorrent-Tensix/bfp4-packed --host --l
 bfp4-packed: 8 of 8 matrices exact (torch's grid check) in 3 s
 ```
 
-The time varies with your CPU. The line means that the 8 weight matrices of the first layer are exactly in the chip's BFP format.
+The time varies with your CPU. The line means that the 7 weight matrices of the first layer and the LM head pass the grid check.
 
 With a Blackhole or Wormhole card, install Tenstorrent's driver and firmware with [tt-installer](https://github.com/tenstorrent/tt-installer), then ask the model something:
 
@@ -62,7 +62,7 @@ tensix-runner run exports/Qwen3-0.6B-Tenstorrent-Tensix/bfp4-packed "What causes
 
 ## Results on a TT-QuietBox 2 (Blackhole)
 
-Batch 1, plain decode (MTP off), default exact decode program, mean of 3 runs (`tensix-runner bench FOLDER --pp 512 --tg 128 --depth 0,4096 --max-seq 4224 --repeat 3`), `ttnn` 0.83.0, KMD 2.12.0, firmware 19.15.0 (11 x 10 grid, 125 W chip limit), measured on 2026-12-12 with development builds before v0.2.0. Power is mean chip power over a 512-token decode (summed across chips for 2-chip rows). All 32 greedy tokens agree with `transformers` on the same weights (within 1 bf16 step for ties).
+Batch 1, plain decode (MTP off), default exact decode program, mean of 3 runs (`tensix-runner bench FOLDER --pp 512 --tg 128 --depth 0,4096 --max-seq 4224 --repeat 3`, adding `--trace`, `--chips 2`, or `--kernels PATH` / `TENSIX_KERNELS` where noted), `ttnn` 0.83.0, KMD 2.12.0, firmware 19.15.0 (11 x 10 grid, 125 W chip limit), measured on 2026-12-12 with development builds before v0.2.0. Power is mean chip power over a 512-token decode (summed across chips for 2-chip rows). All 32 greedy tokens agree with `transformers` on the same weights (within 1 bf16 step for ties).
 
 | Model | Folder | Chips | Decode | Prefill pp512 (tok/s) | Decode tg128 (tok/s) | Decode power (W) |
 |---|---|---:|---|---:|---:|---:|
@@ -77,7 +77,7 @@ Batch 1, plain decode (MTP off), default exact decode program, mean of 3 runs (`
 
 The same runner on the same chips, once with TT-NN's own ops only and once
 with our [tensix-kernels](https://github.com/XylolabsInc/tensix-kernels)
-(`--kernels`): traced decode, batch 1, tg128 at depth 0, MTP off, chip power
+(`--kernels PATH` or `TENSIX_KERNELS`): traced decode, batch 1, tg128 at depth 0, MTP off, chip power
 from the `hwmon` sensors at 4 Hz.
 
 <picture>
@@ -99,7 +99,7 @@ Runner commits and dates for each row are in
 
 ## Supported models
 
-Covers 50+ exports across dense and MoE LLMs (Qwen3/3.5/3.6/2.5, Gemma 4, Llama 3.1, Nanbeige4.3, Mistral, Phi-4, GLM-4.7/4.6V, MiniCPM5, Granite, Ministral 3, gpt-oss, Nemotron-H, Maxwell, LFM2, LFM3, GigaChat4, Hunyuan, HY-V3, KORMo, Aion Instruct, flint, Ling-3.0, MobileLLM-R2, and the text decoders of PaddleOCR-VL, Granite Docling v2 and Granite Vision 5.0), multimodal VLMs and embeddings (Qwen3-VL, Granite Embedding Vision), speech (Whisper, Granite Speech, Cohere Transcribe 2.0, Parakeet TDT, Qwen3-TTS), vision/diffusion (Z-Image-Turbo, Ming-Image, Kandinsky ImageSR 2.0), robotics (GR00T), and forecasting (Chronos-3). See [docs/models.md](docs/models.md) for the full chip and `ttsim` matrix.
+Covers 50+ exports across dense and MoE LLMs (Qwen3/3.5/3.6/2.5, Qwen4 MoE, Gemma 4, Llama 3.x, Nanbeige4.3, Mistral, Mixtral, Phi-4, GLM-4.7/4.6V, MiniCPM5, Granite, Ministral 3, gpt-oss, Nemotron-H, Maxwell, LFM2, LFM3, GigaChat4, Hunyuan, HY-V3, KORMo, Aion Instruct, flint, Inkling-2, FLUNG-8B, Ling-3.0, MobileLLM-R2, Raon-1, Muse-Glimmer, Spark-X2.6, LemonDecider, and the text decoders of PaddleOCR-VL, Granite Docling v2 and Granite Vision 5.0), multimodal VLMs and embeddings (Qwen3-VL, Qwen3 text embeddings, Granite Embedding Vision), speech (Whisper, Granite Speech, Cohere Transcribe 2.0, Parakeet TDT, Qwen3-TTS), vision/diffusion (Z-Image-Turbo, Ming-Image, Kandinsky ImageSR 2.0, experimental MiniMax-H3-Image), robotics (GR00T, RLDX-1.1), and forecasting (Chronos-3). See [docs/models.md](docs/models.md) for the full chip and `ttsim` matrix.
 
 For 4-chip Blackhole `TP4+EP4` / `TP2+PP2` / `PP4` Strata stores (using `strata` kernels from [tensix-kernels](https://github.com/XylolabsInc/tensix-kernels)):
 
