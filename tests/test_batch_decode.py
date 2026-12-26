@@ -8,7 +8,7 @@ from unittest.mock import Mock, call
 import pytest
 
 from tensix_runner import batch_bench, device, export, generate, kernels
-from tensix_runner.models import load
+from tensix_runner.models import load, qwen3
 from tensix_runner.models.qwen3 import LlamaMemory, Qwen3
 
 TEXT_CONFIG = {
@@ -153,3 +153,36 @@ def test_parity_context_is_checked_before_device_open(monkeypatch, traced):
         ]
     )
     assert clamped.parity_batch == 2
+
+
+@pytest.mark.parametrize(
+    "setting, users, fused",
+    [(None, 2, True), (None, 32, True), ("8", 7, False), ("8", 8, True)]
+    + [("0", 32, False), ("1", 2, True)],
+)
+def test_fused_batch_attention_starts_at_the_set_number_of_users(
+    monkeypatch, setting, users, fused
+):
+    """The rotary rows pick the path: tiles for the fused one, one shard per user for the other."""
+    if setting is None:
+        monkeypatch.delenv("TENSIX_BATCH_QKV_PREP", raising=False)
+    else:
+        monkeypatch.setenv("TENSIX_BATCH_QKV_PREP", setting)
+    ttnn = SimpleNamespace(
+        TILE_LAYOUT="tile",
+        L1_MEMORY_CONFIG="l1",
+        embedding=lambda idx, rows, **kw: rows,
+        unsqueeze_to_4D=lambda t: ("tiles", t),
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", ttnn)
+    rope = object.__new__(qwen3.HfRope)
+    rope.cos_rows, rope.sin_rows = "cos", "sin"
+    model = SimpleNamespace(
+        rope=rope,
+        batch_prep_users=qwen3.batch_prep_users(),
+        layers={0: SimpleNamespace(batch_attn_prep_k=object(), attn_prep_k=None)},
+        _decode_position=lambda idx, mc: ("shards", "shards"),
+    )
+    mcs = {"users": users, "rope": None}
+    got = qwen3.Qwen3._decode_rotary(model, None, mcs, page_slots=tuple(range(users)))
+    assert got == ((("tiles", "cos"), ("tiles", "sin")) if fused else ("shards", "shards"))

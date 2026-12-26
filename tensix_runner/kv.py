@@ -164,22 +164,51 @@ class PagedKV:
         for i in idx:
             ttnn.deallocate(i)
 
-    def attend(self, q, pos, scale, ckc, users=1, window=None, *, values=None, page_table=None):
+    def attend(
+        self,
+        q,
+        pos,
+        scale,
+        ckc,
+        users=1,
+        window=None,
+        *,
+        values=None,
+        page_table=None,
+        prefer_l1=False,
+    ):
         """Decode attention of q [1, users, heads (32), head_dim] over each user's positions up to
-        and including its own in pos (with window, only the last window of them)."""
+        and including its own in pos (with window, only the last window of them).
+
+        With `prefer_l1`, use interleaved L1 if the native circular buffers fit beside it.
+        """
         import ttnn
 
-        return ttnn.transformer.paged_scaled_dot_product_attention_decode(
-            q,
-            self.k,
-            self.v if values is None else values,
-            page_table_tensor=self.table(users) if page_table is None else page_table,
-            cur_pos_tensor=pos,
-            scale=scale,
-            compute_kernel_config=ckc,
-            program_config=self._sdpa,
-            sliding_window_size=window,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mem = ttnn.L1_MEMORY_CONFIG if prefer_l1 else ttnn.DRAM_MEMORY_CONFIG
+        try:
+            return ttnn.transformer.paged_scaled_dot_product_attention_decode(
+                q,
+                self.k,
+                self.v if values is None else values,
+                page_table_tensor=self.table(users) if page_table is None else page_table,
+                cur_pos_tensor=pos,
+                scale=scale,
+                compute_kernel_config=ckc,
+                program_config=self._sdpa,
+                sliding_window_size=window,
+                memory_config=mem,
+            )
+        except RuntimeError as error:
+            # TT-Metal 0.83.0 reports this allocator check before enqueueing SDPA.
+            if not prefer_l1:
+                raise
+            message = str(error)
+            if "Statically allocated circular buffers in program " not in message or (
+                " clash with L1 buffers on core range " not in message
+            ):
+                raise
+        return PagedKV.attend(
+            self, q, pos, scale, ckc, users, window, values=values, page_table=page_table
         )
 
 

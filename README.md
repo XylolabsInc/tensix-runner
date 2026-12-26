@@ -79,11 +79,23 @@ Batch 1, plain traced decode (MTP off) with [tensix-kernels](https://github.com/
 
 | Users | All users, tok/s | Each user, tok/s | Energy, J/token |
 |---:|---:|---:|---:|
-| 8 | 402 | 50 | 0.145 |
-| 16 | 625 | 39 | 0.089 |
-| 32 | 971 | 30 | 0.058 |
+| 8 | 438 | 55 | 0.128 |
+| 16 | 671 | 42 | 0.081 |
+| 32 | 1,045 | 33 | 0.055 |
 
-Each run decodes 365 to 510 tokens per user. A token can differ from a single user's where two candidates score almost the same. In Python, `load(..., max_users=N)`, `prefill(tokens, slot=u)` and `decode_batch(tokens, positions, slots)` do the same.
+Each run decodes 393 to 510 tokens per user. A token can differ from a single user's where two candidates score almost the same. In Python, `load(..., max_users=N)`, `prefill(tokens, slot=u)` and `decode_batch(tokens, positions, slots)` do the same.
+
+From 2 users on, Qwen3 prepares and joins its attention heads with two fused kernels from tensix-kernels. The tokens stay the same. Same model, 128 tokens per user after a prompt of 512, without the power meter:
+
+| Users | Separate ops, tok/s | Fused kernels, tok/s | Change |
+|---:|---:|---:|---:|
+| 2 | 109.0 | 119.0 | +9.2% |
+| 4 | 213.9 | 233.9 | +9.3% |
+| 8 | 396.6 | 431.2 | +8.7% |
+| 16 | 683.0 | 730.0 | +6.9% |
+| 32 | 1052.5 | 1106.7 | +5.2% |
+
+`TENSIX_BATCH_QKV_PREP=0` turns the fused kernels off.
 
 ### TT-NN ops vs `--kernels`
 

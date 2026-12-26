@@ -35,6 +35,15 @@ from .llama_memory import LlamaMemory
 TILE = 32
 
 
+def batch_prep_users():
+    """The smallest number of users per step for the fused batch attention path, 2 by default.
+
+    TENSIX_BATCH_QKV_PREP=N sets a higher number, 0 turns the path off.
+    """
+    n = int(os.environ.get("TENSIX_BATCH_QKV_PREP", "2"))
+    return max(n, 2) if n else TILE + 1
+
+
 class Qwen3Layer:
     _pack_options = MappingProxyType({})
     _qk_norm_names = ("self_attn.q_norm", "self_attn.k_norm")
@@ -124,6 +133,8 @@ class Qwen3Layer:
         )
         self.kv = None
         self.attn_prep_k = None
+        self.batch_attn_prep_k = None
+        self.batch_attn_join_k = None
         if not getattr(model, "_embedding_only", False):
             self.kv = PagedKV(
                 dev,
@@ -155,6 +166,31 @@ class Qwen3Layer:
                     and hasattr(_aprep, "gated_join")
                 ):
                     self.attn_prep_k = _aprep
+            if (
+                type(self) is Qwen3Layer
+                and getattr(model, "max_users", 1) > 1
+                and isinstance(self.wqkv, kernels.Weight)
+                and c.qk_norm
+                and not self._norm_after_rope
+                and self.window is None
+                and n_chips == 1
+                and ops._is_blackhole(dev)
+                and model.max_users >= getattr(model, "batch_prep_users", TILE + 1)
+            ):
+                try:
+                    from attention import batch_prep
+                except ImportError:
+                    batch_prep = None
+                if batch_prep is not None and batch_prep.supports_shape(
+                    dev, self.local_heads, self.local_kv_heads, c.head_dim
+                ):
+                    self.batch_attn_prep_k = batch_prep.batch_attention_prep
+                    if (
+                        hasattr(batch_prep, "batch_attention_join")
+                        and hasattr(batch_prep, "batch_join_fits")
+                        and os.environ.get("TENSIX_BATCH_SDPA_JOIN", "1") != "0"
+                    ):
+                        self.batch_attn_join_k = batch_prep
 
     def _projection_weight(self, prefix, proj):
         """Read one stored projection before packing it."""
@@ -444,6 +480,54 @@ class Qwen3Layer:
         qkv = ttnn.reshape(qkv, (1, 1, users, qkv.shape[-1]), (1, 1, TILE, qkv.shape[-1]))
         lh = getattr(self, "local_heads", c.heads)
         lkv = getattr(self, "local_kv_heads", c.kv_heads)
+        packed_rope = page_slots is not None and users > 1 and tuple(cos.shape)[:3] == (1, 1, users)
+        if packed_rope:
+            prep = getattr(self, "batch_attn_prep_k", None)
+            if prep is not None and q_scale is None:
+                pt = self.kv.batch_table(page_slots)
+                q = prep(
+                    qkv,
+                    cos,
+                    sin,
+                    self.q_norm,
+                    self.k_norm,
+                    self.kv.k,
+                    self.kv.v,
+                    pos,
+                    pt,
+                    heads=lh,
+                    kv_heads=lkv,
+                    head_dim=c.head_dim,
+                    eps=c.eps,
+                    output_memory_config=mcs["sdpa_out"],
+                )
+                if q is not None:
+                    ttnn.deallocate(qkv)
+                    join = getattr(self, "batch_attn_join_k", None)
+                    use_join = join is not None and join.batch_join_fits(q)
+                    try:
+                        a = self.kv.attend(
+                            q,
+                            pos,
+                            c.attention_scale,
+                            ops.compute_config("hifi4"),
+                            users,
+                            page_table=pt,
+                            prefer_l1=use_join,
+                        )
+                    finally:
+                        ttnn.deallocate(q)
+                    if use_join and a.memory_config() == ttnn.L1_MEMORY_CONFIG:
+                        try:
+                            o = join.batch_attention_join(a, heads=lh)
+                        finally:
+                            ttnn.deallocate(a)
+                        return self._rest(x, o, next_norm=next_norm)
+                    return self._finish_decode_attention(x, a, lh, mcs, page_slots, next_norm)
+            cos, sin = (
+                ttnn.interleaved_to_sharded(ttnn.transpose(t, 1, 2), mcs["rope"])
+                for t in (cos, sin)
+            )
         q, k, v = ops.split_qkv(qkv, lh, lkv, mcs["heads"])
         ttnn.deallocate(qkv)
         q, k = self._rotate_qk(q, k, cos, sin, True)
@@ -504,6 +588,11 @@ class Qwen3Layer:
         else:
             a = self._decode_attention(q, k, v, pos, users)
         ttnn.deallocate(q)
+        return self._finish_decode_attention(x, a, lh, mcs, page_slots, next_norm)
+
+    def _finish_decode_attention(self, x, a, lh, mcs, page_slots, next_norm):
+        import ttnn
+
         a = ttnn.to_memory_config(a, mcs["sdpa_out"])
         join_kwargs = mcs.get("join_kwargs", {}) if page_slots is not None else {}
         o = ops.join_heads(a, lh, **join_kwargs)
@@ -513,7 +602,7 @@ class Qwen3Layer:
             if kernels.enabled() and page_slots is not None
             else ttnn.DRAM_MEMORY_CONFIG
         )
-        o = ops.rows(ttnn.to_memory_config(o, o_mc), users)
+        o = ops.rows(ttnn.to_memory_config(o, o_mc), mcs["users"])
         return self._rest(x, o, next_norm=next_norm)
 
     def _rest(self, x, o, *, next_norm=None):
@@ -882,6 +971,7 @@ class Qwen3:
         if type(max_users) is not int or not 1 <= max_users <= TILE:
             raise ValueError(f"max_users {max_users!r} must be an integer in 1..{TILE}")
         self.max_users = max_users
+        self.batch_prep_users = batch_prep_users()
         self._embedding_only = embedding_only
         c = Config(export.text_config, llama=llama)
         if llama:
@@ -1092,10 +1182,21 @@ class Qwen3:
         cur, idx = self.position(pos)
         return self._decode_layers(x, cur, idx)
 
-    def _decode_rotary(self, idx, mcs):
+    def _decode_rotary(self, idx, mcs, *, page_slots=None):
         import ttnn
 
-        if (
+        packed_batch = (
+            page_slots is not None
+            and mcs["users"] >= getattr(self, "batch_prep_users", TILE + 1)
+            and type(self.rope) is HfRope
+            and not getattr(self.rope, "fp32", False)
+            and self.layers
+            and all(
+                getattr(layer, "batch_attn_prep_k", None) is not None
+                for layer in self.layers.values()
+            )
+        )
+        if packed_batch or (
             mcs["users"] == 1
             and self.layers
             and isinstance(self.rope, HfRope)
@@ -1127,7 +1228,7 @@ class Qwen3:
 
         mcs = self.decode_configs(users)
         if rotary is None:
-            rotary = Qwen3._decode_rotary(self, idx, mcs)
+            rotary = Qwen3._decode_rotary(self, idx, mcs, page_slots=page_slots)
         cos, sin, *scale = rotary
         order = sorted(self.layers)
         if (
