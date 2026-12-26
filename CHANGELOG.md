@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-27)
 
 ### Added
 
@@ -10,6 +10,9 @@
   `load(..., max_users=N)`. Each user has a KV cache of its own; `prefill(tokens, slot=u)` fills it. With `--kernels` this
   needs a tensix-kernels checkout whose LM head takes several rows. Other model families refuse `max_users` above 1.
 - `python -m tensix_runner.batch_bench` measures it and compares its tokens with one user at a time.
+- From 2 users on, Qwen3 on one Blackhole chip prepares and joins its attention heads with two fused kernels, if the
+  tensix-kernels checkout has `attention/batch_prep.py` (v0.3.0). The tokens are the same. Qwen3-4B decodes 9% faster
+  with 2, 4 or 8 users, 7% with 16 and 5% with 32. `TENSIX_BATCH_QKV_PREP=0` turns it off.
 
 ### Fixed
 
