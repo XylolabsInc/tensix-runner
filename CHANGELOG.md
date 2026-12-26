@@ -6,6 +6,10 @@
 
 - `raon1`: Raon-1-nano (`raon1_nano`), on the stock TT-NN path, checked on ttsim only and not yet on a chip: four residual streams mixed per token around every branch, per-layer embeddings, delta attention with a separate write gate and a low-rank decay on `models/kda.py`'s recurrence, and latent attention without position encoding. The PCC reference is the export's own modeling code in float32. The code also covers Raon-1-mini (`raon1_mini`: SiTU gating, 128 routed experts, the reasoning-effort vector) in its `bfp4m-packed` export; an export without a `quant4.json` is refused. Trace, `--kernels`, multi-chip and speculative decoding are refused.
 - `kda`: prompts run 512 rows at a time, so the float32 scratch no longer grows with the prompt.
+- `decode_batch`: the next token for up to 32 separate conversations in one step, for Qwen3, Llama and Mistral on
+  `load(..., max_users=N)`. Each user has a KV cache of its own; `prefill(tokens, slot=u)` fills it. With `--kernels` this
+  needs a tensix-kernels checkout whose LM head takes several rows. Other model families refuse `max_users` above 1.
+- `python -m tensix_runner.batch_bench` measures it and compares its tokens with one user at a time.
 
 ### Fixed
 

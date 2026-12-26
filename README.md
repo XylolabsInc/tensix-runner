@@ -73,6 +73,18 @@ Batch 1, plain traced decode (MTP off) with [tensix-kernels](https://github.com/
 | [gemma-4-26B-A4B](https://huggingface.co/Xylolabs/gemma-4-26B-A4B-Tenstorrent-Tensix) | `bfp4-packed` | 1 | tensix-kernels, 180 W | 2,520 | 89.3 | 62.4 |
 | [gemma-4-31B](https://huggingface.co/Xylolabs/gemma-4-31B-Tenstorrent-Tensix) | `bfp8-packed` | 2 (TP2) | tensix-kernels, 180 W | 679 | 22.4 | 152.6 |
 
+### Several users at once
+
+`python -m tensix_runner.batch_bench FOLDER` decodes for up to 32 separate conversations in one step, for Qwen3, Llama and Mistral on one chip. Qwen3-4B (`bfp4-mlp-packed`) with tensix-kernels, traced decode, MTP off, 180 W limit, 512 tokens of context per user, host CPU Ryzen 9 9950X with boost off, measured with the power meter running:
+
+| Users | All users, tok/s | Each user, tok/s | Energy, J/token |
+|---:|---:|---:|---:|
+| 8 | 402 | 50 | 0.145 |
+| 16 | 625 | 39 | 0.089 |
+| 32 | 971 | 30 | 0.058 |
+
+Each run decodes 365 to 510 tokens per user. A token can differ from a single user's where two candidates score almost the same. In Python, `load(..., max_users=N)`, `prefill(tokens, slot=u)` and `decode_batch(tokens, positions, slots)` do the same.
+
 ### TT-NN ops vs `--kernels`
 
 The same runner on the same chips, once with TT-NN's own ops only and once

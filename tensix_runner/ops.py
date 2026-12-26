@@ -101,12 +101,15 @@ def split_qkv(qkv, heads, kv_heads, decode_memory=None):
     )
 
 
-def join_heads(attention, decode_heads=None):
+def join_heads(attention, decode_heads=None, *, sub_core_grids=None):
     """Restore the projected channel order after sequence attention or a sharded decode step."""
     import ttnn
 
     if decode_heads is not None:
-        return ttnn.experimental.nlp_concat_heads_decode(attention, num_heads=decode_heads)
+        kwargs = {"sub_core_grids": sub_core_grids} if sub_core_grids is not None else {}
+        return ttnn.experimental.nlp_concat_heads_decode(
+            attention, num_heads=decode_heads, **kwargs
+        )
     return ttnn.experimental.nlp_concat_heads(attention, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 

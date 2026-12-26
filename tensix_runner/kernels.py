@@ -22,6 +22,7 @@ from pathlib import Path
 from .device import worker_grid
 
 HEAD_ROWS = 8  # the head's rows a call (rows * k <= 64 per core, with k = 8)
+FAST_HEAD_MAX_ROWS = 32  # single-tile FastDeviceHead processes 1..32 rows in one weight read
 
 _STATE = {"dr": None, "path": None}
 
@@ -121,6 +122,20 @@ def disable():
 
 def enabled():
     return _STATE["dr"] is not None
+
+
+def require_batch_head():
+    """Check the optional head's multi-row API before allocating model tensors."""
+    message = (
+        "max_users > 1 requires tensix-kernels FastDeviceHead API v2 or newer "
+        "(multi-row LM head). Update the tensix-kernels checkout."
+    )
+    try:
+        from lm_head_topk.fast_head import FastDeviceHead
+    except ImportError as error:
+        raise RuntimeError(message) from error
+    if getattr(FastDeviceHead, "API_VERSION", 1) < 2:
+        raise RuntimeError(message)
 
 
 @cache
@@ -645,9 +660,11 @@ class Head:
 
 
 class FastHead:
-    """Single-dispatch BFP4/BFP8 top-k scan + exact BF16/FP32 rescore via lm_head_topk.fast_head."""
+    """Single-dispatch BFP4/BFP8 top-k scan + exact BF16/FP32 rescore via lm_head_topk.fast_head.
 
-    def __init__(self, device, w, table=None, fmt="bfp4", *, rescore=True):
+    Processes 1..32 rows in one DRAM weight pass (one lmhead_topk_op + one head_pick.pick)."""
+
+    def __init__(self, device, w, table=None, fmt="bfp4", *, rescore=True, batch=False):
         import torch
         import ttnn
         from lm_head_topk.fast_head import FastDeviceHead
@@ -658,11 +675,31 @@ class FastHead:
         self.vocab = vocab
         self.dim = dim
         self.fmt = fmt
+        self.batch = batch
         g = device.compute_with_storage_grid_size()
         dg = device.dram_grid_size()
+        workers = g.x * g.y
         banks = max(1, dg.x * dg.y)
-        cpb = min(6, max(2, (g.x * g.y) // banks))
-        kw = next(v for v in (2, 3, 4, 5, 6, 8, 9, 1) if (dim // 32) % v == 0)
+        ring, share = 2, 0.50
+        if batch:
+            from . import ops
+
+            try:
+                from common import device as dev_mod
+            except ImportError:
+                pass
+            else:
+                banks = dev_mod.resolve_banks(device, None, None)
+            # The pack has a multiple of six subblocks per bank.
+            cpb = next(v for v in (6, 3, 2, 1) if v * banks <= workers)
+            widths = (9, 8, 6, 5, 4, 3, 2, 1)
+            if ops._is_blackhole(device):
+                ring = 3 if dim <= 8192 else 2
+                share = 0.60
+        else:
+            cpb = min(6, max(2, workers // banks))
+            widths = (2, 3, 4, 5, 6, 8, 9, 1)
+        kw = next(v for v in widths if (dim // 32) % v == 0)
         bfp4_scan = rescore and os.environ.get("TENSIX_FAST_HEAD_BFP4_SCAN", "1") != "0"
         scan_dtype = ttnn.bfloat4_b if (bfp4_scan or fmt == "bfp4") else ttnn.bfloat8_b
         scan_fid = "lofi" if scan_dtype == ttnn.bfloat4_b else "hifi4"
@@ -676,8 +713,8 @@ class FastHead:
             rescore=rescore,
             cpb=cpb,
             kw=kw,
-            ring=2,
-            share=0.50,
+            ring=ring,
+            share=share,
             xrows=2,
             dtype=scan_dtype,
             fidelity=scan_fid,
@@ -685,10 +722,13 @@ class FastHead:
         self.n_chips = int(getattr(self.head, "n_chips", 1))
 
     def pick_device(self, h, rows=1):
-        if rows != 1:
-            raise ValueError(f"FastHead.pick_device supports rows=1 only, got {rows}")
-        self.head.logits_topk(h, 1)
-        return self.head.picks[1]
+        """Run single-dispatch multi-row top-k scan + exact rescore into the persistent pick tensor."""
+        if type(rows) is not int or not 1 <= rows <= FAST_HEAD_MAX_ROWS:
+            raise ValueError(
+                f"FastHead.pick_device supports 1..{FAST_HEAD_MAX_ROWS} rows, got {rows!r}"
+            )
+        self.head.logits_topk(h, rows)
+        return self.head.picks[rows]
 
     def read_pick(self, pick_t, rows=1):
         if hasattr(self.head, "read_pick"):
@@ -698,13 +738,17 @@ class FastHead:
         return [int(t) for t in head_pick.tokens(pick_t, rows)[0]]
 
     def __call__(self, h, rows):
-        if rows == 1:
-            return [int(t) for t in self.head(h, 1)]
+        if type(rows) is not int or rows < 1:
+            raise ValueError(f"FastHead requires rows >= 1, got {rows!r}")
+        step = FAST_HEAD_MAX_ROWS if self.batch else 1
+        if rows <= step:
+            return [int(t) for t in self.head(h, rows)]
         import ttnn
 
         out = []
-        for r in range(rows):
-            row = ttnn.slice(h, [0, 0, r, 0], [1, 1, r + 1, self.dim])
-            out.append(int(self.head(row, 1)[0]))
-            ttnn.deallocate(row)
+        for r0 in range(0, rows, step):
+            cnt = min(step, rows - r0)
+            chunk = ttnn.slice(h, [0, 0, r0, 0], [1, 1, r0 + cnt, self.dim])
+            out.extend(int(t) for t in self.head(chunk, cnt))
+            ttnn.deallocate(chunk)
         return out

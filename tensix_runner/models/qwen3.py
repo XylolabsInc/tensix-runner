@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-"""Qwen3 dense (Qwen3-0.6B to Qwen3-32B) on one chip.
+"""Qwen3 dense (Qwen3-0.6B to Qwen3-32B) on one chip (or 1xN TP mesh).
 
 Each decoder layer: RMSNorm, attention with grouped KV heads, a per-head RMSNorm on q and k
 (q_norm, k_norm) and HF-style RoPE, then RMSNorm and a SwiGLU MLP, each with its residual add.
 q, k and v are one matrix ([q | k | v] along the output, whole tiles: exact). The KV cache is paged
-(kv.PagedKV), bf16, one per layer.
+(kv.PagedKV), bf16, one per layer, sized for max_users (1..32) independent sequence slots.
 
 The Llama family skips q/k RMSNorm and uses Llama 3 RoPE scaling where the config declares it.
 Phi-4 Mini uses LongRoPE on the Llama path, with frequencies chosen once from the allocated
@@ -15,9 +15,10 @@ Ministral 3 uses YaRN and position-dependent query scaling on the Llama path.
 
 Hunyuan uses the shared decoder with fixed-alpha NTK RoPE and applies q/k RMSNorm after rotation.
 
-Prefill takes the prompt from position 0 in one pass (its length padded to a multiple of 32);
-decode takes one token at a position. Both run eagerly here; the embedding lookup, the RoPE rows,
-the head and its argmax run on the device, and only token ids and positions cross to it."""
+Prefill takes a prompt from position 0 in one pass into a KV slot (its length padded to a multiple
+of 32); decode() takes one token at a position, and decode_batch() packs 1..32 independent users
+into one single-tile (MT = 1) decode pass so every dense projection and FastHead reads weights once
+per step across all active users."""
 
 import math
 import os
@@ -124,11 +125,18 @@ class Qwen3Layer:
         self.kv = None
         self.attn_prep_k = None
         if not getattr(model, "_embedding_only", False):
-            self.kv = PagedKV(dev, self.local_kv_heads, c.head_dim, model.max_seq)
+            self.kv = PagedKV(
+                dev,
+                self.local_kv_heads,
+                c.head_dim,
+                model.max_seq,
+                max_users=getattr(model, "max_users", 1),
+            )
             if c.phi4:
                 self.kv.table()
             if (
                 type(self) is Qwen3Layer
+                and getattr(model, "max_users", 1) == 1
                 and kernels.enabled()
                 and not self._norm_after_rope
                 and self.window is None
@@ -239,16 +247,32 @@ class Qwen3Layer:
             **({"sliding_window_size": self.window} if self.window is not None else {}),
         )
 
-    def _prefill_attention(self, q, k, v):
-        """Save the prefill keys and values for the following decode steps."""
+    def _prefill_attention(self, q, k, v, *, slot=0):
+        """Save the prefill keys and values into `slot` for the following decode steps."""
         if self.kv is not None:
-            self.kv.fill(k, v)
+            if slot == 0:
+                self.kv.fill(k, v)
+            else:
+                self.kv.fill(k, v, slot=slot)
         return self._sdpa(q, k, v)
 
-    def _decode_attention(self, q, k, v, pos, users):
+    def _decode_attention(self, q, k, v, pos, users, *, page_slots=None):
         """Write the new rows before attending through each user's current position."""
         import ttnn
 
+        if page_slots is not None:
+            pt = self.kv.batch_table(page_slots)
+            self.kv.update(k, v, pos, users, page_table=pt, disjoint=True)
+            ttnn.deallocate(k)
+            ttnn.deallocate(v)
+            return self.kv.attend(
+                q,
+                pos,
+                self.model.cfg.attention_scale,
+                ops.compute_config("hifi4"),
+                users,
+                page_table=pt,
+            )
         self.kv.update(k, v, pos, users)
         ttnn.deallocate(k)
         ttnn.deallocate(v)
@@ -259,8 +283,8 @@ class Qwen3Layer:
     def _input_norm(self, x):
         return ops.rms_norm(x, self.attn_norm, self.model.cfg.eps)
 
-    def prefill(self, x, cos, sin, q_scale=None):
-        """x [1, 1, T, dim] from position 0; fills the KV cache's first T rows."""
+    def prefill(self, x, cos, sin, q_scale=None, *, slot=0):
+        """x [1, 1, T, dim] from position 0; fills `slot`'s KV cache rows 0..T-1."""
         import ttnn
 
         c = self.model.cfg
@@ -274,19 +298,39 @@ class Qwen3Layer:
         q, k = self._rotate_qk(q, k, cos, sin, False)
         if q_scale is not None:
             q = ttnn.multiply(q, q_scale)
-        a = self._prefill_attention(q, k, v)
+        if slot == 0:
+            a = self._prefill_attention(q, k, v)
+        else:
+            a = self._prefill_attention(q, k, v, slot=slot)
         for t in (q, k, v):
             ttnn.deallocate(t)
         o = ops.join_heads(a)
         ttnn.deallocate(a)
         return self._rest(x, o)
 
-    def decode(self, x, cos, sin, pos, mcs, q_scale=None, *, h_in=None, h_pre=None, next_norm=None):
-        """x [1, 1, 32, dim] (row 0 the token) at the position in pos (int32 [1] on the device)."""
+    def decode(
+        self,
+        x,
+        cos,
+        sin,
+        pos,
+        mcs,
+        q_scale=None,
+        *,
+        h_in=None,
+        h_pre=None,
+        next_norm=None,
+        page_slots=None,
+    ):
+        """x [1, 1, users, dim] (padded to [1, 1, 32, dim]) at positions `pos` (int32 [users]).
+
+        When page_slots is None, all users share slot 0 (single-user decode or speculative verify).
+        When page_slots is a tuple of `users` distinct KV slot indices, each user updates and
+        attends over its own disjoint page range in parallel."""
         import ttnn
 
         c = self.model.cfg
-        users = mcs["users"]  # one decode row, or a verify's T rows as T users
+        users = mcs["users"]  # one decode row, a verify's T rows, or B independent batch users
         if h_in is not None:
             qkv = self._project_qkv(h_in, decode=True)
         elif h_pre is not None:
@@ -294,16 +338,21 @@ class Qwen3Layer:
             ttnn.deallocate(h_pre)
         else:
             if (
-                users == 1
+                (users == 1 or page_slots is not None)
                 and isinstance(self.wqkv, kernels.Weight)
                 and (type(self) is Qwen3Layer or type(self).__dict__.get("_l1_input_norm", False))
             ):
-                h = ops.rows(ops.rms_norm(x, self.attn_norm, c.eps, ttnn.L1_MEMORY_CONFIG), 1)
+                h = ops.rows(ops.rms_norm(x, self.attn_norm, c.eps, ttnn.L1_MEMORY_CONFIG), users)
             else:
                 h = ops.rows(self._input_norm(x), users)
             qkv = self._project_qkv(h, decode=True)
             ttnn.deallocate(h)
-        if getattr(self, "attn_prep_k", None) is not None and users == 1 and q_scale is None:
+        if (
+            getattr(self, "attn_prep_k", None) is not None
+            and users == 1
+            and q_scale is None
+            and page_slots is None
+        ):
             l1 = ttnn.L1_MEMORY_CONFIG
             lh = getattr(self, "local_heads", c.heads)
             lkv = getattr(self, "local_kv_heads", c.kv_heads)
@@ -405,6 +454,9 @@ class Qwen3Layer:
             q = ttnn.to_memory_config(q, mc)
         if (
             users == 1
+            and page_slots is None
+            # Match the batch model's paged SDPA path when decoding a single slot.
+            and getattr(self.model, "max_users", 1) == 1
             and kernels.enabled()
             and type(self)._decode_attention is Qwen3Layer._decode_attention
             and type(self.kv) is PagedKV
@@ -447,12 +499,21 @@ class Qwen3Layer:
                 )
                 ttnn.deallocate(q_l1)
                 return self._rest(x, o, next_norm=next_norm)
-        a = self._decode_attention(q, k, v, pos, users)
+        if page_slots is not None:
+            a = self._decode_attention(q, k, v, pos, users, page_slots=page_slots)
+        else:
+            a = self._decode_attention(q, k, v, pos, users)
         ttnn.deallocate(q)
         a = ttnn.to_memory_config(a, mcs["sdpa_out"])
-        o = ops.join_heads(a, lh)
+        join_kwargs = mcs.get("join_kwargs", {}) if page_slots is not None else {}
+        o = ops.join_heads(a, lh, **join_kwargs)
         ttnn.deallocate(a)
-        o = ops.rows(ttnn.to_memory_config(o, ttnn.DRAM_MEMORY_CONFIG), users)
+        o_mc = (
+            ttnn.L1_MEMORY_CONFIG
+            if kernels.enabled() and page_slots is not None
+            else ttnn.DRAM_MEMORY_CONFIG
+        )
+        o = ops.rows(ttnn.to_memory_config(o, o_mc), users)
         return self._rest(x, o, next_norm=next_norm)
 
     def _rest(self, x, o, *, next_norm=None):
@@ -471,8 +532,10 @@ class Qwen3Layer:
             and isinstance(self.wo, kernels.Weight)
             and x.dtype == ttnn.bfloat16
         )
+        # A packed single-user residual has TILE physical rows. The attention row stays logical.
         if (
             fuse_res
+            and (n == 1 or (n == TILE and o.shape[-2] == 1))
             and next_norm is not None
             and x.memory_config().buffer_type == ttnn.BufferType.L1
         ):
@@ -765,6 +828,7 @@ def head_for(model, ex, device):
     if not kernels.enabled():
         return ops.matrix(device, w, ex.head_format, kernel=False), None
     n_chips = chips(device)
+    batch = {"batch": True} if getattr(model, "max_users", 1) > 1 else {}
     if n_chips > 1:
         if (
             os.environ.get("TENSIX_MESH_FAST_HEAD", "1") != "0"
@@ -772,7 +836,7 @@ def head_for(model, ex, device):
             and w.shape[-1] % TILE == 0
         ):
             try:
-                return None, kernels.FastHead(device, w, None, fmt=ex.head_format)
+                return None, kernels.FastHead(device, w, None, fmt=ex.head_format, **batch)
             except (ImportError, ValueError, RuntimeError):
                 pass
         return ops.matrix(device, w, ex.head_format), None
@@ -780,7 +844,7 @@ def head_for(model, ex, device):
     table = model.embedding if tied else None
     if w.shape[-1] % TILE == 0:
         try:
-            return None, kernels.FastHead(device, w, table, fmt=ex.head_format)
+            return None, kernels.FastHead(device, w, table, fmt=ex.head_format, **batch)
         except (ImportError, ValueError, RuntimeError):
             pass
     return None, kernels.Head(device, w, table)
@@ -793,7 +857,8 @@ def head_logits(model, h):
 
 class Qwen3:
     """The model on one chip. layers: the decoder layers to load (default all); the embedding, the
-    final norm and the head load with head=True. Embedding-only prefill needs no head or KV cache."""
+    final norm and the head load with head=True. Embedding-only prefill needs no head or KV cache.
+    max_users (1..32): independent KV cache slots allocated for single-tile multi-user decode."""
 
     _layer_type = Qwen3Layer
     _dense_l1_decode = True
@@ -812,7 +877,11 @@ class Qwen3:
         *,
         llama=False,
         embedding_only=False,
+        max_users=1,
     ):
+        if type(max_users) is not int or not 1 <= max_users <= TILE:
+            raise ValueError(f"max_users {max_users!r} must be an integer in 1..{TILE}")
+        self.max_users = max_users
         self._embedding_only = embedding_only
         c = Config(export.text_config, llama=llama)
         if llama:
@@ -821,6 +890,13 @@ class Qwen3:
                 raise NotImplementedError("the fused q/k/v output widths must be tile aligned")
         else:
             assert max_seq % TILE == 0
+        if max_users > 1:
+            if type(self) is not Qwen3:
+                raise NotImplementedError(f"{type(self).__name__} does not support max_users > 1")
+            if c.phi4:
+                raise NotImplementedError("Phi-4 DRAM preflight does not support max_users > 1")
+            if head and not embedding_only and kernels.enabled():
+                kernels.require_batch_head()
         if c.phi4:
             layers = range(c.layers) if layers is None else tuple(dict.fromkeys(layers))
             self._memory = LlamaMemory.for_load(device, export, c, max_seq, layers, head)
@@ -836,6 +912,10 @@ class Qwen3:
         self.export, self.device, self.max_seq = export, device, max_seq
         self.n_chips = _chips(device)
         self.trace, self._trace = trace, None
+        self._batch_trace = None
+        self._batch_trace_key = None
+        self._batch_trace_in = None
+        self._batch_trace_out = None
         self.cfg = config
         self.rope = self._load_rope(inv)
         ids = range(config.layers) if layers is None else layers
@@ -885,9 +965,9 @@ class Qwen3:
         return ops.rms_norm(x, self.final_norm, self.cfg.eps)
 
     def decode_configs(self, users=1):
-        """The decode heads' height-sharded layouts for `users` rows (one decode row, or a
-        verify's T rows as T users): one core each, as tt-transformers sets them. Made once per
-        user count."""
+        """The decode heads' height-sharded layouts for `users` rows (one decode row, a verify's
+        T rows, or B independent batch users): one core each, as tt-transformers sets them. Made
+        once per user count."""
         import ttnn
 
         if users in self._mcs:
@@ -913,9 +993,17 @@ class Qwen3:
             "rope": heads,
             "users": users,
         }
+        if users > 1 and getattr(self, "max_users", 1) > 1:
+            workers = worker_grid(self.device)
+            if users > workers.x and users % workers.x:
+                # A partial last grid row adds a second input range. TT-NN then needs
+                # an explicit core pool for the output, which shards over heads.
+                self._mcs[users]["join_kwargs"] = {
+                    "sub_core_grids": ops.user_grid(self.device, workers.x * workers.y)
+                }
         return self._mcs[users]
 
-    # the device side of one token or one prompt -------------------------------------------------
+    # the device side of one token, one batch, or one prompt -------------------------------------
 
     def ids(self, tokens, device=True):
         """Tile-padded uint32 token ids [1, n], on the device or on the host for a trace."""
@@ -934,7 +1022,7 @@ class Qwen3:
     def embed(self, ids, rows=None, *, multiplier=1.0, mc=None):
         """Gather and scale [1, 1, n, dim] embedding rows on the device.
 
-        With rows=1 (decode), reshape to one logical row in its tile of 32.
+        With rows=B (decode / batch decode), reshape to B logical rows in one tile of 32.
         """
         import ttnn
 
@@ -963,10 +1051,40 @@ class Qwen3:
         )
         return cur, idx
 
-    def prefill_layers(self, x):
+    def positions(self, pos_list, device=True):
+        """Batched decode positions for 1..32 users as int32 [B] (KV positions) and uint32 [1, B]
+        (RoPE indices), on the device or (device=False) on the host."""
+        import ttnn
+
+        n = len(pos_list)
+        if not 1 <= n <= TILE:
+            raise ValueError(f"positions requires 1..{TILE} entries, got {n}")
+        for p in pos_list:
+            if type(p) is not int or not 0 <= p < self.max_seq:
+                raise ValueError(f"position {p!r} is outside 0..{self.max_seq - 1}")
+        dev = self.device if device else None
+        p_t = torch.tensor(pos_list, dtype=torch.int32)
+        cur = ttnn.from_torch(p_t, dtype=ttnn.int32, device=dev)
+        delta = getattr(self, "delta", 0)
+        idx_t = (p_t + delta) if delta else p_t
+        idx = ttnn.from_torch(
+            idx_t.reshape(1, n), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev
+        )
+        return cur, idx
+
+    def _check_slot(self, slot):
+        max_u = getattr(self, "max_users", 1)
+        if type(slot) is not int or not 0 <= slot < max_u:
+            raise ValueError(f"slot {slot!r} is outside 0..{max_u - 1}")
+
+    def prefill_layers(self, x, *, slot=0):
+        self._check_slot(slot)
         rotary = self._prefill_position(x.shape[-2])
         for i in sorted(self.layers):
-            x = self.layers[i].prefill(x, *rotary)
+            if slot == 0:
+                x = self.layers[i].prefill(x, *rotary)
+            else:
+                x = self.layers[i].prefill(x, *rotary, slot=slot)
         return x
 
     @planned_decode
@@ -1004,7 +1122,7 @@ class Qwen3:
             return cos, sin
         return self._decode_position(idx, mcs["rope"])
 
-    def _decode_layers(self, x, cur, idx, users=1, *, rotary=None):
+    def _decode_layers(self, x, cur, idx, users=1, *, rotary=None, page_slots=None):
         from ..device import chips
 
         mcs = self.decode_configs(users)
@@ -1014,6 +1132,7 @@ class Qwen3:
         order = sorted(self.layers)
         if (
             users == 1
+            and getattr(self, "max_users", 1) == 1
             and chips(self.device) == 4
             and not scale
             and order
@@ -1027,14 +1146,20 @@ class Qwen3:
             h_pre = None
             for idx_k, i in enumerate(order):
                 nxt = self.layers[order[idx_k + 1]].attn_norm if idx_k + 1 < len(order) else None
-                res = self.layers[i].decode(x, cos, sin, cur, mcs, h_pre=h_pre, next_norm=nxt)
+                kw = {"h_pre": h_pre, "next_norm": nxt}
+                if page_slots is not None:
+                    kw["page_slots"] = page_slots
+                res = self.layers[i].decode(x, cos, sin, cur, mcs, **kw)
                 if nxt is not None:
                     x, h_pre = res
                 else:
                     x, h_pre = res, None
             return x
         for i in order:
-            x = self.layers[i].decode(x, cos, sin, cur, mcs, *scale)
+            if page_slots is not None:
+                x = self.layers[i].decode(x, cos, sin, cur, mcs, *scale, page_slots=page_slots)
+            else:
+                x = self.layers[i].decode(x, cos, sin, cur, mcs, *scale)
         return x
 
     def _prefill_position(self, n):
@@ -1135,6 +1260,29 @@ class Qwen3:
         ttnn.deallocate(top)
         return out
 
+    def _topn(self, x, rows):
+        """Select one token per independently decoded row."""
+        import ttnn
+
+        if rows == 1:
+            return self._top1(x)
+        h = self._norm_final(x)
+        try:
+            if self.khead is not None and hasattr(self.khead, "pick_device"):
+                return self.khead.pick_device(h, rows)
+            return self._head_top1(h)
+        finally:
+            ttnn.deallocate(h)
+
+    def _read_topn(self, top, rows):
+        import ttnn
+
+        if rows == 1:
+            return [self._read_top1(top)]
+        if self.khead is not None and hasattr(self.khead, "read_pick"):
+            return self.khead.read_pick(top, rows)
+        return ttnn.to_torch(top).reshape(-1)[:rows].tolist()
+
     def greedy(self, x, rows):
         """The greedy ids of x's first rows: the final norm, then greedy_normed."""
         import ttnn
@@ -1220,19 +1368,34 @@ class Qwen3:
         x = self._decode_layers(self.embed(ids, rows=1), cur, idx)
         return self._top1(x)
 
+    @planned_decode
+    def _decode_batch_step(self, ids, cur, idx, users, slots):
+        """One single-tile multi-user decode step from device inputs to device argmax/pick output."""
+        import ttnn
+
+        x = self._decode_layers(self.embed(ids, rows=users), cur, idx, users, page_slots=slots)
+        try:
+            return self._topn(x, users)
+        finally:
+            ttnn.deallocate(x)
+
     def check_context(self, positions):
         """Check the prompt and decode positions against the allocated DRAM context."""
         if self._memory is not None:
             self._memory.check_context(positions)
 
-    def prefill(self, tokens):
-        """The prompt's KV rows and the greedy token after it."""
+    def prefill(self, tokens, *, slot=0):
+        """Prefill `tokens` into KV cache `slot` (default 0) and return the greedy next token."""
         import ttnn
 
+        self._check_slot(slot)
         if self._memory is not None:
             self._memory.check_prefill(self.device, len(tokens))
         self.release_trace()  # the prefill allocates: a live decode trace could overwrite it
-        x = self.prefill_layers(self.embed(self.ids(tokens)))
+        if slot == 0:
+            x = self.prefill_layers(self.embed(self.ids(tokens)))
+        else:
+            x = self.prefill_layers(self.embed(self.ids(tokens)), slot=slot)
         last = len(tokens) - 1
         # a slice of the whole tensor may be the tensor itself: x is freed only after the head
         row = ttnn.slice(x, [0, 0, last, 0], [1, 1, last + 1, self.cfg.dim])
@@ -1276,6 +1439,8 @@ class Qwen3:
 
         if self.trace:
             return self.decode_traced(token, pos)
+        if getattr(self, "_batch_trace", None) is not None:
+            self.release_trace()
         if self.khead is not None and not hasattr(self.khead, "pick_device"):
             x = self._decode_layers(self.embed(self.ids([token]), rows=1), *self.position(pos))
             out = self.greedy(x, 1)[0]
@@ -1287,6 +1452,125 @@ class Qwen3:
             for t_d in top if isinstance(top, tuple) else (top,):
                 ttnn.deallocate(t_d)
         return out
+
+    def _validate_batch_args(self, tokens, positions, slots):
+        b = len(tokens)
+        max_u = getattr(self, "max_users", 1)
+        row_cap = (
+            kernels.HEAD_ROWS if isinstance(getattr(self, "khead", None), kernels.Head) else TILE
+        )
+        limit = min(row_cap, max_u)
+        if b < 1 or b > limit:
+            raise ValueError(f"decode_batch requires 1..{limit} users, got {b}")
+        if len(positions) != b:
+            raise ValueError(
+                f"tokens ({b}) and positions ({len(positions)}) must have equal length"
+            )
+        slot_tuple = tuple(range(b)) if slots is None else tuple(slots)
+        if len(slot_tuple) != b:
+            raise ValueError(f"slots ({len(slot_tuple)}) must match batch size {b}")
+        for s in slot_tuple:
+            self._check_slot(s)
+        if len(set(slot_tuple)) != b:
+            raise ValueError(f"decode_batch slots must be distinct, got {slot_tuple!r}")
+        for p in positions:
+            if type(p) is not int or not 0 <= p < self.max_seq:
+                raise ValueError(f"position {p!r} is outside 0..{self.max_seq - 1}")
+        return b, slot_tuple
+
+    def _read_eager_batch(self, top, rows):
+        import ttnn
+
+        try:
+            return self._read_topn(top, rows)
+        finally:
+            if self.khead is None:
+                for t in top if isinstance(top, tuple) else (top,):
+                    ttnn.deallocate(t)
+
+    @planned_decode
+    def decode_batch(self, tokens, positions, slots=None):
+        """One single-tile (MT = 1) greedy decode step for 1..32 independent users in parallel.
+
+        Each user u reads/writes its own disjoint KV cache slot `slots[u]` at `positions[u]`,
+        sharing one DRAM weight read across every dense projection and FastHead."""
+        import ttnn
+
+        b, slot_tuple = self._validate_batch_args(tokens, positions, slots)
+        if b == 1 and slot_tuple == (0,):
+            return [self.decode(tokens[0], positions[0])]
+        if self.trace:
+            return self.decode_batch_traced(tokens, positions, slot_tuple)
+        if self._trace is not None or self._batch_trace is not None:
+            self.release_trace()
+        ids = cur = idx = None
+        try:
+            ids = self.ids(tokens)
+            cur, idx = self.positions(positions)
+            if self.khead is not None and not hasattr(self.khead, "pick_device"):
+                x = self._decode_layers(self.embed(ids, rows=b), cur, idx, b, page_slots=slot_tuple)
+                try:
+                    return self.greedy(x, b)
+                finally:
+                    ttnn.deallocate(x)
+            return self._read_eager_batch(self._decode_batch_step(ids, cur, idx, b, slot_tuple), b)
+        finally:
+            for t in (ids, cur, idx):
+                if t is not None:
+                    ttnn.deallocate(t)
+
+    @planned_decode
+    def decode_batch_traced(self, tokens, positions, slots=None):
+        """decode_batch() replayed from a trace keyed by (batch_size, slots).
+
+        Captures one trace at a time (releasing any live single-user or different-shape batch trace
+        first so capture allocations cannot alias an active trace's addresses)."""
+        import ttnn
+
+        b, slot_tuple = self._validate_batch_args(tokens, positions, slots)
+        if b == 1 and slot_tuple == (0,):
+            return [self.decode_traced(tokens[0], positions[0])]
+        if self.khead is not None and not hasattr(self.khead, "pick_device"):
+            raise NotImplementedError("--trace with --kernels: this head does not support trace")
+        key = (b, slot_tuple)
+        if getattr(self, "_batch_trace", None) is None or self._batch_trace_key != key:
+            self.release_trace()
+            host = (self.ids(tokens, device=False), *self.positions(positions, device=False))
+            self._batch_trace_in = []
+            try:
+                for h in host:
+                    self._batch_trace_in.append(ttnn.to_device(h, self.device))
+                out = self._read_eager_batch(
+                    self._decode_batch_step(*self._batch_trace_in, b, slot_tuple), b
+                )
+                tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                self._batch_trace = tid
+                try:
+                    self._batch_trace_out = self._decode_batch_step(
+                        *self._batch_trace_in, b, slot_tuple
+                    )
+                except BaseException as error:
+                    try:
+                        ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                    except BaseException as cleanup:  # noqa: BLE001
+                        error.add_note(f"Ending batch trace capture also failed: {cleanup!r}")
+                    raise
+                else:
+                    ttnn.end_trace_capture(self.device, tid, cq_id=0)
+            except BaseException as error:
+                try:
+                    self.release_trace()
+                except BaseException as cleanup:  # noqa: BLE001
+                    error.add_note(f"Batch trace cleanup also failed: {cleanup!r}")
+                raise
+            self._batch_trace_key = key
+            return out
+
+        host = (self.ids(tokens, device=False), *self.positions(positions, device=False))
+        for h, d in zip(host, self._batch_trace_in):
+            ttnn.copy_host_to_device_tensor(h, d)
+        ttnn.execute_trace(self.device, self._batch_trace, cq_id=0, blocking=False)
+        return self._read_topn(self._batch_trace_out, b)
 
     @planned_decode
     def decode_traced(self, token, pos):
@@ -1300,6 +1584,8 @@ class Qwen3:
         if self.khead is not None and not hasattr(self.khead, "pick_device"):
             raise NotImplementedError("--trace with --kernels: this head does not support trace")
         if self._trace is None:
+            if getattr(self, "_batch_trace", None) is not None:
+                self.release_trace()
             host = (self.ids([token], device=False), *self.position(pos, device=False))
             self._trace_in = [ttnn.to_device(h, self.device) for h in host]
             self._trace_aa = None
@@ -1486,10 +1772,9 @@ class Qwen3:
         are written over later)."""
 
     def release_trace(self):
-        """Drop the decode trace and its persistent inputs; the next traced decode() captures again.
-        A trace keeps the device addresses of the buffers its capture allocated even after they are
-        freed, so a buffer allocated while the trace is live (a prefill's) can be overwritten by the
-        next replay: prefill() releases the trace first."""
+        """Drop any live single-user or batch decode trace and its persistent inputs; the next
+        traced decode captures again. A trace keeps the device addresses of the buffers its capture
+        allocated even after they are freed, so prefill() releases any live trace first."""
         import ttnn
 
         if getattr(self, "_trace", None) is not None:
@@ -1508,3 +1793,28 @@ class Qwen3:
                 ttnn.deallocate(t)
                 setattr(self, attr, None)
         self._trace_in = self._trace_out = self._trace_aa = self._trace_next = None
+
+        tid = getattr(self, "_batch_trace", None)
+        tensors = getattr(self, "_batch_trace_in", None) or ()
+        out = getattr(self, "_batch_trace_out", None)
+        self._batch_trace = self._batch_trace_key = None
+        self._batch_trace_in = self._batch_trace_out = None
+        if out is not None and getattr(self, "khead", None) is None:
+            tensors = (*tensors, *(out if isinstance(out, tuple) else (out,)))
+
+        first_error = None
+        if tid is not None:
+            try:
+                ttnn.release_trace(self.device, tid)
+            except BaseException as error:  # noqa: BLE001
+                first_error = error
+        for tensor in tensors:
+            try:
+                ttnn.deallocate(tensor)
+            except BaseException as error:  # noqa: BLE001
+                if first_error is None:
+                    first_error = error
+                else:
+                    first_error.add_note(f"Batch trace tensor deallocation also failed: {error!r}")
+        if first_error is not None:
+            raise first_error

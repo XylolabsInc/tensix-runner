@@ -159,6 +159,18 @@ def min_trace_mb(export):
     return 0
 
 
+def check_batch_support(export):
+    """Reject exports without independent KV slots and batched decode."""
+    mt = export.model_type
+    if mt not in ("qwen3", "llama", "mistral"):
+        raise NotImplementedError(f"{mt} does not support max_users > 1")
+    if mt in ("llama", "mistral"):
+        from .qwen3 import Config
+
+        if Config(export.text_config, llama=True).phi4:
+            raise NotImplementedError("Phi-4 DRAM preflight does not support max_users > 1")
+
+
 def load(export, device, **kw):
     """The model for an export's model_type."""
     mt = export.model_type
@@ -166,6 +178,9 @@ def load(export, device, **kw):
         raise NotImplementedError("the mistral3 wrapper requires a standalone ministral3 export")
     if mt not in FAMILIES:
         raise NotImplementedError(f"model_type {mt!r}: not supported yet ({sorted(FAMILIES)})")
+    max_users = kw.get("max_users", 1)
+    if type(max_users) is int and max_users > 1:
+        check_batch_support(export)
     family = FAMILIES[mt]
     if family == "lfm3":
         from .lfm3 import Lfm3
