@@ -175,6 +175,13 @@ def chat_template(export):
     return t
 
 
+def special_token_text(token):
+    """Read either representation of a special token in tokenizer metadata."""
+    if isinstance(token, dict):
+        token = token.get("content")
+    return token if isinstance(token, str) else ""
+
+
 def chat_prompt(export, messages, thinking=False):
     """The text the chat template makes of messages, ending with the assistant's turn."""
     if getattr(export, "model_type", None) == "paddleocr_vl":  # its template walks a list of parts
@@ -189,8 +196,8 @@ def chat_prompt(export, messages, thinking=False):
         chat_template(export),
         messages,
         thinking=thinking,
-        bos_token=cfg.get("bos_token") or "",
-        eos_token=cfg.get("eos_token") or "",
+        bos_token=special_token_text(cfg.get("bos_token")),
+        eos_token=special_token_text(cfg.get("eos_token")),
         thinking_key="reasoning" if getattr(export, "model_type", None) == "gigachat4" else None,
     )
 
@@ -247,7 +254,8 @@ def template_bos(export, tok):
     base model) gets BOS when its tokenizer's post-processor adds it, as transformers' encode does."""
     if getattr(export, "model_type", None) == "glm4_moe_lite":
         return [tok.token_to_id(token) for token in ("[gMASK]", "<sop>")]
-    bos = json.loads((Path(export.root) / "tokenizer_config.json").read_text()).get("bos_token")
+    config = json.loads((Path(export.root) / "tokenizer_config.json").read_text())
+    bos = special_token_text(config.get("bos_token"))
     if not bos or tok.token_to_id(bos) is None:
         return []
     bos_id = tok.token_to_id(bos)
@@ -277,8 +285,8 @@ def stop_ids(export, tok=None):
     stop = set() if ids is None else set(ids) if isinstance(ids, list) else {ids}
     if tok is not None:
         f = Path(export.root) / "tokenizer_config.json"
-        eos = json.loads(f.read_text()).get("eos_token") if f.exists() else None
-        eos = tok.token_to_id(eos) if isinstance(eos, str) else None
+        eos = special_token_text(json.loads(f.read_text()).get("eos_token")) if f.exists() else ""
+        eos = tok.token_to_id(eos) if eos else None
         if eos is not None:
             stop.add(eos)
     return stop
