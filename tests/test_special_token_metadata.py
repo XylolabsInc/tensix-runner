@@ -3,7 +3,8 @@
 
 from types import SimpleNamespace
 
-from tokenizers import Tokenizer as HfTokenizer, models
+from tokenizers import Tokenizer as HfTokenizer
+from tokenizers import models
 
 from tensix_runner.generate import chat_prompt, stop_ids, template_bos, tokenizer
 

@@ -28,7 +28,7 @@ import json
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, ClassVar, Literal, Protocol, TypeAlias, runtime_checkable
+from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 
 # PUBLIC API (stable).
 #
@@ -88,14 +88,12 @@ class TokenizerProtocol(Protocol):
     (`tokenization_qwen4.Qwen4Tokenizer` satisfies this.)
     """
 
-    def tokenize_segment(
-        self, text: str, *, allow_special: bool = False
-    ) -> list[int]: ...
+    def tokenize_segment(self, text: str, *, allow_special: bool = False) -> list[int]: ...
 
     def decode(self, token_ids: int | list[int], **kwargs) -> str: ...
 
 
-ReasoningEffortType: TypeAlias = (
+type ReasoningEffortType = (
     Literal["xhigh", "high", "low", "off"] | None
 )  # allowd reasoning effort values
 
@@ -183,10 +181,7 @@ class Qwen4ChatEncoder:
                 f"unsupported enable_thinking value: {enable_thinking!r}, expected True, False, or None"
             )
 
-        if (
-            reasoning_effort is not None
-            and reasoning_effort not in cls.SUPPORTED_REASONING_EFFORTS
-        ):
+        if reasoning_effort is not None and reasoning_effort not in cls.SUPPORTED_REASONING_EFFORTS:
             raise ValueError(
                 f"unsupported reasoning_effort value: {reasoning_effort!r}, expected one of {cls.SUPPORTED_REASONING_EFFORTS}"
             )
@@ -195,9 +190,7 @@ class Qwen4ChatEncoder:
             (enable_thinking, reasoning_effort), None
         )
         if effective_reasoning_effort is None:
-            raise ValueError(
-                f"conflict thinking settings: {enable_thinking=} {reasoning_effort=} "
-            )
+            raise ValueError(f"conflict thinking settings: {enable_thinking=} {reasoning_effort=} ")
         return effective_reasoning_effort
 
     def normalize_messages(
@@ -241,11 +234,7 @@ class Qwen4ChatEncoder:
             # A tool or system message does not begin a new user task. With no user turn,
             # retain all reasoning rather than guessing a history boundary.
             last_user = next(
-                (
-                    i
-                    for i in range(len(msgs) - 1, -1, -1)
-                    if msgs[i].get("role") == "user"
-                ),
+                (i for i in range(len(msgs) - 1, -1, -1) if msgs[i].get("role") == "user"),
                 -1,
             )
             for i, m in enumerate(msgs):
@@ -268,9 +257,7 @@ class Qwen4ChatEncoder:
     ) -> list[EncodeSegment]:
         """Build the segment list for a whole conversation."""
 
-        reasoning_effort = self.normalize_thinking_controls(
-            enable_thinking, reasoning_effort
-        )
+        reasoning_effort = self.normalize_thinking_controls(enable_thinking, reasoning_effort)
         msgs = self.normalize_messages(messages, preserve_thinking=preserve_thinking)
 
         segs: list[EncodeSegment] = []
@@ -332,9 +319,7 @@ class Qwen4ChatEncoder:
             ids.extend(self.tok.tokenize_segment(s.text, allow_special=s.allow_special))
         return ids
 
-    def to_tokens_and_labels(
-        self, segments: list[EncodeSegment]
-    ) -> tuple[list[int], list[int]]:
+    def to_tokens_and_labels(self, segments: list[EncodeSegment]) -> tuple[list[int], list[int]]:
         """segments -> (token ids, label token ids) with IGNORE_INDEX on non-trainable tokens"""
         ids: list[int] = []
         labels: list[int] = []
@@ -348,9 +333,7 @@ class Qwen4ChatEncoder:
         """messages -> token ids"""
         return self.to_tokens(self.encode(messages, tools, **kw))
 
-    def render_tokens_and_labels(
-        self, messages, tools=None, **kw
-    ) -> tuple[list[int], list[int]]:
+    def render_tokens_and_labels(self, messages, tools=None, **kw) -> tuple[list[int], list[int]]:
         """messages -> (token ids, label token ids) with IGNORE_INDEX on non-trainable tokens"""
         return self.to_tokens_and_labels(self.encode(messages, tools, **kw))
 
@@ -358,17 +341,13 @@ class Qwen4ChatEncoder:
         """scaffolding (special tokens recognized)."""
         if not text:
             return
-        segs.append(
-            EncodeSegment(text, allow_special=True, trainable=trainable, tag=tag)
-        )
+        segs.append(EncodeSegment(text, allow_special=True, trainable=trainable, tag=tag))
 
     def _dt(self, segs, text, tag, trainable=False):
         """data (special tokens NOT recognized -> anti-injection)."""
         if not text:
             return
-        segs.append(
-            EncodeSegment(text, allow_special=False, trainable=trainable, tag=tag)
-        )
+        segs.append(EncodeSegment(text, allow_special=False, trainable=trainable, tag=tag))
 
     def _render_system(self, segs, m, tools_norm):
         self._sp(segs, f"{IM_START}system\n", "sys/role")
@@ -442,7 +421,9 @@ class Qwen4ChatEncoder:
             trainable=True,
         )
         self._sp(
-            segs, THINK_C, "asst/think",
+            segs,
+            THINK_C,
+            "asst/think",
             trainable=not (thinking_off and not reasoning_text),
         )
 
@@ -505,11 +486,7 @@ class Qwen4ChatEncoder:
             if key in index:
                 continue
             function = tool_call.get("function")
-            name = (
-                function.get("name")
-                if isinstance(function, dict)
-                else tool_call.get("name")
-            )
+            name = function.get("name") if isinstance(function, dict) else tool_call.get("name")
             index[key] = (position, name)
         return index
 
@@ -600,9 +577,7 @@ class Qwen4ChatEncoder:
                     pairs.extend(item.items())
                 else:
                     if self.strict_arguments:
-                        raise ValueError(
-                            f"list argument element must be dict, got {item!r}"
-                        )
+                        raise ValueError(f"list argument element must be dict, got {item!r}")
             return pairs
         if self.strict_arguments:
             raise ValueError(f"unsupported arguments type: {type(arguments)}")
@@ -704,17 +679,11 @@ class Qwen4ChatEncoder:
                 if ptype == "text":
                     self._dt(segs, part.get("text", ""), tag, trainable=trainable)
                 elif ptype in ("image", "image_url"):
-                    self._sp(
-                        segs, f"{VISION_START}{IMAGE_PAD}{VISION_END}", f"{tag}/image"
-                    )
+                    self._sp(segs, f"{VISION_START}{IMAGE_PAD}{VISION_END}", f"{tag}/image")
                 elif ptype in ("video", "video_url"):
-                    self._sp(
-                        segs, f"{VISION_START}{VIDEO_PAD}{VISION_END}", f"{tag}/video"
-                    )
+                    self._sp(segs, f"{VISION_START}{VIDEO_PAD}{VISION_END}", f"{tag}/video")
                 elif ptype in ("audio", "audio_url"):
-                    self._sp(
-                        segs, f"{AUDIO_START}{AUDIO_PAD}{AUDIO_END}", f"{tag}/audio"
-                    )
+                    self._sp(segs, f"{AUDIO_START}{AUDIO_PAD}{AUDIO_END}", f"{tag}/audio")
                 else:  # unknown part -> stringify defensively as data
                     raise ValueError(f"unsupported content part type: {ptype!r}")
             return
@@ -744,9 +713,7 @@ def _parse_parameters(body: str) -> dict:
     return args
 
 
-def parse_assistant_response_ids(
-    token_ids: Iterable[int], tokenizer: TokenizerProtocol
-) -> dict:
+def parse_assistant_response_ids(token_ids: Iterable[int], tokenizer: TokenizerProtocol) -> dict:
     """Parse original body IDs, including think prefill, without a ChatML header.
 
     Boundaries are control token IDs; incomplete think/tool blocks raise ValueError.
@@ -773,9 +740,7 @@ def parse_assistant_response_ids(
         try:
             return ids.index(controls[tag], start)
         except ValueError:
-            raise ValueError(
-                f"incomplete assistant block: missing {tag} control ID"
-            ) from None
+            raise ValueError(f"incomplete assistant block: missing {tag} control ID") from None
 
     reasoning = None
     start = 0
@@ -784,9 +749,7 @@ def parse_assistant_response_ids(
         reasoning = decode(1, close)
         start = close + 1
 
-    first = next(
-        (i for i in range(start, len(ids)) if ids[i] == controls[TOOL_CALL_O]), len(ids)
-    )
+    first = next((i for i in range(start, len(ids)) if ids[i] == controls[TOOL_CALL_O]), len(ids))
     prefix = decode(start, first)
     result = {
         "reasoning_content": reasoning,
@@ -800,9 +763,7 @@ def parse_assistant_response_ids(
     while pos < len(ids):
         close = close_after(TOOL_CALL_C, pos + 1)
         # IDs delimit the call; the inner function/parameter markup is XML-ish.
-        match = _TOOLCALL_RE.fullmatch(
-            TOOL_CALL_O + decode(pos + 1, close) + TOOL_CALL_C
-        )
+        match = _TOOLCALL_RE.fullmatch(TOOL_CALL_O + decode(pos + 1, close) + TOOL_CALL_C)
         if match is None:
             raise ValueError("invalid tool-call function/parameter markup")
         result["tool_calls"].append(
