@@ -20,7 +20,7 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
-from safetensors import safe_open
+from ..host_memory import safe_open
 from safetensors.torch import save_file
 
 from ..export import FORMATS, Export, ExportError

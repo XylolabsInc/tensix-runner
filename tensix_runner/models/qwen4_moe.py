@@ -2314,7 +2314,7 @@ class PleLayer:
                 dtype=torch.int32,
             ).reshape(-1, PLE_PAGE_WORDS)
             pages = ttnn.as_tensor(
-                raw.contiguous(),
+                raw.clone(),
                 dtype=ttnn.uint32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=dev,
@@ -2335,7 +2335,7 @@ class PleLayer:
                     cache_bin, shared=False, size=expected_bytes // 4, dtype=torch.int32
                 ).reshape(-1, PLE_PAGE_WORDS)
                 pages = ttnn.as_tensor(
-                    raw.contiguous(),
+                    raw.clone(),
                     dtype=ttnn.uint32,
                     layout=ttnn.ROW_MAJOR_LAYOUT,
                     device=dev,
