@@ -131,12 +131,14 @@ def _error(kind, message, request_id=None, *, param=None, reason=None):
 
 def _exception_reply(kind, exc, request_id=None):
     message = str(exc) or type(exc).__name__
-    if (
-        isinstance(exc, MemoryError)
-        or (isinstance(exc, OSError) and exc.errno == errno.ENOMEM)
-        or (isinstance(exc, RuntimeError) and "out of memory" in message.casefold())
-    ):
-        kind = "oom"
+    cause = exc.__cause__ if isinstance(exc, tp4_dense.DenseDecodeError) else None
+    for error in (exc, cause):
+        if (
+            isinstance(error, MemoryError)
+            or (isinstance(error, OSError) and error.errno == errno.ENOMEM)
+            or (isinstance(error, RuntimeError) and "out of memory" in str(error).casefold())
+        ):
+            return _error("oom", message, request_id)
     return _error(kind, message, request_id)
 
 
@@ -953,9 +955,12 @@ class _Worker:
             cpu_start = _cpu_seconds()
             t0 = time.perf_counter()
             try:
-                out, prefill_s, decode_s = generate(
-                    self.model, tokens, max_new, stop, on_token, **options
-                )
+                if max_new == 0:
+                    out, prefill_s, decode_s = [], 0.0, 0.0
+                else:
+                    out, prefill_s, decode_s = generate(
+                        self.model, tokens, max_new, stop, on_token, **options
+                    )
             except _Canceled:
                 pass
             except (_ReplyClosed, _ReplyTooLarge):
