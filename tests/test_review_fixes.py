@@ -321,6 +321,35 @@ def test_bench_warms_every_shape_and_a_decode_before_timing(monkeypatch, fake_tt
     assert {e[1] for e in warm[:2]} == {64, 512}
 
 
+def test_bench_reads_three_different_texts(monkeypatch, fake_ttnn, capsys, tmp_path):
+    from tensix_runner import export
+
+    seen = []
+    model = SimpleNamespace(
+        prefill=lambda ids: seen.append(tuple(ids)) or 1, decode=lambda t, pos: 1
+    )
+    ex = SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(export, "Export", lambda path: ex)
+    tok = SimpleNamespace(encode=lambda text, **k: SimpleNamespace(ids=[ord(c) for c in text]))
+    monkeypatch.setattr(g, "tokenizer", lambda ex: tok)
+    monkeypatch.setattr(cli, "_open_model", lambda a, ex=None: (ex, object(), model))
+    cli.main(["bench", "x", "--pp", "512", "--tg", "1", "--repeat", "3"])
+    # every text once untimed, then each in turn: a text must not compile inside a timed run
+    assert len(set(seen[:3])) == 3 and seen[4:7] == seen[:3]
+    assert "| 3 |" in capsys.readouterr().out
+    mine = tmp_path / "mine.txt"
+    mine.write_text("abc" * 10)
+    seen.clear()
+    cli.main(["bench", "x", "--pp", "64", "--tg", "1", "--repeat", "2", "--text", str(mine)])
+    assert seen[0] == seen[2] == tuple(ord(c) for c in ("abc" * 10 + "\n\n") * 3)[:64]
+    assert str(mine) in capsys.readouterr().out
+
+
+def test_bench_texts_reach_the_longest_depth():
+    for text in cli._bench_texts(None, 32768):
+        assert len(text) >= 8 * 32768
+
+
 # device ----------------------------------------------------------------------------------------
 
 

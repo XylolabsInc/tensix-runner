@@ -26,7 +26,7 @@ tensix-runner bench exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --pp 512
 
 - `run` and `chat` apply the checkpoint's chat template (`--think` enables thinking when present) and decode greedily. `run --raw` skips the template while prepending a BOS token if the template or tokenizer expects one. `--max-seq` must be a multiple of 32.
 - `--image` runs the vision encoder on device for Qwen3-VL, Qwen3.5, Qwen3.6, Qwen4 MoE, and Gemma 4 exports with vision weights. `--audio` runs the log-mel frontend and Conformer encoder on device for Gemma 4 exports with audio weights and combines with `--image`.
-- `bench` times prefill (`pp`) and decode (`tg`) in `llama-bench` terms. Each `--pp` and `--depth` must fit within the prompt tokens, and both `--pp` and `--depth` (at least 1) plus `--tg` must fit `--max-seq`.
+- `bench` times prefill (`pp`) and decode (`tg`) in `llama-bench` terms, with three passages of English prose in turn. It prints the median and the range of the runs. `--text FILE` takes your own text; the text changes the prompt speed of mixture-of-experts models. Each `--pp` and `--depth` must fit within the prompt tokens, and both `--pp` and `--depth` (at least 1) plus `--tg` must fit `--max-seq`.
 - `--trace` replays decode from a device trace on hardware. [Dense four-chip decode](dense-tp4.md) defaults to a 96 MiB trace region. GPT-OSS and Inkling-2 reserve at least 256 MiB.
 - `python -m tensix_runner.serve_worker` starts a stdin/stdout protocol 1 worker ([worker protocol](worker-protocol.md)).
 
@@ -192,7 +192,7 @@ With `--trace`, the CLI trace region defaults to 64 MiB, or 96 MiB for enabled d
 | `pcc EXPORT` | `--layers`, `--prefill 32` (multiple of 32 for layers/drift), `--decode 2`, `--greedy 0`, `--mtp`, `--drift`, `--spec 0`, `--k 2`, `--verify 0`, `--window 0`, `--bar 0.99`, `--reference FILE`, `--reference-only`, `--device-id 0`, `--chips 1`, `--kernels PATH` (`TENSIX_KERNELS`), `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
 | `run EXPORT PROMPT` | `--image FILE`, `--raw`, `--think`, `--trace`, `--max-new 256`, `--max-seq 2048`, `--trace-mb MIB`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
 | `chat EXPORT` | `--system TEXT`, `--think`, `--trace`, `--max-new 256`, `--max-seq 2048`, `--trace-mb MIB`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
-| `bench EXPORT` | `--pp 512`, `--tg 128`, `--depth 0`, `--repeat 3`, `--max-seq 4096`, `--trace`, `--trace-mb MIB`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
+| `bench EXPORT` | `--pp 512`, `--tg 128`, `--depth 0`, `--repeat 3`, `--text FILE`, `--max-seq 4096`, `--trace`, `--trace-mb MIB`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
 | `serve EXPORT` | `--max-seq 2048`, `--trace`, `--trace-mb MIB`, `--device-id 0`, `--chips 1` (1 or 4), `--kernels PATH`. Uses the [framed worker protocol](worker-protocol.md). |
 | `act EXPORT OBSERVATION OUTPUT` | `--eid 0`, `--profile safe\|lofi\|turbo` (default `safe`), `--device-id 0`. N1.7 also accepts `--trace` and `--trace-mb 64`. |
 | `forecast EXPORT --input FILE.csv --horizon H` | `--device-id 0` (CSV with `value` and optional `series_id`) |

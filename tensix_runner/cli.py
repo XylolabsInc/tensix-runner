@@ -1590,6 +1590,20 @@ def cmd_chat(a):
     return 0
 
 
+def _bench_texts(path, tokens):
+    """The prompts of bench: the text of `path`, or three passages of English prose (each begins
+    another prompt and the others follow it), repeated only past their end. No text has fewer
+    than one token in eight characters."""
+    from pathlib import Path
+
+    files = [Path(path)] if path else sorted((Path(__file__).parent / "bench_texts").glob("*.txt"))
+    texts = [f.read_text(encoding="utf-8").strip() for f in files]
+    if not all(texts):
+        raise SystemExit("--text: the file is empty")
+    times = tokens * 8 // sum(map(len, texts)) + 1
+    return ["\n\n".join((texts[i:] + texts[:i]) * times) for i in range(len(texts))]
+
+
 def cmd_bench(a):
     """pp and tg in llama-bench's form, one user, timed on this device (each pp from position 0;
     tg as tg_n decode steps after a pp of the depth)."""
@@ -1612,10 +1626,14 @@ def cmd_bench(a):
     ex = _generation_export(a)
 
     tok = g.tokenizer(ex)
-    # The sentence is about 10 tokens; repeat it past the longest requested pp or depth.
+    # Run r reads text r % 3. One repeated sentence would send its tokens to few experts of a
+    # mixture-of-experts model, and its prompt speed says little about ordinary text.
     longest = max(pps + depths)
-    text = " ".join(["The quick brown fox jumps over the lazy dog."] * max(400, longest // 8 + 2))
-    ids = tok.encode(text, add_special_tokens=False).ids
+    prompts = [
+        tok.encode(text, add_special_tokens=False).ids
+        for text in _bench_texts(a.text, longest)[: a.repeat]
+    ]
+    ids = min(prompts, key=len)
     for n in pps:  # every length is checked before the device opens, so no partial table prints
         if n > len(ids):
             raise SystemExit(f"--pp {n}: only {len(ids)} prompt tokens are available")
@@ -1634,21 +1652,29 @@ def cmd_bench(a):
         # compile every program once, untimed: each prefill length, then a decode step (with
         # --trace its capture too), whose state the measured runs reset by prefilling again
         for n in pps:
-            model.prefill(ids[:n])
-        t = model.prefill(ids[: max(depths[0], 1)])
+            for ids in prompts:
+                model.prefill(ids[:n])
+        t = model.prefill(prompts[0][: max(depths[0], 1)])
         model.decode(t, max(depths[0], 1))
-        print("| test | depth | tok/s | runs |\n|---|---:|---:|---:|")
+
+        def row(test, depth, rates):
+            low, high = min(rates), max(rates)
+            speed = f"{statistics.median(rates):.2f} | {low:.2f} to {high:.2f}"
+            return f"| {test} | {depth} | {speed} | {len(rates)} |"
+
+        print("| test | depth | tok/s | range | runs |\n|---|---:|---:|---:|---:|")
         for n in pps:
             rates = []
-            for _ in range(a.repeat):
+            for r in range(a.repeat):
+                ids = prompts[r % len(prompts)][:n]
                 t0 = time.perf_counter()
-                model.prefill(ids[:n])
-                rates.append(len(ids[:n]) / (time.perf_counter() - t0))  # tokens prefilled
-            print(f"| pp{n} | 0 | {statistics.mean(rates):.2f} | {a.repeat} |", flush=True)
+                model.prefill(ids)
+                rates.append(len(ids) / (time.perf_counter() - t0))  # tokens prefilled
+            print(row(f"pp{n}", 0, rates), flush=True)
         for d in depths:
             rates = []
-            for _ in range(a.repeat):
-                t = model.prefill(ids[: max(d, 1)])
+            for r in range(a.repeat):
+                t = model.prefill(prompts[r % len(prompts)][: max(d, 1)])
                 t0 = time.perf_counter()
                 if a.trace and getattr(type(model), "_trace_history_rows", 1) > 1:
                     g.decode_fixed(model, t, max(d, 1), a.tg)
@@ -1656,8 +1682,10 @@ def cmd_bench(a):
                     for k in range(a.tg):
                         t = model.decode(t, max(d, 1) + k)
                 rates.append(a.tg / (time.perf_counter() - t0))
-            print(f"| tg{a.tg} | {d} | {statistics.mean(rates):.2f} | {a.repeat} |", flush=True)
+            print(row(f"tg{a.tg}", d, rates), flush=True)
         print(("traced decode" if a.trace else "eager (no trace)") + "; one user")
+        source = a.text or "English prose, three passages in turn"
+        print(f"prompt: {source}; tok/s is the median of the runs")
     finally:
         _close_generation(ex, dev, model)
     return 0
@@ -2237,6 +2265,7 @@ def main(argv=None):
     p.add_argument("--tg", type=int, default=128, help="decode steps per tg run")
     p.add_argument("--depth", default="0", help="tg depths, comma-separated")
     p.add_argument("--repeat", type=int, default=3, help="runs per measurement")
+    p.add_argument("--text", help="a text file for the prompts (default: three prose passages)")
     p.add_argument(
         "--max-seq", type=int, default=4096, help="the KV cache's length, a multiple of 32"
     )
