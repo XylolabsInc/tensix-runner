@@ -772,7 +772,7 @@ def dense_head(export, width):
     """Sentence Transformers' token projection [out, width] from 2_Dense, on the BF16 grid."""
     import json
 
-    from safetensors import safe_open
+    from ..host_memory import safe_open
 
     root = export.root / "2_Dense"
     try:

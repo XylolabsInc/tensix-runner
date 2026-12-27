@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
+from ..host_memory import safe_open
 
 from ..export import Export, ExportError
 

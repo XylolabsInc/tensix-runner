@@ -13,7 +13,8 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from safetensors import SafetensorError, safe_open
+from safetensors import SafetensorError
+from ...host_memory import safe_open
 
 from ... import ops
 from ...export import FORMATS, ExportError, _unique_records
