@@ -11,7 +11,7 @@ from pathlib import Path
 from time import perf_counter
 
 import torch
-from safetensors import safe_open
+from ...host_memory import safe_open
 
 from ... import ops
 from ...device import program_l1
