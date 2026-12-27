@@ -983,7 +983,8 @@ class Export:
             yield f"{label} {proj}", self.get(name)
 
     def _open_shard(self, shard):
-        from safetensors import SafetensorError, safe_open
+        from safetensors import SafetensorError
+        from .host_memory import safe_open
 
         try:
             return safe_open(self.root / shard, "pt")

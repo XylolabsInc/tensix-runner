@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
+from ...host_memory import safe_open
 
 from ... import ops
 from ._metal import fp32_indices

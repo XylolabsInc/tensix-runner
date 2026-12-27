@@ -15,7 +15,8 @@ from collections import defaultdict
 from itertools import pairwise
 from pathlib import Path
 
-from safetensors import SafetensorError, safe_open
+from safetensors import SafetensorError
+from ...host_memory import safe_open
 
 from ... import ops
 from ...export import FORMATS, ExportError
