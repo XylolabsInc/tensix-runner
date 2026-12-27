@@ -19,8 +19,6 @@
 
 Run language, vision, speech and other models on Tenstorrent Blackhole or Wormhole chips. The weights are in BFP4 or BFP8, the chips' 4-bit and 8-bit formats, and TT-NN, Tenstorrent's library, runs them. Qwen3-4B with packed BFP4 MLP weights decodes at [105.0 tokens/s](#results-on-a-tt-quietbox-2-blackhole) on one Blackhole chip with our [kernels](https://github.com/XylolabsInc/tensix-kernels) (batch 1, traced, 180 W limit, MTP off).
 
-[Hugging Face collection](https://huggingface.co/collections/Xylolabs/tenstorrent-tensix-bfp4-bfp8-6b043e4d8a67f2e9f58155cb) · [Xylolabs](https://xylolabs.com)
-
 ## Quickstart with agents
 
 Give your coding agent this prompt:
