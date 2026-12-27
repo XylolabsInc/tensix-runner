@@ -1007,7 +1007,9 @@ def _dense_export(tmp_path, *, heads=32, channels=16, chunk=64, projection_forma
         ssm_state_size=128,
         chunk_size=chunk,
     )
-    metadata, formats = dense_metadata(cfg, pattern, mlp=projection_format, in_proj=projection_format)
+    metadata, formats = dense_metadata(
+        cfg, pattern, mlp=projection_format, in_proj=projection_format
+    )
     rng = torch.Generator().manual_seed(4)
     tensors = {}
     for n, (shape, _) in metadata.items():
@@ -1160,7 +1162,7 @@ def test_mamba_prompt_admits_or_discards_as_one_unit(tensor_ops, monkeypatch):
 
     class Plan:
         scan_calls = 2
-        admission = {"prepared_programs": 4}
+        admission = {"prepared_programs": 4}  # noqa: RUF012
 
         def __init__(self, loaded, length):
             assert loaded is model and length == 65
@@ -1189,7 +1191,9 @@ def test_mamba_prompt_admits_or_discards_as_one_unit(tensor_ops, monkeypatch):
     assert commands == ["release", "begin", (0, True), (64, True)]
     assert (mx.history, mx.state) == ("new history", "new state")
     assert model.last_mamba_prefill == {
-        "path": "chunked", "scan_calls": 2, "admission": {"prepared_programs": 4},
+        "path": "chunked",
+        "scan_calls": 2,
+        "admission": {"prepared_programs": 4},
     }
     mx.history, mx.state = "prior history", "prior state"
     commands.clear()
@@ -1213,14 +1217,20 @@ def test_mamba_prompt_export_scope():
         Config(config(True)),
     )
     assert not supported_export(nano, Config(config(False, pattern="M*")))
-    assert not supported_export(SimpleNamespace(records=None, manifest=nano.manifest), Config(config(False)))
-    dense = SimpleNamespace(records={}, manifest={"model": "NVIDIA-Nemotron-3-Nano-4B", "variant": "bfp8"})
+    assert not supported_export(
+        SimpleNamespace(records=None, manifest=nano.manifest), Config(config(False))
+    )
+    dense = SimpleNamespace(
+        records={}, manifest={"model": "NVIDIA-Nemotron-3-Nano-4B", "variant": "bfp8"}
+    )
     assert supported_export(dense, Config(dense_config()))
     assert supported_export(
-        SimpleNamespace(records={}, manifest={**dense.manifest, "variant": "bfp4"}), Config(dense_config())
+        SimpleNamespace(records={}, manifest={**dense.manifest, "variant": "bfp4"}),
+        Config(dense_config()),
     )
     assert not supported_export(
-        SimpleNamespace(records={}, manifest={**dense.manifest, "variant": "bf16"}), Config(dense_config())
+        SimpleNamespace(records={}, manifest={**dense.manifest, "variant": "bf16"}),
+        Config(dense_config()),
     )
 
 
@@ -1235,7 +1245,9 @@ def test_failed_mamba_decode_capture(tensor_ops, monkeypatch, chunked):
     events = []
     ttnn = sys.modules["ttnn"]
     monkeypatch.setattr(ttnn, "begin_trace_capture", lambda d, cq_id: 9, raising=False)
-    monkeypatch.setattr(ttnn, "end_trace_capture", lambda d, tid, cq_id: events.append(("end", tid)), raising=False)
+    monkeypatch.setattr(
+        ttnn, "end_trace_capture", lambda d, tid, cq_id: events.append(("end", tid)), raising=False
+    )
     model.release_trace = lambda: events.append(("release", model._trace))
 
     def fail(token, pos):
@@ -1308,6 +1320,7 @@ def test_recurrent_prefill_entry_points(tensor_ops, monkeypatch, caplog):
 @pytest.mark.device
 def test_mamba_prompt_checks_live_worker_l1(device, dense_export, monkeypatch):
     import ttnn
+
     from tensix_runner.device import program_l1
     from tensix_runner.models.nemotron_h_prefill import PrefillCapacityError, PromptPrefill
 
@@ -1320,7 +1333,10 @@ def test_mamba_prompt_checks_live_worker_l1(device, dense_export, monkeypatch):
     banks = plan.grid[0] * plan.grid[1]
     held = ttnn.allocate_tensor_on_device(
         ttnn.Shape([32, 32 * banks * (plan.ordinary // 4096 - 32)]),
-        ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.L1_MEMORY_CONFIG,
+        ttnn.float32,
+        ttnn.TILE_LAYOUT,
+        device,
+        ttnn.L1_MEMORY_CONFIG,
     )
     try:
         assert program_l1(device).ordinary < plan.ordinary
@@ -1373,14 +1389,24 @@ def test_mamba_prompt_releases_rejected_dram(device, tmp_path, monkeypatch):
     try:
         while True:
             view = dram()
-            spare = min(view.total_bytes_free_per_bank - target,
-                        view.largest_contiguous_bytes_free_per_bank, (512 << 20) // banks)
+            spare = min(
+                view.total_bytes_free_per_bank - target,
+                view.largest_contiguous_bytes_free_per_bank,
+                (512 << 20) // banks,
+            )
             pages = spare // 4096
             if pages <= 0:
                 break
             # Reserve addresses only. No data is copied to this buffer.
-            held.append(alloc(ttnn.Shape([pages * banks, 32, 32]), ttnn.float32,
-                              ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG))
+            held.append(
+                alloc(
+                    ttnn.Shape([pages * banks, 32, 32]),
+                    ttnn.float32,
+                    ttnn.TILE_LAYOUT,
+                    device,
+                    ttnn.DRAM_MEMORY_CONFIG,
+                )
+            )
         tight = dram()
         assert tight.total_bytes_free_per_bank < original.total_bytes_free_per_bank // 100
         monkeypatch.setattr(ttnn, "allocate_tensor_on_device", record)
@@ -1389,9 +1415,12 @@ def test_mamba_prompt_releases_rejected_dram(device, tmp_path, monkeypatch):
         assert model.length == 65
         assert model.last_mamba_prefill["path"] == "recurrent"
         assert "DRAM" in model.last_mamba_prefill["reason"]
-        print(f"DRAM per bank {original.total_bytes_free_per_bank} -> "
-              f"{tight.total_bytes_free_per_bank}, released {len(staged)} staged and "
-              f"{len(retained)} retained buffers", flush=True)
+        print(
+            f"DRAM per bank {original.total_bytes_free_per_bank} -> "
+            f"{tight.total_bytes_free_per_bank}, released {len(staged)} staged and "
+            f"{len(retained)} retained buffers",
+            flush=True,
+        )
     finally:
         for tensor in reversed(held):
             ttnn.deallocate(tensor)
@@ -1407,7 +1436,11 @@ def test_mamba_prompt_prepares_long_tails(device, tmp_path, monkeypatch):
     monkeypatch.setattr(family, "supported_export", lambda *_: True)
     monkeypatch.setenv("TENSIX_MAMBA_CHUNK_PREFILL", "1")
     model = family.NemotronH(export, device, max_seq=4128, head=True)
-    for length, tail, blocks, programs in ((4095, 255, 16, 6), (4096, 256, 16, 4), (4097, 1, 17, 6)):
+    for length, tail, blocks, programs in (
+        (4095, 255, 16, 6),
+        (4096, 256, 16, 4),
+        (4097, 1, 17, 6),
+    ):
         plan = PromptPrefill(model, length)
         try:
             assert plan.lengths == (256,) * (blocks - 1) + (tail,)
@@ -1421,7 +1454,9 @@ def test_mamba_prompt_prepares_long_tails(device, tmp_path, monkeypatch):
 
 @pytest.mark.device
 @pytest.mark.parametrize("projection_format", ("bfp8", "bfp4"))
-def test_mamba_prompt_second_request_and_decode_trace(device, tmp_path, monkeypatch, projection_format):
+def test_mamba_prompt_second_request_and_decode_trace(
+    device, tmp_path, monkeypatch, projection_format
+):
     """Compare fresh prompts and first eager, capture and replay steps on the same store."""
     import ttnn
 
@@ -1462,6 +1497,7 @@ def test_mamba_prompt_second_request_and_decode_trace(device, tmp_path, monkeypa
                 nonlocal last_scores
                 last_scores = ttnn.to_torch(h).float().reshape(-1, head.shape[1])[0] @ head.T
                 return fn(h, *args, **kwargs)
+
             return call
 
         def pick(call, *args):
@@ -1486,14 +1522,16 @@ def test_mamba_prompt_second_request_and_decode_trace(device, tmp_path, monkeypa
 
         def cache_rows(t):
             values = ttnn.to_torch(t).transpose(0, 1)
-            return values.reshape(values.shape[0], -1, values.shape[-1])[:, :len(ids) + 2]
+            return values.reshape(values.shape[0], -1, values.shape[-1])[:, : len(ids) + 2]
 
         tensors = (hist, state, ttnn.to_torch(mixer.state), cache_rows(kv.k), cache_rows(kv.v))
         return (seed, value, next_id), tensors, scores
 
     try:
-        lengths = (1, 31, 32, 65) if os.environ.get("TENSIX_TEST_MAMBA_SHORT") == "1" else (
-            1, 2, 3, 4, 31, 32, 33, 63, 64, 65, 127, 128, 129, 511, 512, 513
+        lengths = (
+            (1, 31, 32, 65)
+            if os.environ.get("TENSIX_TEST_MAMBA_SHORT") == "1"
+            else (1, 2, 3, 4, 31, 32, 33, 63, 64, 65, 127, 128, 129, 511, 512, 513)
         )
         for n in lengths:
             prompts = [[(j * 3 + i * 7) % 64 for j in range(n)] for i in range(2)]
@@ -1511,17 +1549,23 @@ def test_mamba_prompt_second_request_and_decode_trace(device, tmp_path, monkeypa
                         continue
                     old, cand = first[2][pos], second[2][pos]
                     margins = abs(float(old[a] - old[b])), abs(float(cand[a] - cand[b]))
-                    print(f"rows={n} request={request} step={pos} old={a} new={b} margins={margins}")
+                    print(
+                        f"rows={n} request={request} step={pos} old={a} new={b} margins={margins}"
+                    )
                     assert max(margins) <= 0.1, (n, request, pos, a, b, margins)
                 assert torch.equal(first[1][0].view(torch.int16), second[1][0].view(torch.int16)), n
                 for i, (expected, got) in enumerate(zip(first[1][1:], second[1][1:], strict=True)):
-                    error = (got.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-12)
+                    error = (
+                        got.float() - expected.float()
+                    ).norm() / expected.float().norm().clamp_min(1e-12)
                     assert error <= (0.005 if i < 2 else 0.015), (n, i, error.item())
             if fast:
                 before = len(replays)
                 new.trace = True
-                traced = [step(new, ids, base[0], score=False)
-                          for ids, base in zip(prompts, baseline, strict=True)]
+                traced = [
+                    step(new, ids, base[0], score=False)
+                    for ids, base in zip(prompts, baseline, strict=True)
+                ]
                 new.trace = False
                 new.release_trace()
                 assert len(replays) - before == 2

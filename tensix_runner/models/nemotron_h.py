@@ -30,7 +30,7 @@ from .qwen3 import Qwen3
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_MAMBA_CHUNK_PREFILL = "0"
+_DEFAULT_MAMBA_CHUNK_PREFILL = "1"
 
 
 def _mamba_chunk_prefill_enabled():
@@ -1864,7 +1864,7 @@ class NemotronH(Qwen3):
                 self._discard_prompt()
                 try:
                     plan.discard()
-                except Exception as cleanup:
+                except Exception as cleanup:  # noqa: BLE001 - Keep the first error.
                     error.add_note(f"Mamba prefill buffer cleanup also failed: {cleanup!r}")
                 raise
             finally:
@@ -1882,7 +1882,11 @@ class NemotronH(Qwen3):
         finally:
             self._trace = self._trace_in = self._trace_out = None
             for attr in (
-                "_trace_hist", "_trace_posu", "_trace_merged_out", "_trace_aa", "_trace_next"
+                "_trace_hist",
+                "_trace_posu",
+                "_trace_merged_out",
+                "_trace_aa",
+                "_trace_next",
             ):
                 setattr(self, attr, None)
             for layer in self.layers.values():
@@ -2106,7 +2110,7 @@ class NemotronH(Qwen3):
             if self._chunk_prompt:
                 try:
                     ttnn.end_trace_capture(self.device, tid, cq_id=0)
-                except Exception as cleanup:
+                except Exception as cleanup:  # noqa: BLE001 - Keep the first error.
                     error.add_note(f"Ending the discarded decode capture also failed: {cleanup!r}")
             raise
         ttnn.end_trace_capture(self.device, tid, cq_id=0)

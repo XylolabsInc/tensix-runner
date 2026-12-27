@@ -384,7 +384,9 @@ class Layout:
 
         workspace = per_bank(max(total for total, _ in work))
         workspace_buffer = per_bank(max(buffer for _, buffer in work))
-        plan = MemoryPlan(sum(allocations) + max(largest, workspace), max(largest, workspace_buffer))
+        plan = MemoryPlan(
+            sum(allocations) + max(largest, workspace), max(largest, workspace_buffer)
+        )
         return plan, (workspace, workspace_buffer)
 
 

@@ -132,7 +132,8 @@ class PromptPrefill:
                 self.constants[chunk] = self._reserve_upload(
                     (4, chunk, chunk),
                     ttnn.float32,
-                    self.scan.scan_constants, chunk,
+                    self.scan.scan_constants,
+                    chunk,
                 )
 
         def new_state():
@@ -149,7 +150,8 @@ class PromptPrefill:
                 self.replicas[layer] = self._reserve_upload(
                     (5 * TILE, c.conv),
                     ttnn.bfloat16,
-                    self.conv.convolution_weights, *layer._conv_weights,
+                    self.conv.convolution_weights,
+                    *layer._conv_weights,
                 )
             self.destinations[layer] = tuple(new_state() for _ in range(slots))
 

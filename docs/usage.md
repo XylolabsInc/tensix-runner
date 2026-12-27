@@ -68,13 +68,13 @@ For stock decode matmuls that narrow or moderately widen the row (attention outp
 
 ## Nemotron 3 Nano Mamba-2 prefill
 
-Set `TENSIX_MAMBA_CHUNK_PREFILL=1` with a tensix-kernels checkout that includes `mamba2_scan`.
-The default is off. Set `TENSIX_MAMBA_CHUNK_PREFILL=0` to select recurrence explicitly.
-The option applies to `bfp8-packed` and `bfp4-packed` Nemotron-3-Nano-4B, and to `bfp4-packed`
+Prompts run through Mamba-2 in chunks by default, with a tensix-kernels checkout that includes `mamba2_scan`.
+Set `TENSIX_MAMBA_CHUNK_PREFILL=0` for the recurrent path, which an older checkout also uses.
+The chunked path applies to `bfp8-packed` and `bfp4-packed` Nemotron-3-Nano-4B, and to `bfp4-packed`
 Nemotron-3-Nano-30B-A3B, with all layers loaded on one Blackhole chip.
 
 ```sh
-TENSIX_MAMBA_CHUNK_PREFILL=1 tensix-runner run "$NEMOTRON_EXPORT" "Hello" --kernels ../tensix-kernels
+tensix-runner run "$NEMOTRON_EXPORT" "Hello" --kernels ../tensix-kernels
 ```
 
 Prompts shorter than 32 rows use the recurrent path. At 32 rows there is a full
