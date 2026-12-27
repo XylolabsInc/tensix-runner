@@ -1401,8 +1401,7 @@ def _text_prompt(ex, tok, a):
 
     if a.raw:
         return g.template_bos(ex, tok) + tok.encode(a.prompt, add_special_tokens=False).ids
-    text = g.chat_prompt(ex, [{"role": "user", "content": a.prompt}], thinking=a.think)
-    return tok.encode(text, add_special_tokens=False).ids
+    return g.encode_chat_prompt(ex, tok, [{"role": "user", "content": a.prompt}], thinking=a.think)
 
 
 def _check_effort(ex, a):
@@ -1542,9 +1541,7 @@ def cmd_chat(a):
             if not line.strip():
                 continue
             msgs.append({"role": "user", "content": line})
-            ids = tok.encode(
-                g.chat_prompt(ex, msgs, thinking=a.think), add_special_tokens=False
-            ).ids
+            ids = g.encode_chat_prompt(ex, tok, msgs, thinking=a.think)
             s = Stream(tok, stop)
             out, t_pf, t_dec = g.generate(model, ids, a.max_new, stop, s, **options)
             s.finish()

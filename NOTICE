@@ -1,2 +1,5 @@
 tensix-runner
 Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+
+Includes Qwen's Apache-2.0 chat encoder from Qwen/Qwen4-35B-A3B.
+https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/encoding_qwen4.py

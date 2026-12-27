@@ -202,6 +202,35 @@ def chat_prompt(export, messages, thinking=False):
     )
 
 
+def qwen4_encoder(tok):
+    """Keep template delimiters and literal message text separate while encoding."""
+    from tokenizers import Tokenizer
+
+    from ._qwen4_encoding import Qwen4ChatEncoder
+
+    class Segments:
+        def __init__(self):
+            self.literal = Tokenizer.from_str(tok.to_str())
+            self.literal.encode_special_tokens = True
+
+        def tokenize_segment(self, text, *, allow_special=False):
+            tokenizer = tok if allow_special else self.literal
+            return tokenizer.encode(text, add_special_tokens=False).ids
+
+        def decode(self, ids, **kwargs):
+            return tok.decode(ids, skip_special_tokens=False)
+
+    return Qwen4ChatEncoder(Segments())
+
+
+def encode_chat_prompt(export, tok, messages, thinking=False):
+    if export.model_type == "qwen4_moe_text":
+        return qwen4_encoder(tok).render_tokens(
+            messages, add_generation_prompt=True, enable_thinking=thinking
+        )
+    return tok.encode(chat_prompt(export, messages, thinking=thinking), add_special_tokens=False).ids
+
+
 def render_chat_template(
     template, messages, *, thinking=False, bos_token="", eos_token="", thinking_key=None
 ):
