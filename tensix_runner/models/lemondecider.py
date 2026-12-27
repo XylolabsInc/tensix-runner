@@ -20,7 +20,7 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from safetensors import safe_open
+from ..host_memory import safe_open
 
 from .. import ops, weights
 
