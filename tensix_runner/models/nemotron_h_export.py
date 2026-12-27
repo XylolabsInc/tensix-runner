@@ -291,6 +291,10 @@ class Layout:
     def plan(self, layers, head, max_seq, banks, kernels=False, wide_taps=False):
         """Peak per-bank DRAM, including page rounding, recurrent history and prompt workspaces.
         wide_taps: the stock convolution keeps fp32 taps (Wormhole)."""
+        plan, _ = self._plan_with_workspace(layers, head, max_seq, banks, kernels, wide_taps)
+        return plan
+
+    def _plan_with_workspace(self, layers, head, max_seq, banks, kernels=False, wide_taps=False):
         c = self.cfg
         allocations = []
 
@@ -378,9 +382,10 @@ class Layout:
         def per_bank(size):
             return math.ceil(size / (banks * 4096)) * 4096
 
-        peak = max(largest, per_bank(max(total for total, _ in work)))
-        contiguous = max(largest, per_bank(max(buffer for _, buffer in work)))
-        return MemoryPlan(sum(allocations) + peak, contiguous)
+        workspace = per_bank(max(total for total, _ in work))
+        workspace_buffer = per_bank(max(buffer for _, buffer in work))
+        plan = MemoryPlan(sum(allocations) + max(largest, workspace), max(largest, workspace_buffer))
+        return plan, (workspace, workspace_buffer)
 
 
 @dataclass(frozen=True)

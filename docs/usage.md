@@ -66,6 +66,28 @@ For stock decode matmuls that narrow or moderately widen the row (attention outp
 | `fast` | up to 8 tiles | different rounding order | 56.2 / 49.2 |
 | `off` (default elsewhere) | TT-NN's program | TT-NN's | 38.8 / 38.4 |
 
+## Nemotron 3 Nano Mamba-2 prefill
+
+Set `TENSIX_MAMBA_CHUNK_PREFILL=1` with a tensix-kernels checkout that includes `mamba2_scan`.
+The default is off. Set `TENSIX_MAMBA_CHUNK_PREFILL=0` to select recurrence explicitly.
+The option applies to `bfp8-packed` and `bfp4-packed` Nemotron-3-Nano-4B, and to `bfp4-packed`
+Nemotron-3-Nano-30B-A3B, with all layers loaded on one Blackhole chip.
+
+```sh
+TENSIX_MAMBA_CHUNK_PREFILL=1 tensix-runner run "$NEMOTRON_EXPORT" "Hello" --kernels ../tensix-kernels
+```
+
+Prompts shorter than 32 rows use the recurrent path. At 32 rows there is a full
+tile and the recurrent convolution would already need a second block. The runner
+checks both programs and live device memory before starting an eligible prompt.
+If capacity is insufficient, it releases the extra buffers before using the
+recurrent path for the whole prompt. The final block follows the prompt's selected path.
+A dispatch error invalidates the sequence
+and its decode trace. Decode uses the recurrent entry point. The Python logger
+reports the selected path at INFO level when the option applies.
+
+The 4B export uses 256-row prompt blocks and FP32 scan outputs. The 30B-A3B export uses 128-row prompt blocks and BF16 scan outputs. Both use up to 64 rows per internal scan chunk and retain FP32 SSM state.
+
 ## Multi-chip (two and four chips)
 
 ```sh

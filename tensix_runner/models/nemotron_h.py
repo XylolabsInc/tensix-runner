@@ -14,7 +14,9 @@ Select layers with head=False for layer comparisons. Full weights take 17.681 Gi
 against free and contiguous DRAM per bank. A 12 GiB chip can load a subset of either export.
 """
 
+import logging
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import torch
@@ -23,7 +25,16 @@ from .. import kernels, ops, weights
 from ..device import chips, info
 from ..kv import PagedKV
 from .nemotron_h_export import ATTENTION, MAMBA, MLP, MOE, TILE, expert_proj
+from .nemotron_h_prefill import PrefillCapacityError, PromptPrefill, load_kernels, supported_export
 from .qwen3 import Qwen3
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_MAMBA_CHUNK_PREFILL = "0"
+
+
+def _mamba_chunk_prefill_enabled():
+    return os.environ.get("TENSIX_MAMBA_CHUNK_PREFILL", _DEFAULT_MAMBA_CHUNK_PREFILL) == "1"
 
 
 def _tile(device, data, dtype, *, shard_dim=None):
@@ -336,6 +347,14 @@ class Mamba:
             self.a = a
             self.dt_bias = _tile(dev, dt.reshape(1, 1, -1), ttnn.float32)
             self.d = _tile(dev, d.reshape(1, -1, 1, 1), ttnn.float32)
+        if getattr(model, "_mamba_kernels", None) is not None:
+            self._conv_weights = conv.unbind(1), cbias
+            self._chunk_gates = (
+                self.gates
+                if self.kernel_scan
+                else (ttnn.to_torch(a).flatten().tolist(), dt.tolist())
+            )
+            self._chunk_d = self.d if self.kernel_scan else d.tolist()
         self.reset()
 
     def reset(self):
@@ -471,12 +490,17 @@ class Mamba:
         dt = xd[..., self.cfg.conv :]
         return _join([self._step(_rows(conv, i, 1), _rows(dt, i, 1)) for i in range(xd.shape[-2])])
 
-    def _output(self, y, z, *, residual=None, z_col=0, reduce=True, dense_out=False):
+    def _output(self, y, z, *, residual=None, z_col=0, reduce=True, dense_out=False, prefill=False):
         """Gate before RMS-normalizing each contiguous group, then project a bf16 row."""
         import ttnn
 
         c = self.cfg
-        if z.shape[-2] == 1 and kernels.enabled() and getattr(self, "norm4", None) is not None:
+        if (
+            not prefill
+            and z.shape[-2] == 1
+            and kernels.enabled()
+            and getattr(self, "norm4", None) is not None
+        ):
             l1 = ttnn.L1_MEMORY_CONFIG
             normed = None
             if self.loc_groups > 0 and self.loc_inner % (self.loc_groups * TILE) == 0:
@@ -546,11 +570,16 @@ class Mamba:
         dealloc(normed)
         return out
 
-    def __call__(self, h, pos=None, *, residual=None, reduce=True, dense_out=False):
+    def __call__(self, h, pos=None, *, residual=None, reduce=True, dense_out=False, prefill=None):
         import ttnn
 
         c = self.cfg
-        if h.shape[-2] == 1 and kernels.enabled() and getattr(self, "norm4", None) is not None:
+        if (
+            prefill is None
+            and h.shape[-2] == 1
+            and kernels.enabled()
+            and getattr(self, "norm4", None) is not None
+        ):
             l1 = ttnn.L1_MEMORY_CONFIG
             h3 = ttnn.reshape(h, (1, 1, c.dim))
             if getattr(self, "win_fused", None) is not None:
@@ -605,30 +634,41 @@ class Mamba:
             xdz_all = None
             xd_all = _linear(h, self.xd)
             z_all = _linear(h, self.z)
-        ys = []
-        limit = TILE - c.taps + 1
-        for start in range(0, h.shape[-2], limit):
-            n_rows = min(limit, h.shape[-2] - start)
+        staged = None
+        if prefill is not None:
+            src = xdz_all if xdz_all is not None else xd_all
+            y_all, staged = prefill.run(self, src)
+            dealloc(src)
+        else:
+            ys = []
+            limit = TILE - c.taps + 1
+            for start in range(0, h.shape[-2], limit):
+                n_rows = min(limit, h.shape[-2] - start)
+                if xdz_all is not None:
+                    xd_c = xdz_all[..., start : start + n_rows, : self.xd_dim]
+                else:
+                    xd_c = _rows(xd_all, start, n_rows)
+                ys.append(self._scan(xd_c))
+                if xd_c is not xd_all and xd_c is not xdz_all:
+                    dealloc(xd_c)
             if xdz_all is not None:
-                xd_c = xdz_all[..., start : start + n_rows, : self.xd_dim]
-            else:
-                xd_c = _rows(xd_all, start, n_rows)
-            ys.append(self._scan(xd_c))
-            if xd_c is not xd_all and xd_c is not xdz_all:
-                dealloc(xd_c)
-        if xdz_all is not None:
-            dealloc(xdz_all)
-        if xd_all is not None:
-            dealloc(xd_all)
-        y_all = _join(ys)
-        for t in ys:
-            if t is not y_all:
-                dealloc(t)
-        out = ttnn.unsqueeze_to_4D(self._output(y_all, z_all))
-        dealloc(y_all)
+                dealloc(xdz_all)
+            if xd_all is not None:
+                dealloc(xd_all)
+            y_all = _join(ys)
+            for t in ys:
+                if t is not y_all:
+                    dealloc(t)
+        if prefill is None:
+            out = ttnn.unsqueeze_to_4D(self._output(y_all, z_all))
+            dealloc(y_all)
+        else:
+            out = ttnn.unsqueeze_to_4D(self._output(y_all, z_all, prefill=True))
         dealloc(z_all)
         if residual is not None:
             out = ttnn.add(residual, out, dtype=ttnn.bfloat16)
+        if prefill is not None:
+            prefill.current[self] = staged
         return out
 
 
@@ -1536,11 +1576,16 @@ class Layer:
         self.norm = ops.norm_weight(model.device, ex.get(f"{ex.prefix}layers.{i}.norm.weight"))
         self.mixer = MIXERS[self.kind](model, LayerWeights(model, i))
 
-    def prefill(self, x, start=0):
+    def prefill(self, x, start=0, *, mamba_prefill=None):
         import ttnn
 
         h = ops.rows(ops.rms_norm(x, self.norm, self.eps), x.shape[-2])
-        y = self.mixer.prefill(h, start) if self.kind == ATTENTION else self.mixer(h)
+        if self.kind == ATTENTION:
+            y = self.mixer.prefill(h, start)
+        elif self.kind == MAMBA and mamba_prefill is not None:
+            y = self.mixer(h, prefill=mamba_prefill)
+        else:
+            y = self.mixer(h)
         return ttnn.add(x, y, dtype=ttnn.bfloat16)
 
     def decode(self, x, pos):
@@ -1558,6 +1603,10 @@ class Layer:
 class NemotronH(Qwen3):
     """Eager single-sequence runner sharing the embedding, head and decode layouts with Qwen3."""
 
+    _mamba_requested = False
+    _mamba_kernels = None
+    _chunk_prompt = False
+
     def __init__(self, export, device, max_seq=1024, layers=None, head=True, trace=False):
         import ttnn
 
@@ -1573,6 +1622,18 @@ class NemotronH(Qwen3):
         self.info = info(device)
         self.n_chips = n_chips = chips(device)
         c = self.cfg
+        if (
+            _mamba_chunk_prefill_enabled()
+            and n_chips == 1
+            and self.info.arch == "blackhole"
+            and head
+            and len(ids) == c.layers
+            and supported_export(export, c)
+            and kernels.enabled()
+        ):
+            self._mamba_requested = True
+            self._mamba_kernels = load_kernels()
+            self._mamba_replicas, self._mamba_constants = {}, {}
         tp_ok = (
             n_chips > 1
             and kernels.enabled()
@@ -1587,7 +1648,10 @@ class NemotronH(Qwen3):
         )
         self.tp_chips = n_chips if tp_ok else 1
         if n_chips == 1:
-            plan = export.layout.plan(
+            make_plan = export.layout.plan
+            if self._mamba_kernels is not None:
+                make_plan = export.layout._plan_with_workspace
+            plan = make_plan(
                 ids,
                 head,
                 max_seq,
@@ -1595,6 +1659,8 @@ class NemotronH(Qwen3):
                 kernels.enabled(),
                 wide_taps=self.info.arch == "wormhole_b0",
             )
+            if self._mamba_kernels is not None:
+                plan, self._mamba_workspace = plan
             plan.admit(ttnn.get_memory_view(device, ttnn.BufferType.DRAM))
         self._mcs = {}
         self.mcs = self.decode_configs(1)
@@ -1729,18 +1795,99 @@ class NemotronH(Qwen3):
             x = layer.prefill(x, start)
         return x
 
-    def prefill(self, tokens):
-        """Start a new prompt. Only real rows advance history, including in the final chunk."""
-        self.release_trace()
-        self._reset()
+    @property
+    def last_mamba_prefill(self):
+        return getattr(self, "_last_mamba_prefill", {"path": "recurrent", "scan_calls": 0})
+
+    def _admit_mamba_prefill(self, rows):
+        if self._mamba_kernels is None:
+            reason = "kernel preparation unavailable"
+        elif rows < TILE:
+            reason = "prompt needs at least one full tile"
+        else:
+            try:
+                return PromptPrefill(self, rows)
+            except PrefillCapacityError as exc:
+                import ttnn
+
+                reason = str(exc)
+                for cache in (self._mamba_replicas, self._mamba_constants):
+                    for tensor in cache.values():
+                        ttnn.deallocate(tensor)
+                    cache.clear()
+        self._last_mamba_prefill = {"path": "recurrent", "scan_calls": 0, "reason": reason}
+        logger.info("Mamba prefill path recurrent (%s)", reason)
+        return None
+
+    def _prefill_rows(self, tokens, plan=None):
         if not 0 < len(tokens) <= self.max_seq:
             raise ValueError(f"prompt length {len(tokens)} outside 1..{self.max_seq}")
         for start in range(0, len(tokens), self.cfg.chunk):
             chunk = tokens[start : start + self.cfg.chunk]
-            x = self.prefill_layers(self.embed(self.ids(chunk), rows=len(chunk)), start)
-        token = self.greedy(_rows(x, len(chunk) - 1, 1), 1)[0]
+            x = self.embed(self.ids(chunk), rows=len(chunk))
+            if plan is None:
+                x = self.prefill_layers(x, start)
+            else:
+                for layer in self.layers.values():
+                    if layer.kind == MAMBA:
+                        x = layer.prefill(x, start, mamba_prefill=plan)
+                    else:
+                        x = layer.prefill(x, start)
+        return self.greedy(_rows(x, len(chunk) - 1, 1), 1)[0]
+
+    def prefill(self, tokens):
+        """Start a new prompt. Only real rows advance history, including in the final chunk."""
+        self.release_trace()
+        plan = None
+        if self._mamba_requested:
+            self._chunk_prompt = False
+            rows = len(tokens)
+            if 0 < rows <= self.max_seq:
+                plan = self._admit_mamba_prefill(rows)
+        if plan is None:
+            self._reset()
+            token = self._prefill_rows(tokens)
+        else:
+            self.length = 0
+            self._chunk_prompt = True
+            self._last_mamba_prefill = {
+                "path": "chunked",
+                "scan_calls": 0,
+                "admission": plan.admission,
+            }
+            logger.info("Mamba prefill path chunked")
+            try:
+                plan.begin()
+                token = self._prefill_rows(tokens, plan)
+                plan.publish(self)
+            except BaseException as error:
+                self._discard_prompt()
+                try:
+                    plan.discard()
+                except Exception as cleanup:
+                    error.add_note(f"Mamba prefill buffer cleanup also failed: {cleanup!r}")
+                raise
+            finally:
+                self._last_mamba_prefill["scan_calls"] = plan.scan_calls
         self.length = len(tokens)
         return token
+
+    def _discard_prompt(self):
+        self._chunk_prompt = False
+        self.length = 0  # Also invalidates every position in the paged KV cache.
+        try:
+            self.release_trace()
+        except Exception:
+            logger.exception("Failed to release the discarded decode trace")
+        finally:
+            self._trace = self._trace_in = self._trace_out = None
+            for attr in (
+                "_trace_hist", "_trace_posu", "_trace_merged_out", "_trace_aa", "_trace_next"
+            ):
+                setattr(self, attr, None)
+            for layer in self.layers.values():
+                if layer.kind == MAMBA:
+                    layer.mixer.history = layer.mixer.state = None
 
     def _position(self, pos):
         import ttnn
@@ -1946,6 +2093,24 @@ class NemotronH(Qwen3):
         ttnn.deallocate(x)
         return top
 
+    @contextmanager
+    def _capture_decode(self):
+        import ttnn
+
+        tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+        if self._chunk_prompt:
+            self._trace = tid
+        try:
+            yield tid
+        except BaseException as error:
+            if self._chunk_prompt:
+                try:
+                    ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                except Exception as cleanup:
+                    error.add_note(f"Ending the discarded decode capture also failed: {cleanup!r}")
+            raise
+        ttnn.end_trace_capture(self.device, tid, cq_id=0)
+
     def decode_traced(self, token, pos):
         import ttnn
 
@@ -2000,17 +2165,16 @@ class NemotronH(Qwen3):
                     tok_ring.advance(
                         cur, self._trace_posu, ids, self._trace_hist, self.max_seq, pick=top
                     )
-                    tid = ttnn.begin_trace_capture(self.device, cq_id=0)
-                    self._trace_out = self._decode_step(*self._trace_in)
-                    tok_ring.advance(
-                        cur,
-                        self._trace_posu,
-                        ids,
-                        self._trace_hist,
-                        self.max_seq,
-                        pick=self._trace_out,
-                    )
-                    ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                    with self._capture_decode() as tid:
+                        self._trace_out = self._decode_step(*self._trace_in)
+                        tok_ring.advance(
+                            cur,
+                            self._trace_posu,
+                            ids,
+                            self._trace_hist,
+                            self.max_seq,
+                            pick=self._trace_out,
+                        )
                     self._trace = tid
                     self._trace_aa = "single"
                     self._trace_next = (out, pos + 1)
@@ -2059,23 +2223,22 @@ class NemotronH(Qwen3):
                     ttnn.deallocate(pick_all)
                     s0 = ttnn.get_device_tensors(self._trace_merged_out)[0]
                     out = int(ttnn.to_torch(s0).reshape(32, 32)[0, 0].item()) & 0xFFFFFFFF
-                    tid = ttnn.begin_trace_capture(self.device, cq_id=0)
-                    local_top = self._decode_step(*self._trace_in)
-                    pick_all_t = ttnn.all_gather(
-                        local_top, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ccl_kw
-                    )
-                    tok_ring.merge_advance(
-                        cur,
-                        self._trace_posu,
-                        ids,
-                        self._trace_hist,
-                        self.max_seq,
-                        pick_all_t,
-                        shard_v,
-                        out=self._trace_merged_out,
-                    )
-                    ttnn.deallocate(pick_all_t)
-                    ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                    with self._capture_decode() as tid:
+                        local_top = self._decode_step(*self._trace_in)
+                        pick_all_t = ttnn.all_gather(
+                            local_top, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ccl_kw
+                        )
+                        tok_ring.merge_advance(
+                            cur,
+                            self._trace_posu,
+                            ids,
+                            self._trace_hist,
+                            self.max_seq,
+                            pick_all_t,
+                            shard_v,
+                            out=self._trace_merged_out,
+                        )
+                        ttnn.deallocate(pick_all_t)
                     self._trace_out = self._trace_merged_out
                     self._trace = tid
                     self._trace_aa = "mesh"
@@ -2085,9 +2248,8 @@ class NemotronH(Qwen3):
             out = self._read_top1(top)
             if self.khead is None:
                 ttnn.deallocate(top)
-            tid = ttnn.begin_trace_capture(self.device, cq_id=0)
-            self._trace_out = self._decode_step(*self._trace_in)
-            ttnn.end_trace_capture(self.device, tid, cq_id=0)
+            with self._capture_decode() as tid:
+                self._trace_out = self._decode_step(*self._trace_in)
             self._trace = tid
             return out
 
@@ -2124,6 +2286,16 @@ class NemotronH(Qwen3):
         if pos != self.length or not 0 < pos < self.max_seq:
             raise ValueError(f"decode position {pos}, length {self.length}, max_seq {self.max_seq}")
         self.length = 0  # an interrupted step needs a new prefill
+        try:
+            result = self._decode_one(token, pos)
+        except BaseException:
+            if self._chunk_prompt:
+                self._discard_prompt()
+            raise
+        self.length = pos + 1
+        return result
+
+    def _decode_one(self, token, pos):
         if self.trace:
             result = self.decode_traced(token, pos)
         elif self._can_1c_dense() or self._can_tp2_r2n() or self._can_tp4_rar():
@@ -2140,7 +2312,6 @@ class NemotronH(Qwen3):
         else:
             x = self.decode_layers(self.embed(self.ids([token]), rows=1), pos)
             result = self.greedy(x, 1)[0]
-        self.length = pos + 1
         return result
 
     def check_prefill(self, i, x, tokens):

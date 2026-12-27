@@ -16,6 +16,7 @@
   Muse-Glimmer-1.5-30B BFP4 exports. Admission validates the loaded export, mesh links and L1.
   `TENSIX_TP4_DENSE_CCL=0` selects the stock path before loading.
 - Give single-row and batch trace capture one owner for ending capture and releasing unpublished traces.
+- Add opt-in chunked Mamba-2 prefill for the single-chip packed Nemotron-3-Nano-4B and Nemotron-3-Nano-30B-A3B exports, with prompt-wide resource admission and staged caches.
 
 ## 0.3.0 (2026-12-27)
 

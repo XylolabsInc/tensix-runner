@@ -123,6 +123,8 @@ Runner commits and dates for each row are in
 
 ## Supported models
 
+Nemotron-3-Nano-4B and Nemotron-3-Nano-30B-A3B have an [opt-in Mamba-2 prompt path](docs/usage.md#nemotron-3-nano-mamba-2-prefill) for their supported single-chip exports.
+
 Covers 50+ exports across dense and MoE LLMs (Qwen3/3.5/3.6/2.5, Qwen4 MoE, Gemma 4, Llama 3.x, Nanbeige4.3, Mistral, Mixtral, Phi-4, GLM-4.7/4.6V, MiniCPM5, Granite, Ministral 3, gpt-oss, Nemotron-H, Maxwell, LFM2, LFM3, GigaChat4, Hunyuan, HY-V3, KORMo, Aion Instruct, flint, Inkling-2, FLUNG-8B, Ling-3.0, MobileLLM-R2, Raon-1, Muse-Glimmer, Spark-X2.6, LemonDecider, and the text decoders of PaddleOCR-VL, Granite Docling v2 and Granite Vision 5.0), multimodal VLMs and embeddings (Qwen3-VL, Qwen3 text embeddings, Granite Embedding Vision), speech (Whisper, Granite Speech, Cohere Transcribe 2.0, Parakeet TDT, Qwen3-TTS), vision/diffusion (Z-Image-Turbo, Ming-Image, Kandinsky ImageSR 2.0, experimental MiniMax-H3-Image), robotics (GR00T, RLDX-1.1), and forecasting (Chronos-3). See [docs/models.md](docs/models.md) for the full chip and `ttsim` matrix.
 
 For 4-chip Blackhole `TP4+EP4` / `TP2+PP2` / `PP4` Strata stores (using `strata` kernels from [tensix-kernels](https://github.com/XylolabsInc/tensix-kernels)):
