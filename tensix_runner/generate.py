@@ -19,6 +19,7 @@ from typing import ClassVar
 from jinja2 import nodes
 from jinja2.ext import Extension
 
+from . import tp4_dense
 from .kernels import HEAD_ROWS
 
 MAX_TOP_K = 64
@@ -162,11 +163,18 @@ def tokenizer(export):
                 info = added[index]
                 text = info["content"]
                 if tok.token_to_id(text) is None:
-                    tok.add_tokens([AddedToken(
-                        text, special=bool(info.get("special")), normalized=bool(info.get("normalized")),
-                        single_word=bool(info.get("single_word")), lstrip=bool(info.get("lstrip")),
-                        rstrip=bool(info.get("rstrip")),
-                    )])
+                    tok.add_tokens(
+                        [
+                            AddedToken(
+                                text,
+                                special=bool(info.get("special")),
+                                normalized=bool(info.get("normalized")),
+                                single_word=bool(info.get("single_word")),
+                                lstrip=bool(info.get("lstrip")),
+                                rstrip=bool(info.get("rstrip")),
+                            )
+                        ]
+                    )
                 if tok.token_to_id(text) != int(index):
                     raise ValueError(f"{root}: {text!r} must have tokenizer ID {index}")
         return tok
@@ -245,7 +253,9 @@ def encode_chat_prompt(export, tok, messages, thinking=False):
         return qwen4_encoder(tok).render_tokens(
             messages, add_generation_prompt=True, enable_thinking=thinking
         )
-    return tok.encode(chat_prompt(export, messages, thinking=thinking), add_special_tokens=False).ids
+    return tok.encode(
+        chat_prompt(export, messages, thinking=thinking), add_special_tokens=False
+    ).ids
 
 
 def render_chat_template(
@@ -507,41 +517,46 @@ def decode_fixed(model, token, pos, count):
     """Greedy continuation with a known length. Only a sequential ring trace
     can enqueue several steps before the caller needs the next ID.
     """
+    if tp4_dense.admitted(model):
+        check_count(count)
+        if type(pos) is not int:
+            raise ValueError("decode position must be an integer")
     if count < 0 or pos < 0 or pos + count > model.max_seq:
         raise ValueError("decode interval outside the allocated context")
-    out = []
-    while len(out) < count:
-        mode = getattr(model, "_trace_aa", None)
-        rows = getattr(type(model), "_trace_history_rows", 1)
-        if (
-            rows <= 1
-            or mode not in ("single", "mesh")
-            or not model.trace
-            or model._trace is None
-            or model._trace_next != (token, pos)
-        ):
-            # Includes first capture, teacher-forced input and ordinary eager models.
-            token = model.decode(token, pos)
-            out.append(token)
-            pos += 1
-            continue
+    with tp4_dense.request(model, "fixed decode"):
+        out = []
+        while len(out) < count:
+            mode = getattr(model, "_trace_aa", None)
+            rows = getattr(type(model), "_trace_history_rows", 1)
+            if (
+                rows <= 1
+                or mode not in ("single", "mesh")
+                or not model.trace
+                or model._trace is None
+                or model._trace_next != (token, pos)
+            ):
+                # Includes first capture, teacher-forced input and ordinary eager models.
+                token = model.decode(token, pos)
+                out.append(token)
+                pos += 1
+                continue
 
-        import ttnn
+            import ttnn
 
-        hist = model._trace_hist
-        rows = int(hist.shape[-2])
-        n = min(rows, count - len(out))
-        model._trace_next = None
-        for _ in range(n):
-            ttnn.execute_trace(model.device, model._trace, cq_id=0, blocking=False)
-        if mode == "mesh":
-            hist = ttnn.get_device_tensors(hist)[0]
-        ids = ttnn.to_torch(hist).reshape(rows, 8)[:, 0].tolist()
-        # advance writes the token for input p at (p + 1) % rows.
-        out.extend(int(ids[(pos + j + 1) % rows]) & 0xFFFFFFFF for j in range(n))
-        token, pos = out[-1], pos + n
-        model._trace_next = (token, pos)
-    return out
+            hist = model._trace_hist
+            rows = int(hist.shape[-2])
+            n = min(rows, count - len(out))
+            model._trace_next = None
+            for _ in range(n):
+                ttnn.execute_trace(model.device, model._trace, cq_id=0, blocking=False)
+            if mode == "mesh":
+                hist = ttnn.get_device_tensors(hist)[0]
+            ids = ttnn.to_torch(hist).reshape(rows, 8)[:, 0].tolist()
+            # advance writes the token for input p at (p + 1) % rows.
+            out.extend(int(ids[(pos + j + 1) % rows]) & 0xFFFFFFFF for j in range(n))
+            token, pos = out[-1], pos + n
+            model._trace_next = (token, pos)
+        return out
 
 
 def generate(
@@ -554,7 +569,7 @@ def generate(
         raise NotImplementedError("this model does not support image input")
     if audio is not None and not hasattr(model, "multimodal_inputs"):
         raise NotImplementedError("this model does not support audio input")
-    if max_new == 0:
+    if max_new == 0 and (not tp4_dense.admitted(model) or tokens):
         return [], 0.0, 0.0
     if not tokens:
         raise ValueError("the prompt must contain at least one token")
@@ -620,7 +635,7 @@ def speculate(model, mtp, tokens, max_new, k=2, stop=(), on_token=None):
     returns no tokens and runs nothing."""
     check_k(k, getattr(model, "khead", None) is not None)
     check_count(max_new)
-    if max_new == 0:
+    if max_new == 0 and (not tp4_dense.admitted(model) or tokens):
         return [], 0.0, 0.0, []
     if not tokens:
         raise ValueError("the prompt must contain at least one token")
@@ -632,40 +647,46 @@ def speculate(model, mtp, tokens, max_new, k=2, stop=(), on_token=None):
             f"{len(tokens)} prompt + {max_new} new tokens exceed max_seq {model.max_seq}"
         )
     t0 = time.perf_counter()
-    first, x = model.prefill_hidden(tokens)
-    if max_new == 1 or first in stop:  # complete already: no drafts are needed
+    dense = tp4_dense.admitted(model)
+    with tp4_dense.request(model, "speculative prefill"):
+        tp4_dense.stock_request(model)
+        first, x = model.prefill_hidden(tokens)
+        done = max_new == 1 or first in stop
+        if not done:
+            drafts = mtp.draft(x, list(tokens[1:]) + [first], 0, k)
         ttnn.deallocate(x)
-        t1 = time.perf_counter()
-        if on_token:
-            on_token(first)
-        return [first], t1 - t0, 0.0, []
-    drafts = mtp.draft(x, list(tokens[1:]) + [first], 0, k)
-    ttnn.deallocate(x)
     t1 = time.perf_counter()
-    out, kept, p = [first], [], len(tokens)
     if on_token:
         on_token(first)
+    if done:
+        return [first], t1 - t0, 0.0, []
+    out, kept, p = [first], [], len(tokens)
     while len(out) < max_new and out[-1] not in stop:
-        ver, xv = model.verify([out[-1], *drafts], p)
-        m = 0
-        while m < k and drafts[m] == ver[m]:
-            m += 1
-        a = 0  # the rows emitted: the accepted drafts and the next token, up to max_new or a stop
-        for t in ver[: m + 1]:
-            if len(out) >= max_new or out[-1] in stop:
-                break
-            out.append(t)
-            a += 1
-            if on_token:
-                on_token(t)
-        new = out[len(out) - a :]
-        model.commit(a)  # only what was returned: the state never runs ahead of the output
-        kept.append(a - 1)
-        if len(out) >= max_new or out[-1] in stop:  # no drafts needed after the last round
+        with tp4_dense.request(model, "speculative decode"):
+            ver, xv = model.verify([out[-1], *drafts], p)
+            m = 0
+            while m < k and drafts[m] == ver[m]:
+                m += 1
+            a = 0  # The emitted rows, up to max_new or a stop.
+            for t in ver[: m + 1]:
+                if len(out) >= max_new or out[-1] in stop:
+                    break
+                out.append(t)
+                a += 1
+                if not dense and on_token:
+                    on_token(t)
+            new = out[len(out) - a :]
+            model.commit(a)  # Keep only the rows returned to the caller.
+            kept.append(a - 1)
+            done = len(out) >= max_new or out[-1] in stop
+            if not done:
+                rows = ttnn.slice(xv, [0, 0, 0, 0], [1, 1, a, xv.shape[-1]])
+                drafts = mtp.draft(rows, new, p, k)
             ttnn.deallocate(xv)
+        if dense and on_token:
+            for t in new:
+                on_token(t)
+        if done:
             break
-        rows = ttnn.slice(xv, [0, 0, 0, 0], [1, 1, a, xv.shape[-1]])
-        drafts = mtp.draft(rows, new, p, k)
-        ttnn.deallocate(xv)
         p += a
     return out, t1 - t0, time.perf_counter() - t1, kept

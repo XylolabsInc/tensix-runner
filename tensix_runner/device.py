@@ -11,6 +11,8 @@ from dataclasses import dataclass, replace
 from functools import wraps
 from pathlib import Path
 
+from . import tp4_dense
+
 
 @dataclass(frozen=True)
 class DeviceInfo:
@@ -201,6 +203,8 @@ class DecodePlan:
     grid: object
     gather: tuple
     reduce: tuple
+    fast_linear: object = None
+    fast_rmsnorm: object = None
 
 
 _active = ContextVar("decode_plan", default=None)
@@ -208,6 +212,11 @@ _active = ContextVar("decode_plan", default=None)
 
 def decode_planned():
     return _active.get() is not None
+
+
+def decode_launcher(name):
+    plan = _active.get()
+    return getattr(plan, name) if plan is not None else None
 
 
 def worker_grid(device):
@@ -223,13 +232,14 @@ def decode_collective(op, n_chips):
     return dict(plan.reduce if op == "all_reduce" else plan.gather)
 
 
-def prepare_decode(model, *, rows=1):
+def prepare_decode(model, *, rows=1, l1=None):
     """Snapshot the low L1 frontier after loading weights and persistent state."""
     import ttnn
 
     from . import kernels, ops
 
-    l1 = program_l1(model.device)
+    if l1 is None:
+        l1 = program_l1(model.device)
     # Allow eight simultaneous 32-row BF16 head shards on the busiest worker
     # (Q/K/V, cos/sin, rotation and join scratch). Charge at least one tile per
     # live interleaved vector. Keep the launchers' own CB margins in addition.
@@ -271,7 +281,8 @@ def planned_decode(fn):
 
     @wraps(fn)
     def run(model, *args, **kwargs):
-        plan = getattr(model, "_decode_plan", None)
+        dense = tp4_dense.selected(model)
+        plan = dense.plan if dense is not None else getattr(model, "_decode_plan", None)
         if plan is None or _active.get() is plan:
             return fn(model, *args, **kwargs)
         token = _active.set(plan)

@@ -152,11 +152,23 @@ def check_modes(export, *, trace=False, speculative=False):
         raise NotImplementedError(f"{export.model_type}: {mode}")
 
 
-def min_trace_mb(export):
+def min_trace_mb(export, *, chips=1, text=True):
     """Minimum device trace region (MiB) for families whose decode trace outgrows the 64 MiB default."""
     if getattr(export, "model_type", None) in ("inkling2_loop", "inkling2_loop_text", "gpt_oss"):
         return 256
+    if chips == 4 and text:
+        from .. import kernels, tp4_dense
+
+        if kernels.enabled() and tp4_dense.requested() and tp4_dense.matches_export(export):
+            return tp4_dense.TRACE_MB
     return 0
+
+
+def trace_region_mb(export, override, *, chips=1, text=True):
+    """Size the default for the selected path and preserve explicit TP4 regions."""
+    if override is None:
+        return max(64, min_trace_mb(export, chips=chips, text=text))
+    return max(override, min_trace_mb(export))
 
 
 def check_batch_support(export):

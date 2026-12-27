@@ -940,13 +940,13 @@ def cmd_pcc(a):
 
         return image_pcc(a)
 
-    from . import pcc
+    from . import pcc, tp4_dense
     from .device import info, open_device
     from .export import Export
     from .models import load
 
     ex = Export(a.export)
-    dev = None
+    dev = model = None
     bad = []
     try:
         giga = getattr(ex, "model_type", None) == "gigachat4"
@@ -1042,6 +1042,12 @@ def cmd_pcc(a):
         options = _lofi_options(a)
         if a.window and ex.model_type == "lfm3":
             options["window"] = a.window
+        if (
+            getattr(a, "chips", 1) == 4
+            and ex.model_type in ("qwen3_5", "qwen3_5_text")
+            and (a.mtp or a.verify or a.spec)
+        ):
+            options["tp4_text"] = False
         model_layers = (
             None if a.greedy or a.drift or ((a.verify or a.spec) and not layers) else layers or []
         )
@@ -1057,6 +1063,7 @@ def cmd_pcc(a):
             **options,
         )
         print(f"loaded in {time.monotonic() - t0:.0f} s", flush=True)
+        _report_tp4_path(model)
         overrides = None
         if a.window:  # both sides: the model and the reference
             model.cfg.window = a.window
@@ -1162,11 +1169,14 @@ def cmd_pcc(a):
             if wrong or free and got != want:
                 bad.append("greedy")
     finally:
-        try:
-            if dev is not None:
-                ttnn.close_device(dev)
-        finally:
-            ex.close()
+        if tp4_dense.admitted(model):
+            _close_generation(ex, dev, model)
+        else:
+            try:
+                if dev is not None:
+                    ttnn.close_device(dev)
+            finally:
+                ex.close()
     print(f"{len(bad)} below the bar {a.bar}" + (f": {bad}" if bad else ""))
     return 1 if bad else 0
 
@@ -1361,21 +1371,35 @@ def cmd_transcribe(a):
     return 0
 
 
+def _report_tp4_path(model):
+    from . import tp4_dense
+
+    if status := tp4_dense.load_status(model):
+        print(status, flush=True)
+
+
 def _open_model(a, ex=None):
     from .device import info, open_device
-    from .models import load, min_trace_mb
+    from .models import FAMILIES, load, trace_region_mb
 
     ex = ex or _generation_export(a)
     trace = getattr(a, "trace", False)
     dev = None
     try:
         _text_only(ex)
-        trace_mb = max(a.trace_mb, min_trace_mb(ex)) if trace else 0
+        chips = getattr(a, "chips", 1)
+        text = not getattr(a, "image", None)
+        override = getattr(a, "trace_mb", None)
+        trace_mb = trace_region_mb(ex, override, chips=chips, text=text) if trace else 0
         dev = open_device(a.device_id, trace_region_size=trace_mb << 20, **_mesh(a))
         print(f"device: {info(dev)}", flush=True)
         t0 = time.monotonic()
-        model = load(ex, dev, max_seq=a.max_seq, trace=trace, **_lofi_options(a))
+        options = _lofi_options(a)
+        if chips == 4 and not text and FAMILIES.get(ex.model_type) == "qwen35":
+            options["tp4_text"] = False
+        model = load(ex, dev, max_seq=a.max_seq, trace=trace, **options)
         print(f"{ex.root.name} loaded in {time.monotonic() - t0:.0f} s", flush=True)
+        _report_tp4_path(model)
         return ex, dev, model
     except BaseException:
         try:
@@ -1437,6 +1461,12 @@ def _text_sampling(ex, a):
 def _close_generation(ex, dev, model):
     import ttnn
 
+    from . import tp4_dense
+
+    if tp4_dense.admitted(model):
+        if model._tp4_state != "failed":
+            tp4_dense.close(model)
+        return
     try:
         if hasattr(model, "release_trace"):
             model.release_trace()
@@ -1636,12 +1666,36 @@ def _mesh(a):
     return {"chips": n} if n > 1 else {}
 
 
-def _kernel_args(p, help_text="a tensix-kernels checkout to run matrices with its dense reader"):
+def cmd_serve(a):
+    from .serve_worker import main
+
+    load = {
+        "type": "load",
+        "dir": a.export,
+        "chips": a.chips,
+        "device_id": a.device_id,
+        "max_seq": a.max_seq,
+        "trace": a.trace,
+        "kernels": bool(a.kernels),
+    }
+    if hasattr(a, "trace_mb"):
+        load["trace_mb"] = a.trace_mb
+    elif a.chips == 1:
+        load["trace_mb"] = 64 if a.trace else 0
+    return main(load, kernels_path=a.kernels)
+
+
+def _kernel_args(
+    p,
+    help_text="a tensix-kernels checkout to run matrices with its dense reader",
+    *,
+    chip_counts=(1, 2, 4),
+):
     p.add_argument(
         "--chips",
         type=int,
         default=1,
-        choices=(1, 2, 4),
+        choices=chip_counts,
         help="split output columns over a 1 x N mesh. Set TT_VISIBLE_DEVICES to the N chips "
         "and TT_MESH_GRAPH_DESC_PATH to the matching line descriptor",
     )
@@ -1688,13 +1742,18 @@ def _lofi_options(a):
     return opts
 
 
-def _trace_args(p):
+def _trace_args(p, *, automatic=False):
     p.add_argument(
         "--trace",
         action="store_true",
-        help="replay decode steps from a trace (a card only: ttsim has none; not yet run on a card)",
+        help="replay decode steps from a trace on a device using fast dispatch",
     )
-    p.add_argument("--trace-mb", type=int, default=64, help="the device's trace region, MiB")
+    help_text = "the device's trace region, MiB"
+    if automatic:
+        help_text += " (default 64, or 96 for dense four-chip decode)"
+    p.add_argument(
+        "--trace-mb", type=int, default=argparse.SUPPRESS if automatic else 64, help=help_text
+    )
 
 
 def _image_arg(p, *, allow_audio=False):
@@ -2163,7 +2222,7 @@ def main(argv=None):
         p.add_argument(
             "--max-seq", type=int, default=2048, help="the KV cache's length, a multiple of 32"
         )
-        _trace_args(p)
+        _trace_args(p, automatic=True)
         p.add_argument("--device-id", type=int, default=0, help="device index")
         _kernel_args(p)
         _lofi_args(p)
@@ -2177,11 +2236,20 @@ def main(argv=None):
     p.add_argument(
         "--max-seq", type=int, default=4096, help="the KV cache's length, a multiple of 32"
     )
-    _trace_args(p)
+    _trace_args(p, automatic=True)
     p.add_argument("--device-id", type=int, default=0, help="device index")
     _kernel_args(p)
     _lofi_args(p)
     p.set_defaults(fn=cmd_bench)
+    p = sub.add_parser("serve", help="load a model and serve framed requests on stdin and stdout")
+    p.add_argument("export", help="the export's directory")
+    p.add_argument(
+        "--max-seq", type=int, default=2048, help="the KV cache's length, a multiple of 32"
+    )
+    _trace_args(p, automatic=True)
+    p.add_argument("--device-id", type=int, default=0, help="device index")
+    _kernel_args(p, chip_counts=(1, 4))
+    p.set_defaults(fn=cmd_serve)
     a = ap.parse_args(argv)
     if a.cmd == "check" and a.device and a.kernels is None:
         a.kernels = os.environ.get("TENSIX_KERNELS")
@@ -2189,7 +2257,7 @@ def main(argv=None):
         raise NotImplementedError("Chronos-3 supports forecast and forecast PCC commands")
     if a.cmd == "pcc" and a.prefill is None and not a.image:
         a.prefill = 4 if a.audio else 32
-    if getattr(a, "kernels", None):
+    if getattr(a, "kernels", None) and a.cmd != "serve":
         if a.cmd == "forecast" or is_chronos3(a.export):
             raise NotImplementedError("Chronos-3 does not support --kernels")
         if a.cmd == "check" and not a.device:

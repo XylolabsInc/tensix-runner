@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-"""Qwen3.5 on one Blackhole chip with Gated DeltaNet and gated attention layers.
+"""Qwen3.5 with Gated DeltaNet and gated attention layers.
 
 The dense Qwen3.5 models use SwiGLU. The qwen3_5_moe and qwen3_5_moe_text exports use routed
 experts and a sigmoid-gated shared expert. Load Qwen3.6-35B-A3B from bfp4 or Ornith-1.5-35B-A3B
@@ -27,7 +27,7 @@ import os
 
 import torch
 
-from .. import kernels, ops
+from .. import kernels, ops, tp4_dense
 from ..device import info, planned_decode, prepare_decode
 from ..kv import PagedKV
 from ..rope import HfRope, inv_freq
@@ -525,6 +525,8 @@ class GatedAttention:
                 if tp_w in (2, 4) and getattr(self.wo, "mesh_axis", "col") == "row":
                     y_loc = self.wo(y, ops.fidelity_for(self.o_fmt), out_mc, dense_out=True)
                     ttnn.deallocate(y)
+                    if tp_w == 4 and tp4_dense.selected(self.model) is not None:
+                        return y_loc, tp_w
                     y_all = ttnn.all_gather(
                         y_loc, dim=3, memory_config=out_mc, **ops._ccl_kwargs(ttnn)
                     )
@@ -1100,7 +1102,9 @@ class GatedDeltaNet:
             else {"raw_gates": (self.a_neg_list, self.dt_bias_list)}
         )
         if self.folded_decode is not None:
-            g_kw["decode_l1_bytes"] = self.model._decode_plan.l1.ordinary
+            admitted = tp4_dense.selected(self.model)
+            plan = admitted.plan if admitted is not None else self.model._decode_plan
+            g_kw["decode_l1_bytes"] = plan.l1.ordinary
         o = self.gdn_decode_k.gated_delta_decode(
             qkv,
             a_t,
@@ -1143,6 +1147,8 @@ class GatedDeltaNet:
             if tp_w in (2, 4) and getattr(self.wout, "mesh_axis", "col") == "row":
                 y_loc = self.wout(y, ops.fidelity_for(self.out_fmt), out_mc, dense_out=True)
                 ttnn.deallocate(o)
+                if tp_w == 4 and tp4_dense.selected(self.model) is not None:
+                    return y_loc, tp_w
                 y_all = ttnn.all_gather(y_loc, dim=3, memory_config=out_mc, **ops._ccl_kwargs(ttnn))
                 ttnn.deallocate(y_loc)
                 return y_all, tp_w
@@ -1351,11 +1357,13 @@ class Qwen35Layer:
 
     _supports_rar_v2 = True
 
-    def decode(self, x, cos, sin, pos, mcs, *, h_in=None, h_pre=None, next_norm=None):
+    def decode(self, x, cos, sin, pos, mcs, *, h_in=None, h_pre=None, next_norm=None, tp4=None):
         import ttnn
 
         from ..device import chips
 
+        if tp4 is not None:
+            return self._decode_tp4(x, cos, sin, pos, mcs, h_in, next_norm, tp4)
         c = self.model.cfg
         users = mcs["users"]
         mlp_dense_ok = (
@@ -1512,13 +1520,47 @@ class Qwen35Layer:
         out = self._rest(x, y, users)
         return (out, None) if next_norm is not None else out
 
+    def _decode_tp4(self, x, cos, sin, pos, mcs, h, next_norm, tp4):
+        import ttnn
+
+        eps = self.model.cfg.eps
+        l1 = ttnn.L1_MEMORY_CONFIG
+        norm = tp4.norm.reduce4_add_rmsnorm
+        part, branch = self.mix.decode(h, cos, sin, pos, mcs, dense_branch=True)
+        if branch != 4:
+            raise tp4_dense.DenseDecodeError(
+                "the admitted attention producer did not return four partials"
+            )
+        gather = dict(tp4.plan.gather)
+        gathered = ttnn.all_gather(part, dim=3, memory_config=l1, **gather)
+        s, hm = norm(gathered, x, self.mlp_norm, eps, dense_x_out=True)
+        for buffer in (part, gathered, x):
+            ttnn.deallocate(buffer)
+        part = self.mlp(hm, mc=l1, reduce=False, dense_out=True)
+        ttnn.deallocate(hm)
+        gathered = ttnn.all_gather(part, dim=3, memory_config=l1, **gather)
+        out_x, h_next = norm(gathered, s, next_norm, eps, dense_x_out=True)
+        for buffer in (part, gathered, s):
+            ttnn.deallocate(buffer)
+        return out_x, h_next
+
 
 class Qwen35:
-    """Qwen3.5 on one chip; the same interface as Qwen3 (prefill, decode, pcc's layer access)."""
+    """Qwen3.5 with the Qwen3 prefill, decode, and layer interfaces."""
 
     _trace_history_rows = 32
 
-    def __init__(self, export, device, max_seq=1024, layers=None, head=True, trace=False):
+    def __init__(
+        self,
+        export,
+        device,
+        max_seq=1024,
+        layers=None,
+        head=True,
+        trace=False,
+        *,
+        tp4_text=True,
+    ):
         import ttnn
 
         from .qwen3 import Qwen3
@@ -1601,6 +1643,8 @@ class Qwen35:
 
         if trace or kernels.enabled() or ops._is_blackhole(device):
             self._decode_plan = prepare_decode(self)
+        if tp4_text:
+            tp4_dense.admit(self, "qwen3_5")
 
     def offset_norm(self, w):
         """The 1 + stored weight used by the layer, q/k and final RMSNorms."""
@@ -1618,6 +1662,10 @@ class Qwen35:
         return ttnn.to_layout(
             ttnn.typecast(ttnn.add(rows, 1.0), ttnn.bfloat16), ttnn.ROW_MAJOR_LAYOUT
         )
+
+    def close(self):
+        """Release the mesh if this model was admitted for dense TP4."""
+        tp4_dense.close(self)
 
     def prefill_layers(self, x, n=None):
         cos, sin = self.rope.prefill(0, x.shape[-2])
@@ -1648,59 +1696,65 @@ class Qwen35:
         image.validate(self.export.config, tokens)
         if len(tokens) > self.max_seq:
             raise ValueError("expanded image prompt exceeds max_seq")
-        c = self.vision_cfg
-        needs_table = not hasattr(self, "embedding")
-        if getattr(self, "n_chips", 1) == 1:
-            resident = vision_storage(c, 1, self.export) if self.tower is None else 0
+        with tp4_dense.request(self, "image inputs"):
+            if tp4_dense.admitted(self):
+                self.release_trace()
+                self._tp4_stock_request = True
+            c = self.vision_cfg
+            needs_table = not hasattr(self, "embedding")
+            if getattr(self, "n_chips", 1) == 1:
+                resident = vision_storage(c, 1, self.export) if self.tower is None else 0
+                if needs_table:
+                    resident += 2 * self.cfg.vocab * self.cfg.dim
+                patches = aligned(image.grid[1] * image.grid[2])
+                vision_peak = patches * max(32 * c.width, 8 * aligned(c.hidden), 4 * 1536)
+                feature_bytes = 2 * aligned(image.count) * c.output
+                view = ttnn.get_memory_view(self.device, ttnn.BufferType.DRAM)
+                free = view.num_banks * view.total_bytes_free_per_bank
+                need = resident + feature_bytes + vision_peak
+                if need > free:
+                    raise MemoryError(
+                        f"Qwen3.5 vision needs {need} bytes, {free} bytes of DRAM free on "
+                        f"{info(self.device)}"
+                    )
+            if self.tower is None:
+                self.tower = VisionTower(self.export, self.device, c, kernel=False)
             if needs_table:
-                resident += 2 * self.cfg.vocab * self.cfg.dim
-            patches = aligned(image.grid[1] * image.grid[2])
-            vision_peak = patches * max(32 * c.width, 8 * aligned(c.hidden), 4 * 1536)
-            feature_bytes = 2 * aligned(image.count) * c.output
-            view = ttnn.get_memory_view(self.device, ttnn.BufferType.DRAM)
-            free = view.num_banks * view.total_bytes_free_per_bank
-            need = resident + feature_bytes + vision_peak
-            if need > free:
-                raise MemoryError(
-                    f"Qwen3.5 vision needs {need} bytes, {free} bytes of DRAM free on "
-                    f"{info(self.device)}"
+                self.embedding = ttnn.as_tensor(
+                    self.export.get(self.export.embed_name).to(torch.bfloat16),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=self.device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
-        if self.tower is None:
-            self.tower = VisionTower(self.export, self.device, c, kernel=False)
-        if needs_table:
-            self.embedding = ttnn.as_tensor(
-                self.export.get(self.export.embed_name).to(torch.bfloat16),
-                dtype=ttnn.bfloat16,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=self.device,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-        final, taps = self.tower(image, observe)
-        x = splice(self.embed(self.ids(tokens)), final, image.start)
-        del final
-        if observe:
-            observe("text splice", x)
-        positions, delta = image.positions(len(tokens))
-        return x, taps, image_rope(self, positions), delta
+            final, taps = self.tower(image, observe)
+            x = splice(self.embed(self.ids(tokens)), final, image.start)
+            del final
+            if observe:
+                observe("text splice", x)
+            positions, delta = image.positions(len(tokens))
+            return x, taps, image_rope(self, positions), delta
 
     def finish_image_prefill(self, tokens, image, x, taps, rotary, delta):
         """Run all Qwen3.5 layers on spliced image+text embeddings and pick the first token."""
         import ttnn
 
-        n = len(tokens)
-        for i in sorted(self.layers):
-            x = self.layers[i].prefill(x, *rotary, n)
-            if i < len(taps):
-                x = splice(x, taps[i], image.start, add=True)
-                taps[i] = None
-        for t in rotary:
-            ttnn.deallocate(t)
-        last = n - 1
-        row = ttnn.slice(x, [0, 0, last, 0], [1, 1, last + 1, self.cfg.dim])
-        out = self.greedy(row, 1)[0]
-        ttnn.deallocate(x)
-        self.delta = delta
-        return out
+        with tp4_dense.request(self, "image prefill"):
+            tp4_dense.stock_request(self)
+            n = len(tokens)
+            for i in sorted(self.layers):
+                x = self.layers[i].prefill(x, *rotary, n)
+                if i < len(taps):
+                    x = splice(x, taps[i], image.start, add=True)
+                    taps[i] = None
+            for t in rotary:
+                ttnn.deallocate(t)
+            last = n - 1
+            row = ttnn.slice(x, [0, 0, last, 0], [1, 1, last + 1, self.cfg.dim])
+            out = self.greedy(row, 1)[0]
+            ttnn.deallocate(x)
+            self.delta = delta
+            return out
 
     def check_image_prefill(self, i, x, rotary, tokens):
         """Run layer `i` image prefill with 3D M-RoPE and exact real-row count for GDN."""
@@ -1711,18 +1765,22 @@ class Qwen35:
         [1, 1, T, dim] (before the final norm; the caller frees them)."""
         import ttnn
 
-        self.release_trace()  # the prefill allocates: a live decode trace could overwrite it
-        self.delta = 0
-        x = self.prefill_layers(self.embed(self.ids(tokens)), len(tokens))
-        last = len(tokens) - 1
-        row = ttnn.slice(x, [0, 0, last, 0], [1, 1, last + 1, self.cfg.dim])
-        return self.greedy(row, 1)[0], x
+        if tp4_dense.admitted(self) and not 1 <= len(tokens) <= self.max_seq:
+            raise ValueError("prompt must contain 1..max_seq tokens")
+        with tp4_dense.request(self, "prefill"):
+            self.release_trace()  # the prefill allocates: a live decode trace could overwrite it
+            self.delta = 0
+            x = self.prefill_layers(self.embed(self.ids(tokens)), len(tokens))
+            last = len(tokens) - 1
+            row = ttnn.slice(x, [0, 0, last, 0], [1, 1, last + 1, self.cfg.dim])
+            return self.greedy(row, 1)[0], x
 
     def prefill(self, tokens, *, image=None):
         import ttnn
 
-        self.release_trace()
-        self.delta = 0
+        if not tp4_dense.admitted(self):
+            self.release_trace()
+            self.delta = 0
         if not tokens or len(tokens) > self.max_seq:
             raise ValueError("prompt must contain 1..max_seq tokens")
         if image is not None:
@@ -1736,9 +1794,12 @@ class Qwen35:
                 for k in ("image_token_id", "vision_start_token_id", "vision_end_token_id")
             ):
                 raise ValueError("vision placeholders require an image")
-        out, x = self.prefill_hidden(tokens)
-        ttnn.deallocate(x)
-        return out
+        with tp4_dense.request(self, "prefill"):
+            if tp4_dense.admitted(self):
+                self._tp4_stock_request = False
+            out, x = self.prefill_hidden(tokens)
+            ttnn.deallocate(x)
+            return out
 
     def _can_dense_norm_step(self):
         n_ch = getattr(self, "n_chips", 1)
@@ -1819,14 +1880,68 @@ class Qwen35:
                     return False
         return True
 
+    def _dense_tp4_layers(self):
+        n_ch = getattr(self, "n_chips", 1)
+        if (
+            not kernels.enabled()
+            or not self.layers
+            or getattr(self, "final_norm", None) is None
+            or not isinstance(self.rope, HfRope)
+            or getattr(self.rope, "fp32", False)
+        ):
+            return False
+        if n_ch != 4 or self.cfg.moe:
+            return False
+        frn = kernels.fast_rmsnorm_mod()
+        if frn is None or not hasattr(frn, "reduce4_add_rmsnorm"):
+            return False
+        for layer in self.layers.values():
+            if type(layer) is not Qwen35Layer:
+                return False
+            if (
+                getattr(layer.mlp, "_glu_weight", None) is None
+                or not isinstance(layer.mlp.down, kernels.Weight)
+                or getattr(layer.mlp.down, "mesh_axis", "col") != "row"
+                or not getattr(layer.mlp.down, "_fast", None)
+                or layer.mlp.down._fast.get("mesh_chips") != 4
+            ):
+                return False
+            mix = layer.mix
+            if isinstance(mix, GatedAttention):
+                if (
+                    mix.attn_prep_k is None
+                    or not isinstance(mix.wo, kernels.Weight)
+                    or getattr(mix.wo, "_fast", None) is None
+                ):
+                    return False
+                out_w = mix.wo
+            elif isinstance(mix, GatedDeltaNet):
+                if (
+                    mix.gdn_decode_k is None
+                    or not isinstance(mix.wout, kernels.Weight)
+                    or getattr(mix.wout, "_fast", None) is None
+                ):
+                    return False
+                out_w = mix.wout
+            else:
+                return False
+            if (
+                getattr(mix, "tp", 1) != 4
+                or getattr(out_w, "mesh_axis", "col") != "row"
+                or out_w._fast.get("mesh_chips") != 4
+            ):
+                return False
+        return True
+
     @planned_decode
     def _decode_step(self, ids, cur, idx):
-        """One decode step with fused 1-chip dense_add_rmsnorm or TP2 reduce2_add_rmsnorm."""
+        """Decode a token with the admitted TP4 path or the existing single-row paths."""
         import ttnn
 
         from .qwen3 import Qwen3
 
-        if not self._can_dense_norm_step():
+        tp4 = tp4_dense.selected(self)
+        if tp4 is None and not self._can_dense_norm_step():
             return Qwen3._decode_step(self, ids, cur, idx)
         l1 = ttnn.L1_MEMORY_CONFIG
         x = self.embed(ids, rows=1, mc=l1)
@@ -1841,6 +1956,13 @@ class Qwen35:
         h = ops.rows(ops.rms_norm(x, self.layers[ids_l[0]].attn_norm, self.cfg.eps, mc=l1), 1)
         for k, i in enumerate(ids_l):
             next_w = self.layers[ids_l[k + 1]].attn_norm if k + 1 < len(ids_l) else self.final_norm
+            if tp4 is not None:
+                x, h_next = self.layers[i].decode(
+                    x, cos, sin, cur, mcs, h_in=h, next_norm=next_w, tp4=tp4
+                )
+                ttnn.deallocate(h)
+                h = h_next
+                continue
             res = self.layers[i].decode(x, cos, sin, cur, mcs, h_in=h, next_norm=next_w)
             ttnn.deallocate(h)
             if isinstance(res, tuple) and res[1] is not None:
@@ -1861,7 +1983,11 @@ class Qwen35:
 
         if self.cfg.moe:
             raise NotImplementedError("Qwen3.5 MoE does not support speculative verification")
-        return Qwen3.verify(self, tokens, pos)
+        if not tp4_dense.admitted(self):
+            return Qwen3.verify(self, tokens, pos)
+        with tp4_dense.request(self, "speculative verification"):
+            tp4_dense.stock_request(self)
+            return Qwen3.verify(self, tokens, pos)
 
 
 class Mtp:
@@ -1965,15 +2091,15 @@ def _borrow():
         "_norm_final",
         "greedy",
         "greedy_normed",
-        "decode",
-        "decode_traced",
-        "release_trace",
         "decode_configs",
         "kv_source",
         "check_prefill",
         "check_decode",
     ):
         setattr(Qwen35, name, getattr(Qwen3, name))
+    Qwen35.decode = tp4_dense.decode(Qwen3.decode)
+    Qwen35.decode_traced = tp4_dense.decode(Qwen3.decode_traced)
+    Qwen35.release_trace = tp4_dense.release_trace
 
     def commit(self, a):
         """Keep the first a rows of the last verify (the attention layers' rows past them are

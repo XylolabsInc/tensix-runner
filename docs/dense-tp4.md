@@ -1,0 +1,41 @@
+# Dense four-chip decode
+
+The runner can fuse dense all-gather and RMSNorm for single-user text decode with the
+`bfp4-packed` exports of Qwen3.8-27B and Muse-Glimmer-1.5-30B. Use TT-NN 0.83.0 and the
+v0.4.0 tensix-kernels checkout. Replace `FOLDER` with the packed export folder and `PATH`
+with the kernels checkout.
+
+```sh
+tensix-runner run FOLDER "Write one sentence." --chips 4 --kernels PATH --trace
+```
+
+With the fused path enabled, the CLI reserves 96 MiB of trace space for these two exports on
+four chips. Omit `--trace` for eager decode. Any explicitly selected trace region applies.
+To time the same traced path with 512- and 4,096-token prompts and decode at depths 0 and
+4,096, run the bench command.
+
+```sh
+tensix-runner bench FOLDER --chips 4 --kernels PATH --trace \
+  --pp 512,4096 --depth 0,4096 --tg 128 --max-seq 4224
+```
+
+At load, the runner checks the packed export, a local four-rank Blackhole ring with two links
+per edge, and L1 with the model's live allocations. It prepares both norm layouts before
+selecting the path. The load prints `DECODE_PATH`, `ADMISSION_S` and the selection reason for
+eligible text exports. A preparation or capacity rejection uses stock decode. Set
+`TENSIX_TP4_DENSE_CCL=0` before load to select stock decode. The selection is fixed at load.
+
+`chat` and `serve` choose the same default trace space. `serve` loads the export and accepts
+[framed worker requests](worker-protocol.md) on stdin and stdout.
+
+Image-only CLI starts skip admission. Image prompts, batches, speculative verification and
+other chip counts or export revisions use stock operations. Python callers loading Qwen for
+image use can pass `tp4_text=False`. Python callers use `load(..., trace=True)`. A device opened
+with a zero trace reservation uses TT-NN's dynamic trace allocator.
+
+Use one `generate()` call at a time on a model, as in earlier releases. A bad prompt length or
+count is rejected before device work. An interrupted or failed admitted request leaves the
+model unusable. `model.close()` closes an admitted mesh. A failed trace release or mesh close
+leaves the model in the failed state. Stock mesh ownership stays with the caller.
+
+Run `pytest -q tests/test_dense_tp4.py` for the admission and trace lifecycle tests.

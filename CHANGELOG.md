@@ -7,6 +7,15 @@
 - Loading a model on one or more chips could hang in the kernel on a host with IOMMU address translation on. TT-NN
   pins the memory that it uploads there, and it pinned parts of a mapped weight file. Weights are now copied into
   ordinary memory before the upload.
+- Loading a model on four chips could hang in the kernel on a host with IOMMU address translation on. TT-NN pins the
+  memory that it uploads there, and four chips pinned parts of one mapped weight file at the same time. Weights are
+  now copied into ordinary memory before the upload.
+## Unreleased
+
+- Enable dense four-rank collectives and fused norm boundaries for the qualified Qwen3.8-27B and
+  Muse-Glimmer-1.5-30B BFP4 exports. Admission validates the loaded export, mesh links and L1.
+  `TENSIX_TP4_DENSE_CCL=0` selects the stock path before loading.
+- Give single-row and batch trace capture one owner for ending capture and releasing unpublished traces.
 
 ## 0.3.0 (2026-12-27)
 

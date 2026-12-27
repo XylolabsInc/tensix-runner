@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+"""Identify tensor-parallel decode exports by their published packed manifests."""
+
+from dataclasses import dataclass
+from hashlib import sha1
+
+
+@dataclass(frozen=True)
+class PackedExport:
+    repo: str
+    revision: str
+    blob_ids: tuple[str, str, str, str]
+    shard_sizes: tuple[int, ...]
+
+    def matches(self, export):
+        root = getattr(export, "root", None)
+        if root is None or not getattr(export, "records", None):
+            return False
+        files = ("config.json", "quant4.json", "tensix_pack.json", "model.safetensors.index.json")
+        try:
+            for file, expected in zip(files, self.blob_ids, strict=True):
+                data = (root / file).read_bytes()
+                blob_id = sha1(
+                    f"blob {len(data)}\0".encode() + data, usedforsecurity=False
+                ).hexdigest()
+                if blob_id != expected:
+                    return False
+            total = len(self.shard_sizes)
+            return all(
+                (root / f"model-{i:05d}-of-{total:05d}.safetensors").stat().st_size == size
+                for i, size in enumerate(self.shard_sizes, 1)
+            )
+        except OSError:
+            return False
+
+
+BFP4_EXPORTS = {
+    "qwen3_5": PackedExport(
+        "Xylolabs/Qwen3.8-27B-Tenstorrent-Tensix",
+        "cfa7d402d77d1d6d431ceb04ab153fdbd8dc739a",
+        (
+            "706cebd746c4b6f2b1d1f892630867acfdfd3df8",
+            "dc87d12c56290507a0a9c8769c4c8b1531e9dc61",
+            "20ba6457c4a6734323ce0ac257a6ba1b1a79d0db",
+            "de254e95ff1343399ee92b7d79f65c8e48b7e67c",
+        ),
+        (
+            1350871264,
+            216373416,
+            216373416,
+            216373416,
+            209410416,
+            216373416,
+            216373416,
+            216373416,
+            209410416,
+            216373416,
+            216373416,
+            216373432,
+            209410424,
+            216373432,
+            216373432,
+            216373432,
+            209410424,
+            216373432,
+            216373432,
+            216373432,
+            209410424,
+            216373432,
+            216373432,
+            216373432,
+            209410424,
+            216373432,
+            216373432,
+            216373432,
+            209410424,
+            216373432,
+            216373432,
+            216373432,
+            209410424,
+            216373432,
+            216373432,
+            216373432,
+            209410424,
+            216373432,
+            216373432,
+            216373432,
+            209410424,
+            216373432,
+            216373432,
+            216373432,
+            209410424,
+            216373432,
+            216373432,
+            216373432,
+            209410424,
+            216373432,
+            216373432,
+            216373432,
+            209410424,
+            216373432,
+            216373432,
+            216373432,
+            209410424,
+            216373432,
+            216373432,
+            216373432,
+            209410424,
+            216373432,
+            216373432,
+            216373432,
+            209410424,
+            4313695320,
+        ),
+    ),
+    "muse_glimmer": PackedExport(
+        "Xylolabs/Muse-Glimmer-30B-Tenstorrent-Tensix",
+        "6f181d1336fa26982e85e24c5835853b9c628f61",
+        (
+            "190826dc834c13c86b8dc68e775a888a852d7c34",
+            "d827218872430be139789acddba202f63652fb7d",
+            "1586ee35972bcb230aff3e1f04744806ad32b681",
+            "21b93e11a348bcb846150f2da003d2f1899d0157",
+        ),
+        (
+            2689676520,
+            272258568,
+            272258568,
+            272258568,
+            272258568,
+            272258568,
+            272258568,
+            272258568,
+            272258568,
+            272258568,
+            272258568,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            272258584,
+            6533450824,
+        ),
+    ),
+}

@@ -10,6 +10,7 @@ import math
 import os
 import resource
 import signal
+import sys
 import threading
 import time
 import wave
@@ -22,9 +23,9 @@ from queue import SimpleQueue
 from select import POLLOUT, poll
 from types import SimpleNamespace
 
-from . import __version__, embedding, image_api
+from . import __version__, embedding, image_api, tp4_dense
 from .export import is_chronos3
-from .models import check_modes, min_trace_mb
+from .models import check_modes, trace_region_mb
 
 _LOG = logging.getLogger(__name__)
 _MAX_PAYLOAD = 16 * 2**20
@@ -278,7 +279,10 @@ _OPTIONAL_FIELDS = {
         "seed": _nonnegative,
         "do_sample": lambda value: isinstance(value, bool),
     },
-    "load": {"passes": lambda value: type(value) is int and value > 0},
+    "load": {
+        "passes": lambda value: type(value) is int and value > 0,
+        "chips": lambda value: type(value) is int and value in (1, 4),
+    },
     "transcribe": {
         "language": _string,
         "notify_start": lambda value: isinstance(value, bool),
@@ -328,10 +332,14 @@ def _parse_request(payload):
     fields = _FIELDS.get(request["type"])
     if fields is None:
         return "error", _error("protocol", "unknown request type")
+    optional = _OPTIONAL_FIELDS.get(request["type"], {})
+    if request["type"] == "load" and request.get("chips") == 4:
+        fields = dict(fields)
+        optional = dict(optional, trace_mb=fields.pop("trace_mb"))
     for name, valid in fields.items():
         if name not in request or not valid(request[name]):
             return "error", _error("protocol", f"invalid or missing {name}", _request_id(request))
-    for name, valid in _OPTIONAL_FIELDS.get(request["type"], {}).items():
+    for name, valid in optional.items():
         if name in request and not valid(request[name]):
             return "error", _error("protocol", f"invalid {name}", _request_id(request))
     if (
@@ -365,9 +373,16 @@ def _image_canceled(request_id):
     return _error("cancel", "image generation canceled", request_id)
 
 
-def _close(export, device_handle):
+def _close(export, device_handle, model=None):
     from . import kernels
 
+    if tp4_dense.admitted(model):
+        try:
+            if model._tp4_state != "failed":
+                tp4_dense.close(model)
+        finally:
+            kernels.disable()
+        return
     try:
         if device_handle is not None:
             import ttnn
@@ -416,8 +431,9 @@ def _finite_outputs(quantiles, mean):
 
 
 class _Worker:
-    def __init__(self, reply_fd):
+    def __init__(self, reply_fd, *, kernels_path=None):
         self.reply_fd = reply_fd
+        self.kernels_path = kernels_path
         self.requests = SimpleQueue()
         self.queued_terminals = SimpleQueue()
         self.reply_closed = False
@@ -586,14 +602,18 @@ class _Worker:
         export, device_handle = self.export, self.device_handle
         self.export = self.device_handle = None
         pipeline, self.image_pipeline = self.image_pipeline, None
+        dense = tp4_dense.admitted(model)
         try:
             if pipeline is not None:
                 pipeline.close()
-            if hasattr(model, "release_trace"):
+            if not dense and hasattr(model, "release_trace"):
                 model.release_trace()
         finally:
-            del model
-            _close(export, device_handle)
+            if dense:
+                _close(export, device_handle, model)
+            else:
+                del model
+                _close(export, device_handle)
 
     def _load_image(self, request):
         if request["trace"] or request["kernels"]:
@@ -623,9 +643,13 @@ class _Worker:
         export = device_handle = model = vocab_size = tok = None
         loaded = False
         try:
-            if request["trace"] and request["kernels"]:
+            chips = request.get("chips", 1)
+            traced_kernels = request["trace"] and request["kernels"]
+            if traced_kernels and chips != 4:
                 raise ValueError("trace and kernels cannot be used together")
             if image_api.is_image_export(request["dir"]):
+                if chips != 1:
+                    raise ValueError("image generation uses one chip")
                 reply = self._load_image(request)
                 loaded = True
                 return reply
@@ -637,10 +661,12 @@ class _Worker:
             export_start = time.monotonic()
             export = Export(request["dir"])
             export_seconds = time.monotonic() - export_start
+            if chips == 4 and not tp4_dense.matches_export(export):
+                raise ValueError("four-chip serving requires a supported dense text export")
             model_type = getattr(export, "model_type", None)
             metadata = getattr(export, "embedding", None)
             if metadata is not None:
-                if request["trace"] or request["trace_mb"] or request["kernels"]:
+                if request["trace"] or request.get("trace_mb", 0) or request["kernels"]:
                     raise ValueError("embedding requires trace:false, trace_mb:0 and kernels:false")
                 tok = embedding.tokenizer(export)
             chronos = model_type == "chronos3"
@@ -651,7 +677,9 @@ class _Worker:
                 raise NotImplementedError(f"{model_type} does not support {mode}")
             if chronos and request["kernels"]:
                 raise NotImplementedError("Chronos-3 does not support kernels")
-            if request["kernels"] and not kernels.enable(os.environ.get("TENSIX_KERNELS")):
+            if request["kernels"] and not kernels.enable(
+                self.kernels_path or os.environ.get("TENSIX_KERNELS")
+            ):
                 raise FileNotFoundError("TENSIX_KERNELS names no checkout")
             check_modes(export, trace=trace)
             if model_type == "qwen3_tts":
@@ -666,9 +694,11 @@ class _Worker:
                 vocab_size = export.text_config["vocab_size"]
                 if model_type in ("inkling2_loop", "inkling2_loop_text"):
                     vocab_size = export.text_config.get("unpadded_vocab_size", vocab_size)
-            trace_mb = max(request["trace_mb"], min_trace_mb(export)) if trace else 0
-            trace_bytes = trace_mb * 2**20
-            device_handle = device.open_device(request["device_id"], trace_region_size=trace_bytes)
+            trace_mb = trace_region_mb(export, request.get("trace_mb"), chips=chips) if trace else 0
+            mesh = {"chips": chips} if chips > 1 else {}
+            device_handle = device.open_device(
+                request["device_id"], trace_region_size=trace_mb << 20, **mesh
+            )
             info = device.info(device_handle)
             device_info = {
                 "arch": info.arch,
@@ -701,6 +731,8 @@ class _Worker:
                     model = models.load(export, device_handle, **options)
                     max_seq = model.max_seq
                 seconds = time.monotonic() - start
+                if status := tp4_dense.load_status(model):
+                    print(status, file=sys.stderr, flush=True)
             reply = {
                 "type": "loaded",
                 "family": models.FAMILIES[model_type],
@@ -720,8 +752,11 @@ class _Worker:
             loaded = True
         finally:
             if not loaded:
-                model = None
-                _recover(_close, export, device_handle)
+                if tp4_dense.admitted(model):
+                    _recover(_close, export, device_handle, model)
+                else:
+                    model = None
+                    _recover(_close, export, device_handle)
         return reply
 
     def _image_generate(self, request):
@@ -1317,13 +1352,22 @@ def _terminate(_signum, _frame):
     raise SystemExit
 
 
-def main():
+def main(initial_load=None, *, kernels_path=None):
     signal.signal(signal.SIGTERM, _terminate)
     reply_fd = os.dup(1)
+    worker = None
     try:
         os.dup2(2, 1)
-        return _Worker(reply_fd).run()
+        worker = _Worker(reply_fd, kernels_path=kernels_path)
+        if initial_load is not None:
+            action, request = _parse_request(_payload(initial_load))
+            reply = worker._load(request) if action == "request" else request
+            if reply["type"] != "loaded":
+                raise SystemExit(reply["msg"])
+        return worker.run()
     finally:
+        if initial_load is not None and worker is not None and worker._loaded:
+            _recover(worker._unload)
         os.close(reply_fd)
 
 

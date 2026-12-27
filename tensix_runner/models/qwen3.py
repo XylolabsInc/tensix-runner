@@ -26,7 +26,7 @@ from types import MappingProxyType
 
 import torch
 
-from .. import kernels, ops
+from .. import kernels, ops, tp4_dense
 from ..device import decode_planned, planned_decode, prepare_decode, worker_grid
 from ..kv import PagedKV
 from ..rope import HfRope, inv_freq, longrope_gain
@@ -1709,8 +1709,13 @@ class Qwen3:
             )
             history_rows = min(self.max_seq, getattr(self, "_trace_history_rows", 1))
             tok_ring = None
+            tp4 = tp4_dense.selected(self)
             if (
-                os.environ.get("TENSIX_TRACED_AUTO_ADVANCE", "1") != "0"
+                (
+                    tp4.trace_auto_advance
+                    if tp4 is not None
+                    else os.environ.get("TENSIX_TRACED_AUTO_ADVANCE", "1") != "0"
+                )
                 and (
                     getattr(type(self), "position", None) is Qwen3.position
                     or type(self).__dict__.get("_dense_l1_decode", False)
@@ -1763,7 +1768,11 @@ class Qwen3:
                 and kh_ch == n_ch
                 and shard_v > 0
                 and hasattr(tok_ring, "merge_advance")
-                and os.environ.get("TENSIX_TRACED_MESH_ADVANCE", "1") != "0"
+                and (
+                    tp4.trace_mesh_advance
+                    if tp4 is not None
+                    else os.environ.get("TENSIX_TRACED_MESH_ADVANCE", "1") != "0"
+                )
             ):
                 ids, cur, idx = self._trace_in
                 if (
@@ -1798,23 +1807,22 @@ class Qwen3:
                     ttnn.deallocate(pick_all)
                     s0 = ttnn.get_device_tensors(self._trace_merged_out)[0]
                     out = int(ttnn.to_torch(s0).reshape(32, 32)[0, 0].item()) & 0xFFFFFFFF
-                    tid = ttnn.begin_trace_capture(self.device, cq_id=0)
-                    local_top = self._decode_step(*self._trace_in)
-                    pick_all_t = ttnn.all_gather(
-                        local_top, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ccl_kw
-                    )
-                    tok_ring.merge_advance(
-                        cur,
-                        idx,
-                        ids,
-                        self._trace_hist,
-                        self.max_seq,
-                        pick_all_t,
-                        shard_v,
-                        out=self._trace_merged_out,
-                    )
-                    ttnn.deallocate(pick_all_t)
-                    ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                    with tp4_dense.capture_trace(ttnn, self, dense=tp4_dense.admitted(self)) as tid:
+                        local_top = self._decode_step(*self._trace_in)
+                        pick_all_t = ttnn.all_gather(
+                            local_top, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ccl_kw
+                        )
+                        tok_ring.merge_advance(
+                            cur,
+                            idx,
+                            ids,
+                            self._trace_hist,
+                            self.max_seq,
+                            pick_all_t,
+                            shard_v,
+                            out=self._trace_merged_out,
+                        )
+                        ttnn.deallocate(pick_all_t)
                     self._trace_out = self._trace_merged_out
                     self._trace = tid
                     self._trace_aa = "mesh"
@@ -1825,9 +1833,8 @@ class Qwen3:
             if self.khead is None:
                 for t_d in top if isinstance(top, tuple) else (top,):
                     ttnn.deallocate(t_d)
-            tid = ttnn.begin_trace_capture(self.device, cq_id=0)
-            self._trace_out = self._decode_step(*self._trace_in)
-            ttnn.end_trace_capture(self.device, tid, cq_id=0)
+            with tp4_dense.capture_trace(ttnn, self, dense=tp4_dense.admitted(self)) as tid:
+                self._trace_out = self._decode_step(*self._trace_in)
             self._trace = tid
             return out
 

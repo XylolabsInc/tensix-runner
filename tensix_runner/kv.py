@@ -16,6 +16,7 @@ a page table mapping each sequence's logical blocks to physical blocks.
 import torch
 
 from . import ops
+from .device import decode_launcher
 
 BLOCK = 32
 
@@ -200,7 +201,7 @@ class PagedKV:
             )
         except RuntimeError as error:
             # TT-Metal 0.83.0 reports this allocator check before enqueueing SDPA.
-            if not prefer_l1:
+            if not prefer_l1 or decode_launcher("fast_linear") is not None:
                 raise
             message = str(error)
             if "Statically allocated circular buffers in program " not in message or (

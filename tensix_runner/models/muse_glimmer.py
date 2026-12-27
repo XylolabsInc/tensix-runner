@@ -10,10 +10,12 @@ weightless-normed token embeddings, standard final RMSNorm, and softcapped LM he
 import inspect
 import math
 import os
+from contextlib import ExitStack
 
 import torch
 
-from .. import kernels, ops
+from .. import kernels, ops, tp4_dense
+from ..device import planned_decode
 from ..export import ExportError
 from ..kv import PagedKV
 from ..rope import HfRope
@@ -380,6 +382,39 @@ class MuseGlimmerLayer:
         ttnn.deallocate(mn)
         return out
 
+    def _rest_tp4(self, x, o, next_norm, tp4):
+        import ttnn
+
+        c = self.model.cfg
+        l1 = ttnn.L1_MEMORY_CONFIG
+        gather = dict(tp4.plan.gather)
+        norm = tp4.norm.reduce4_post_pre_rmsnorm
+        part = ops.linear(
+            o, self.wo, ops.fidelity_for(self.o_fmt), l1, reduce=False, dense_out=True
+        )
+        ttnn.deallocate(o)
+        gathered = ttnn.all_gather(part, dim=3, memory_config=l1, **gather)
+        s, h = norm(
+            gathered, x, self.post_attn_norm_dense, c.post_norm_eps, self.pre_ffn_norm, c.eps
+        )
+        for buffer in (part, gathered, x):
+            ttnn.deallocate(buffer)
+
+        part = self.mlp(h, mc=l1, reduce=False, dense_out=True)
+        ttnn.deallocate(h)
+        gathered = ttnn.all_gather(part, dim=3, memory_config=l1, **gather)
+        out_x, h_next = norm(
+            gathered,
+            s,
+            self.post_ffn_norm_dense,
+            c.post_norm_eps,
+            next_norm,
+            c.eps,
+        )
+        for buffer in (part, gathered, s):
+            ttnn.deallocate(buffer)
+        return out_x, h_next
+
     def prefill(self, x, cos, sin):
         """Prefill [1, 1, T, dim] from position 0 and populate this layer's KV cache."""
         import ttnn
@@ -442,16 +477,20 @@ class MuseGlimmerLayer:
         ttnn.deallocate(o)
         return self._rest(x, gated, n=n)
 
-    def decode(self, x, cos, sin, pos, mcs):
+    def decode(self, x, cos, sin, pos, mcs, *, h_in=None, next_norm=None, tp4=None):
         """Decode [1, 1, users, dim] at device position pos."""
         import ttnn
 
         c = self.model.cfg
         users = mcs["users"]
         use_l1 = users == 1 and isinstance(self.wqkv_fused, kernels.Weight)
-        h = ops.rows(
-            ops.rms_norm(x, self.in_norm, c.eps, ttnn.L1_MEMORY_CONFIG if use_l1 else None), users
-        )
+        if h_in is not None:
+            h = h_in
+        else:
+            h = ops.rows(
+                ops.rms_norm(x, self.in_norm, c.eps, ttnn.L1_MEMORY_CONFIG if use_l1 else None),
+                users,
+            )
         if self.attn_prep_k is not None and users == 1:
             raw = (
                 _local_linear(h, self.wqkv_fused, self.qkv_fmt, ttnn.L1_MEMORY_CONFIG)
@@ -460,7 +499,8 @@ class MuseGlimmerLayer:
                     h, self.wqkv_fused, ops.fidelity_for(self.qkv_fmt), ttnn.L1_MEMORY_CONFIG
                 )
             )
-            ttnn.deallocate(h)
+            if h_in is None:
+                ttnn.deallocate(h)
             if self.use_rope:
                 cos_i = (
                     ttnn.sharded_to_interleaved(cos, ttnn.L1_MEMORY_CONFIG)
@@ -539,11 +579,14 @@ class MuseGlimmerLayer:
             )
             ttnn.deallocate(a)
             ttnn.deallocate(raw if skip_gate else gate_t)
+            if tp4 is not None:
+                return self._rest_tp4(x, y, next_norm, tp4)
             return self._rest(x, y, n=1)
 
         qkv = self._qkv_stock(h, ttnn.L1_MEMORY_CONFIG)
         g = ops.linear(h, self.wgate, ops.fidelity_for(self.qkv_fmts[1]), ttnn.L1_MEMORY_CONFIG)
-        ttnn.deallocate(h)
+        if h_in is None:
+            ttnn.deallocate(h)
         w = qkv.shape[-1]
         qkv = ttnn.reshape(qkv, (1, 1, users, w), (1, 1, TILE, w))
         q, k, v = ttnn.experimental.nlp_create_qkv_heads_decode(
@@ -589,7 +632,15 @@ class MuseGlimmer(Qwen3):
     _layer_type = MuseGlimmerLayer
     _trace_history_rows = 32
 
-    def __init__(self, export, device, max_seq=1024, layers=None, head=True, trace=False):
+    def __init__(
+        self,
+        export,
+        device,
+        max_seq=1024,
+        layers=None,
+        head=True,
+        trace=False,
+    ):
         import ttnn
 
         from ..device import chips
@@ -630,6 +681,37 @@ class MuseGlimmer(Qwen3):
             memory_config=dram,
         )
         self._load(export, device, max_seq, layers, head, trace, c)
+        tp4_dense.admit(self, "muse_glimmer", post_pre=True)
+
+    def close(self):
+        """Release the mesh if this model was admitted for dense TP4."""
+        tp4_dense.close(self)
+
+    decode = tp4_dense.decode(Qwen3.decode)
+    decode_traced = tp4_dense.decode(Qwen3.decode_traced)
+    release_trace = tp4_dense.release_trace
+
+    def prefill(self, tokens, *, slot=0):
+        if not tp4_dense.admitted(self):
+            return super().prefill(tokens, slot=slot)
+        if not 1 <= len(tokens) <= self.max_seq:
+            raise ValueError("prompt must contain 1..max_seq tokens")
+        self._check_slot(slot)
+        with tp4_dense.request(self, "prefill"):
+            self._tp4_stock_request = False
+            return super().prefill(tokens, slot=slot)
+
+    def decode_batch(self, tokens, positions, slots=None):
+        if tp4_dense.admitted(self):
+            self._validate_batch_args(tokens, positions, slots)
+            tp4_dense.stock_request(self)
+        return super().decode_batch(tokens, positions, slots)
+
+    def decode_batch_traced(self, tokens, positions, slots=None):
+        if tp4_dense.admitted(self):
+            self._validate_batch_args(tokens, positions, slots)
+            tp4_dense.stock_request(self)
+        return super().decode_batch_traced(tokens, positions, slots)
 
     def _load_rope(self, inv, *, amplitude=None):
         c = self.cfg
@@ -660,6 +742,98 @@ class MuseGlimmer(Qwen3):
                 except (ImportError, ValueError, RuntimeError):
                     pass
         return super()._load_head()
+
+    def _dense_tp4_layers(self):
+        if (
+            getattr(self, "n_chips", 1) != 4
+            or not kernels.enabled()
+            or not self.layers
+            or getattr(self, "final_norm", None) is None
+            or not isinstance(self.rope, HfRope)
+            or getattr(self.rope, "fp32", False)
+        ):
+            return False
+        frn = kernels.fast_rmsnorm_mod()
+        if frn is None or not hasattr(frn, "reduce4_post_pre_rmsnorm"):
+            return False
+        for layer in self.layers.values():
+            if type(layer) is not MuseGlimmerLayer:
+                return False
+            if (
+                layer.attn_prep_k is None
+                or getattr(layer, "tp", 1) != 4
+                or not isinstance(layer.wo, kernels.Weight)
+                or not getattr(layer.wo, "mesh_split", False)
+                or getattr(layer.wo, "_fast", None) is None
+                or getattr(layer.wo, "mesh_axis", "col") != "row"
+                or int(layer.wo._fast.get("mesh_chips", 0)) != 4
+                or getattr(layer.mlp, "_glu_weight", None) is None
+                or not isinstance(layer.mlp.down, kernels.Weight)
+                or not getattr(layer.mlp.down, "mesh_split", False)
+                or getattr(layer.mlp.down, "_fast", None) is None
+                or getattr(layer.mlp.down, "mesh_axis", "col") != "row"
+                or int(layer.mlp.down._fast.get("mesh_chips", 0)) != 4
+            ):
+                return False
+        return True
+
+    def _pack_tp4_weights(self, norm):
+        ex = self.export
+        for i, layer in self.layers.items():
+            p = f"{ex.prefix}layers.{i}."
+            layer.post_attn_norm_dense = norm.pack_dense_norm_weight(
+                self.device,
+                ex.get(p + "post_attention_layernorm.weight"),
+                offset=1.0,
+            )
+            layer.post_ffn_norm_dense = norm.pack_dense_norm_weight(
+                self.device,
+                ex.get(p + "post_feedforward_layernorm.weight"),
+                offset=1.0,
+            )
+
+    def _drop_tp4_weights(self):
+        import ttnn
+
+        with ExitStack() as buffers:
+            for layer in self.layers.values():
+                for name in ("post_attn_norm_dense", "post_ffn_norm_dense"):
+                    if (weight := getattr(layer, name, None)) is not None:
+                        delattr(layer, name)
+                        buffers.callback(tp4_dense._free, ttnn, weight)
+
+    @planned_decode
+    def _decode_step(self, ids, cur, idx):
+        """Decode a token with the admitted TP4 path or the stock path."""
+        import ttnn
+
+        tp4 = tp4_dense.selected(self)
+        if tp4 is None:
+            return super()._decode_step(ids, cur, idx)
+        l1 = ttnn.L1_MEMORY_CONFIG
+        x = self.embed(ids, rows=1)
+        mcs = self.decode_configs(1)
+        cos = ttnn.unsqueeze_to_4D(
+            ttnn.embedding(idx, self.rope.cos_rows, layout=ttnn.TILE_LAYOUT, memory_config=l1)
+        )
+        sin = ttnn.unsqueeze_to_4D(
+            ttnn.embedding(idx, self.rope.sin_rows, layout=ttnn.TILE_LAYOUT, memory_config=l1)
+        )
+        ids_l = sorted(self.layers)
+        h = ops.rows(ops.rms_norm(x, self.layers[ids_l[0]].in_norm, self.cfg.eps, mc=l1), 1)
+        for k, i in enumerate(ids_l):
+            next_w = self.layers[ids_l[k + 1]].in_norm if k + 1 < len(ids_l) else self.final_norm
+            x, h_next = self.layers[i].decode(
+                x, cos, sin, cur, mcs, h_in=h, next_norm=next_w, tp4=tp4
+            )
+            ttnn.deallocate(h)
+            h = h_next
+        ttnn.deallocate(cos)
+        ttnn.deallocate(sin)
+        ttnn.deallocate(x)
+        top = self._head_top1(h)
+        ttnn.deallocate(h)
+        return top
 
     def embed(self, ids, rows=None, *, multiplier=1.0):
         """MuseGlimmerTextNormedEmbedding: token lookup followed by weightless RMSNorm."""

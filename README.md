@@ -58,6 +58,8 @@ tensix-runner run exports/Qwen3-0.6B-Tenstorrent-Tensix/bfp4-packed "What causes
 
 `chat` and `bench` take the same folder. Without a card, `./scripts/install.sh --ttsim bh` adds Tenstorrent's Blackhole simulator (`wh` for Wormhole); run `source scripts/ttsim.sh bh` before you use it. It is slow: loading this model alone takes about a minute. [docs/usage.md](docs/usage.md) has every option, and [docs/models.md](docs/models.md) says which models run on which chips.
 
+[Dense four-chip decode](docs/dense-tp4.md) covers single-user text generation with the supported Qwen3.8-27B and Muse-Glimmer-1.5-30B BFP4 exports.
+
 ## Results on a TT-QuietBox 2 (Blackhole)
 
 Batch 1, plain traced decode (MTP off) with [tensix-kernels](https://github.com/XylolabsInc/tensix-kernels) in the exact decode program (`tensix-runner bench FOLDER --pp 512 --tg 128 --max-seq 4224 --trace --kernels PATH`, with `--chips 2` for the last row), `ttnn` 0.83.0, KMD 2.12.0, firmware 19.15.0 (11 x 10 grid, 180 W limit per chip), measured from 2026-12-15 to 2026-12-21 with development builds before v0.2.0. Power is mean chip power over a 512-token decode, for the 2-chip row the sum of both chips. The [Blackhole page of npu-benchmarks](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/tenstorrent-blackhole.md) has the date, energy and greedy-token check of each row and the runs with TT-NN's own ops.

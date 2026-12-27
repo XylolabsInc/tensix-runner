@@ -19,7 +19,7 @@ import sys
 from functools import cache, partial
 from pathlib import Path
 
-from .device import worker_grid
+from .device import decode_launcher, worker_grid
 
 HEAD_ROWS = 8  # the head's rows a call (rows * k <= 64 per core, with k = 8)
 FAST_HEAD_MAX_ROWS = 32  # single-tile FastDeviceHead processes 1..32 rows in one weight read
@@ -159,6 +159,8 @@ def decode_scope(device):
 
 def fast_linear_mod():
     """Return dense_reader.fast_linear when enabled and available, else None."""
+    if (bound := decode_launcher("fast_linear")) is not None:
+        return bound
     root = _STATE["path"]
     if root is None or "fast_linear" not in _dense_launchers(root):
         return None
@@ -171,6 +173,8 @@ def fast_linear_mod():
 
 def fast_rmsnorm_mod():
     """Return dense_reader.fast_rmsnorm when enabled and available, else None."""
+    if (bound := decode_launcher("fast_rmsnorm")) is not None:
+        return bound
     root = _STATE["path"]
     if root is None or "fast_rmsnorm" not in _dense_launchers(root):
         return None
