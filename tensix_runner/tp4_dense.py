@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from functools import wraps
 from time import perf_counter
 
-from .tp4_exports import BFP4_EXPORTS
+from .tp4_exports import is_known
 
 TRACE_MB = 96
 
@@ -36,8 +36,7 @@ def requested():
 
 def matches_export(export):
     kind = getattr(export, "model_type", None)
-    spec = BFP4_EXPORTS.get(kind.removesuffix("_text")) if isinstance(kind, str) else None
-    return spec is not None and spec.matches(export)
+    return isinstance(kind, str) and is_known(kind.removesuffix("_text"), export)
 
 
 def admitted(model):
@@ -223,7 +222,7 @@ def _prepare(model, *, post_pre):
     ):
         raise ValueError("loaded layers or kernels do not support dense TP4")
     if not callable(getattr(getattr(ttnn, "experimental", None), "prepare_generic_op", None)):
-        raise RuntimeError("TT-NN experimental.prepare_generic_op is unavailable")
+        raise RuntimeError("TT-NN experimental.prepare_generic_op is unavailable")  # noqa: TRY004
     dev = model.device
     stock_plan = getattr(model, "_decode_plan", None)
     if stock_plan is None or not _route(ttnn, model, stock_plan):
@@ -287,7 +286,9 @@ def admit(model, kind, *, post_pre=False):
     ):
         return
     start = perf_counter()
-    if not BFP4_EXPORTS[kind].matches(model.export):
+    if not is_known(kind, model.export):
+        model._tp4_reason = "this export is not on the list of the dense four-chip path"
+        model._tp4_admission_seconds = perf_counter() - start
         return
     try:
         if not requested():
@@ -305,7 +306,7 @@ def admit(model, kind, *, post_pre=False):
             model._tp4 = _prepare(model, post_pre=post_pre)
         except AdmissionCleanupError:
             raise
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - Any failed preparation keeps the stock path.
             model._tp4_reason = _description(error)
             return
         model._tp4_state = "ready"
@@ -354,15 +355,15 @@ def _dispose(model, failure=None, *, interrupt=None):
     if not getattr(model, "_tp4_trace_failed", False):
         try:
             Qwen3.release_trace(model)
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - Record it and go on closing.
             record("trace release", error)
     try:
         ttnn.close_device(model.device)
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - Record it and go on closing.
         record("mesh close", error)
     try:
         model.export.close()
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - Record it and go on closing.
         record("export close", error)
     if failure is None and not errors:
         model._tp4_state = "closed"

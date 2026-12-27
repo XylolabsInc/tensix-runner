@@ -336,6 +336,19 @@ def where():
     return _STATE["path"]
 
 
+def summary():
+    """One line for the load log: the kernel checkout and which of its packages the model loaded."""
+    root = _STATE["path"]
+    if root is None:
+        return "KERNELS=ttnn (stock operations; --kernels PATH turns on tensix-kernels)"
+    used = set()
+    for name, module in list(sys.modules.items()):
+        file = getattr(module, "__file__", None)
+        if file and Path(file).is_relative_to(root) and "." in name:
+            used.add(name)
+    return f"KERNELS={root} LOADED={','.join(sorted(used)) or 'none'}"
+
+
 def pack_moe(device, gate_up, down, **kwargs):
     """Pack experts with at least one down output tile per worker."""
     from moe import moe8

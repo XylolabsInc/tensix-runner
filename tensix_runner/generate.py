@@ -249,7 +249,7 @@ def qwen4_encoder(tok):
 
 
 def encode_chat_prompt(export, tok, messages, thinking=False):
-    if export.model_type == "qwen4_moe_text":
+    if getattr(export, "model_type", None) == "qwen4_moe_text":
         return qwen4_encoder(tok).render_tokens(
             messages, add_generation_prompt=True, enable_thinking=thinking
         )

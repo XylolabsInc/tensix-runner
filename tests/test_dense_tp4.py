@@ -16,12 +16,21 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from tensix_runner import cli, device, generate, kernels, models, serve_worker, tp4_dense
+from tensix_runner import (
+    cli,
+    device,
+    generate,
+    kernels,
+    models,
+    serve_worker,
+    tp4_dense,
+    tp4_exports,
+)
 from tensix_runner.models import check_batch_support
 from tensix_runner.models.muse_glimmer import MuseGlimmer
 from tensix_runner.models.qwen3 import Qwen3
 from tensix_runner.models.qwen35 import Qwen35
-from tensix_runner.tp4_exports import PackedExport
+from tensix_runner.tp4_exports import BFP8_EXPORTS, PackedExport
 
 PROMPT_LENGTHS = (31, 32, 33, 127, 128, 129, 511, 512, 513, 4095, 4096, 4097)
 
@@ -152,7 +161,7 @@ def admitted_model(monkeypatch, kind="qwen3_5", ranks=4):
     monkeypatch.setattr(
         kernels, "fast_linear_mod", lambda: SimpleNamespace(tp4_decode_scope=lambda: nullcontext)
     )
-    monkeypatch.setitem(tp4_dense.BFP4_EXPORTS, kind, SimpleNamespace(matches=lambda _e: True))
+    monkeypatch.setitem(tp4_exports.BFP4_EXPORTS, kind, SimpleNamespace(matches=lambda _e: True))
     monkeypatch.delenv("TENSIX_TP4_DENSE_CCL", raising=False)
     return model
 
@@ -187,10 +196,21 @@ def test_fewer_ranks_take_stock_decode(monkeypatch, ranks):
 @pytest.mark.parametrize("kind", ["qwen3_5", "muse_glimmer"])
 def test_other_export_of_same_family_stays_stock(monkeypatch, kind):
     m = admitted_model(monkeypatch, kind)
-    monkeypatch.setitem(tp4_dense.BFP4_EXPORTS, kind, SimpleNamespace(matches=lambda _e: False))
+    monkeypatch.setitem(tp4_exports.BFP4_EXPORTS, kind, SimpleNamespace(matches=lambda _e: False))
     tp4_dense.admit(m, kind, post_pre=kind == "muse_glimmer")
     assert not tp4_dense.admitted(m)
-    assert not hasattr(m, "_tp4_reason")
+    assert tp4_dense.load_status(m).startswith("DECODE_PATH=stock ")
+    assert "not on the list" in tp4_dense.load_status(m)
+
+
+def test_the_bfp8_export_is_admitted_too(monkeypatch):
+    m = admitted_model(monkeypatch, "muse_glimmer")
+    monkeypatch.setitem(
+        tp4_exports.BFP4_EXPORTS, "muse_glimmer", SimpleNamespace(matches=lambda _e: False)
+    )
+    monkeypatch.setitem(BFP8_EXPORTS, "muse_glimmer", SimpleNamespace(matches=lambda _e: True))
+    tp4_dense.admit(m, "muse_glimmer", post_pre=True)
+    assert tp4_dense.admitted(m)
 
 
 def test_rejects_one_exhausted_rank_and_preserves_stock(monkeypatch):
@@ -702,7 +722,7 @@ def test_public_trace_region_and_image_start(
     monkeypatch.setenv("TENSIX_TP4_DENSE_CCL", "0" if state == "opted out" else "1")
     for kind in ("qwen3_5", "muse_glimmer"):
         monkeypatch.setitem(
-            tp4_dense.BFP4_EXPORTS,
+            tp4_exports.BFP4_EXPORTS,
             kind,
             SimpleNamespace(matches=lambda _: state != "other revision"),
         )
@@ -743,7 +763,14 @@ def test_public_serve_passes_trace_defaults_to_worker(monkeypatch, capsys, overr
 
 
 def test_stock_worker_still_requires_trace_mb():
-    load = dict(type="load", dir="FOLDER", max_seq=128, device_id=0, kernels=False, trace=True)
+    load = {
+        "type": "load",
+        "dir": "FOLDER",
+        "max_seq": 128,
+        "device_id": 0,
+        "kernels": False,
+        "trace": True,
+    }
     status, error = serve_worker._parse_request(json.dumps(load).encode())
     assert status == "error" and error["msg"] == "invalid or missing trace_mb"
     load["trace_mb"] = 64
@@ -799,9 +826,15 @@ def test_worker_load_four_chip_trace_region(monkeypatch, capsys, kind, override,
         ),
     )
     monkeypatch.setattr(models, "load", load_model)
-    load = dict(
-        type="load", dir="FOLDER", max_seq=128, chips=4, device_id=0, kernels=True, trace=True
-    )
+    load = {
+        "type": "load",
+        "dir": "FOLDER",
+        "max_seq": 128,
+        "chips": 4,
+        "device_id": 0,
+        "kernels": True,
+        "trace": True,
+    }
     if override is not None:
         load["trace_mb"] = override
     status, request = serve_worker._parse_request(json.dumps(load).encode())
@@ -900,7 +933,7 @@ def test_python_admission_reads_the_open_trace_region(monkeypatch, fixed_mb, acc
 
 
 @pytest.mark.parametrize("cause", ["no-kernels", "partial", "no-head"])
-def test_non_candidates_decline_silently(monkeypatch, capsys, cause):
+def test_non_candidates_name_no_decode_path(monkeypatch, capsys, cause):
     model = admitted_model(monkeypatch)
     if cause == "no-kernels":
         monkeypatch.setattr(kernels, "enabled", lambda: False)
@@ -909,16 +942,17 @@ def test_non_candidates_decline_silently(monkeypatch, capsys, cause):
     else:
         model.final_norm = model.khead = None
     tp4_dense.admit(model, "qwen3_5")
-    cli._report_tp4_path(model)
+    cli._report_kernels(model)
     assert not tp4_dense.admitted(model) and not hasattr(model, "_tp4_reason")
-    assert capsys.readouterr().out == ""
+    output = capsys.readouterr().out
+    assert output.startswith("KERNELS=") and "DECODE_PATH" not in output
 
 
 def test_fallback_to_stock_lm_head_reports_reason(monkeypatch, capsys):
     model = admitted_model(monkeypatch)
     model.head, model.khead = object(), None
     tp4_dense.admit(model, "qwen3_5")
-    cli._report_tp4_path(model)
+    cli._report_kernels(model)
     assert not tp4_dense.admitted(model)
     output = capsys.readouterr().out
     assert "DECODE_PATH=stock" in output and "needs the four-rank device LM head" in output

@@ -733,6 +733,9 @@ class _Worker:
                     model = models.load(export, device_handle, **options)
                     max_seq = model.max_seq
                 seconds = time.monotonic() - start
+                from . import kernels
+
+                print(kernels.summary(), file=sys.stderr, flush=True)
                 if status := tp4_dense.load_status(model):
                     print(status, file=sys.stderr, flush=True)
             reply = {

@@ -1063,7 +1063,7 @@ def cmd_pcc(a):
             **options,
         )
         print(f"loaded in {time.monotonic() - t0:.0f} s", flush=True)
-        _report_tp4_path(model)
+        _report_kernels(model)
         overrides = None
         if a.window:  # both sides: the model and the reference
             model.cfg.window = a.window
@@ -1371,16 +1371,17 @@ def cmd_transcribe(a):
     return 0
 
 
-def _report_tp4_path(model):
-    from . import tp4_dense
+def _report_kernels(model):
+    from . import kernels, tp4_dense
 
+    print(kernels.summary(), flush=True)
     if status := tp4_dense.load_status(model):
         print(status, flush=True)
 
 
 def _open_model(a, ex=None):
     from .device import info, open_device
-    from .models import FAMILIES, load, trace_region_mb
+    from .models import load, trace_region_mb
 
     ex = ex or _generation_export(a)
     trace = getattr(a, "trace", False)
@@ -1395,11 +1396,14 @@ def _open_model(a, ex=None):
         print(f"device: {info(dev)}", flush=True)
         t0 = time.monotonic()
         options = _lofi_options(a)
-        if chips == 4 and not text and FAMILIES.get(ex.model_type) == "qwen35":
-            options["tp4_text"] = False
+        if chips == 4 and not text:
+            from .models import FAMILIES
+
+            if FAMILIES.get(ex.model_type) == "qwen35":
+                options["tp4_text"] = False
         model = load(ex, dev, max_seq=a.max_seq, trace=trace, **options)
         print(f"{ex.root.name} loaded in {time.monotonic() - t0:.0f} s", flush=True)
-        _report_tp4_path(model)
+        _report_kernels(model)
         return ex, dev, model
     except BaseException:
         try:
