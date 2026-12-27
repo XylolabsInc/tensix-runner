@@ -30,8 +30,9 @@ eligible text exports. A preparation or capacity rejection uses stock decode. Se
 
 Image-only CLI starts skip admission. Image prompts, batches, speculative verification and
 other chip counts or export revisions use stock operations. Python callers loading Qwen for
-image use can pass `tp4_text=False`. Python callers use `load(..., trace=True)`. A device opened
-with a zero trace reservation uses TT-NN's dynamic trace allocator.
+image use can pass `tp4_text=False`. Python callers use `load(..., trace=True)`. A zero
+`trace_region_size` uses TT-NN's dynamic trace allocator. A fixed trace region for dense
+four-chip decode must be at least 96 MiB (`trace_region_size=96 << 20`).
 
 Use one `generate()` call at a time on a model, as in earlier releases. A bad prompt length or
 count is rejected before device work. An interrupted or failed admitted request leaves the

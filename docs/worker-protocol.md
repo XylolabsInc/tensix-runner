@@ -36,7 +36,7 @@ string. `id` is an opaque string that the client supplies.
 | Request | Fields | Reply | Fields |
 |---|---|---|---|
 | `hello` | Integer `proto` equal to `1` | `hello` | Integer `proto` equal to `1`, versions `tensix_runner` and `ttnn`, string array `features`, and `device` as an object or `null` |
-| `load` | String `dir`, integers `max_seq`, `device_id` and `trace_mb` (optional on four chips), booleans `trace` and `kernels`, and optional integer `chips` | `loaded` | String `family`, integer `max_seq` from the model, number `seconds`, object `device`, and `embedding` for an embedding export |
+| `load` | String `dir`, integers `max_seq`, `device_id` and `trace_mb` (optional on four chips), booleans `trace` and `kernels`, and optional integer `chips` (`1` or `4`) | `loaded` | String `family`, integer `max_seq` from the model, number `seconds`, object `device`, and `embedding` for an embedding export |
 | `generate` | String `id`, integer arrays `tokens` and `stop_ids` with IDs below the loaded model's vocabulary size, integer `max_new`, optional string `image`, and the optional sampling fields below | `token` for each new token, then `done` | Each `token` has string `id` and integer `t`. The `done` fields are listed below. |
 | `image_generate` | String `id`, string `prompt`, `negative_prompt` set to `null`, integers `width`, `height`, `steps`, `seed`, and `n`, and number `guidance` | `image_progress` then `image_result` | Image generation frames are listed below. |
 | `forecast` | String `id`, array `series` of 1 to 1,024 arrays of 1 to 8,192 finite FP32 numbers or `null` (oldest first, at least one non-null per series), and integer `horizon` (1 to 1,024) | `forecast_result` | String `id`, numeric arrays `levels`, `quantiles` (per series, per level, `horizon` long), `mean` (per series, `horizon` long), and number `seconds` |
@@ -62,11 +62,16 @@ capability.
 ### Model and tokenizer
 
 A valid `load` first unloads any resident model. `dir` points to the export directory. `chips`
-defaults to 1. With `chips` set to 4 the worker accepts the two supported dense text exports
-and can use trace and kernels together. With `trace` true, the four-chip trace region defaults to
-64 MiB or 96 MiB for enabled dense four-chip decode. A supplied `trace_mb` selects the reservation
-in MiB. GPT-OSS and Inkling-2 keep their 256 MiB minimum. For a protocol load with `kernels:true`,
-`TENSIX_KERNELS` must name a usable optional kernels checkout.
+accepts 1 or 4 and defaults to 1. On one chip, a load with both `trace` and `kernels`
+enabled is rejected. Four-chip loads accept the two supported dense text exports and can
+use trace and kernels together.
+
+`trace:false` reserves zero trace space. With `trace:true`, the four-chip reservation
+defaults to 64 MiB or 96 MiB for enabled dense four-chip decode. A supplied `trace_mb`
+selects the reservation in MiB. GPT-OSS and Inkling-2 keep their 256 MiB minimum.
+For loads with `kernels:true`, the worker uses the checkout passed to `serve --kernels PATH`
+when set and uses `TENSIX_KERNELS` otherwise.
+
 `family` is the runner's family for the export's model type. `seconds` measures model loading
 with a monotonic clock, excluding device opening and inspection.
 

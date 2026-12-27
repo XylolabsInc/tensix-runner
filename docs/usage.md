@@ -74,9 +74,9 @@ TT_VISIBLE_DEVICES=2,3 TT_MESH_GRAPH_DESC_PATH=$D/p300_mesh_graph_descriptor.tex
   tensix-runner bench exports/gemma-4-31B-Tenstorrent-Tensix/bfp8-packed --chips 2 --trace
 ```
 
-Two chips (`--chips 2`) opens two visible chips on one p300c board as a 1 x 2 mesh over 1D fabric. Matrices split output columns across chips in whole tiles (preserving exact BFP block packing), products all-gather over Ethernet, and embeddings, norms, attention, KV cache, and sampling replicate. Matrices whose width does not split in whole tiles stay whole on both chips. `--kernels` is single-chip only and MoE expert weights do not split yet.
+Two chips (`--chips 2`) opens two visible chips on one p300c board as a 1 x 2 mesh over 1D fabric. Matrices split output columns across chips in whole tiles (preserving exact BFP block packing), products all-gather over Ethernet, and embeddings, norms, attention, KV cache, and sampling replicate. Matrices whose width does not split in whole tiles stay whole on both chips. MoE expert weights stay replicated.
 
-Four chips (`--chips 4`, experimental) takes four visible devices and a 1 x 4 line `TT_MESH_GRAPH_DESC_PATH` matching the live links. Test the line with an all-gather first. Output widths divisible by 128 split four ways; other widths and KV cache stay replicated. Check greedy tokens before benchmarking a new placement.
+Four chips (`--chips 4`, experimental) takes four visible devices and a 1 x 4 line `TT_MESH_GRAPH_DESC_PATH` matching the live links. Test the line with an all-gather first. Output widths divisible by 128 split four ways; other widths and KV cache stay replicated. Check greedy tokens before benchmarking a new placement. See [dense four-chip decode](dense-tp4.md) for supported exports and `--kernels` usage.
 
 ## Four-chip Strata runners
 
@@ -160,15 +160,18 @@ values in BF16 when transposing for TT-NN. BFP4 exports use native BFP4 packing.
 
 All commands accept `-h`. `EXPORT` is an export directory; `NAME` identifies a download.
 
+With `--trace`, the CLI trace region defaults to 64 MiB, or 96 MiB for enabled dense four-chip decode. GPT-OSS and Inkling-2 have a 256 MiB minimum.
+
 | Command | Options and defaults |
 |---|---|
 | `download NAME` | `--repo ORG/NAME` (default `Xylolabs/NAME`), `--dir DIR` (default `exports/<repo name>`), `--variant FOLDER` |
 | `info` | `--device-id 0` |
 | `check EXPORT` | `--host` or `--device` (default: packer only), `--layers` (comma-separated, default all), `--device-id 0` |
 | `pcc EXPORT` | `--layers`, `--prefill 32` (multiple of 32 for layers/drift), `--decode 2`, `--greedy 0`, `--mtp`, `--drift`, `--spec 0`, `--k 2`, `--verify 0`, `--window 0`, `--bar 0.99`, `--reference FILE`, `--reference-only`, `--device-id 0`, `--chips 1`, `--kernels PATH` (`TENSIX_KERNELS`), `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
-| `run EXPORT PROMPT` | `--image FILE`, `--raw`, `--think`, `--trace`, `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
-| `chat EXPORT` | `--system TEXT`, `--think`, `--trace`, `--max-new 256`, `--max-seq 2048`, `--trace-mb 64`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
-| `bench EXPORT` | `--pp 512`, `--tg 128`, `--depth 0`, `--repeat 3`, `--max-seq 4096`, `--trace`, `--trace-mb 64`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
+| `run EXPORT PROMPT` | `--image FILE`, `--raw`, `--think`, `--trace`, `--max-new 256`, `--max-seq 2048`, `--trace-mb MIB`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
+| `chat EXPORT` | `--system TEXT`, `--think`, `--trace`, `--max-new 256`, `--max-seq 2048`, `--trace-mb MIB`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
+| `bench EXPORT` | `--pp 512`, `--tg 128`, `--depth 0`, `--repeat 3`, `--max-seq 4096`, `--trace`, `--trace-mb MIB`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
+| `serve EXPORT` | `--max-seq 2048`, `--trace`, `--trace-mb MIB`, `--device-id 0`, `--chips 1` (1 or 4), `--kernels PATH`. Uses the [framed worker protocol](worker-protocol.md). |
 | `act EXPORT OBSERVATION OUTPUT` | `--eid 0`, `--profile safe\|lofi\|turbo` (default `safe`), `--device-id 0`. N1.7 also accepts `--trace` and `--trace-mb 64`. |
 | `forecast EXPORT --input FILE.csv --horizon H` | `--device-id 0` (CSV with `value` and optional `series_id`) |
 | `embed EXPORT TEXT...` | `--device-id 0`, `--max-seq 4096`, `--dimensions N`, `--truncate` |
