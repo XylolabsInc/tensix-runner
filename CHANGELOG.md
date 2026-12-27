@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1 (2026-12-28)
+
+### Fixed
+
+- Loading a model on four chips could hang in the kernel on a host with IOMMU address translation on. TT-NN pins the
+  memory that it uploads there, and four chips pinned parts of one mapped weight file at the same time. Weights are
+  now copied into ordinary memory before the upload.
+
 ## 0.3.0 (2026-12-27)
 
 ### Added

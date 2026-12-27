@@ -29,6 +29,7 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
+from ..host_memory import Shard
 from . import paths as _paths
 
 _paths.ensure_kernels_on_path()
@@ -201,7 +202,7 @@ class Qwen38Store:
     def _open_file(self, path: Path):
         sp = str(path)
         if sp not in self._handles:
-            self._handles[sp] = safe_open(sp, framework="pt", device="cpu")
+            self._handles[sp] = Shard(safe_open(sp, framework="pt", device="cpu"))
         return self._handles[sp]
 
     def get(self, key: str) -> torch.Tensor:

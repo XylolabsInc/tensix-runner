@@ -211,11 +211,13 @@ class InklingExport:
     def _tensor(self, qualified_name):
         from safetensors import safe_open
 
+        from ..host_memory import Shard
+
         if qualified_name not in self.weight_map:
             raise ExportError(f"{self.root}: missing tensor {qualified_name}")
         shard, raw_name = self.weight_map[qualified_name]
         if shard not in self._handles:
-            self._handles[shard] = safe_open(str(self.root / shard), "pt")
+            self._handles[shard] = Shard(safe_open(str(self.root / shard), "pt"))
         return self._handles[shard], raw_name
 
     def get(self, qualified_name):

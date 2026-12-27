@@ -149,7 +149,7 @@ class _SafeReader:
         shard = self.weight_map[name]
         if shard not in self._handles:
             self._handles[shard] = safe_open(str(self.root / shard), framework="pt", device="cpu")
-        tensor = self._handles[shard].get_tensor(name)
+        tensor = self._handles[shard].get_tensor(name).clone()
         if self.records is not None and name in self.records:
             from ..packed_export import decode
 
