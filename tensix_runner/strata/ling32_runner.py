@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
+from ..host_memory import safe_open
 
 from . import paths as _paths
 
