@@ -8,9 +8,9 @@ import re
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
 
 from ..export import Export, ExportError
+from ..host_memory import safe_open
 
 VISION = "backbone.qwen_model.model.visual."
 TEXT = "backbone.qwen_model.model.language_model."

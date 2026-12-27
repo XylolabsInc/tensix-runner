@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Weight shards whose tensors are copies in ordinary memory, never views of the mapped file.
 
-With IOMMU address translation, TT-NN pins the host memory that it uploads. Four chips that pin parts of one
-private file mapping in large pages at the same time can stay in the kernel without an end.
+With IOMMU address translation, TT-NN pins the host memory that it uploads. A process that pins parts of a private
+file mapping in large pages can stay in the kernel without an end.
 """
 
 
@@ -36,3 +36,10 @@ class Shard:
 
     def __getattr__(self, name):  # keys, metadata
         return getattr(self._handle, name)
+
+
+def safe_open(path, framework="pt", device="cpu"):
+    """`safetensors.safe_open`, with copies."""
+    from safetensors import safe_open as mapped
+
+    return Shard(mapped(path, framework=framework, device=device))

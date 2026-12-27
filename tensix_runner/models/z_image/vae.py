@@ -11,10 +11,10 @@ from pathlib import Path
 from time import perf_counter
 
 import torch
-from safetensors import safe_open
 
 from ... import ops
 from ...device import program_l1
+from ...host_memory import safe_open
 from ._vae_plan import STRIP_ROWS, admission_rows, conv_plan
 from .dit import _BiasedLinear
 from .pixels import pack_rgb

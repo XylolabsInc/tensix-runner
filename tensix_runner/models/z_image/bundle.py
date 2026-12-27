@@ -13,10 +13,11 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from safetensors import SafetensorError, safe_open
+from safetensors import SafetensorError
 
 from ... import ops
 from ...export import FORMATS, ExportError, _unique_records
+from ...host_memory import safe_open
 
 COMPONENTS = ("tokenizer", "scheduler", "text_encoder", "transformer", "vae")
 TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt")

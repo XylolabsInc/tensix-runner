@@ -20,10 +20,10 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
-from safetensors import safe_open
 from safetensors.torch import save_file
 
 from ..export import FORMATS, Export, ExportError
+from ..host_memory import safe_open
 
 MODEL_TYPES = ("minimax_h3_image_pruned_dit", "minimax_h3_image")
 MAT_PROJS = ("attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2")

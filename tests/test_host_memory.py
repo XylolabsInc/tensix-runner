@@ -50,3 +50,23 @@ def test_export_opens_its_shards_through_it(tmp_path):
     export = object.__new__(Export)
     export.root = tmp_path
     assert isinstance(Export._open_shard(export, "a.safetensors"), Shard)
+
+
+def test_every_loader_reads_copies():
+    import re
+    from pathlib import Path
+
+    import tensix_runner
+
+    root = Path(tensix_runner.__file__).parent
+    loaders = [
+        root / "export.py",
+        *(root / "models").rglob("*.py"),
+        *(root / "strata").glob("*_runner.py"),
+    ]
+    views = [
+        str(f.relative_to(root))
+        for f in loaders
+        if re.search(r"from safetensors import [^\n]*safe_open", f.read_text(encoding="utf-8"))
+    ]
+    assert not views, "use tensix_runner.host_memory.safe_open"

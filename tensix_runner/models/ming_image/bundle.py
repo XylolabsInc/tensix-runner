@@ -15,10 +15,11 @@ from collections import defaultdict
 from itertools import pairwise
 from pathlib import Path
 
-from safetensors import SafetensorError, safe_open
+from safetensors import SafetensorError
 
 from ... import ops
 from ...export import FORMATS, ExportError
+from ...host_memory import safe_open
 from ..z_image.bundle import (
     INDEX,
     TILE,

@@ -5,8 +5,7 @@
 from dataclasses import dataclass
 from math import prod
 
-from safetensors import safe_open
-
+from ...host_memory import safe_open
 from ._metal import launch, sticks
 
 AXIS_PAIRS = (16, 24, 24)

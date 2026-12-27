@@ -20,9 +20,9 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from safetensors import safe_open
 
 from .. import ops, weights
+from ..host_memory import safe_open
 
 TILE = 32
 
@@ -149,7 +149,7 @@ class _SafeReader:
         shard = self.weight_map[name]
         if shard not in self._handles:
             self._handles[shard] = safe_open(str(self.root / shard), framework="pt", device="cpu")
-        tensor = self._handles[shard].get_tensor(name).clone()
+        tensor = self._handles[shard].get_tensor(name)
         if self.records is not None and name in self.records:
             from ..packed_export import decode
 

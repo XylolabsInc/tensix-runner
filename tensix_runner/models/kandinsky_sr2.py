@@ -15,9 +15,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
 
 from .. import ops, weights
+from ..host_memory import safe_open
 
 PATCH = 2
 LATENT_C = 16

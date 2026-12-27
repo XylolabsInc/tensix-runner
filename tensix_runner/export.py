@@ -1081,12 +1081,12 @@ class Export:
             yield f"{label} {proj}", w
 
     def _open_shard(self, shard):
-        from safetensors import SafetensorError, safe_open
+        from safetensors import SafetensorError
 
-        from .host_memory import Shard
+        from .host_memory import safe_open
 
         try:
-            return Shard(safe_open(self.root / shard, "pt"))
+            return safe_open(self.root / shard, "pt")
         except (OSError, SafetensorError) as e:
             raise ExportError(f"{self.root}: cannot read weight shard {shard}: {e}") from e
 

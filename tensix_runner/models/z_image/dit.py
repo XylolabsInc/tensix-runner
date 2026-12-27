@@ -8,9 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
 
 from ... import ops
+from ...host_memory import safe_open
 from ._metal import fp32_indices
 from .bundle import JOINT_LAYERS, REFINER_LAYERS, PackedSwiGLU, TransformerComponent
 from .patch import pad_projected_rows, patchify, unpatchify

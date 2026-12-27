@@ -21,9 +21,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
 
 from .. import ops
+from ..host_memory import safe_open
 
 HOP = 160
 NFFT = 512
