@@ -209,7 +209,7 @@ class InklingExport:
         return f"layers.{layer_idx}.mlp_q"
 
     def _tensor(self, qualified_name):
-        from safetensors import safe_open
+        from ..host_memory import safe_open
 
         if qualified_name not in self.weight_map:
             raise ExportError(f"{self.root}: missing tensor {qualified_name}")
