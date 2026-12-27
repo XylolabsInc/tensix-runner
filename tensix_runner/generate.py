@@ -147,12 +147,29 @@ def _tiktoken_tokenizer(root: Path):
 
 
 def tokenizer(export):
-    from tokenizers import Tokenizer
+    from tokenizers import AddedToken, Tokenizer
 
     root = Path(export.root)
     tok_json = root / "tokenizer.json"
     if tok_json.is_file():
-        return Tokenizer.from_file(str(tok_json))
+        tok = Tokenizer.from_file(str(tok_json))
+        config = root / "tokenizer_config.json"
+        if getattr(export, "model_type", None) == "flung" and config.is_file():
+            # The text export's four chat markers live in tokenizer_config.json.
+            # Other text-only exports may intentionally omit audio token definitions.
+            added = json.loads(config.read_text()).get("added_tokens_decoder", {})
+            for index in sorted(added, key=int):
+                info = added[index]
+                text = info["content"]
+                if tok.token_to_id(text) is None:
+                    tok.add_tokens([AddedToken(
+                        text, special=bool(info.get("special")), normalized=bool(info.get("normalized")),
+                        single_word=bool(info.get("single_word")), lstrip=bool(info.get("lstrip")),
+                        rstrip=bool(info.get("rstrip")),
+                    )])
+                if tok.token_to_id(text) != int(index):
+                    raise ValueError(f"{root}: {text!r} must have tokenizer ID {index}")
+        return tok
     if (root / "tiktoken.model").is_file():
         return _tiktoken_tokenizer(root)
     return Tokenizer.from_file(str(tok_json))
