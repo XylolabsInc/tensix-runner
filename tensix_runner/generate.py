@@ -155,6 +155,9 @@ def tokenizer(export):
     tok_json = root / "tokenizer.json"
     if tok_json.is_file():
         tok = Tokenizer.from_file(str(tok_json))
+        # A saved file can carry the limits of the last encode; Phi-4-mini-reasoning's cuts at 1,024 tokens.
+        tok.no_truncation()
+        tok.no_padding()
         config = root / "tokenizer_config.json"
         if getattr(export, "model_type", None) == "flung" and config.is_file():
             # The text export's four chat markers live in tokenizer_config.json.
