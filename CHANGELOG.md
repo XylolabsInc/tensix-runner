@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.4.0 (2026-12-28)
+
+Needs tensix-kernels v0.4.0 for the two new kernel paths.
+
+### Added
+
+- Four chips decode the `bfp4-packed` exports of Qwen3.8-27B and Muse-Glimmer-1.5-30B and the `bfp8-packed` export of
+  Muse-Glimmer-1.5-30B with fused all-gather and RMSNorm. The runner checks the export, the mesh links and the free L1
+  at load. The path is on by default and `TENSIX_TP4_DENSE_CCL=0` turns it off ([guide](docs/dense-tp4.md)). Its tokens
+  can differ from those of v0.3.1.
+- Nemotron-3-Nano-4B and Nemotron-3-Nano-30B-A3B read prompts through Mamba-2 in chunks on one chip, by default.
+  `TENSIX_MAMBA_CHUNK_PREFILL=0` turns it off.
+- The load prints which kernels are active: `KERNELS` for every model, and `DECODE_PATH` with the reason for the dense
+  four-chip models, also when an export takes the stock path.
+- `serve` loads the supported four-chip dense text exports through the framed worker.
+
+### Changed
+
+- `bench` reads three passages of English prose in turn instead of one repeated sentence, prints the median and the
+  range, and takes your own text with `--text FILE`. Its figures don't compare with those of earlier versions.
+- Traced dense four-chip decode reserves 96 MiB of trace space by default.
+
+### Fixed
+
+- The loaders of the image, speech and vision models copy their weights into ordinary memory before the upload too.
+  0.3.1 did this for the text models.
+- One owner ends trace captures and releases unpublished traces. After a failed dispatch the four-chip model is closed.
+- BOS and EOS stored as `AddedToken` objects are read.
+- Qwen4 chat prompts use the native segment format, and FLUNG uses its configured chat marker IDs.
+
 ## 0.3.1 (2026-12-28)
 
 ### Fixed
@@ -10,13 +40,6 @@
 - Loading a model on four chips could hang in the kernel on a host with IOMMU address translation on. TT-NN pins the
   memory that it uploads there, and four chips pinned parts of one mapped weight file at the same time. Weights are
   now copied into ordinary memory before the upload.
-## Unreleased
-
-- Enable dense four-rank collectives and fused norm boundaries for the qualified Qwen3.8-27B and
-  Muse-Glimmer-1.5-30B BFP4 exports. Admission validates the loaded export, mesh links and L1.
-  `TENSIX_TP4_DENSE_CCL=0` selects the stock path before loading.
-- Give single-row and batch trace capture one owner for ending capture and releasing unpublished traces.
-- Add opt-in chunked Mamba-2 prefill for the single-chip packed Nemotron-3-Nano-4B and Nemotron-3-Nano-30B-A3B exports, with prompt-wide resource admission and staged caches.
 
 ## 0.3.0 (2026-12-27)
 

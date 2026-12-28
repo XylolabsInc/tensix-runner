@@ -23,8 +23,11 @@ At load, the runner checks the packed export, a local four-rank Blackhole ring w
 per edge, and L1 with the model's live allocations. It prepares both norm layouts before
 selecting the path. The load prints `KERNELS` with the kernel packages the model
 loaded. On four chips, Qwen3.5-type and Muse-Glimmer models also print `DECODE_PATH`,
-`ADMISSION_S` and the reason, including for an export that is not on the list. A preparation or capacity rejection uses stock decode. Set
-`TENSIX_TP4_DENSE_CCL=0` before load to select stock decode. The selection is fixed at load.
+`ADMISSION_S` and the reason, including for an export that is not on the list. A preparation or capacity rejection uses stock decode.
+
+The fused path is on by default. `TENSIX_TP4_DENSE_CCL=0` before load turns it off. The selection is fixed at load.
+Tokens can differ between the two paths. With the stock path, Muse-Glimmer-1.5-30B can give different tokens when
+the same prompt is repeated.
 
 `chat` and `serve` choose the same default trace space. `serve` loads the export and accepts
 [framed worker requests](worker-protocol.md) on stdin and stdout.

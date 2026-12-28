@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tensix-runner"
-version = "0.3.1"
+version = "0.4.0"
 description = "Run Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices (Wormhole, Blackhole) through upstream ttnn"
 readme = "README.md"
 license = "Apache-2.0"
@@ -45,7 +45,7 @@ tensix-runner = "tensix_runner.cli:main"
 packages = ["tensix_runner"]
 
 [tool.hatch.build.targets.sdist]
-include = ["tensix_runner", "scripts", "tests", "tools/zimage", "README.md", "LICENSE", "NOTICE"]
+include = ["tensix_runner", "scripts", "tests", "tools/zimage", "docs", "README.md", "CHANGELOG.md", "LICENSE", "NOTICE", "uv.lock"]
 
 [tool.uv]
 # uv.lock resolves for the one platform install.sh supports (ttnn 0.83.0's wheels)
