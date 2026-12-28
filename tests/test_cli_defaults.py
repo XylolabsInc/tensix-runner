@@ -892,3 +892,57 @@ def test_python_api_defaults_unchanged():
     assert inspect.signature(qwen3.Qwen3.__init__).parameters["trace"].default is False
     assert inspect.signature(device.open_device).parameters["trace_region_size"].default == 0
     assert inspect.signature(models.check_modes).parameters["trace"].default is False
+
+
+HARMONY = ["<|start|>", "<|channel|>", "<|message|>", "<|end|>", "<|return|>", "<|call|>"]
+
+
+class HarmonyTok:
+    """One ID a word; decode drops the marks, as the export's tokenizer does."""
+
+    def __init__(self):
+        self.words = list(HARMONY)
+
+    def token_to_id(self, mark):
+        return HARMONY.index(mark)
+
+    def ids(self, text):
+        import re
+
+        out = []
+        for word in re.findall(r"<\|\w+\|>|\s*[^\s<]+|\s+", text):
+            if word not in self.words:
+                self.words.append(word)
+            out.append(self.words.index(word))
+        return out
+
+    def decode(self, ids):
+        return "".join(self.words[i] for i in ids if i >= len(HARMONY))
+
+
+@pytest.mark.parametrize(
+    "text, want",
+    [
+        (
+            "<|channel|>analysis<|message|>Easy one.<|end|>"
+            "<|start|>assistant<|channel|>final<|message|>Paris.<|return|>",
+            "<think>\nEasy one.\n</think>\n\nParis.",
+        ),
+        ("<|channel|>final<|message|>The final analysis.<|return|>", "The final analysis."),
+        ("<|channel|>analysis<|message|>Cut off", "<think>\nCut off\n</think>"),
+        (
+            "<|channel|>commentary to=functions.time<|message|>{}<|call|>",
+            "{}",
+        ),
+        ("plain text", "plain text"),
+    ],
+)
+def test_gpt_oss_channels_are_printed_without_their_headers(text, want, capsys):
+    tok = HarmonyTok()
+    stream = cli._stream(SimpleNamespace(model_type="gpt_oss"), tok, stop={4, 5})
+    for t in tok.ids(text):
+        stream(t)
+    stream.finish()
+    assert capsys.readouterr().out == want
+    assert stream.shown == want
+    assert type(cli._stream(SimpleNamespace(model_type="qwen3"), tok, {4})) is cli.Stream

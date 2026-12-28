@@ -10,6 +10,11 @@
   export, and in 2 bits otherwise: Qwen4-35B-A3B gets BFP4 on two chips and 2 bits on one. `TENSIX_PLE_BITS=2` or `4` sets
   it. BFP4 needs the next tensix-kernels release.
 
+### Fixed
+
+- gpt-oss: `run` and `chat` print the model's thinking between `<think>` and `</think>` and then the answer. Until now the
+  names of the sections, `analysis` and `assistantfinal`, stood in the text.
+
 ## 0.4.1 (2026-12-29)
 
 ### Fixed

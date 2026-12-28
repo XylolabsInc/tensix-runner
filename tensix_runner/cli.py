@@ -1510,6 +1510,61 @@ class Stream:
         self.prefix, self.read = self.read, len(self.ids)
 
 
+class HarmonyStream(Stream):
+    """GPT-OSS's channels without their headers: the analysis between <think> and </think>, as other
+    thinking models print it, then the text of the other channels."""
+
+    MARKS = ("<|start|>", "<|channel|>", "<|message|>", "<|end|>")
+
+    def __init__(self, tok, stop):
+        super().__init__(tok, stop)
+        self.start, self.channel, self.message, self.end = (
+            tok.token_to_id(mark) for mark in self.MARKS
+        )
+        self.header = None  # the IDs of a header until <|message|>, None inside a message
+        self.thinking = False
+
+    def _show(self, text):
+        print(text, end="", flush=True)
+        self.shown += text
+
+    def _close(self):
+        """Print a held-back tail and start the next message without it as left context."""
+        super().finish()
+        self.prefix = self.read = len(self.ids)
+
+    def __call__(self, t):
+        if t in self.stop:
+            return
+        if t in (self.start, self.channel, self.end):
+            self._close()
+            self.header = []
+        elif t == self.message and self.header is not None:
+            thinking = self.tok.decode(self.header).strip().startswith("analysis")
+            self.header = None
+            if thinking != self.thinking:
+                self._show("<think>\n" if thinking else "\n</think>\n\n")
+            elif self.shown:
+                self._show("\n\n")
+            self.thinking = thinking
+        elif self.header is not None:
+            self.header.append(t)
+        else:
+            super().__call__(t)
+
+    def finish(self):
+        self._close()
+        if self.thinking:
+            self._show("\n</think>")
+            self.thinking = False
+
+
+def _stream(ex, tok, stop):
+    """The printer for an export's output."""
+    harmony = getattr(ex, "model_type", None) == "gpt_oss"
+    return (HarmonyStream if harmony else Stream)(tok, stop)
+
+
 def _text_only(ex):
     if getattr(ex, "model_type", None) == "whisper":
         raise NotImplementedError("Whisper requires transcribe or pcc --audio")
@@ -1920,7 +1975,7 @@ def cmd_run(a):
         if image is not None or audio is not None:
             tok = g.tokenizer(ex)
         stop = g.stop_ids(ex, tok)
-        stream = Stream(tok, stop)
+        stream = _stream(ex, tok, stop)
         if image is not None:
             options["image"] = image
         if audio is not None:
@@ -2001,7 +2056,7 @@ def cmd_chat(a):
                 )
                 limit, capped_by_context = a.max_new, False
             check_text_prompt(ex, ids)
-            s = Stream(tok, stop)
+            s = _stream(ex, tok, stop)
             notice.start()
             try:
                 out, t_pf, t_dec = g.generate(
