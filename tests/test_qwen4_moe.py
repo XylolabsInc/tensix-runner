@@ -339,12 +339,34 @@ def test_dram_budget_refusal_on_tight_card(tmp_path):
     tight_view = SimpleNamespace(total_bytes_free_per_bank=1024)
     with pytest.raises(MemoryError, match="DRAM"):
         qwen4_moe.check_dram_budget(
-            ex, c, [0, 1, 2], True, 256, dev_info, tight_view, use_int2_ple=False
+            ex, c, [0, 1, 2], True, 256, dev_info, tight_view, ple_bits=None
         )
     generous_view = SimpleNamespace(total_bytes_free_per_bank=1024**3)
-    qwen4_moe.check_dram_budget(
-        ex, c, [0, 1, 2], True, 256, dev_info, generous_view, use_int2_ple=False
-    )
+    qwen4_moe.check_dram_budget(ex, c, [0, 1, 2], True, 256, dev_info, generous_view, ple_bits=None)
+
+
+def test_ngram_table_bits(tmp_path, monkeypatch):
+    monkeypatch.delenv("TENSIX_PLE_BITS", raising=False)
+    old, new = SimpleNamespace(), SimpleNamespace(pack_ple_bfp4_pages=None)
+    choices = qwen4_moe.ple_bit_choices
+    assert [choices(old, False), choices(new, False), choices(new, True)] == [(2,), (4, 2), (2,)]
+    monkeypatch.setenv("TENSIX_PLE_BITS", "2")
+    assert choices(new, False) == (2,)
+    monkeypatch.setenv("TENSIX_PLE_BITS", "4")
+    assert choices(new, False) == (4,)
+    with pytest.raises(NotImplementedError, match="newer tensix-kernels"):
+        choices(old, False)
+    assert [qwen4_moe.ple_table_bytes(17, b) for b in (2, 4, None)] == [1280, 1728, 4352]
+
+    # The 2-bit table of several shards, packed piece by piece, is the table packed at once.
+    parts = {
+        name: torch.randn(rows, 128).to(torch.bfloat16) for name, rows in (("a", 24), ("b", 9))
+    }
+    layer = SimpleNamespace(ple_gather_k=None)
+    out = torch.zeros(qwen4_moe.ple_table_bytes(33, 2) // 4, dtype=torch.int32)
+    got = qwen4_moe.PleLayer._pack_table(layer, parts, {"names": ["a", "b"]}, 2, out)
+    whole = qwen4_moe.pack_ple_int2_b32_sym(torch.cat(list(parts.values())))
+    assert torch.equal(got, qwen4_moe.pack_ple_int2_pages(*whole))
 
 
 # --- export loading & validation contract -------------------------------------------------------

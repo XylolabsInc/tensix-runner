@@ -49,6 +49,7 @@ PLE_ROW_WORDS = PLE_ROW_CODE_WORDS + PLE_ROW_SCALE_WORDS
 PLE_ROW_BYTES = PLE_ROW_WORDS * 4  # 40 B/row
 PLE_PAGE_WORDS = PLE_PAGE_ROWS * PLE_ROW_WORDS  # 160 uint32 words
 PLE_PAGE_BYTES = PLE_PAGE_ROWS * PLE_ROW_BYTES  # 640 B/page
+PLE_PAGES = {2: (16, 640), 4: (8, 576)}  # bits of the n-gram table: rows and bytes of a page
 PLE_SIDECAR_BIN = "qwen4_ple_int2_b32_sym.bin"
 PLE_SIDECAR_JSON = "qwen4_ple_int2_b32_sym.json"
 
@@ -563,6 +564,30 @@ def unpack_ple_int2_pages(
     return packed_i32, scales
 
 
+def ple_table_bytes(total_rows: int, bits: int | None) -> int:
+    """Size on the chip of the n-gram table in 2 or 4 bits, or in BF16 (`bits` None)."""
+    if bits is None:
+        return total_rows * PLE_ROW_DIM * 2
+    rows, size = PLE_PAGES[bits]
+    return ceil(total_rows / rows) * size
+
+
+def ple_bit_choices(ple_gather, sidecar: bool) -> tuple[int, ...]:
+    """The bits to try for the n-gram table, first choice first. A 2-bit sidecar stays as it is; any other table is held
+    in BFP4 where the kernels and the chip's memory allow it. `TENSIX_PLE_BITS` (2 or 4) leaves one choice."""
+    if sidecar:
+        return (2,)
+    can = (4, 2) if hasattr(ple_gather, "pack_ple_bfp4_pages") else (2,)
+    want = os.environ.get("TENSIX_PLE_BITS")
+    if not want:
+        return can
+    if want not in ("2", "4"):
+        raise ValueError(f"TENSIX_PLE_BITS must be 2 or 4, got {want!r}")
+    if int(want) not in can:
+        raise NotImplementedError("a 4-bit n-gram table needs a newer tensix-kernels")
+    return (int(want),)
+
+
 def validate_ple_regions(
     total_rows: int, primary_rows: int, overflow_rows: int = 0, overflow_bytes: int = 0
 ) -> None:
@@ -826,7 +851,7 @@ def probe_optional_kernels() -> OptionalKernels:
 
 
 def check_dram_budget(
-    ex, c: Config, layers, head, max_seq, dev_info, view, *, use_int2_ple: bool, n_chips: int = 1
+    ex, c: Config, layers, head, max_seq, dev_info, view, *, ple_bits: int | None, n_chips: int = 1
 ):
     """Estimate DRAM bytes per bank and fail cleanly before uploading weights if tight."""
     banks = dev_info.dram_banks
@@ -863,10 +888,10 @@ def check_dram_budget(
             add_interleaved(c.v_heads * c.k_dim * c.v_dim * 4)
         if i in c.ple_layers:
             info_ple = ple_table_info(ex, i, c)
-            if use_int2_ple:
-                add_interleaved(ceil(info_ple["total_rows"] / PLE_PAGE_ROWS) * PLE_PAGE_BYTES)
-            else:
+            if ple_bits is None:
                 add_interleaved(info_ple["total_rows"] * info_ple["head_dim"] * 2)
+            else:
+                add_interleaved(ple_table_bytes(info_ple["total_rows"], ple_bits))
             add_interleaved(c.ple_conv_state_len * hc * 2)
 
     if head:
@@ -879,7 +904,7 @@ def check_dram_budget(
     if total_per_bank > free:
         raise MemoryError(
             f"Qwen4 MoE needs ~{total_per_bank} bytes/bank for {len(layers)} layers "
-            f"(head={head}, max_seq={max_seq}, int2_ple={use_int2_ple}), "
+            f"(head={head}, max_seq={max_seq}, n-gram table bits={ple_bits or 16}), "
             f"only {free} bytes/bank free in DRAM"
         )
 
@@ -2341,49 +2366,30 @@ class PleLayer:
 
         if self.ple_gather_k is not None and self.ple_head_dim == PLE_ROW_DIM:
             ple_meta = (self.multipliers, self.vocab_sizes, self.offsets)
+            bits = self.model.ple_bits
+            page_bytes = PLE_PAGES[bits][1]
+            size = ple_table_bytes(tinfo["total_rows"], bits)
             cache_bin = os.environ.get("TENSIX_PLE_CACHE")
-            expected_bytes = ceil(tinfo["total_rows"] / PLE_PAGE_ROWS) * PLE_PAGE_BYTES
-            if (
-                cache_bin
-                and Path(cache_bin).is_file()
-                and Path(cache_bin).stat().st_size == expected_bytes
-            ):
-                raw = torch.from_file(
-                    cache_bin, shared=False, size=expected_bytes // 4, dtype=torch.int32
-                ).reshape(-1, PLE_PAGE_WORDS)
-                pages = ttnn.as_tensor(
-                    raw.clone(),
-                    dtype=ttnn.uint32,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                    device=dev,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                )
-                self.ple_table_k = self.ple_gather_k.PleTable(
-                    dev, pages, tinfo["total_rows"], meta=ple_meta, eos_token_id=self.eos_token_id
-                )
-                return
-            packed_parts = []
-            scale_parts = []
-            for name in tinfo["names"]:
-                shard_w = ex.get(name)
-                for start in range(0, shard_w.shape[0], 262144):
-                    p_i32, sc_bf16 = pack_ple_int2_b32_sym(shard_w[start : start + 262144])
-                    packed_parts.append(p_i32)
-                    scale_parts.append(sc_bf16)
-                del shard_w
-            pages_i32 = pack_ple_int2_pages(
-                torch.cat(packed_parts, dim=0), torch.cat(scale_parts, dim=0)
-            )
-            del packed_parts, scale_parts
+            if cache_bin and Path(cache_bin).is_file() and Path(cache_bin).stat().st_size == size:
+                raw = torch.from_file(cache_bin, shared=False, size=size // 4, dtype=torch.int32)
+                host = raw.reshape(-1, page_bytes // 4).clone()
+            else:
+                host = self._pack_table(ex, tinfo, bits, torch.zeros(size // 4, dtype=torch.int32))
             pages = ttnn.as_tensor(
-                pages_i32,
+                host,
                 dtype=ttnn.uint32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=dev,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
+            more = {"bits": bits} if bits != 2 else {}
             self.ple_table_k = self.ple_gather_k.PleTable(
-                dev, pages, tinfo["total_rows"], meta=ple_meta, eos_token_id=self.eos_token_id
+                dev,
+                pages,
+                tinfo["total_rows"],
+                meta=ple_meta,
+                eos_token_id=self.eos_token_id,
+                **more,
             )
             return
 
@@ -2397,6 +2403,26 @@ class PleLayer:
             device=dev,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+
+    def _pack_table(self, ex, tinfo, bits: int, out: torch.Tensor) -> torch.Tensor:
+        """Pack the table's shards into `out`, one flat int32 buffer, and return it as pages."""
+        page_bytes = PLE_PAGES[bits][1]
+        row_words = page_bytes // 4 // PLE_PAGES[bits][0]
+        rows = out.reshape(-1, row_words)
+        at = 0
+        for name in tinfo["names"]:
+            shard = ex.get(name)
+            for start in range(0, shard.shape[0], 262144):
+                part = shard[start : start + 262144]
+                if bits == 4:
+                    pages = self.ple_gather_k.pack_ple_bfp4_pages(part)
+                else:
+                    pages = pack_ple_int2_pages(*pack_ple_int2_b32_sym(part))
+                n = part.shape[0]
+                rows[at : at + n] = pages.reshape(-1, row_words)[:n]
+                at += n
+            del shard
+        return out.reshape(-1, page_bytes // 4)
 
     def _gather(self, row_ids: torch.Tensor, padded_rows: int):
         """Gather `[1, 1, padded_rows, ple_embed_dim]` BF16 TILE embeddings on device."""
@@ -2965,20 +2991,26 @@ class Qwen4Moe:
         has_sidecar = any(
             ple_table_info(export, i, c)["mode"] == "int2_sidecar" for i in ids if i in c.ple_layers
         )
-        use_int2_ple = has_sidecar or (
-            self.opt_kernels.ple_gather is not None and c.ple_head_dim == PLE_ROW_DIM
-        )
-        check_dram_budget(
-            export,
-            c,
-            ids,
-            head,
-            max_seq,
-            self.device_info,
-            dram_view,
-            use_int2_ple=use_int2_ple,
-            n_chips=n_chips,
-        )
+        choices: tuple[int | None, ...] = (None,)
+        if has_sidecar or (self.opt_kernels.ple_gather and c.ple_head_dim == PLE_ROW_DIM):
+            choices = ple_bit_choices(self.opt_kernels.ple_gather, has_sidecar)
+        for self.ple_bits in choices:
+            try:
+                check_dram_budget(
+                    export,
+                    c,
+                    ids,
+                    head,
+                    max_seq,
+                    self.device_info,
+                    dram_view,
+                    ple_bits=self.ple_bits,
+                    n_chips=n_chips,
+                )
+                break
+            except MemoryError:
+                if self.ple_bits == choices[-1]:
+                    raise
 
         self.matrix = ops.matrix
         self.moe_rows = min(1024, max_seq)

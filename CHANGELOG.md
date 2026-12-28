@@ -6,6 +6,8 @@
 
 - Qwen3.5 MoE and Qwen4 MoE exports with BFP8 routed experts load with `--kernels` (tensix-kernels v0.4.0 or later). Both
   expert matrices of a layer must have the same format. A pack stored in `TENSIX_MOE_CACHE_DIR` in the other format is not used.
+- Qwen4 MoE: the n-gram table is held in BFP4 where the chip's memory allows it, which keeps the values of a BFP4 export, and
+  in 2 bits otherwise. `TENSIX_PLE_BITS=2` or `4` sets it. BFP4 needs the next tensix-kernels release.
 
 ## 0.4.1 (2026-12-29)
 
