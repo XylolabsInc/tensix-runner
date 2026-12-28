@@ -17,8 +17,11 @@ from tensix_runner.models import FAMILIES, qwen35
 from tensix_runner.models.qwen35_moe import (
     SHARED,
     SparseMLP,
+    cached_pack,
+    expert_format,
     expert_matrices,
     kernel_modules,
+    pack_options,
     prompt_capacity,
     router_matrix,
     validate_weights,
@@ -51,7 +54,7 @@ def text_config(h=64):
     }
 
 
-def make_export(root, nested=False, corrupt=False, h=64, vocab=128):
+def make_export(root, nested=False, corrupt=False, h=64, vocab=128, experts="bfp4"):
     """Two layers with independent, asymmetric weights on the output-channel BFP grids."""
     tc = text_config(h)
     tc["vocab_size"] = vocab
@@ -72,8 +75,8 @@ def make_export(root, nested=False, corrupt=False, h=64, vocab=128):
     for layer in (0, 1):
         p = f"{prefix}layers.{layer}."
         mats = {
-            EXPERT_GATE_UP: ((e, 2 * i, h), "bfp4"),
-            EXPERT_DOWN: ((e, h, i), "bfp4"),
+            EXPERT_GATE_UP: ((e, 2 * i, h), experts),
+            EXPERT_DOWN: ((e, h, i), experts),
             "mlp.shared_expert_gate": ((1, h), "bf16"),
             SHARED + "gate_proj": ((s, h), fmt),
             SHARED + "up_proj": ((s, h), fmt),
@@ -274,11 +277,11 @@ def test_pack_input(checkpoint):
     assert torch.equal(down.transpose(1, 2), d)
 
 
-def check_native_grid(gu, down):
+def check_native_grid(gu, down, fmt="bfp4"):
     """Check the pack's transposed halves against native TT-NN packing of each stored projection."""
     for matrix, d in zip(gu, down, strict=True):
         for projection in (*matrix.chunk(2, dim=1), d):
-            assert weights.check(projection.T, "bfp4")
+            assert weights.check(projection.T, fmt)
 
 
 @pytest.mark.device
@@ -349,9 +352,11 @@ def moe_modules(monkeypatch):
 def compare_pack(moe8, gu_bytes, dn_bytes, table, pack, gu, down):
     """Invert the bank offsets, paired gate/up tiles and per-core down-column runs."""
     kt, it, banks = pack["H"] // 32, pack["I"] // 32, pack["banks"]
+    tb = pack["tb"]
+    values = {576: moe8.bfp4_values, 1088: moe8.bfp8_values}[tb]
 
     def matrix(data, rows, cols):
-        tiles = moe8.bfp4_values(data.reshape(rows, cols, 576))
+        tiles = values(data.reshape(rows, cols, tb))
         return torch.from_numpy(tiles.transpose(0, 2, 1, 3).reshape(rows * 32, cols * 32).copy())
 
     for e in range(pack["E"]):
@@ -359,8 +364,8 @@ def compare_pack(moe8, gu_bytes, dn_bytes, table, pack, gu, down):
             first, count = moe8.gu_pairs(e, bank, banks, it)
             if count:
                 offset = int(table[e, bank])
-                raw = gu_bytes[bank, offset : offset + 2 * count * kt * 576].reshape(
-                    kt, count, 2, 576
+                raw = gu_bytes[bank, offset : offset + 2 * count * kt * tb].reshape(
+                    kt, count, 2, tb
                 )
                 cols = slice(first * 32, (first + count) * 32)
                 up, gate = gu[e].chunk(2, dim=1)
@@ -369,20 +374,30 @@ def compare_pack(moe8, gu_bytes, dn_bytes, table, pack, gu, down):
             start = pack["dn_cols"][bank][0]
             for pos, width in pack["dn_core"][bank]:
                 if width:
-                    offset = (e * pack["dn_width"] + pos) * it * 576
-                    raw = dn_bytes[bank, offset : offset + it * width * 576]
+                    offset = (e * pack["dn_width"] + pos) * it * tb
+                    raw = dn_bytes[bank, offset : offset + it * width * tb]
                     assert torch.equal(
                         matrix(raw, it, width),
                         down[e, :, (start + pos) * 32 : (start + pos + width) * 32],
                     )
 
 
-def test_host_pack_round_trip(checkpoint, moe_modules):
-    ex = Export(checkpoint)
+@pytest.mark.parametrize("fmt", ["bfp4", "bfp8"])
+def test_host_pack_round_trip(tmp_path, moe_modules, fmt):
+    ex = Export(make_export(tmp_path, experts=fmt))
+    validate_weights(ex, qwen35.Config(ex.text_config, moe=True), [0, 1])
     gu, down = expert_matrices(ex, 0)
     moe8 = moe_modules[1]
-    packed = moe8.pack_host(gu, down, 3, kblock=False)
+    packed = moe8.pack_host(gu, down, 3, kblock=False, **pack_options(moe8, expert_format(ex, 0)))
     compare_pack(moe8, packed["gu_data"], packed["dn_data"], packed["table"], packed, gu, down)
+
+
+def test_cached_pack_of_the_other_format_is_not_used(tmp_path):
+    assert cached_pack(None, "bfp4") is cached_pack(tmp_path, "bfp4") is None
+    (tmp_path / "meta.json").write_text('{"E": 4}')
+    assert cached_pack(tmp_path, "bfp4") == {"E": 4} and cached_pack(tmp_path, "bfp8") is None
+    (tmp_path / "meta.json").write_text('{"E": 4, "dtype": "bfp8"}')
+    assert cached_pack(tmp_path, "bfp4") is None and cached_pack(tmp_path, "bfp8")["E"] == 4
 
 
 def test_budget_accounts_for_layer_head_and_fragmentation(checkpoint, moe_modules):
@@ -445,13 +460,14 @@ def test_host_formula_against_transformers(checkpoint):
 
 
 @pytest.mark.device
-def test_blackhole_pack_and_expert_rows(tmp_path, device, moe_modules, monkeypatch):
+@pytest.mark.parametrize("fmt", ["bfp4", "bfp8"])
+def test_blackhole_pack_and_expert_rows(tmp_path, device, moe_modules, monkeypatch, fmt):
     import ttnn
 
     if device.arch() != ttnn.device.Arch.BLACKHOLE:
         pytest.skip("Qwen3.5 MoE runs on Blackhole")
     h = 256
-    ex = Export(make_export(tmp_path, h=h))
+    ex = Export(make_export(tmp_path, h=h, experts=fmt))
     c = qwen35.Config(ex.text_config, moe=True)
     info = qwen35.info(device)
     model = SimpleNamespace(
@@ -506,7 +522,7 @@ def test_blackhole_pack_and_expert_rows(tmp_path, device, moe_modules, monkeypat
             ex.formats[layer, SHARED + "up_proj"] = "bf16"
         mlp = SparseMLP(model, layer)
         gu, d = expert_matrices(ex, layer)
-        check_native_grid(gu, d)
+        check_native_grid(gu, d, fmt)
         pack, banks = mlp.pack, mlp.pack["banks"]
 
         compare_pack(

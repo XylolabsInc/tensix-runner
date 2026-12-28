@@ -363,7 +363,7 @@ def ple_table_info(ex, layer: int, c: Config) -> dict:
     raise ExportError(f"missing PLE n-gram embedding table under {prefix}")
 
 
-def validate_weights(ex, c: Config, layers, head: bool = False, *, require_bfp4_experts=False):
+def validate_weights(ex, c: Config, layers, head: bool = False, *, kernel_experts=False):
     """Validate safetensors headers, shapes, dtypes, and formats before any device allocation."""
     from safetensors import SafetensorError
 
@@ -394,11 +394,11 @@ def validate_weights(ex, c: Config, layers, head: bool = False, *, require_bfp4_
                 raise ExportError(f"{name}: no format in manifest")
             if proj in ("mlp.gate", "mlp.shared_expert_gate") and fmt != "bf16":
                 raise NotImplementedError(f"{name}: requires bf16, got {fmt}")
-            if require_bfp4_experts and proj in (EXPERT_GATE_UP, EXPERT_DOWN) and fmt != "bfp4":
-                raise NotImplementedError(f"{name}: kernel MoE pack requires bfp4, got {fmt}")
             check(name, shape, bf16=True)
         for suffix, shape in other.items():
             check(prefix + suffix, shape)
+        if kernel_experts:
+            qwen35_moe.expert_format(ex, i)
         if i in c.ple_layers:
             ple_table_info(ex, i, c)
 
@@ -1779,6 +1779,7 @@ class Qwen4SparseMLP:
         can_fold_shared = (
             rf is not None
             and append_shared is not None
+            and qwen35_moe.expert_format(ex, i) == "bfp4"
             and all(f == "bfp4" for f in shared_fmts)
             and m.shared == m.width
             and m.k + 1 <= 15
@@ -2958,7 +2959,7 @@ class Qwen4Moe:
         self.tp_chips = n_chips if tp_ok else 1
         self.opt_kernels = probe_optional_kernels()
         self.moe_kernels = qwen35_moe.kernel_modules() if kernels.enabled() else None
-        validate_weights(export, c, ids, head, require_bfp4_experts=kernels.enabled())
+        validate_weights(export, c, ids, head, kernel_experts=kernels.enabled())
 
         dram_view = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
         has_sidecar = any(

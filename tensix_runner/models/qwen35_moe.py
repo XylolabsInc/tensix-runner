@@ -191,17 +191,12 @@ def validate_weights(ex, c, layers, head=False):
             fmt = ex.formats.get((i, proj))
             if fmt is None:
                 raise ExportError(f"{name}: no format in quant4.json")
-            required = {
-                EXPERT_GATE_UP: "bfp4",
-                EXPERT_DOWN: "bfp4",
-                "mlp.gate": "bf16",
-                "mlp.shared_expert_gate": "bf16",
-            }.get(proj)
-            if required and fmt != required:
-                raise NotImplementedError(f"{name}: requires {required}, got {fmt}")
+            if proj in ("mlp.gate", "mlp.shared_expert_gate") and fmt != "bf16":
+                raise NotImplementedError(f"{name}: requires bf16, got {fmt}")
             check(name, shape, bf16=True)
         for suffix, shape in other.items():
             check(prefix + suffix, shape)
+        expert_format(ex, i)
     if head:
         if ex.tied or ex.head_name == ex.embed_name:
             raise NotImplementedError("tie_word_embeddings: Qwen3.5 MoE needs an untied head")
@@ -209,6 +204,36 @@ def validate_weights(ex, c, layers, head=False):
         check(ex.embed_name, (c.vocab, c.dim), bf16=True)
         check(ex.prefix + "norm.weight", (c.dim,))
         _ = ex.head_format
+
+
+def expert_format(ex, layer):
+    """The one format, bfp4 or bfp8, of this layer's routed experts: a moe8 pack stores both matrices in it."""
+    formats = {ex.formats.get((layer, proj)) for proj in (EXPERT_GATE_UP, EXPERT_DOWN)}
+    if formats not in ({"bfp4"}, {"bfp8"}):
+        raise NotImplementedError(
+            f"{ex.name(layer, EXPERT_GATE_UP)} and {EXPERT_DOWN}: both must be bfp4 or both bfp8, "
+            f"got {sorted(map(str, formats))}"
+        )
+    return formats.pop()
+
+
+def pack_options(moe8, fmt):
+    """Keywords of moe8.pack and pack_host for routed experts in fmt; bfp4 is the default of every version."""
+    if fmt == "bfp4":
+        return {}
+    if "bfp8" not in getattr(moe8, "NAME_DTYPE", {}):
+        raise NotImplementedError("BFP8 experts need tensix-kernels v0.4.0 or later")
+    return {"dtype": fmt}
+
+
+def cached_pack(directory, fmt):
+    """meta.json of a stored expert pack in fmt, or None: no pack there, or one in the other format."""
+    import json
+
+    if directory is None or not (directory / "meta.json").is_file():
+        return None
+    meta = json.loads((directory / "meta.json").read_text())
+    return meta if meta.get("dtype", "bfp4") == fmt else None
 
 
 def expert_matrices(ex, layer):
@@ -304,7 +329,8 @@ def prompt_capacity(ex, c, layers, head, max_seq, info, view, grouped, *, n_chip
     cycles, rest = divmod(m.experts, pack_banks)
     pairs = whole * m.experts + cycles * extra + min(rest, extra)
     for i in layers:
-        sizes.extend([2 * ht * pairs * 576, m.experts * it * ceil(ht / pack_banks) * 576])
+        tile = TILE_BYTES[expert_format(ex, i)]
+        sizes.extend([2 * ht * pairs * tile, m.experts * it * ceil(ht / pack_banks) * tile])
         pages(m.experts, 64)
         matrix(m.experts + TILE, h, "bf16")
         for proj in ("gate", "up"):
@@ -427,7 +453,9 @@ class SparseMLP:
         self.router_banks = self.router_cpb = 0
         self.shared_folded = False
         self.moe_fast = None
-        self.moe_fast_fid = "hifi3"
+        fmt = expert_format(ex, i)
+        pack_kw = pack_options(self.moe8, fmt)
+        self.moe_fast_fid = "hifi3" if fmt == "bfp4" else "hifi4"
         try:
             from moe import moe_fast as _mf
 
@@ -448,6 +476,7 @@ class SparseMLP:
         can_fold = (
             rf is not None
             and append_shared is not None
+            and fmt == "bfp4"
             and all(f == "bfp4" for f in shared_fmts)
             and self.cfg.shared == self.cfg.width
             and self.cfg.k + 1 <= 15
@@ -490,6 +519,7 @@ class SparseMLP:
             "TENSIX_MOE_CACHE_DIR"
         )
         cached_dir = Path(moe_cache_root) / f"layer_{i:02d}" if moe_cache_root else None
+        cached = cached_pack(cached_dir, fmt)
         use_mesh_tp = (
             n_chips > 1
             and self.cfg.width % TILE == 0
@@ -526,6 +556,7 @@ class SparseMLP:
                             int(hp.get("E", 0)) != e_want
                             or int(hp.get("I", 0)) != i_loc
                             or int(hp.get("banks", 0)) != banks
+                            or hp.get("dtype", "bfp4") != fmt
                         ):
                             raise ValueError("tp cache mismatch")
                         for _k in ("gu_data", "dn_data", "table"):
@@ -561,7 +592,7 @@ class SparseMLP:
                     ).contiguous()
                     dn_r = down_exp[:, lo:hi, :].contiguous()
                     hp = self.moe8.pack_host(
-                        gu_r, dn_r, banks, cores_per_bank=cpb_want, kblock=False
+                        gu_r, dn_r, banks, cores_per_bank=cpb_want, kblock=False, **pack_kw
                     )
                     if fold_now:
                         s_gu_r = torch.cat([s_up[:, lo:hi], s_gate[:, lo:hi]], dim=1).contiguous()
@@ -581,17 +612,10 @@ class SparseMLP:
                 self.shared_folded = fold_now
             self.pack = self.moe8.pack_upload_mesh(dev, hosts)
             self.mesh_tp = True
-        elif (
-            can_fold
-            and self.fused_router is not None
-            and cached_dir is not None
-            and (cached_dir / "meta.json").is_file()
-        ):
-            import json as _json
-
+        elif can_fold and self.fused_router is not None and cached is not None:
             import numpy as _np
 
-            host_pack = _json.loads((cached_dir / "meta.json").read_text())
+            host_pack = cached
             for _k in ("gu_data", "dn_data", "table"):
                 host_pack[_k] = _np.load(cached_dir / f"{_k}.npy", mmap_mode="r")
             self.pack = self.moe8.pack_upload(dev, host_pack)
@@ -624,12 +648,10 @@ class SparseMLP:
                 os.replace(tmp_meta, cached_dir / "meta.json")
             self.pack = self.moe8.pack_upload(dev, host_pack)
             self.shared_folded = True
-        elif cached_dir is not None and (cached_dir / "meta.json").is_file():
-            import json as _json
-
+        elif cached is not None:
             import numpy as _np
 
-            host_pack = _json.loads((cached_dir / "meta.json").read_text())
+            host_pack = cached
             for _k in ("gu_data", "dn_data", "table"):
                 host_pack[_k] = _np.load(cached_dir / f"{_k}.npy", mmap_mode="r")
             if int(host_pack["E"]) > self.cfg.experts:
@@ -654,7 +676,12 @@ class SparseMLP:
                 import numpy as _np
 
                 host_pack = self.moe8.pack_host(
-                    gu_exp, down_exp, banks, cores_per_bank=min(3, tiles // banks), kblock=False
+                    gu_exp,
+                    down_exp,
+                    banks,
+                    cores_per_bank=min(3, tiles // banks),
+                    kblock=False,
+                    **pack_kw,
                 )
                 cached_dir.mkdir(parents=True, exist_ok=True)
                 meta = {
@@ -676,6 +703,7 @@ class SparseMLP:
                     banks=banks,
                     cores_per_bank=min(3, tiles // banks),
                     kblock=False,
+                    **pack_kw,
                 )
         self.router = ShardedWeight(dev, router_matrix(ex, i), "bf16", fast=False).t
 

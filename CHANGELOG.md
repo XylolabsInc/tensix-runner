@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Qwen3.5 MoE and Qwen4 MoE exports with BFP8 routed experts load with `--kernels` (tensix-kernels v0.4.0 or later). Both
+  expert matrices of a layer must have the same format. A pack stored in `TENSIX_MOE_CACHE_DIR` in the other format is not used.
+
 ## 0.4.1 (2026-12-29)
 
 ### Fixed

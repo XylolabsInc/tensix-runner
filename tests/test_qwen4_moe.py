@@ -387,7 +387,7 @@ def test_qwen4_manifest_omits_bf16_in_proj_ab(tmp_path):
     assert (2, "linear_attn.in_proj_a") not in ex.formats
     assert ex.formats[1, "ple.key_proj"] == "bf16"
     assert ex.formats[1, "ple.value_proj"] == "bf16"
-    qwen4_moe.validate_weights(ex, c, list(range(c.layers)), head=True, require_bfp4_experts=True)
+    qwen4_moe.validate_weights(ex, c, list(range(c.layers)), head=True, kernel_experts=True)
 
 
 def test_qwen4_tensix_packed_summary_manifest(tmp_path):
@@ -478,7 +478,7 @@ def test_qwen4_tensix_packed_summary_manifest(tmp_path):
     assert ex.formats[0, "linear_attn.in_proj_b"] == "bf16"
     assert ex.formats[1, "ple.key_proj"] == "bf16"
     assert ex.formats[2, "self_attn.q_proj"] == "bfp8"
-    qwen4_moe.validate_weights(ex, c, [0, 1, 2], head=True, require_bfp4_experts=True)
+    qwen4_moe.validate_weights(ex, c, [0, 1, 2], head=True, kernel_experts=True)
     assert main(["check", str(root), "--layers", "0,1,2", "--host"]) == 0
 
     (root / "quant4.json").write_text(json.dumps({**summary, "lm_head_format": "bfloat4_b"}))
@@ -514,7 +514,7 @@ def test_validate_weights_refuses_bad_shapes_bias_and_ties(tmp_path):
 
     ex.formats[0, EXPERT_DOWN] = "bfp8"
     with pytest.raises(NotImplementedError, match="bfp4"):
-        qwen4_moe.validate_weights(ex, c, [0], require_bfp4_experts=True)
+        qwen4_moe.validate_weights(ex, c, [0], kernel_experts=True)
     ex.formats[0, EXPERT_DOWN] = "bfp4"
 
     ex.weight_map[ex.prefix + "layers.0.mlp.gate.bias"] = "unused"
