@@ -195,6 +195,8 @@ class Export:
                         "gigachat4",
                         "maxwell_moe",
                         "mixtral",
+                        "kolibri1_1",
+                        "bienenelfe1_1",
                     )
                     or self.speech
                     or pebble
@@ -651,6 +653,10 @@ class Export:
             from .models.raon1 import complete_formats
 
             out = complete_formats(out, self.text_config)
+        if FAMILIES.get(self.model_type) == "kolibri":
+            from .models.kolibri import complete_formats as kolibri_complete_formats
+
+            out = kolibri_complete_formats(out, self.text_config)
         if self.is_qwen35_moe or self.is_qwen4_moe:
             for field in ("online_signs", "online_block"):
                 if self.manifest.get(field):

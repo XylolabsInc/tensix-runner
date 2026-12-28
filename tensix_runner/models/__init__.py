@@ -82,6 +82,8 @@ FAMILIES = {
     "raon1_mini": "raon1",
     "kanana2_o": "kanana2_o",
     "kanana2_o_text": "kanana2_o",
+    "kolibri1_1": "kolibri",
+    "bienenelfe1_1": "kolibri",
 }
 
 
@@ -164,6 +166,8 @@ def check_modes(export, *, trace=False, speculative=False):
         "unlimited_svg",
         "qwen3_omni_moe",
         "qwen3_omni_moe_text",
+        "kolibri1_1",
+        "bienenelfe1_1",
     ):
         mode = "trace" if trace else "speculative decode and MTP"
         raise NotImplementedError(f"{export.model_type}: {mode}")
@@ -447,4 +451,8 @@ def load(export, device, **kw):
         from .kanana2_o import Kanana2O
 
         return Kanana2O(export, device, **kw)
+    if family == "kolibri":
+        from .kolibri import Kolibri
+
+        return Kolibri(export, device, **kw)
     raise AssertionError(mt)
