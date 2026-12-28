@@ -99,6 +99,19 @@ def validate_config(ex):
             raise NotImplementedError("unsupported Mimi reference encoder topology")
 
 
+def stack_config(tc):
+    """Layer settings of one speech component, from a configuration that `validate_config` accepted.
+
+    The talker names a three-axis position layout. A speech token has the same position on all three
+    axes, so the rotary tables are the plain ones and the layout's two keys are left out here."""
+    rope = tc.get("rope_scaling")
+    if rope:
+        rope = {k: v for k, v in rope.items() if k not in ("interleaved", "mrope_section")}
+    return Config(
+        {**tc, "rope_scaling": rope, "vocab_size": tc.get("vocab_size", tc.get("codebook_size"))}
+    )
+
+
 @dataclass(frozen=True)
 class Turns:
     header: list
@@ -469,7 +482,7 @@ class SpeechStack(Qwen3):
         elif component == "codec-decoder":
             source, tc, prefix = export.codec, export.codec.text_config, DECODER
         self.device, self.max_seq, self.component = device, max_seq, component
-        self.cfg = Config({**tc, "vocab_size": tc.get("vocab_size", tc.get("codebook_size"))})
+        self.cfg = stack_config(tc)
         count = self.cfg.layers
         chosen = range(count) if selected is None else selected
         if any(i not in range(count) for i in chosen):

@@ -24,6 +24,8 @@ Needs tensix-kernels v0.4.0 for the two new kernel paths.
 
 ### Fixed
 
+- `tensix-runner speak` refused every Qwen3-TTS export at load with "Qwen3 does not support rope_scaling.interleaved".
+  This affected v0.2.0 to v0.3.1.
 - The loaders of the image, speech and vision models copy their weights into ordinary memory before the upload too.
   0.3.1 did this for the text models.
 - One owner ends trace captures and releases unpublished traces. After a failed dispatch the four-chip model is closed.
@@ -37,9 +39,6 @@ Needs tensix-kernels v0.4.0 for the two new kernel paths.
 - Loading a model on one or more chips could hang in the kernel on a host with IOMMU address translation on. TT-NN
   pins the memory that it uploads there, and it pinned parts of a mapped weight file. Weights are now copied into
   ordinary memory before the upload.
-- Loading a model on four chips could hang in the kernel on a host with IOMMU address translation on. TT-NN pins the
-  memory that it uploads there, and four chips pinned parts of one mapped weight file at the same time. Weights are
-  now copied into ordinary memory before the upload.
 
 ## 0.3.0 (2026-12-27)
 

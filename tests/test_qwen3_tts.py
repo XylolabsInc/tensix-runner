@@ -17,6 +17,7 @@ from tensix_runner.export import Export, ExportError
 from tensix_runner.models import FAMILIES, load
 from tensix_runner.models import qwen3_tts as speech
 from tensix_runner.models import speech_audio as audio
+from tensix_runner.models.qwen3 import Config
 from tensix_runner.speech_export import DECODER, HEAD, PREDICTOR, PROJECTIONS, TALKER, unpack
 from tensix_runner.speech_pcc import compare_waveform
 
@@ -354,6 +355,42 @@ def test_topology_refusals(component, key, value):
     parts[component][key] = value
     with pytest.raises(NotImplementedError):
         speech.validate_config(ex)
+
+
+@pytest.mark.parametrize(
+    "hidden,layers,intermediate", [(1024, 28, 3072), (2048, 28, 6144)], ids=["0b6", "1b7"]
+)
+def test_talker_rope_of_the_published_configurations(hidden, layers, intermediate):
+    """The three-axis keys pass the speech check and don't reach the text families' strict one."""
+    rope = {
+        "interleaved": True,
+        "mrope_section": [24, 20, 20],
+        "rope_type": "default",
+        "type": "default",
+    }
+    stack = {
+        "hidden_size": hidden,
+        "num_hidden_layers": layers,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "intermediate_size": intermediate,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000,
+        "vocab_size": 3072,
+    }
+    talker = {**stack, "rope_scaling": rope}
+    got, plain = speech.stack_config(talker), Config(stack)
+    assert vars(got) == vars(plain)
+    assert (got.theta, got.vocab) == (1000000, 3072)
+    assert talker["rope_scaling"] is rope and len(rope) == 4  # the export's own mapping stays
+    assert speech.stack_config({**stack, "rope_scaling": None}).theta == 1000000
+    with pytest.raises(NotImplementedError, match="interleaved"):
+        Config(talker)
+    with pytest.raises(NotImplementedError, match="unsupported rope_type"):
+        speech.stack_config(
+            {**stack, "rope_scaling": {**rope, "rope_type": "yarn", "type": "yarn"}}
+        )
 
 
 @pytest.fixture
