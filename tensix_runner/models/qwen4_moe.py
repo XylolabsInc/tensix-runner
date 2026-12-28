@@ -21,6 +21,7 @@ import json
 import math
 import os
 from dataclasses import dataclass
+from functools import partial
 from math import ceil
 from pathlib import Path
 
@@ -50,6 +51,8 @@ PLE_ROW_BYTES = PLE_ROW_WORDS * 4  # 40 B/row
 PLE_PAGE_WORDS = PLE_PAGE_ROWS * PLE_ROW_WORDS  # 160 uint32 words
 PLE_PAGE_BYTES = PLE_PAGE_ROWS * PLE_ROW_BYTES  # 640 B/page
 PLE_PAGES = {2: (16, 640), 4: (8, 576)}  # bits of the n-gram table: rows and bytes of a page
+# Left free in each DRAM bank before the 4-bit table is chosen on its own: the estimate has no prompt buffers and no vision
+PLE_RESERVE = 256 * 1024**2
 PLE_SIDECAR_BIN = "qwen4_ple_int2_b32_sym.bin"
 PLE_SIDECAR_JSON = "qwen4_ple_int2_b32_sym.json"
 
@@ -588,6 +591,18 @@ def ple_bit_choices(ple_gather, sidecar: bool) -> tuple[int, ...]:
     return (int(want),)
 
 
+def pick_ple_bits(choices, budget) -> int | None:
+    """The first of `choices` whose estimate fits. All but the last must also leave `PLE_RESERVE` free."""
+    for bits in choices[:-1]:
+        try:
+            budget(ple_bits=bits, reserve=PLE_RESERVE)
+            return bits
+        except MemoryError:
+            pass
+    budget(ple_bits=choices[-1])
+    return choices[-1]
+
+
 def validate_ple_regions(
     total_rows: int, primary_rows: int, overflow_rows: int = 0, overflow_bytes: int = 0
 ) -> None:
@@ -851,9 +866,19 @@ def probe_optional_kernels() -> OptionalKernels:
 
 
 def check_dram_budget(
-    ex, c: Config, layers, head, max_seq, dev_info, view, *, ple_bits: int | None, n_chips: int = 1
+    ex,
+    c: Config,
+    layers,
+    head,
+    max_seq,
+    dev_info,
+    view,
+    *,
+    ple_bits: int | None,
+    n_chips: int = 1,
+    reserve: int = 0,
 ):
-    """Estimate DRAM bytes per bank and fail cleanly before uploading weights if tight."""
+    """Estimate DRAM bytes per bank and fail cleanly before uploading weights if tight; `reserve` bytes stay free."""
     banks = dev_info.dram_banks
     h, hc = c.dim, c.hc_count * c.dim
     total_per_bank = 0
@@ -901,7 +926,7 @@ def check_dram_budget(
         add_mat(hc, c.hc_lowrank, "bf16")
 
     free = view.total_bytes_free_per_bank
-    if total_per_bank > free:
+    if total_per_bank + reserve > free:
         raise MemoryError(
             f"Qwen4 MoE needs ~{total_per_bank} bytes/bank for {len(layers)} layers "
             f"(head={head}, max_seq={max_seq}, n-gram table bits={ple_bits or 16}), "
@@ -2994,23 +3019,18 @@ class Qwen4Moe:
         choices: tuple[int | None, ...] = (None,)
         if has_sidecar or (self.opt_kernels.ple_gather and c.ple_head_dim == PLE_ROW_DIM):
             choices = ple_bit_choices(self.opt_kernels.ple_gather, has_sidecar)
-        for self.ple_bits in choices:
-            try:
-                check_dram_budget(
-                    export,
-                    c,
-                    ids,
-                    head,
-                    max_seq,
-                    self.device_info,
-                    dram_view,
-                    ple_bits=self.ple_bits,
-                    n_chips=n_chips,
-                )
-                break
-            except MemoryError:
-                if self.ple_bits == choices[-1]:
-                    raise
+        budget = partial(
+            check_dram_budget,
+            export,
+            c,
+            ids,
+            head,
+            max_seq,
+            self.device_info,
+            dram_view,
+            n_chips=n_chips,
+        )
+        self.ple_bits = pick_ple_bits(choices, budget)
 
         self.matrix = ops.matrix
         self.moe_rows = min(1024, max_seq)

@@ -11,6 +11,7 @@ refusals, and a 3-layer Blackhole ttsim PCC check (GDN + mHC, GDN + PLE + mHC, f
 import json
 import sys
 import types
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -357,6 +358,17 @@ def test_ngram_table_bits(tmp_path, monkeypatch):
     with pytest.raises(NotImplementedError, match="newer tensix-kernels"):
         choices(old, False)
     assert [qwen4_moe.ple_table_bytes(17, b) for b in (2, 4, None)] == [1280, 1728, 4352]
+
+    # Qwen4-35B-A3B: bytes a bank for one chip and for two; 4 bits fit one chip only without the reserve.
+    def budget(need, ple_bits, reserve=0):
+        if need - (640 * 2**20 if ple_bits == 2 else 0) + reserve > 2**32:
+            raise MemoryError
+
+    one, two = partial(budget, 4_199_058_944), partial(budget, 3_070_000_000)
+    pick = qwen4_moe.pick_ple_bits
+    assert [pick((4, 2), one), pick((4, 2), two), pick((4,), one), pick((2,), two)] == [2, 4, 4, 2]
+    with pytest.raises(MemoryError):
+        pick((4, 2), partial(budget, 2**33))
 
     # The 2-bit table of several shards, packed piece by piece, is the table packed at once.
     parts = {
