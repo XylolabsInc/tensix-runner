@@ -11,9 +11,11 @@ import torch
 
 
 def dtype(fmt):
-    """The ttnn dtype of a format name ("bf16", "bfp8", "bfp4")."""
+    """The TT-NN dtype of a format name ("fp32", "bf16", "bfp8", "bfp4")."""
     import ttnn
 
+    if fmt == "fp32":
+        return ttnn.float32
     return {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}[fmt]
 
 

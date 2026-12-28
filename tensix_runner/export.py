@@ -37,6 +37,32 @@ class ExportError(ValueError):
     """The directory is not an export this runner can load."""
 
 
+def check_text_prompt(export, tokens):
+    """Reject media placeholders in exports whose runner only loads the text decoder."""
+    family = FAMILIES.get(getattr(export, "model_type", None))
+    if family == "unlimited_svg":
+        media = {"image_token_id": 128815}  # <image> in the processor and upstream infer()
+    elif family in ("kanana2_o", "qwen3_omni_moe"):
+        config = export.config
+        if family == "qwen3_omni_moe":
+            config = config.get("thinker_config") or config
+        media = {
+            f"{kind}_token_id": config.get(f"{kind}_token_id")
+            for kind in ("image", "audio", "video")
+        }
+    else:
+        return
+    ids = set(tokens)
+    for name, token in media.items():
+        if type(token) is int and token in ids:
+            hint = (
+                "; the text <image> is reserved for image input: write 'image element' instead"
+                if family == "unlimited_svg"
+                else ""
+            )
+            raise ValueError(f"{family}: {name}={token} is unsupported in text prompts{hint}")
+
+
 def checkpoint_model_type(root):
     """Read the outer checkpoint type before opening weights or importing a decoder."""
     try:
@@ -90,6 +116,16 @@ class Export:
             self.codec = None
             self.inkling = None
             model_type = self.model_type
+            pebble = FAMILIES.get(model_type) == "pebble"
+            if pebble:
+                from .models.pebble_export import Config
+
+                self.config = json.loads(cfg.read_text(), object_pairs_hook=_unique_records)
+                self.pebble = Config(self.config)
+            if model_type == "unlimited_svg":
+                from .models.unlimited_svg import Config
+
+                Config(self.text_config)
             if model_type == "z_image_turbo":
                 from .models.z_image.bundle import ZImageBundle
 
@@ -135,7 +171,7 @@ class Export:
             whisper = model_type == "whisper"
             read_options = (
                 {"object_pairs_hook": _unique_records}
-                if glm or chronos or whisper or self.speech or model_type == "gigachat4"
+                if glm or chronos or whisper or pebble or self.speech or model_type == "gigachat4"
                 else {}
             )
             if chronos:
@@ -161,6 +197,7 @@ class Export:
                         "mixtral",
                     )
                     or self.speech
+                    or pebble
                     or (
                         FAMILIES.get(model_type) == "gemma4"
                         and self.text_config.get("enable_moe_block")
@@ -214,6 +251,12 @@ class Export:
             from .packed_export import read_records  # torch, imported only for a packed export
 
             self.records = read_records(self.root, self.weight_map)
+        if pebble:
+            from .models.pebble_export import validate
+
+            self.prefix = ""
+            self.formats = validate(self)
+            return
         if chronos:
             from .models.chronos3_export import Layout
 
@@ -268,7 +311,18 @@ class Export:
                     self.formats[(int(layer_str), proj)] = fmt
             return
         if raw is None:
-            self._shards = sorted(set(self.weight_map.values()))
+            if model_type == "unlimited_svg":
+                self._shards = sorted(
+                    {
+                        shard
+                        for name, shard in self.weight_map.items()
+                        if name.startswith("model.layers.")
+                        or name
+                        in ("lm_head.weight", "model.embed_tokens.weight", "model.norm.weight")
+                    }
+                )
+            else:
+                self._shards = sorted(set(self.weight_map.values()))
             if not self._shards:
                 raise ExportError(f"{self.root}: invalid weight index")
             for shard in self._shards:
@@ -439,10 +493,19 @@ class Export:
     @property
     def text_config(self):
         """The language model's config (multimodal checkpoints nest it as text_config)."""
+        if self.config.get("model_type") == "unlimited_svg":
+            return self.config  # the wrapper passes the outer config to DeepseekV2Model
         if self.config.get("model_type") == "qwen3_tts":
             return self.config["talker_config"]
         if self.config.get("model_type") == "qwen3_tts_tokenizer_12hz":
             return self.config["decoder_config"]
+        if self.config.get("model_type") == "qwen3_omni_moe":
+            thinker = self.config.get("thinker_config")
+            if not isinstance(thinker, dict) or not isinstance(thinker.get("text_config"), dict):
+                raise ExportError(
+                    f"{self.root}: qwen3_omni_moe requires thinker_config.text_config"
+                )
+            return thinker["text_config"]
         return self.config.get("text_config", self.config)
 
     @property
@@ -579,7 +642,7 @@ class Export:
                             self.glm4v_projections[key] = info
         if not out:
             raise ExportError(f"{self.root}: quant4.json lists no layers")
-        if self.model_type in ("flint", "bailing_hybrid"):
+        if self.model_type in ("flint", "bailing_hybrid", "qwen3_omni_moe_text"):
             from .models.flint import expert_formats
 
             # one declaration for every expert's gate and up, one for every down
@@ -680,6 +743,8 @@ class Export:
     @property
     def head_format(self):
         """The LM head's format ("bf16" unless quant4.json or family defaults say otherwise)."""
+        if FAMILIES.get(self.model_type) == "pebble":
+            return "fp32"
         if self.z_image is not None:
             raise NotImplementedError("Z-Image-Turbo uses a caption encoder")
         if self.ming_image is not None:
@@ -742,6 +807,10 @@ class Export:
         multimodal checkpoints of Qwen3.5, Qwen4 and Gemma 4)."""
         if self.model_type == "maxwell_moe":
             return "model."
+        if self.model_type == "qwen3_omni_moe_text":
+            for candidate in ("thinker.model.", "model."):
+                if self._has_tensor(f"{candidate}embed_tokens.weight"):
+                    return candidate
         if self.speech:
             prefix = self.manifest.get("layer_prefix")
             if not isinstance(prefix, str) or not prefix.endswith("layers."):
@@ -765,12 +834,23 @@ class Export:
                 if key == tail or key.endswith("." + tail)
             )
         )
+        if len(hits) > 1 and FAMILIES.get(self.model_type) == "kanana2_o":
+            declared = self.manifest.get("layer_prefix")
+            if isinstance(declared, str) and declared.endswith("layers."):
+                prefix = declared.removesuffix("layers.")
+                if prefix in hits:
+                    return prefix
+            text = [p for p in hits if self._has_tensor(f"{p}embed_tokens.weight")]
+            if len(text) == 1:
+                return text[0]
         if len(hits) != 1:
             raise ExportError(f"{self.root}: {len(hits)} tensors end in {tails[0]}")
         return hits[0]
 
     def _tails(self, layer, proj):
         proj = proj.removesuffix(".weight")
+        if FAMILIES.get(self.model_type) == "pebble":
+            return (f"blocks.{layer}.{proj}.weight",)
         tail = f"layers.{layer}.{proj}"
         if FAMILIES.get(self.model_type) == "gemma4":
             return tail, tail + ".weight"
@@ -783,7 +863,10 @@ class Export:
     def _find_projections(self):
         """Find two-dimensional weights inside the text decoder layers."""
         by_prefix = {}
+        svg = self.model_type == "unlimited_svg"
         for name in self.weight_map:
+            if svg and not name.startswith("model.layers."):
+                continue
             match = re.fullmatch(r"(.*)layers\.(\d+)\.(.+)\.weight(?:\.trits)?", name)
             if match is None:
                 continue
@@ -887,6 +970,8 @@ class Export:
             raise NotImplementedError("MiniMax-H3-Image takes text embeddings")
         if self.model_type == "nemotron_h":
             return f"{self.prefix}embeddings.weight"
+        if FAMILIES.get(self.model_type) == "pebble":
+            return "wte.weight"
         if self.model_type == "spark2_5":
             return f"{self.prefix}embedding.weight"
         if self.model_type == "bailing_hybrid":
@@ -902,10 +987,16 @@ class Export:
     @property
     def tied(self):
         """tie_word_embeddings from config.json's top level, else from its text_config; false
-        where neither sets it (the field has no default of "tied")."""
+        where neither sets it, unless the family defaults to tying."""
+        if FAMILIES.get(self.model_type) == "pebble":
+            return self.pebble.tied
         value = self.config.get("tie_word_embeddings")
         if value is None:
-            nested = self.config.get("text_config")
+            nested = (
+                self.text_config
+                if self.config.get("model_type") == "qwen3_omni_moe"
+                else self.config.get("text_config")
+            )
             value = nested.get("tie_word_embeddings") if isinstance(nested, dict) else None
         return value is True
 
@@ -913,6 +1004,8 @@ class Export:
     def head_name(self):
         """The LM head's tensor name: quant4.json's `lm_head_tensor` where the checkpoint holds it,
         else `lm_head.weight`, else the embedding where `tie_word_embeddings` is true."""
+        if FAMILIES.get(self.model_type) == "pebble":
+            return self.embed_name if self.tied else "lm_head.weight"
         if self.z_image is not None:
             raise NotImplementedError("Z-Image-Turbo uses a caption encoder")
         if self.ming_image is not None:
@@ -948,6 +1041,8 @@ class Export:
         if self.model_type == "kormo" and self._has_tensor("language_model.lm_head.weight"):
             # LLaVA-OneVision's older layout keeps the text model's head under language_model
             return "language_model.lm_head.weight"
+        if self.model_type == "qwen3_omni_moe_text" and self._has_tensor("thinker.lm_head.weight"):
+            return "thinker.lm_head.weight"
         if self.tied:
             if self.embed_name not in self.weight_map:
                 raise ExportError(f"{self.root}: no tied embedding tensor {self.embed_name}")

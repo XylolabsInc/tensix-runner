@@ -40,8 +40,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import HF_NAMESPACE, image_api
-from .export import GRANITE_VISION, checkpoint_model_type, is_chronos3
-from .models import check_modes, trace_unsupported_reason
+from .export import GRANITE_VISION, check_text_prompt, checkpoint_model_type, is_chronos3
+from .models import FAMILIES, check_modes, trace_unsupported_reason
 
 DEFAULT_MAX_NEW = 2048
 THINKING_MAX_NEW = 8192
@@ -258,6 +258,13 @@ def _resolve_max_new(a, ex, ids, *, rendered=None, messages=None, max_seq=None, 
     )
     target = THINKING_MAX_NEW if opens else DEFAULT_MAX_NEW
     return min(target, remaining), remaining < target
+
+
+def _context_limit(ex, max_seq):
+    """--max-seq, or a Pebble export's own number of positions when that is smaller."""
+    if FAMILIES.get(getattr(ex, "model_type", None)) == "pebble":
+        return min(max_seq, ex.pebble.max_positions)
+    return max_seq
 
 
 def _limit_notice(limit, max_seq, capped_by_context):
@@ -534,14 +541,19 @@ def _export_checks(ex, layers, head, check, device, host):
             return
 
         qwen_moe = ex.is_qwen35_moe or ex.is_qwen4_moe
-        check_bf16 = host or qwen_moe or ex.model_type == "hunyuan_v1_dense"
+        check_bf16 = host or qwen_moe or ex.model_type in ("hunyuan_v1_dense", "unlimited_svg")
         for layer, proj, fmt, name in ex.matrices(layers):
             if fmt == "bf16" and not check_bf16:
                 continue  # bf16 packs as it is stored
             for label, w in ex.projection_parts(layer, proj, name):
                 yield label, fmt, check(w, fmt)
 
-        if qwen_moe or ex.model_type in ("gigachat4", "inkling2_loop", "inkling2_loop_text"):
+        if qwen_moe or ex.model_type in (
+            "gigachat4",
+            "inkling2_loop",
+            "inkling2_loop_text",
+            "unlimited_svg",
+        ):
             part = ex.part(head)
             # Whole output tiles preserve every exponent group while bounding memory use.
             exact = all(
@@ -927,10 +939,17 @@ def cmd_check(a):
                 range(layout.cfg.layers) if layers is None else layers, True
             ):
                 spec.validate(ex)
+        elif ex.model_type == "unlimited_svg":
+            from .models.unlimited_svg import Config, validate
+
+            cfg = Config(ex.text_config)
+            validate(ex, cfg, range(cfg.layers) if layers is None else layers)
         if a.host:
             from .bfp import on_grid
 
             def check_matrix(w, fmt):
+                if fmt == "fp32":
+                    return str(w.dtype) == "torch.float32"
                 partial = (
                     ex.is_qwen35_moe
                     or ex.is_qwen4_moe
@@ -1031,7 +1050,7 @@ def cmd_check(a):
     return int(bool(bad) or any(not exact for _, exact in vectors))
 
 
-def _check_pcc_args(a, *, lfm3=False):
+def _check_pcc_args(a, *, lfm3=False, pebble=False):
     """Refuse a pcc command line that checks nothing or counts wrongly, before a device opens."""
     if a.image and (a.mtp or a.verify or a.spec or a.drift or a.window):
         raise NotImplementedError("image PCC supports --layers and --greedy")
@@ -1044,6 +1063,7 @@ def _check_pcc_args(a, *, lfm3=False):
             and not getattr(a, "component", None)
             and getattr(a, "prompt_ids", None) is None
             and (a.drift or a.layers and not lfm3)
+            and not pebble
             and a.prefill % 32
         )
     ):
@@ -1171,7 +1191,9 @@ def cmd_pcc(a):
             return whisper_pcc.check(ex, a)
         finally:
             ex.close()
-    _check_pcc_args(a, lfm3=checkpoint_model_type(a.export) in ("lfm2", "lfm3", "lfm3_omni"))
+    model_type = checkpoint_model_type(a.export)
+    pebble = FAMILIES.get(model_type) == "pebble"
+    _check_pcc_args(a, lfm3=model_type in ("lfm2", "lfm3", "lfm3_omni"), pebble=pebble)
     if a.image:
         if checkpoint_model_type(a.export) in (
             "gemma4",
@@ -1212,6 +1234,9 @@ def cmd_pcc(a):
             "inkling2_loop",
             "inkling2_loop_text",
             "mobilellm_r2",
+            "unlimited_svg",
+            "qwen3_omni_moe",
+            "qwen3_omni_moe_text",
         ):
             raise NotImplementedError(f"{ex.model_type} does not support --window")
         if getattr(ex, "model_type", None) == "nemotron_h":
@@ -1229,22 +1254,32 @@ def cmd_pcc(a):
         if getattr(a, "out", None):
             raise NotImplementedError("PCC WAV output requires Qwen3-TTS")
         _text_only(ex)
-        if explicit is not None and not giga and (layers or a.drift) and a.prefill % 32:
+        if explicit is not None and not (giga or pebble) and (layers or a.drift) and a.prefill % 32:
             raise SystemExit("--prefill must be a multiple of 32 for layer checks")
-        if not getattr(a, "reference_only", False):  # --reference-only runs on hosts without TT-NN
-            import ttnn
-
         if a.window and ex.model_type == "qwen2":
             raise NotImplementedError("Qwen2 does not support pcc --window")
+        if a.window and pebble:
+            raise NotImplementedError("Pebble pcc --window")
         if a.window and ex.model_type in ("qwen3_vl", "qwen3_vl_text"):
             raise NotImplementedError("Qwen3-VL does not support sliding text attention")
         _check_layers(ex, layers)
         if getattr(a, "routes", False) and (
-            ex.model_type not in ("minicpm5_moe", "hy_v3", "flint", "bailing_hybrid", "raon1_mini")
+            ex.model_type
+            not in (
+                "minicpm5_moe",
+                "hy_v3",
+                "flint",
+                "bailing_hybrid",
+                "raon1_mini",
+                "unlimited_svg",
+                "qwen3_omni_moe",
+                "qwen3_omni_moe_text",
+            )
             or not layers
         ):
             raise SystemExit(
-                "--routes requires a MiniCPM5 MoE, HY-V3, flint or Ling-3.0 export and --layers"
+                "--routes requires --layers and a MiniCPM5 MoE, HY-V3, flint, Ling-3.0, "
+                "Raon-1-mini, Unlimited-SVG or Qwen3-Omni-MoE (dots.scribe) export"
             )
         if a.window and ex.model_type == "hunyuan_v1_dense":
             raise NotImplementedError("Hunyuan does not support a sliding window")
@@ -1255,9 +1290,13 @@ def cmd_pcc(a):
                 "MTP drafting and speculative verification are unsupported for Qwen3.5 MoE"
             )
         n = a.prefill + a.decode + (1 if a.mtp else 0)  # MTP reads one token past the prompt
+        if pebble and not layers:
+            n = a.prefill  # only the layer checks decode the --decode tokens
         needed = max(n + a.verify + a.spec + (a.k if a.spec else 0) + 1, a.prefill + a.greedy)
-        if giga and not (a.mtp or a.spec or a.verify):
+        if (giga or pebble) and not (a.mtp or a.spec or a.verify):
             needed = max(n, a.prefill + a.greedy - 1)
+        if pebble:
+            ex.pebble.check_context(needed)
         max_seq = getattr(a, "max_seq", None)
         if max_seq is None:
             max_seq = max(256, -(-needed // 32) * 32)
@@ -1280,6 +1319,8 @@ def cmd_pcc(a):
                 raise SystemExit("--attention-keys needs at least one MLA layer")
         if getattr(a, "reference_only", False):
             return _reference_only(a, ex, tokens)
+        import ttnn
+
         dev = open_device(a.device_id, **_mesh(a))
         print(f"device: {info(dev)}", flush=True)
         t0 = time.monotonic()
@@ -1363,10 +1404,11 @@ def cmd_pcc(a):
                     for i in layers
                     if (is_sparse(i) if is_sparse else model.cfg.types[i] == "sparse")
                 ]
-                routes = pcc.check_routes(
-                    model, tokens, a.prefill, sparse, lambda s: print(s, flush=True)
-                )
-                bad += [k for k, (same, n, _) in routes.items() if same != n]
+                if sparse or ex.model_type != "unlimited_svg":
+                    routes = pcc.check_routes(
+                        model, tokens, a.prefill, sparse, lambda s: print(s, flush=True)
+                    )
+                    bad += [k for k, (same, n, _) in routes.items() if same != n]
             options = {"attention": attention} if attention is not None else {}
             res = pcc.check_layers(
                 model,
@@ -1727,6 +1769,8 @@ def _text_sampling(ex, a):
     from .generate import sampling_options
 
     _check_effort(ex, a)
+    if FAMILIES.get(getattr(ex, "model_type", None)) == "pebble" and getattr(a, "think", False):
+        raise NotImplementedError("Pebble --think")
 
     sampling = sampling_options(
         ex,
@@ -1795,6 +1839,7 @@ def cmd_run(a):
             limit, capped_by_context = _resolve_max_new(
                 a, ex, ids, rendered=rendered, messages=msgs, multimodal=True
             )
+            seq_limit = a.max_seq
         except BaseException:
             ex.close()
             raise
@@ -1804,8 +1849,12 @@ def cmd_run(a):
             options = _text_sampling(ex, a)
             tok = g.tokenizer(ex)
             ids, rendered, msgs = _text_prompt(ex, tok, a)
+            check_text_prompt(ex, ids)
+            if FAMILIES.get(getattr(ex, "model_type", None)) == "pebble":
+                ex.pebble.check_context(len(ids) + max((a.max_new or 0) - 1, 0))
+            seq_limit = a.max_seq if a.max_new is not None else _context_limit(ex, a.max_seq)
             limit, capped_by_context = _resolve_max_new(
-                a, ex, ids, rendered=rendered, messages=msgs
+                a, ex, ids, rendered=rendered, messages=msgs, max_seq=seq_limit
             )
         except BaseException:
             ex.close()
@@ -1834,7 +1883,7 @@ def cmd_run(a):
         stream.finish()
         cut = limit > 0 and len(out) == limit and out[-1] not in stop
         if cut:
-            print("\n" + _limit_notice(limit, a.max_seq, capped_by_context), flush=True)
+            print("\n" + _limit_notice(limit, seq_limit, capped_by_context), flush=True)
             print(_summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
         else:
             print("\n" + _summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
@@ -1849,7 +1898,10 @@ def cmd_chat(a):
     ex = _generation_export(a)
     try:
         options = _text_sampling(ex, a)
-        g.chat_template(ex)  # refuse a base model before the device opens and the weights load
+        template = g.chat_template(ex)  # refuse a base model before loading its weights
+        single_turn = template == g.pebble_chat_template(ex)
+        if single_turn and a.system:
+            raise NotImplementedError("Pebble chat --system")
     except BaseException:
         ex.close()
         raise
@@ -1882,14 +1934,19 @@ def cmd_chat(a):
                 else:
                     rendered = g.chat_prompt(ex, msgs, thinking=a.think)
                     ids = tok.encode(rendered, add_special_tokens=False).ids
-                seq_limit = getattr(model, "max_seq", getattr(a, "max_seq", 2048))
+                seq_limit = _context_limit(
+                    ex, getattr(model, "max_seq", getattr(a, "max_seq", 2048))
+                )
                 limit, capped_by_context = _resolve_max_new(
                     a, ex, ids, rendered=rendered, messages=msgs, max_seq=seq_limit
                 )
             else:
                 ids = g.encode_chat_prompt(ex, tok, msgs, thinking=a.think)
-                seq_limit = getattr(model, "max_seq", getattr(a, "max_seq", 2048))
+                seq_limit = _context_limit(
+                    ex, getattr(model, "max_seq", getattr(a, "max_seq", 2048))
+                )
                 limit, capped_by_context = a.max_new, False
+            check_text_prompt(ex, ids)
             s = Stream(tok, stop)
             notice.start()
             try:
@@ -1905,7 +1962,9 @@ def cmd_chat(a):
                 print(_summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
             else:
                 print("\n" + _summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
-            if getattr(ex, "model_type", None) == "gigachat4":
+            if single_turn:
+                msgs.clear()
+            elif getattr(ex, "model_type", None) == "gigachat4":
                 msgs.append(g.gigachat4_reply(tok, out, stop, a.think))
             else:
                 content = model.chat_answer(tok, out) if hasattr(model, "chat_answer") else s.shown
@@ -1951,6 +2010,12 @@ def cmd_bench(a):
     ex = _generation_export(a)
 
     tok = g.tokenizer(ex)
+    if FAMILIES.get(getattr(ex, "model_type", None)) == "pebble":
+        try:
+            ex.pebble.check_context(max(pps[-1], max(depths[-1], 1) + a.tg))
+        except BaseException:
+            ex.close()
+            raise
     # Run r reads text r % 3. One repeated sentence would send its tokens to few experts of a
     # mixture-of-experts model, and its prompt speed says little about ordinary text.
     longest = max(pps + depths)
@@ -1972,6 +2037,12 @@ def cmd_bench(a):
                 f"--depth {d} with --tg {a.tg} needs {max(d, 1) + a.tg} positions, "
                 f"more than --max-seq {a.max_seq}"
             )
+    try:
+        for prompt in prompts:
+            check_text_prompt(ex, prompt[:longest])
+    except ValueError:
+        ex.close()
+        raise
     ex, dev, model = _open_model(a, ex)
     try:
         # compile every program once, untimed: each prefill length, then a decode step (with
@@ -2444,8 +2515,9 @@ def main(argv=None):
     p.add_argument(
         "--routes",
         action="store_true",
-        help="MiniCPM5 MoE, HY-V3, flint or Ling-3.0 --layers: each sparse layer's chosen experts for "
-        "every token against the reference's router on the same inputs",
+        help="with --layers on MiniCPM5 MoE, HY-V3, flint, Ling-3.0, Raon-1-mini, Unlimited-SVG "
+        "or dots.scribe, compare each sparse layer's expert choices against the reference "
+        "on the same inputs",
     )
     p.add_argument("--device-id", type=int, default=0, help="device index")
     _kernel_args(p)
@@ -2668,6 +2740,14 @@ def main(argv=None):
     configure_tt_logging(verbose=a.verbose)
     if a.cmd == "check" and a.device and a.kernels is None:
         a.kernels = os.environ.get("TENSIX_KERNELS")
+    if a.cmd in ("run", "chat", "bench", "check", "pcc") and (
+        checkpoint_model_type(a.export) == "unlimited_svg"
+    ):
+        for flag in ("image", "audio", "window", "kernels"):
+            if getattr(a, flag, None):
+                raise NotImplementedError(f"unlimited_svg: --{flag}")
+        if _mesh(a):
+            raise NotImplementedError("unlimited_svg: --chips must be 1")
     if a.cmd in ("run", "chat", "bench") and is_chronos3(a.export):
         raise NotImplementedError("Chronos-3 supports forecast and forecast PCC commands")
     if a.cmd == "pcc" and a.prefill is None and not a.image:
@@ -2675,6 +2755,8 @@ def main(argv=None):
     if getattr(a, "kernels", None) and a.cmd != "serve":
         if a.cmd == "forecast" or is_chronos3(a.export):
             raise NotImplementedError("Chronos-3 does not support --kernels")
+        if FAMILIES.get(checkpoint_model_type(a.export)) == "pebble":
+            raise NotImplementedError("Pebble --kernels")
         if a.cmd == "check" and not a.device:
             ap.error("checking dense-reader weights requires --device")
         from . import kernels

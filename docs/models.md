@@ -87,6 +87,35 @@ Notes on the table:
 
 ## Experimental loaders
 
+| Family | Export | Scope |
+|---|---|---|
+| Unlimited-SVG | Unlimited-SVG (BFP8) | Text prompts only |
+| Kanana-2-O | kanana-2-o-1.3b text decoder (BFP4, BFP4-MLP, BFP8) | Text prompts only |
+| dots.scribe | dots.scribe text decoder (`qwen3_omni_moe`, BFP4 experts, BFP8 attention) | Text prompts only |
+
+Unlimited-SVG takes text prompts only and refuses a prompt that contains the literal text `<image>`: the tokenizer turns it into the image token, and the original's `infer()` uses that tag only as the place to insert an image.
+
+### Pebble
+
+Pebble-10M, Pebble-10M-Chat, Pebble-25M, and Pebble-25M-Chat have a one-chip
+loader for their BFP4 and BFP8 exports.
+The 10M models have 512 positions and the 25M models have 2,048. The loader
+supports eager greedy decoding.
+
+Use `run --raw` for the base exports. Pebble-10M-Chat takes the user text as
+written. Pebble-25M-Chat uses the model card's `User:` and `Assistant:` format.
+Terminal chat treats each input as an independent prompt. Both Chat exports
+stop at the tokenizer's `<|eos|>` token.
+
+The Mamba2 projection keeps the stored gate, value, B, C, and time-step
+columns in order. Only the time-step tail needs padding. Attention splits
+the projected Q, K, and V at full tiles. The 25M models pad each attention
+head from 76 to 96 channels after the split and use 76 to scale the scores.
+
+```sh
+tensix-runner pcc EXPORT --layers 0,3,7 --prefill 31 --decode 2
+```
+
 ### GigaChat4
 
 GigaChat4-37B-A4B and its base share the `gigachat4` loader for BFP8 and mixed BFP4 exports, with greedy decoding and device sampling (`--temperature` or `--do-sample`; the worker's `temperature` or `do_sample`). An export that does not fit one chip's DRAM streams layers per step on the eager path, which is slow. The all-BFP8 export is a control for selected layers or larger DRAM setups. On Blackhole ttsim the mixed BFP4 export's full-model greedy 8 matches transformers on 5 of 8 prompts; prompts 1 and 3 split at near-ties one bf16 step apart, and prompt 7 splits at an exact reference tie. The checkpoint uses Noncommercial License 1.0, so its exports are noncommercial only.

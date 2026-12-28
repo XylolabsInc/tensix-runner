@@ -24,7 +24,7 @@ import torch
 
 from .. import kernels, ops
 from ..device import planned_decode
-from ..export import ExportError
+from ..export import ExportError, check_text_prompt
 from ..kv import PagedKV
 from .minicpm5_moe import GLU, SparseMLP, expert_format
 from .qwen3 import TILE, Qwen3, Qwen3Layer
@@ -509,10 +509,11 @@ class MiniCPM5(Qwen3):
 
     def prefill(self, tokens, *, sample=None):
         """The prompt's KV rows and the token after it: greedy, or drawn by sample."""
-        import ttnn
-
         if sample is None:
             return super().prefill(tokens)
+        check_text_prompt(getattr(self, "export", None), tokens)
+        import ttnn
+
         self.release_trace()
         x = self.prefill_layers(self.embed(self.ids(tokens)))
         last = len(tokens) - 1

@@ -24,7 +24,7 @@ from select import POLLOUT, poll
 from types import SimpleNamespace
 
 from . import __version__, embedding, image_api, tp4_dense
-from .export import is_chronos3
+from .export import check_text_prompt, is_chronos3
 from .models import check_modes, trace_region_mb
 
 _LOG = logging.getLogger(__name__)
@@ -918,6 +918,10 @@ class _Worker:
                         "id": request_id,
                         "msg": f"token id {token} is not below vocabulary size {self.vocab_size}",
                     }
+            try:
+                check_text_prompt(self.export, tokens)
+            except ValueError as exc:
+                return _error("generate", str(exc), request_id, param="tokens")
 
             from .generate import generate, sampling_options
 

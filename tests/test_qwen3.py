@@ -532,6 +532,67 @@ def test_layer0(export_dir, device):
     assert all(r >= 0.99 for r, _ in res.values()), res
 
 
+@pytest.mark.parametrize(
+    "yarn",
+    [
+        {"factor": 40.0, "original_max_position_embeddings": 4096},  # kanana-2-3b-instruct
+        {"factor": 4.0, "original_max_position_embeddings": 32768, "beta_fast": 24, "beta_slow": 2},
+        {"factor": 2.0, "original_max_position_embeddings": 64, "attention_factor": 1.5},
+        {"factor": 8.0},
+    ],
+)
+@pytest.mark.parametrize("field", ["rope_parameters", "rope_scaling"])
+def test_dense_qwen3_yarn_matches_transformers(field, yarn):
+    from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
+    from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
+
+    from tensix_runner.models.qwen3 import Config
+    from tensix_runner.rope import tables
+
+    base = {
+        "hidden_size": 2560,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "intermediate_size": 64,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": 32,
+        "max_position_embeddings": 32768,
+    }
+    spec = {"rope_type": "yarn", **yarn}
+    cfg = Config({**base, "rope_theta": 10000, field: dict(spec)})
+    want = Qwen3RotaryEmbedding(Qwen3Config(**base, rope_parameters={"rope_theta": 10000, **spec}))
+    pos = torch.arange(6000)[None]
+    cos, sin = want(torch.zeros(1, 1, 1, 1), pos)
+    got = tables(cfg.head_dim, 6000, cfg.theta, cfg.inv_freq(6016), gain=cfg.rope_gain)
+    torch.testing.assert_close(got[0], cos[0], rtol=0, atol=2e-6)
+    torch.testing.assert_close(got[1], sin[0], rtol=0, atol=2e-6)
+
+
+def test_dense_qwen3_loads_yarn_frequencies_and_gain(monkeypatch):
+    """The one position table of prefill and decode gets the YaRN frequencies and the gain, once."""
+    from types import SimpleNamespace
+
+    from tensix_runner.models import qwen3
+    from tensix_runner.rope import yarn_gain, yarn_inv_freq
+
+    seen = []
+    monkeypatch.setattr(qwen3, "HfRope", lambda *args, **kw: seen.append((args, kw)))
+
+    def load(self, export, device, max_seq, layers, head, trace, config, inv=None):
+        self.device, self.max_seq, self.cfg = device, max_seq, config
+        self._load_rope(inv)
+
+    monkeypatch.setattr(Qwen3, "_load", load)
+    yarn = {"rope_type": "yarn", "factor": 40.0, "original_max_position_embeddings": 4096}
+    tc = dict(MISTRAL, model_type="qwen3", rope_theta=10000, rope_scaling=yarn)
+    Qwen3(SimpleNamespace(text_config=tc), None)
+    ((_, kw),) = seen
+    assert torch.equal(kw["inv"], yarn_inv_freq(128, 10000, 40.0, 4096))
+    assert kw["amplitude"] == yarn_gain(40.0) != 1.0
+
+
 @pytest.mark.parametrize("field,tag", [("rope_parameters", "rope_type"), ("rope_scaling", "type")])
 def test_dense_qwen3_uses_declared_linear_frequencies(monkeypatch, field, tag):
     from types import SimpleNamespace
@@ -556,6 +617,24 @@ def test_dense_qwen3_uses_declared_linear_frequencies(monkeypatch, field, tag):
         ({"rope_parameters": {"partial_rotary_factor": 0.25}}, NotImplementedError),
         ({"rope_scaling": {"type": "dynamic"}}, NotImplementedError),
         ({"rope_parameters": {"rope_type": "linear", "factor": 0}}, ValueError),
+        (
+            {"rope_parameters": {"rope_type": "linear", "factor": 2, "beta_fast": 32}},
+            NotImplementedError,
+        ),
+        ({"rope_parameters": {"rope_type": "yarn"}}, ValueError),
+        ({"rope_parameters": {"rope_type": "yarn", "factor": 0.5}}, ValueError),
+        ({"rope_parameters": {"rope_type": "yarn", "factor": 2, "beta_slow": 0}}, ValueError),
+        ({"rope_parameters": {"rope_type": "yarn", "factor": 2, "mscale": 1}}, NotImplementedError),
+        (
+            {
+                "rope_scaling": {
+                    "rope_type": "yarn",
+                    "factor": 2,
+                    "original_max_position_embeddings": 4096.0,
+                }
+            },
+            ValueError,
+        ),
         ({"rope_parameters": {"rope_theta": 10}, "rope_scaling": {"rope_theta": 20}}, ValueError),
     ],
 )

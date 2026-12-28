@@ -29,6 +29,21 @@
 - On hardware, the CLI prints `Compiling kernels, only on the first run` once on stderr when the
   first device program build takes longer than five seconds.
 
+### Added
+
+- Qwen3 exports with YaRN position encoding (kanana-2-3b-instruct).
+- Pebble-10M, Pebble-10M-Chat, Pebble-25M, and Pebble-25M-Chat load their BFP4 and BFP8 exports on
+  the stock TT-NN path. The runner keeps Mamba2 state and causal attention history on device.
+- `unlimited_svg` adds the Unlimited-SVG text decoder with DeepSeek-V2 layers and softmax-routed experts.
+  The PCC reference runs the decoder code that ships with the export.
+- `kanana2_o` adds the Kanana-2-O 1.3B text decoder (`kanana2_o`, `kanana2_o_text`) for text prompts.
+  It uses Qwen3's decoder with sliding-window layers (default RoPE),
+  full-attention layers (YaRN), and tied embeddings.
+- `qwen3_omni_moe` adds the dots.scribe text decoder (`qwen3_omni_moe`, `qwen3_omni_moe_text`) for
+  text prompts. It uses per-head q/k RMSNorm, plain RoPE for text, and
+  softmax-routed SwiGLU experts with float32 router logits on the stock TT-NN path. The PCC
+  reference uses `Qwen3MoeForCausalLM`. Trace, `--kernels`, multi-chip and speculative decoding are refused.
+
 ## 0.4.0 (2026-12-28)
 
 Needs tensix-kernels v0.4.0 for the two new kernel paths.

@@ -18,6 +18,9 @@ from types import SimpleNamespace
 
 import torch
 
+from .export import check_text_prompt
+from .models import FAMILIES
+
 RAON = ("raon1_nano", "raon1_mini")
 
 
@@ -44,7 +47,9 @@ def prompt_tokens(export, n, explicit=None):
             raise ValueError(f"--prompt-ids must contain token IDs in 0..{vocab - 1}")
         if len(ids) < n:
             raise ValueError(f"--prompt-ids contains {len(ids)} tokens, need {n}")
-        return ids[:n]
+        prompt = ids[:n]
+        check_text_prompt(export, prompt)
+        return prompt
 
     from . import generate
 
@@ -57,11 +62,14 @@ def prompt_tokens(export, n, explicit=None):
     )
     bos = generate.template_bos(export, tok)
     passage = tok.encode(text, add_special_tokens=False).ids
-    if getattr(export, "model_type", None) in ("lfm2", "lfm3") and passage:
+    model_type = getattr(export, "model_type", None)
+    if (model_type in ("lfm2", "lfm3") or FAMILIES.get(model_type) == "pebble") and passage:
         passage *= max(1, -(-(n - len(bos)) // len(passage)))
     ids = bos + passage
     assert len(ids) >= n, f"the text has {len(ids)} tokens, fewer than {n}"
-    return ids[:n]
+    prompt = ids[:n]
+    check_text_prompt(export, prompt)
+    return prompt
 
 
 def reference_overrides(model, overrides=None):
@@ -225,6 +233,80 @@ def _paddleocr_reference(export, overrides=None, layers=None):
     tc = {**export.text_config, **(overrides or {})}
     checked_config(tc)
     return _llama_reference(export, tc, layers, {})
+
+
+def guard_reference_prompt(model, export):
+    """Check prompt IDs before a Transformers text surrogate embeds them."""
+
+    def check(_module, args, kwargs):
+        ids = kwargs.get("input_ids", args[0] if args else None)
+        cache = kwargs.get("cache", kwargs.get("past_key_values"))
+        if ids is not None and (cache is None or cache.get_seq_length() == 0):
+            check_text_prompt(export, ids.flatten().tolist())
+
+    model.register_forward_pre_hook(check, with_kwargs=True)
+
+
+def _qwen3_omni_moe_reference(export, overrides=None, layers=None):
+    """Qwen3-Omni-MoE's text decoder (dots.scribe) as transformers' Qwen3MoeForCausalLM in FP32
+    with eager attention and experts, through the last checked layer: on text prompts its
+    interleaved M-RoPE has three equal position axes and reduces to plain RoPE. Transformers'
+    checkpoint converter fuses the export's per-expert matrices."""
+    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+    from .export import ExportError
+    from .models.qwen3_omni_moe import Config, layer_shapes
+
+    tc = {**export.text_config, **(overrides or {})}
+    c = Config(tc)
+    depth = max(layers) + 1 if layers else c.layers
+    cfg = Qwen3MoeConfig(
+        vocab_size=c.vocab,
+        hidden_size=c.dim,
+        intermediate_size=c.dense or c.expert,
+        num_hidden_layers=depth,
+        num_attention_heads=c.heads,
+        num_key_value_heads=c.kv_heads,
+        head_dim=c.head_dim,
+        hidden_act="silu",
+        max_position_embeddings=c.max_positions,
+        rms_norm_eps=c.eps,
+        tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": float(c.theta)},
+        attention_bias=False,
+        use_sliding_window=False,
+        sliding_window=None,
+        decoder_sparse_step=c.sparse_step,
+        moe_intermediate_size=c.expert,
+        num_experts_per_tok=c.k,
+        num_experts=c.experts,
+        norm_topk_prob=c.norm,
+        mlp_only_layers=sorted(i for i in c.mlp_only if i < depth),
+    )
+    state = {
+        "model.embed_tokens.weight": export.get(export.embed_name),
+        "model.norm.weight": export.get(f"{export.prefix}norm.weight"),
+        "lm_head.weight": export.get(export.head_name),
+    }
+    for i in range(depth):
+        src = f"{export.prefix}layers.{i}."
+        dst = f"model.layers.{i}."
+        for name in layer_shapes(c, i):
+            state[dst + name] = export.get(src + name)
+    model, info = Qwen3MoeForCausalLM.from_pretrained(
+        None,
+        config=cfg,
+        state_dict=state,
+        dtype=torch.float32,
+        attn_implementation="eager",
+        experts_implementation="eager",
+        local_files_only=True,
+        output_loading_info=True,
+    )
+    if any(info.values()):
+        raise ExportError(f"qwen3_omni_moe: Transformers weight conversion: {info}")
+    guard_reference_prompt(model.model, export)
+    return model.eval()
 
 
 def _granite_text_reference(export, overrides=None, layers=None):
@@ -547,6 +629,12 @@ def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
         return _nanbeige_reference(export, layers)
     if model_type == "nemotron_h":
         return _nemotron_reference(export, None if layers is None else max(layers))
+    if FAMILIES.get(model_type) == "pebble":
+        from .models.pebble_pcc import load_reference
+
+        if overrides:
+            raise NotImplementedError(f"Pebble PCC config overrides: {', '.join(overrides)}")
+        return load_reference(export, layers)
     if model_type == "lfm3":
         return _lfm3_reference(export, overrides, layers)
     if model_type == "lfm2":
@@ -555,6 +643,14 @@ def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
         return _kormo_reference(export, overrides, layers)
     if model_type == "paddleocr_vl":
         return _paddleocr_reference(export, overrides, layers)
+    if model_type in ("qwen3_omni_moe", "qwen3_omni_moe_text"):
+        return _qwen3_omni_moe_reference(export, overrides, layers)
+    if model_type == "unlimited_svg":
+        from .models.unlimited_svg import load_reference
+
+        if overrides:
+            raise NotImplementedError(f"unlimited_svg PCC: {', '.join(overrides)}")
+        return load_reference(export, layers)
     if model_type in ("granite_docling_text", "granite4_vision_text"):
         return _granite_text_reference(export, overrides, layers)
     if model_type == "flint":
@@ -565,6 +661,10 @@ def _hf_model(export, overrides=None, layers=None, *, multimodal=False):
         return load_reference(export, overrides, layers)
     if model_type == "bailing_hybrid":
         from .models.ling3_pcc import load_reference
+
+        return load_reference(export, overrides, layers)
+    if model_type in ("kanana2_o", "kanana2_o_text"):
+        from .models.kanana2_o_pcc import load_reference
 
         return load_reference(export, overrides, layers)
     if model_type == "mobilellm_r2":
@@ -811,6 +911,7 @@ def reference(
     """{layer: (input [n, dim], output [n, dim], per-layer input [n, d] or None)} from
     Transformers on the CPU. Overrides are text config values to change (pcc's --window).
     For Mini, prefill_n marks the end of the prompt when tokens also include decode rows."""
+    check_text_prompt(export, tokens)
     model_type = getattr(export, "model_type", None)
     if model_type == "glm4_moe_lite":
         return _glm_reference(export, tokens, layers)
@@ -825,7 +926,10 @@ def reference(
     rec = {}
     # the decoder layers: model.layers (text models) or model.language_model.layers (multimodal)
     inner = getattr(m, "model", m)
-    blocks = inner.layers if hasattr(inner, "layers") else inner.language_model.layers
+    if FAMILIES.get(model_type) == "pebble":
+        blocks = m.blocks
+    else:
+        blocks = inner.layers if hasattr(inner, "layers") else inner.language_model.layers
 
     def hook(i):
         def f(mod, args, kwargs, out):
@@ -878,10 +982,15 @@ def reference(
             "muse_glimmer_text",
             "kormo",
             "paddleocr_vl",
+            "unlimited_svg",
             "granite_docling_text",
             "granite4_vision_text",
             "flint",
             "bailing_hybrid",
+            "kanana2_o",
+            "kanana2_o_text",
+            "qwen3_omni_moe",
+            "qwen3_omni_moe_text",
             "raon1_nano",
             "raon1_mini",
         ):
@@ -933,6 +1042,7 @@ def greedy_reference(export, tokens, n, overrides=None, cache=None):
     back. cache: a file that holds this reference (read when its export, prompt, step count and
     overrides match, ValueError when they do not), or receives it after it is computed, so a
     model too large for one host's memory can take its reference from another."""
+    check_text_prompt(export, tokens)
     key = _reference_key(export, tokens, n, overrides) if cache is not None else None
     if cache is not None and Path(cache).is_file():
         saved = torch.load(cache, map_location="cpu", weights_only=True)
@@ -961,8 +1071,10 @@ def _greedy_reference(export, tokens, n, overrides=None):
         "muse_glimmer",
         "muse_glimmer_text",
         "kormo",
+        "unlimited_svg",
     )
     suppressed = getattr(m, "_tensix_suppressed_ids", ())
+    pebble = FAMILIES.get(getattr(export, "model_type", None)) == "pebble"
     ids, past, want, rows = torch.tensor([tokens]), None, [], []
     with torch.no_grad():
         for _ in range(n):
@@ -976,7 +1088,8 @@ def _greedy_reference(export, tokens, n, overrides=None):
             if suppressed:
                 rows[-1][list(suppressed)] = float("-inf")
             want.append(int(rows[-1].argmax()))
-            ids = torch.tensor([[want[-1]]])
+            next_id = torch.tensor([[want[-1]]])
+            ids = torch.cat((ids, next_id), dim=-1) if pebble else next_id
     cap = export.text_config.get("final_logit_softcapping")
     if cap is None:
         cap = export.text_config.get("output_soft_cap_temp")
@@ -1020,17 +1133,16 @@ def compare_greedy(got, want, logits):
     return same, ties, wrong
 
 
-def to_device(device, rows, logical=None):
-    """Reference rows [n, dim] as a bf16 tile tensor [1, 1, n, dim] (logical rows padded to 32)."""
+def to_device(device, rows, logical=None, *, fp32=False):
+    """Reference rows [n, dim] as a tile tensor [1, 1, n, dim], padded to 32 rows."""
     import ttnn
 
     n, d = rows.shape
     pad = -(-n // 32) * 32
     t = torch.zeros(1, 1, pad, d)
     t[0, 0, :n] = rows
-    x = ttnn.from_torch(
-        t.to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-    )
+    data, dtype = (t, ttnn.float32) if fp32 else (t.bfloat16(), ttnn.bfloat16)
+    x = ttnn.from_torch(data, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
     if logical is not None:
         x = ttnn.reshape(x, (1, 1, logical, d), (1, 1, pad, d))
     return x
@@ -1093,6 +1205,7 @@ def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None, *,
     run = sorted(set(layers) | {model.kv_source(i) for i in layers})
     options = {"attention": attention} if attention is not None else {}
     model_type = getattr(model.export, "model_type", None)
+    fp32 = FAMILIES.get(model_type) == "pebble"
     branches = {} if model_type in (*RAON, "mobilellm_r2") else None
     if branches is not None:
         options["branches"] = branches
@@ -1147,7 +1260,7 @@ def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None, *,
             watch(i, f"prefill {prefill_n}", 0, prefill_n)
             with ctx:
                 got = model.check_prefill(
-                    i, to_device(model.device, x[:prefill_n]), tokens[:prefill_n]
+                    i, to_device(model.device, x[:prefill_n], fp32=fp32), tokens[:prefill_n]
                 )
             got = ttnn.to_torch(got)
             got = got.reshape(-1, got.shape[-1])[:prefill_n].float()
@@ -1156,7 +1269,7 @@ def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None, *,
                 out[i, "prefill attention"] = (attention.compare(i, prefill_n - 1, log), 0.0)
             for p in range(prefill_n, len(tokens)):
                 t0 = time.monotonic()
-                xd = to_device(model.device, x[p : p + 1], logical=1)
+                xd = to_device(model.device, x[p : p + 1], logical=1, fp32=fp32)
                 ctx = attention.observe(model.layers[i].attn, i, p) if track else nullcontext()
                 watch(i, f"decode at {p}", p, p + 1)
                 with ctx:
@@ -1179,25 +1292,38 @@ def check_layers(model, tokens, prefill_n, layers, log=print, overrides=None, *,
 
 
 def route_reference(export, tokens, layers, prefill_n=None):
-    """{layer: (MLP inputs [n, dim], chosen experts [n sorted lists])} of transformers' MiniCPM5 or
-    HY-V3 MoE on the CPU: each sparse layer's router (float32) run on its MLP input rounded to
-    bf16, the rows the device receives. For Mini, prefill_n marks the end of the prompt."""
+    """{layer: (MLP inputs [n, dim], chosen experts [n sorted lists])} from each reference router
+    on its MLP input rounded to bf16. For Raon-1-mini, prefill_n marks the end of the prompt."""
+    check_text_prompt(export, tokens)
+    model_type = getattr(export, "model_type", None)
+    raon = model_type == "raon1_mini"
+    svg = model_type == "unlimited_svg"
+    omni = model_type in ("qwen3_omni_moe", "qwen3_omni_moe_text")
     m = _hf_model(export, layers=layers)
-    if getattr(export, "model_type", None) == "raon1_mini":
+    if raon:
         from .models.raon1 import prompt_effort
 
         m.set_reasoning_effort(prompt_effort(export, tokens[:prefill_n]))
     m.eval()
     rec = {}
-    hy_v3 = getattr(export, "model_type", None) == "hy_v3"
-    raon = getattr(export, "model_type", None) == "raon1_mini"
+    hy_v3 = model_type == "hy_v3"
 
     def hook(i):
         def f(mod, args):
             x = args[0][0].detach().to(torch.bfloat16).float()
-            # HY-V3's router takes the block's expert bias as an argument
-            out = mod.gate(x, mod.e_score_correction_bias) if hy_v3 else mod.gate(x)
-            ids = out[0] if raon else out[2]
+            if svg:
+                ids, _, _ = mod.gate(x.unsqueeze(0))
+            elif omni:
+                out = mod.gate(x)
+                if isinstance(out, tuple):
+                    ids = out[-1]
+                else:
+                    probs = torch.nn.functional.softmax(out, dim=-1, dtype=torch.float32)
+                    _, ids = torch.topk(probs, m.config.num_experts_per_tok, dim=-1)
+            else:
+                # HY-V3's router takes the block's expert bias as an argument
+                out = mod.gate(x, mod.e_score_correction_bias) if hy_v3 else mod.gate(x)
+                ids = out[0] if raon else out[2]
             rec[i] = (x, [sorted(int(e) for e in row) for row in ids])
 
         return f
@@ -1205,8 +1331,12 @@ def route_reference(export, tokens, layers, prefill_n=None):
     blocks = {i: m.model.layers[i].moe if raon else m.model.layers[i].mlp for i in layers}
     hs = [block.register_forward_pre_hook(hook(i)) for i, block in blocks.items()]
     with torch.no_grad():
-        # Raon-1's cache cannot be asked for its length before a layer with latent attention
-        m(input_ids=torch.tensor([tokens]), **({"use_cache": False} if raon else {}))
+        input_ids = torch.tensor([tokens])
+        if svg:
+            m.model(input_ids=input_ids, use_cache=False)
+        else:
+            # Raon-1's cache cannot be asked for its length before a layer with latent attention
+            m(input_ids=input_ids, **({"use_cache": False} if raon else {}))
     for h in hs:
         h.remove()
     return rec

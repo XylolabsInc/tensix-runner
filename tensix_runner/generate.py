@@ -21,6 +21,7 @@ from jinja2.ext import Extension
 
 from . import tp4_dense
 from .kernels import HEAD_ROWS
+from .models import FAMILIES
 
 MAX_TOP_K = 64
 MAX_SEED = 2**32 - 1
@@ -183,6 +184,22 @@ def tokenizer(export):
     return Tokenizer.from_file(str(tok_json))
 
 
+def pebble_chat_template(export):
+    """The one-turn examples in the two Chat model cards."""
+    if FAMILIES.get(getattr(export, "model_type", None)) != "pebble":
+        return None
+    model = export.manifest.get("model", "")
+    if model not in ("basically-ai/Pebble-10M-Chat", "basically-ai/Pebble-25M-Chat"):
+        return None
+    only_user = (
+        "{% if messages|length != 1 or messages[0].role != 'user' %}"
+        "{{ raise_exception('Pebble chat expects one user message') }}{% endif %}"
+    )
+    if model == "basically-ai/Pebble-10M-Chat":
+        return only_user + "{{ messages[0].content }}"
+    return only_user + "User: {{ messages[0].content }}\nAssistant: "
+
+
 def chat_template(export):
     root = Path(export.root)
     if getattr(export, "model_type", None) in ("qwen3_vl", "qwen3_vl_text"):
@@ -194,7 +211,10 @@ def chat_template(export):
     if jf.exists():
         return json.loads(jf.read_text())["chat_template"]
     cfg = json.loads((root / "tokenizer_config.json").read_text())
-    t = cfg.get("chat_template")
+    t = cfg.get("chat_template") or pebble_chat_template(export)
+    if not t and getattr(export, "model_type", None) == "unlimited_svg":
+        # Upstream infer uses conversation.py's plain template and prepends BOS.
+        return "{{ bos_token }}{% for m in messages %}{{ m.content | trim }}{% endfor %}"
     if not t:
         raise ValueError(f"{root}: no chat template (a base model takes run --raw)")
     return t
@@ -209,7 +229,10 @@ def special_token_text(token):
 
 def chat_prompt(export, messages, thinking=False):
     """The text the chat template makes of messages, ending with the assistant's turn."""
-    if getattr(export, "model_type", None) == "paddleocr_vl":  # its template walks a list of parts
+    model_type = getattr(export, "model_type", None)
+    if thinking and FAMILIES.get(model_type) == "pebble":
+        raise NotImplementedError("Pebble --think")
+    if model_type == "paddleocr_vl":  # its template walks a list of parts
         messages = [
             {**m, "content": [{"type": "text", "text": m["content"]}]}
             if isinstance(m.get("content"), str)
@@ -217,13 +240,18 @@ def chat_prompt(export, messages, thinking=False):
             for m in messages
         ]
     cfg = json.loads((Path(export.root) / "tokenizer_config.json").read_text())
+    thinking_key = (
+        "reasoning"
+        if model_type == "gigachat4"
+        else ("thinking_mode" if model_type in ("kanana2_o", "kanana2_o_text") else None)
+    )
     return render_chat_template(
         chat_template(export),
         messages,
         thinking=thinking,
         bos_token=special_token_text(cfg.get("bos_token")),
         eos_token=special_token_text(cfg.get("eos_token")),
-        thinking_key="reasoning" if getattr(export, "model_type", None) == "gigachat4" else None,
+        thinking_key=thinking_key,
     )
 
 
@@ -338,9 +366,13 @@ def stop_ids(export, tok=None):
         ids = export.text_config.get("eos_token_id")
     if ids is None:
         ids = export.config.get("eos_token_id")
+    if ids is None and export.config.get("model_type") == "qwen3_omni_moe":
+        ids = export.config.get("im_end_token_id")
+    f = Path(export.root) / "tokenizer_config.json"
+    if ids is None and FAMILIES.get(getattr(export, "model_type", None)) == "pebble":
+        ids = json.loads(f.read_text()).get("eos_token_id") if f.exists() else None
     stop = set() if ids is None else set(ids) if isinstance(ids, list) else {ids}
     if tok is not None:
-        f = Path(export.root) / "tokenizer_config.json"
         eos = special_token_text(json.loads(f.read_text()).get("eos_token")) if f.exists() else ""
         eos = tok.token_to_id(eos) if eos else None
         if eos is not None:

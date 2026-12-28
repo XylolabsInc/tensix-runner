@@ -22,7 +22,7 @@ BLOCK = 32
 
 
 class PagedKV:
-    def __init__(self, device, kv_heads, head_dim, max_seq, *, max_users=1):
+    def __init__(self, device, kv_heads, head_dim, max_seq, *, max_users=1, k_chunk=None):
         import ttnn
 
         assert max_seq % BLOCK == 0, f"max_seq {max_seq} is not a multiple of {BLOCK}"
@@ -34,7 +34,9 @@ class PagedKV:
         self.head_dim, self._one = head_dim, None
         # decode's key chunk: a power of two that divides max_seq, at most 512 and at most 32768
         # values of K a chunk (a chunk of 256 at head_dim 512 overflows a Blackhole core's L1)
-        self._sdpa = ops.sdpa_config(device, min(512, max_seq & -max_seq, 32768 // head_dim))
+        if k_chunk is None:
+            k_chunk = min(512, max_seq & -max_seq, 32768 // head_dim)
+        self._sdpa = ops.sdpa_config(device, k_chunk)
         shape = [self.total_blocks, kv_heads, BLOCK, head_dim]
         kw = {"dtype": ttnn.bfloat16, "layout": ttnn.TILE_LAYOUT, "device": device}
         self.k = ttnn.zeros(shape, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw)

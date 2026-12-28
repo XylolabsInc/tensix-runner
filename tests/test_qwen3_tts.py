@@ -389,7 +389,7 @@ def test_talker_rope_of_the_published_configurations(hidden, layers, intermediat
         Config(talker)
     with pytest.raises(NotImplementedError, match="unsupported rope_type"):
         speech.stack_config(
-            {**stack, "rope_scaling": {**rope, "rope_type": "yarn", "type": "yarn"}}
+            {**stack, "rope_scaling": {**rope, "rope_type": "dynamic", "type": "dynamic"}}
         )
 
 

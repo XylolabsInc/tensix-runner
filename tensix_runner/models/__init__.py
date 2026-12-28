@@ -11,9 +11,13 @@ FAMILIES = {
     "qwen2": "qwen2",
     "spark2_5": "spark2_5",
     "nemotron_h": "nemotron_h",
+    "pebble_10m": "pebble",
+    "pebble_25m": "pebble",
     "qwen3": "qwen3",
     "qwen3_vl": "qwen3_vl",
     "qwen3_vl_text": "qwen3_vl",
+    "qwen3_omni_moe": "qwen3_omni_moe",
+    "qwen3_omni_moe_text": "qwen3_omni_moe",
     "qwen3_tts": "qwen3_tts",
     "llama": "llama",
     "nanbeige": "nanbeige",
@@ -24,6 +28,7 @@ FAMILIES = {
     "granite_docling_text": "granite",
     "granite4_vision_text": "granite",
     "paddleocr_vl": "paddleocr_vl",
+    "unlimited_svg": "unlimited_svg",
     "granite_speech": "granite_speech",
     "ministral3": "llama",
     "gpt_oss": "gpt_oss",
@@ -75,11 +80,16 @@ FAMILIES = {
     "mobilellm_r2": "mobilellm_r2",
     "raon1_nano": "raon1",
     "raon1_mini": "raon1",
+    "kanana2_o": "kanana2_o",
+    "kanana2_o_text": "kanana2_o",
 }
 
 
 def check_modes(export, *, trace=False, speculative=False):
     """Check requested execution modes before opening a device or rendering a prompt."""
+    if (trace or speculative) and FAMILIES.get(getattr(export, "model_type", None)) == "pebble":
+        mode = "trace" if trace else "speculative decode and MTP"
+        raise NotImplementedError(f"{export.model_type}: {mode}")
     if (trace or speculative) and getattr(export, "model_type", None) == "z_image_turbo":
         raise NotImplementedError("Z-Image-Turbo supports eager caption prefill")
     if speculative and getattr(export, "model_type", None) in (
@@ -102,6 +112,10 @@ def check_modes(export, *, trace=False, speculative=False):
         "mobilellm_r2",
         "raon1_nano",
         "raon1_mini",
+        "kanana2_o",
+        "kanana2_o_text",
+        "qwen3_omni_moe",
+        "qwen3_omni_moe_text",
     ):
         raise NotImplementedError(f"{export.model_type}: speculative decode and MTP")
     if (trace or speculative) and getattr(export, "model_type", None) == "chronos3":
@@ -147,6 +161,9 @@ def check_modes(export, *, trace=False, speculative=False):
         "mobilellm_r2",
         "raon1_nano",
         "raon1_mini",
+        "unlimited_svg",
+        "qwen3_omni_moe",
+        "qwen3_omni_moe_text",
     ):
         mode = "trace" if trace else "speculative decode and MTP"
         raise NotImplementedError(f"{export.model_type}: {mode}")
@@ -232,6 +249,10 @@ def load(export, device, **kw):
         from .qwen3_vl import Qwen3VL
 
         return Qwen3VL(export, device, **kw)
+    if family == "qwen3_omni_moe":
+        from .qwen3_omni_moe import Qwen3OmniMoe
+
+        return Qwen3OmniMoe(export, device, **kw)
     if family == "chronos3":
         from .chronos3 import Chronos3
 
@@ -266,6 +287,10 @@ def load(export, device, **kw):
         from .nemotron_h import NemotronH
 
         return NemotronH(export, device, **kw)
+    if family == "pebble":
+        from .pebble import Pebble
+
+        return Pebble(export, device, **kw)
     if family in ("qwen3", "llama"):
         from .qwen3 import Qwen3
 
@@ -386,6 +411,10 @@ def load(export, device, **kw):
         from .paddleocr_vl import PaddleOCRVL
 
         return PaddleOCRVL(export, device, **kw)
+    if family == "unlimited_svg":
+        from .unlimited_svg import UnlimitedSVG
+
+        return UnlimitedSVG(export, device, **kw)
     if family == "kormo":
         from .kormo import Kormo
 
@@ -414,4 +443,8 @@ def load(export, device, **kw):
         from .aion import AionInstruct
 
         return AionInstruct(export, device, **kw)
+    if family == "kanana2_o":
+        from .kanana2_o import Kanana2O
+
+        return Kanana2O(export, device, **kw)
     raise AssertionError(mt)

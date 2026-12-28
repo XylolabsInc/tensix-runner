@@ -28,8 +28,9 @@ import torch
 
 from .. import kernels, ops, tp4_dense
 from ..device import decode_planned, planned_decode, prepare_decode, worker_grid
+from ..export import check_text_prompt
 from ..kv import PagedKV
-from ..rope import HfRope, inv_freq, longrope_gain
+from ..rope import HfRope, inv_freq, longrope_gain, yarn_gain, yarn_inv_freq
 from .llama_memory import LlamaMemory
 
 TILE = 32
@@ -798,6 +799,35 @@ def _llama_rope(tc):
     return rope.get("rope_theta", tc.get("rope_theta") or 1e6), rope if kind != "default" else None
 
 
+YARN_KEYS = ("original_max_position_embeddings", "beta_fast", "beta_slow", "attention_factor")
+
+
+def _qwen3_yarn(tc, params):
+    """The YaRN settings with Transformers' defaults filled in."""
+
+    def positive(name, default=None):
+        value = params.get(name)
+        value = default if value is None else value
+        if type(value) not in (int, float) or not 0 < value < math.inf:
+            raise ValueError(f"Qwen3 YaRN needs a finite positive {name}")
+        return value
+
+    factor = positive("factor")
+    if factor < 1:
+        raise ValueError("Qwen3 YaRN needs a factor of at least 1")
+    original = params.get("original_max_position_embeddings", tc.get("max_position_embeddings"))
+    if type(original) is not int or original < 1:
+        raise ValueError("Qwen3 YaRN original_max_position_embeddings must be a positive integer")
+    return {
+        "rope_type": "yarn",
+        "factor": factor,
+        "original_max_position_embeddings": original,
+        "beta_fast": positive("beta_fast", 32),
+        "beta_slow": positive("beta_slow", 1),
+        "attention_factor": positive("attention_factor", yarn_gain(factor)),
+    }
+
+
 def _qwen3_rope(tc):
     """Read both text export layouts. Only full-head, fixed frequencies fit these tables."""
     params = {}
@@ -809,7 +839,8 @@ def _qwen3_rope(tc):
             raise TypeError(f"Qwen3 requires a mapping for {field}")
         for key, value in spec.items():
             key = "rope_type" if key == "type" else key
-            if key not in ("rope_type", "rope_theta", "partial_rotary_factor", "factor"):
+            known = ("rope_type", "rope_theta", "partial_rotary_factor", "factor", *YARN_KEYS)
+            if key not in known:
                 raise NotImplementedError(f"Qwen3 does not support {field}.{key}")
             if key in params and params[key] != value:
                 raise ValueError(f"Qwen3 conflicting {key} values")
@@ -822,6 +853,11 @@ def _qwen3_rope(tc):
     if type(theta) not in (int, float) or not 0 < theta < math.inf:
         raise ValueError("Qwen3 rope_theta must be finite and positive")
     kind = params.get("rope_type", tc.get("rope_type", "default"))
+    if kind == "yarn":
+        return theta, _qwen3_yarn(tc, params)
+    for key in YARN_KEYS:
+        if key in params:
+            raise NotImplementedError(f"Qwen3 does not support {key} with rope_type {kind!r}")
     if kind == "default" and "factor" not in params:
         return theta, None
     if kind != "linear":
@@ -852,6 +888,8 @@ class Config:
         self.rope_gain = 1.0
         if self.rope_type == "longrope":
             self.rope_gain = longrope_gain(self.rope_scaling, self.head_dim, self.max_positions)
+        elif self.rope_type == "yarn":
+            self.rope_gain = self.rope_scaling["attention_factor"]
         # The full Phi-4 exports use default RoPE with 40 Q heads and 10 KV heads.
         self.phi4 = llama and (
             self.rope_type == "longrope"
@@ -895,6 +933,16 @@ class Config:
 
     def inv_freq(self, max_seq=None):
         """Compute inverse frequencies for fixed RoPE tables."""
+        if self.rope_type == "yarn":
+            rope = self.rope_scaling
+            return yarn_inv_freq(
+                self.head_dim,
+                self.theta,
+                rope["factor"],
+                rope["original_max_position_embeddings"],
+                rope["beta_fast"],
+                rope["beta_slow"],
+            )
         f = inv_freq(self.head_dim, self.theta, factors=self.longrope_factors(max_seq))
         if self.rope_type == "linear":
             return f / self.rope_scaling["factor"]
@@ -1487,6 +1535,7 @@ class Qwen3:
 
     def prefill(self, tokens, *, slot=0):
         """Prefill `tokens` into KV cache `slot` (default 0) and return the greedy next token."""
+        check_text_prompt(getattr(self, "export", None), tokens)
         import ttnn
 
         self._check_slot(slot)
