@@ -4,8 +4,9 @@
 # Worker protocol 1
 
 Start the worker with `python -m tensix_runner.serve_worker` and no arguments. The worker inherits
-the environment. `tensix-runner serve FOLDER --chips 4 --kernels PATH --trace` starts the same
-worker with a [supported dense text export](dense-tp4.md) already loaded. Send requests on stdin
+the environment. `tensix-runner serve FOLDER --chips 4 --kernels PATH` starts the same
+worker with a [supported dense text export](dense-tp4.md) already loaded (traced by default when
+supported; pass `--no-trace` for eager, or `--trace` to require trace). Send requests on stdin
 and read replies on stdout. Logs, warnings, and native output go to stderr.
 
 ## Frames and request order

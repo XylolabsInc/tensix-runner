@@ -9,8 +9,9 @@ with the kernels checkout.
 tensix-runner run FOLDER "Write one sentence." --chips 4 --kernels PATH --trace
 ```
 
-With the fused path enabled, the CLI reserves 96 MiB of trace space for these exports on
-four chips. Omit `--trace` for eager decode. Any explicitly selected trace region applies.
+With the fused path enabled, the CLI enables traced decode and reserves 96 MiB of trace
+space by default for these exports on four chips. Pass `--no-trace` for eager decode, or
+`--trace` to require traced decode. Any explicitly selected trace region applies.
 To time the same traced path with 512- and 4,096-token prompts and decode at depths 0 and
 4,096, run the bench command.
 

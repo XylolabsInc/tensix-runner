@@ -19,7 +19,7 @@ tensix-runner image EXPORT_DIR PROMPT --out FILE.png
     generate one PNG with Z-Image-Turbo or Ming-Image (RGBA)
 tensix-runner minimax-h3-image EXPORT [--taps FILE] [--vae DIR] [--out FILE.png]
     run pruned MiniMax-H3-Image DiT (rank-8 AdaLN + 6-step PDD) and optional 24L ViT VAE
-tensix-runner run EXPORT PROMPT [--max-new 256] [--raw] [--think]   one prompt, greedy
+tensix-runner run EXPORT PROMPT [--max-new N] [--raw] [--think]     one prompt, greedy
 tensix-runner chat EXPORT [--system TEXT]                           a conversation on the terminal
 tensix-runner transcribe EXPORT FILE.wav [--language CODE]   text from consecutive audio windows
 tensix-runner bench EXPORT [--pp 512] [--tg 128] [--depth 0]        llama-bench's pp and tg, timed here
@@ -32,14 +32,246 @@ import os
 import signal
 import stat
 import sys
+import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from glob import escape
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import HF_NAMESPACE, image_api
 from .export import GRANITE_VISION, checkpoint_model_type, is_chronos3
-from .models import check_modes
+from .models import check_modes, trace_unsupported_reason
+
+DEFAULT_MAX_NEW = 2048
+THINKING_MAX_NEW = 8192
+FIRST_RUN_MESSAGE = "Compiling kernels, only on the first run"
+FIRST_RUN_DELAY_S = 5.0
+_SERVE_SPEECH_TYPES = frozenset({"whisper", "parakeet_tdt", "qwen3_tts", "granite_speech"})
+_THINKING_TAGS = (
+    ("<think>", "</think>"),
+    ("<thought>", "</thought>"),
+    ("<|thought|>", "<|/thought|>"),
+    ("<|thought|>", "<|end_of_thought|>"),
+    ("<|begin_of_thought|>", "<|end_of_thought|>"),
+    ("<|start_thought|>", "<|end_thought|>"),
+    ("<|channel>thought", "<channel|>"),
+    ("<|channel|>analysis", "<|end|>"),
+)
+
+
+def configure_tt_logging(*, verbose=False):
+    """Hide TT-Metal/TT-NN info and warning logs unless --verbose or a level env var is set."""
+    if verbose:
+        return
+    if os.environ.get("TT_METAL_LOGGER_LEVEL") or os.environ.get("TT_LOGGER_LEVEL"):
+        return
+    os.environ["TT_METAL_LOGGER_LEVEL"] = "ERROR"
+    os.environ["TT_LOGGER_LEVEL"] = "ERROR"
+    os.environ.setdefault("LOGURU_LEVEL", "ERROR")  # ttnn prints its configuration on import
+
+
+def _slow_dispatch():
+    if os.environ.get("TT_METAL_SIMULATOR"):
+        return "TT_METAL_SIMULATOR is set"
+    if os.environ.get("TT_METAL_SLOW_DISPATCH_MODE", "").strip() not in ("", "0"):
+        return "TT_METAL_SLOW_DISPATCH_MODE is set"
+    return None
+
+
+def _resolve_trace(a, ex=None, *, chips=None, reason=None, stream=None):
+    """Resolve a tri-state trace option (True=insist, False=off, None=auto) to a bool."""
+    req = getattr(a, "trace", False)
+    if req is False:
+        return False
+    if req is True:
+        return True
+    why = reason if reason is not None else _slow_dispatch()
+    if why is None and ex is not None:
+        n_chips = getattr(a, "chips", 1) if chips is None else chips
+        why = trace_unsupported_reason(ex, chips=n_chips)
+    if why is not None:
+        print(f"trace: off ({why}; running eager)", file=stream or sys.stderr, flush=True)
+        return False
+    return True
+
+
+def _is_dram_oom(exc):
+    if isinstance(exc, MemoryError):
+        return True
+    if isinstance(exc, (RuntimeError, ValueError)):
+        msg = str(exc).lower()
+        if "out of memory" in msg:
+            return True
+        if "dram" in msg and any(
+            word in msg for word in ("free", "need", "fit", "capacity", "exceed", "bytes")
+        ):
+            return True
+    return False
+
+
+def _raise_with_trace_oom_hint(exc, trace_mb):
+    """Attach a --no-trace hint to a DRAM OOM raised while a trace region is reserved."""
+    if not trace_mb or not _is_dram_oom(exc):
+        raise exc
+    hint = (
+        f" ({trace_mb} MiB is reserved for the decode trace; "
+        "retry with --no-trace to free that DRAM)"
+    )
+    if "--no-trace" in str(exc):
+        raise exc
+    exc_type = type(exc) if type(exc) in (MemoryError, RuntimeError, ValueError) else MemoryError
+    raise exc_type(f"{exc}{hint}") from exc
+
+
+class FirstRunNotice:
+    """Print one line if a first device program build runs longer than five seconds."""
+
+    def __init__(self, *, delay=FIRST_RUN_DELAY_S, stream=None):
+        self.delay = delay
+        self.stream = stream
+        self._announced = False
+        self._lock = threading.Lock()
+        self._timer = None
+
+    def _fire(self):
+        with self._lock:
+            if self._announced:
+                return
+            self._announced = True
+            print(FIRST_RUN_MESSAGE, file=self.stream or sys.stderr, flush=True)
+
+    def _cancel_locked(self):
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def start(self):
+        with self._lock:
+            self._cancel_locked()
+            if self._announced or os.environ.get("TT_METAL_SIMULATOR"):
+                return
+            timer = threading.Timer(self.delay, self._fire)
+            timer.daemon = True
+            self._timer = timer
+            timer.start()
+
+    def stop(self):
+        with self._lock:
+            self._cancel_locked()
+
+    @contextmanager
+    def watch(self):
+        self.start()
+        try:
+            yield
+        finally:
+            self.stop()
+
+    def wrap_tokens(self, on_token):
+        """Watch prefill (until token 1) and the first decode step (until token 2)."""
+        seen = 0
+
+        def wrapped(token):
+            nonlocal seen
+            seen += 1
+            if seen == 1:
+                self.start()
+            elif seen == 2:
+                self.stop()
+            return on_token(token)
+
+        return wrapped
+
+
+def _has_open_thinking_tag(text):
+    """True when rendered text leaves a thinking block open at the end of the prompt."""
+    for start, end in _THINKING_TAGS:
+        pos = text.rfind(start)
+        if pos != -1 and pos > text.rfind(end):
+            return True
+    return False
+
+
+def _has_closed_empty_thinking_tail(text):
+    """True when a template closed an empty thinking block at the end of the prompt."""
+    tail = text.rstrip()
+    for start, end in _THINKING_TAGS:
+        if tail.endswith(end):
+            pos = tail.rfind(start)
+            if pos != -1 and not tail[pos + len(start) : -len(end)].strip():
+                return True
+    return False
+
+
+def _prompt_tail(rendered, messages):
+    """Suffix of rendered text after the last message's content, ignoring user-written tags."""
+    if not messages:
+        return rendered
+    content = messages[-1].get("content")
+    if isinstance(content, str) and content:
+        pos = rendered.rfind(content)
+        if pos != -1:
+            return rendered[pos + len(content) :]
+    return rendered
+
+
+def _template_opens_thinking(ex, rendered, messages, *, thinking=False):
+    """True when the chat template opens a thinking block for the assistant turn."""
+    if rendered is None:
+        return False
+    tail = _prompt_tail(rendered, messages)
+    if _has_open_thinking_tag(tail):
+        return True
+    if thinking and messages is not None and getattr(ex, "model_type", None) != "qwen4_moe_text":
+        from . import generate as g
+
+        try:
+            closed_render = g.chat_prompt(ex, messages, thinking=False)
+        except Exception:  # noqa: BLE001
+            return False
+        return _has_closed_empty_thinking_tail(_prompt_tail(closed_render, messages))
+    return False
+
+
+def _resolve_max_new(a, ex, ids, *, rendered=None, messages=None, max_seq=None, multimodal=False):
+    """Return (limit, capped_by_context) for run or chat, validating against max_seq."""
+    from . import generate as g
+
+    seq_limit = a.max_seq if max_seq is None else max_seq
+    if a.max_new is not None:
+        g.check_count(a.max_new)
+        if a.max_new and len(ids) + a.max_new - 1 > seq_limit:
+            if multimodal:
+                raise ValueError("expanded multimodal prompt and generation exceed --max-seq")
+            raise ValueError(
+                f"{len(ids)} prompt tokens and --max-new {a.max_new} exceed --max-seq {seq_limit}"
+            )
+        return a.max_new, False
+    remaining = seq_limit - len(ids) + 1
+    if remaining <= 0:
+        if multimodal:
+            raise ValueError("expanded multimodal prompt exceeds --max-seq")
+        raise ValueError(f"{len(ids)} prompt tokens exceed --max-seq {seq_limit}")
+    opens = not getattr(a, "raw", False) and _template_opens_thinking(
+        ex, rendered, messages, thinking=getattr(a, "think", False)
+    )
+    target = THINKING_MAX_NEW if opens else DEFAULT_MAX_NEW
+    return min(target, remaining), remaining < target
+
+
+def _limit_notice(limit, max_seq, capped_by_context):
+    if capped_by_context:
+        return f"[stopped at {limit} tokens: context limit (--max-seq {max_seq}) reached]"
+    return f"[stopped at the {limit}-token limit]"
+
+
+def _is_embedding_dir(root):
+    try:
+        man = json.loads((Path(root).expanduser() / "quant4.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(man, dict) and man.get("embedding") is not None
 
 
 def ints(s):
@@ -256,7 +488,14 @@ def cmd_speak(a):
 
     ex = Export(a.export)
     try:
-        return speak(ex, a)
+        a.trace = _resolve_trace(a, ex)
+        if a.trace and getattr(a, "chips", 1) > 1:
+            raise NotImplementedError("qwen3_tts: trace requires 1 chip")
+        trace_mb = getattr(a, "trace_mb", 64) if a.trace else 0
+        try:
+            return speak(ex, a)
+        except (MemoryError, RuntimeError, ValueError) as exc:
+            _raise_with_trace_oom_hint(exc, trace_mb)
     finally:
         ex.close()
 
@@ -420,7 +659,7 @@ def cmd_act(a):
         )
         options = {}
         if hasattr(ex, "gr00t_spec"):
-            if a.trace:
+            if a.trace is True:
                 raise NotImplementedError("GR00T Eagle policies require eager execution")
             if backbone_features is None and (pixel_values is None or input_ids is None):
                 raise ValueError("provide backbone_features or both pixel_values and input_ids")
@@ -436,23 +675,29 @@ def cmd_act(a):
                 if torch.any((input_ids < 0) | (input_ids >= ex.gr00t_spec.vocab_size)):
                     raise ValueError("GR00T input_ids outside the embedding vocabulary")
             options["backbone_features_only"] = backbone_features is not None
+        trace = _resolve_trace(a, ex)
+        a.trace = trace
+        trace_mb = a.trace_mb if trace else 0
         import ttnn
 
         dev = open_device(
             a.device_id,
-            trace_region_size=a.trace_mb << 20 if a.trace else 0,
+            trace_region_size=trace_mb << 20,
             **_mesh(a),
         )
         print(f"device: {info(dev)}", flush=True)
-        model = load(
-            ex,
-            dev,
-            eid=a.eid,
-            profile=a.profile,
-            seq_len_vl=seq_len_vl,
-            image_token_mask=image_mask,
-            **options,
-        )
+        try:
+            model = load(
+                ex,
+                dev,
+                eid=a.eid,
+                profile=a.profile,
+                seq_len_vl=seq_len_vl,
+                image_token_mask=image_mask,
+                **options,
+            )
+        except (MemoryError, RuntimeError, ValueError) as exc:
+            _raise_with_trace_oom_hint(exc, trace_mb)
         try:
             d_state = model._put(state.float(), ttnn.float32)
             d_noise = model._put(init_noise.float(), ttnn.float32)
@@ -469,15 +714,16 @@ def cmd_act(a):
                 if backbone_features is not None
                 else None
             )
-            fn = model.forward_traced if a.trace else model.forward
-            out = fn(
-                d_pix,
-                d_ids,
-                d_state,
-                d_noise,
-                eid=a.eid,
-                backbone_features=d_bb,
-            )
+            fn = model.forward_traced if trace else model.forward
+            with FirstRunNotice().watch():
+                out = fn(
+                    d_pix,
+                    d_ids,
+                    d_state,
+                    d_noise,
+                    eid=a.eid,
+                    backbone_features=d_bb,
+                )
             actions = ttnn.to_torch(out).float()
             save_file({"actions": actions.contiguous()}, a.output)
             print(f"{a.output}: {tuple(actions.shape)} ({a.profile}, eid={a.eid})")
@@ -1239,7 +1485,8 @@ def _generation_export(a):
         if getattr(ex, "model_type", None) == "chronos3":
             raise NotImplementedError("Chronos-3 supports forecast and forecast PCC commands")
         _text_only(ex)
-        check_modes(ex, trace=getattr(a, "trace", False))
+        a.trace = _resolve_trace(a, ex)
+        check_modes(ex, trace=a.trace)
     except BaseException:
         ex.close()
         raise
@@ -1270,7 +1517,8 @@ def _granite_transcribe(a):
     ex = Export(a.export)
     dev = None
     try:
-        check_modes(ex, trace=getattr(a, "trace", False))
+        a.trace = _resolve_trace(a, ex)
+        check_modes(ex, trace=a.trace)
         sampling = None
         if a.do_sample:
             temperature = 1.0 if a.temperature is None else a.temperature
@@ -1329,21 +1577,30 @@ def cmd_transcribe(a):
         )
     if parakeet and a.language is not None:
         raise NotImplementedError("Parakeet TDT detects the language; --language is unsupported")
-    trace = bool(getattr(a, "trace", False))
-    if parakeet and trace:
-        raise NotImplementedError("parakeet_tdt: trace")
+    if parakeet:
+        if a.trace is True:
+            raise NotImplementedError("parakeet_tdt: trace")
+        a.trace = _resolve_trace(a, reason="parakeet_tdt: trace")
     ex = Export(a.export)
     dev = None
     model = None
     try:
+        trace = _resolve_trace(a, ex) if not parakeet else False
+        a.trace = trace
+        if trace and getattr(a, "chips", 1) > 1:
+            raise NotImplementedError(f"{ex.model_type}: trace requires 1 chip")
+        trace_mb = getattr(a, "trace_mb", 64) if trace else 0
 
         def load_model():
             nonlocal dev, model
             dev_kw = _mesh(a)
             if trace:
-                dev_kw = {**dev_kw, "trace_region_size": a.trace_mb << 20}
+                dev_kw = {**dev_kw, "trace_region_size": trace_mb << 20}
             dev = open_device(a.device_id, **dev_kw)
-            model = load(ex, dev, trace=True) if trace else load(ex, dev)
+            try:
+                model = load(ex, dev, trace=True) if trace else load(ex, dev)
+            except (MemoryError, RuntimeError, ValueError) as exc:
+                _raise_with_trace_oom_hint(exc, trace_mb)
             return model, tokenizer(ex)
 
         def show(text):
@@ -1384,7 +1641,9 @@ def _open_model(a, ex=None):
     from .models import load, trace_region_mb
 
     ex = ex or _generation_export(a)
-    trace = getattr(a, "trace", False)
+    if getattr(a, "trace", False) is None:
+        a.trace = _resolve_trace(a, ex)
+    trace = bool(getattr(a, "trace", False))
     dev = None
     try:
         _text_only(ex)
@@ -1401,7 +1660,10 @@ def _open_model(a, ex=None):
 
             if FAMILIES.get(ex.model_type) == "qwen35":
                 options["tp4_text"] = False
-        model = load(ex, dev, max_seq=a.max_seq, trace=trace, **options)
+        try:
+            model = load(ex, dev, max_seq=a.max_seq, trace=trace, **options)
+        except (MemoryError, RuntimeError, ValueError) as exc:
+            _raise_with_trace_oom_hint(exc, trace_mb)
         print(f"{ex.root.name} loaded in {time.monotonic() - t0:.0f} s", flush=True)
         _report_kernels(model)
         return ex, dev, model
@@ -1424,12 +1686,27 @@ def _summary(out, t_pf, t_dec, n_prompt, trace=False):
 
 
 def _text_prompt(ex, tok, a):
-    """The token ids of run's text prompt, in the chat template or with --raw without it."""
+    """The token ids of run's text prompt, and (rendered text, messages) when templated."""
     from . import generate as g
 
     if a.raw:
-        return g.template_bos(ex, tok) + tok.encode(a.prompt, add_special_tokens=False).ids
-    return g.encode_chat_prompt(ex, tok, [{"role": "user", "content": a.prompt}], thinking=a.think)
+        return (
+            g.template_bos(ex, tok) + tok.encode(a.prompt, add_special_tokens=False).ids,
+            None,
+            None,
+        )
+    msgs = [{"role": "user", "content": a.prompt}]
+    if getattr(ex, "model_type", None) == "qwen4_moe_text":
+        enc = g.qwen4_encoder(tok)
+        ids = enc.render_tokens(msgs, add_generation_prompt=True, enable_thinking=a.think)
+        rendered = (
+            enc.render_string(msgs, add_generation_prompt=True, enable_thinking=a.think)
+            if a.max_new is None
+            else None
+        )
+        return ids, rendered, msgs
+    rendered = g.chat_prompt(ex, msgs, thinking=a.think)
+    return tok.encode(rendered, add_special_tokens=False).ids, rendered, msgs
 
 
 def _check_effort(ex, a):
@@ -1494,6 +1771,8 @@ def cmd_run(a):
 
         ex = Export(a.export)
         try:
+            a.trace = _resolve_trace(a, ex)
+            check_modes(ex, trace=a.trace)
             options = _text_sampling(ex, a)
             if ex.model_type in GEMMA4_TYPES:
                 ids, image, audio = gemma4_multimodal_prompt(
@@ -1508,9 +1787,14 @@ def cmd_run(a):
                 raise NotImplementedError(f"{ex.model_type} does not support audio input")
             else:
                 ids, image = image_prompt(ex, a.prompt, a.image, raw=a.raw, thinking=a.think)
-            g.check_count(a.max_new)
-            if a.max_new and len(ids) + a.max_new - 1 > a.max_seq:
-                raise ValueError("expanded multimodal prompt and generation exceed --max-seq")
+            rendered = None
+            msgs = [{"role": "user", "content": a.prompt}] if not a.raw else None
+            if a.max_new is None and not a.raw:
+                tok = g.tokenizer(ex)
+                rendered = tok.decode(ids[-32:], skip_special_tokens=False)
+            limit, capped_by_context = _resolve_max_new(
+                a, ex, ids, rendered=rendered, messages=msgs, multimodal=True
+            )
         except BaseException:
             ex.close()
             raise
@@ -1519,12 +1803,10 @@ def cmd_run(a):
         try:  # a prompt that cannot run is refused before the device opens and the weights load
             options = _text_sampling(ex, a)
             tok = g.tokenizer(ex)
-            ids = _text_prompt(ex, tok, a)
-            g.check_count(a.max_new)
-            if a.max_new and len(ids) + a.max_new - 1 > a.max_seq:
-                raise ValueError(
-                    f"{len(ids)} prompt tokens and --max-new {a.max_new} exceed --max-seq {a.max_seq}"
-                )
+            ids, rendered, msgs = _text_prompt(ex, tok, a)
+            limit, capped_by_context = _resolve_max_new(
+                a, ex, ids, rendered=rendered, messages=msgs
+            )
         except BaseException:
             ex.close()
             raise
@@ -1541,9 +1823,21 @@ def cmd_run(a):
             options["image"] = image
         if audio is not None:
             options["audio"] = audio
-        out, t_pf, t_dec = g.generate(model, ids, a.max_new, stop, stream, **options)
+        notice = FirstRunNotice()
+        notice.start()
+        try:
+            out, t_pf, t_dec = g.generate(
+                model, ids, limit, stop, notice.wrap_tokens(stream), **options
+            )
+        finally:
+            notice.stop()
         stream.finish()
-        print("\n" + _summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
+        cut = limit > 0 and len(out) == limit and out[-1] not in stop
+        if cut:
+            print("\n" + _limit_notice(limit, a.max_seq, capped_by_context), flush=True)
+            print(_summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
+        else:
+            print("\n" + _summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
     finally:
         _close_generation(ex, dev, model)
     return 0
@@ -1563,6 +1857,7 @@ def cmd_chat(a):
     if getattr(a, "effort", None):
         model.set_reasoning_effort(a.effort)
     msgs = [{"role": "system", "content": a.system}] if a.system else []
+    notice = FirstRunNotice()
 
     try:
         tok = g.tokenizer(ex)
@@ -1575,11 +1870,41 @@ def cmd_chat(a):
             if not line.strip():
                 continue
             msgs.append({"role": "user", "content": line})
-            ids = g.encode_chat_prompt(ex, tok, msgs, thinking=a.think)
+            if a.max_new is None:
+                if getattr(ex, "model_type", None) == "qwen4_moe_text":
+                    enc = g.qwen4_encoder(tok)
+                    ids = enc.render_tokens(
+                        msgs, add_generation_prompt=True, enable_thinking=a.think
+                    )
+                    rendered = enc.render_string(
+                        msgs, add_generation_prompt=True, enable_thinking=a.think
+                    )
+                else:
+                    rendered = g.chat_prompt(ex, msgs, thinking=a.think)
+                    ids = tok.encode(rendered, add_special_tokens=False).ids
+                seq_limit = getattr(model, "max_seq", getattr(a, "max_seq", 2048))
+                limit, capped_by_context = _resolve_max_new(
+                    a, ex, ids, rendered=rendered, messages=msgs, max_seq=seq_limit
+                )
+            else:
+                ids = g.encode_chat_prompt(ex, tok, msgs, thinking=a.think)
+                seq_limit = getattr(model, "max_seq", getattr(a, "max_seq", 2048))
+                limit, capped_by_context = a.max_new, False
             s = Stream(tok, stop)
-            out, t_pf, t_dec = g.generate(model, ids, a.max_new, stop, s, **options)
+            notice.start()
+            try:
+                out, t_pf, t_dec = g.generate(
+                    model, ids, limit, stop, notice.wrap_tokens(s), **options
+                )
+            finally:
+                notice.stop()
             s.finish()
-            print("\n" + _summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
+            cut = limit > 0 and len(out) == limit and out[-1] not in stop
+            if cut:
+                print("\n" + _limit_notice(limit, seq_limit, capped_by_context), flush=True)
+                print(_summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
+            else:
+                print("\n" + _summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
             if getattr(ex, "model_type", None) == "gigachat4":
                 msgs.append(g.gigachat4_reply(tok, out, stop, a.think))
             else:
@@ -1650,12 +1975,16 @@ def cmd_bench(a):
     ex, dev, model = _open_model(a, ex)
     try:
         # compile every program once, untimed: each prefill length, then a decode step (with
-        # --trace its capture too), whose state the measured runs reset by prefilling again
+        # trace its capture too), whose state the measured runs reset by prefilling again
+        notice = FirstRunNotice()
         for n in pps:
             for ids in prompts:
-                model.prefill(ids[:n])
-        t = model.prefill(prompts[0][: max(depths[0], 1)])
-        model.decode(t, max(depths[0], 1))
+                with notice.watch():
+                    model.prefill(ids[:n])
+        with notice.watch():
+            t = model.prefill(prompts[0][: max(depths[0], 1)])
+        with notice.watch():
+            model.decode(t, max(depths[0], 1))
 
         def row(test, depth, rates):
             low, high = min(rates), max(rates)
@@ -1698,22 +2027,44 @@ def _mesh(a):
     return {"chips": n} if n > 1 else {}
 
 
+def _serve_trace_reason(a):
+    """Reason string if `serve` cannot trace by default for this export and options, else None."""
+    if why := _slow_dispatch():
+        return why
+    if image_api.is_image_export(a.export):
+        return "image generation does not support trace"
+    if is_chronos3(a.export):
+        return "Chronos-3 does not support trace"
+    if a.chips == 1 and bool(a.kernels):
+        return "trace and kernels cannot be used together on one chip"
+    mt = checkpoint_model_type(a.export)
+    if mt in _SERVE_SPEECH_TYPES:
+        return f"{mt} does not support trace in serve"
+    if _is_embedding_dir(a.export):
+        return "embedding does not support trace"
+    if mt is not None:
+        return trace_unsupported_reason(SimpleNamespace(model_type=mt), chips=a.chips)
+    return None
+
+
 def cmd_serve(a):
     from .serve_worker import main
 
+    trace = _resolve_trace(a, reason=_serve_trace_reason(a)) if a.trace is None else bool(a.trace)
+    a.trace = trace
     load = {
         "type": "load",
         "dir": a.export,
         "chips": a.chips,
         "device_id": a.device_id,
         "max_seq": a.max_seq,
-        "trace": a.trace,
+        "trace": trace,
         "kernels": bool(a.kernels),
     }
     if hasattr(a, "trace_mb"):
         load["trace_mb"] = a.trace_mb
     elif a.chips == 1:
-        load["trace_mb"] = 64 if a.trace else 0
+        load["trace_mb"] = 64 if trace else 0
     return main(load, kernels_path=a.kernels)
 
 
@@ -1775,10 +2126,19 @@ def _lofi_options(a):
 
 
 def _trace_args(p, *, automatic=False):
-    p.add_argument(
+    group = p.add_mutually_exclusive_group()
+    group.add_argument(
         "--trace",
+        dest="trace",
         action="store_true",
-        help="replay decode steps from a trace on a device using fast dispatch",
+        default=None,
+        help="require traced decode (fail if the export or setup cannot trace)",
+    )
+    group.add_argument(
+        "--no-trace",
+        dest="trace",
+        action="store_false",
+        help="run eager without a device trace",
     )
     help_text = "the device's trace region, MiB"
     if automatic:
@@ -1815,6 +2175,8 @@ class _DefaultsParser(argparse.ArgumentParser):
 def cmd_forecast(a):
     from .forecast import command
 
+    if a.trace is None:
+        a.trace = _resolve_trace(a, reason="Chronos-3 does not support trace")
     return command(a)
 
 
@@ -1882,6 +2244,12 @@ def cmd_image(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="tensix-runner", description=__doc__.split("\n")[0])
+    ap.add_argument(
+        "--verbose",
+        action="store_true",
+        default=False,
+        help="show TT-Metal and TT-NN info and warning logs",
+    )
     sub = ap.add_subparsers(dest="cmd", required=True, parser_class=_DefaultsParser)
     p = sub.add_parser(
         "download",
@@ -2233,7 +2601,13 @@ def main(argv=None):
             help="Raon-1-mini with --think: the reasoning effort (low, medium, high, xhigh, max; "
             "default: the export's)",
         )
-        p.add_argument("--max-new", type=int, default=256, help="maximum new tokens")
+        p.add_argument(
+            "--max-new",
+            type=int,
+            default=None,
+            help="maximum new tokens (default: 2048, or 8192 when the chat template opens a "
+            "thinking block, capped at the context left after the prompt)",
+        )
         p.add_argument(
             "--temperature", type=float, help="sampling temperature (default: greedy; 0 is greedy)"
         )
@@ -2283,7 +2657,15 @@ def main(argv=None):
     p.add_argument("--device-id", type=int, default=0, help="device index")
     _kernel_args(p, chip_counts=(1, 4))
     p.set_defaults(fn=cmd_serve)
+    for parser in sub.choices.values():
+        parser.add_argument(
+            "--verbose",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="show TT-Metal and TT-NN info and warning logs",
+        )
     a = ap.parse_args(argv)
+    configure_tt_logging(verbose=a.verbose)
     if a.cmd == "check" and a.device and a.kernels is None:
         a.kernels = os.environ.get("TENSIX_KERNELS")
     if a.cmd in ("run", "chat", "bench") and is_chronos3(a.export):

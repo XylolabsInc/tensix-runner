@@ -4,7 +4,7 @@
 #
 # source scripts/ttsim.sh bh|wh [DIR]: point ttnn at Tenstorrent's simulator instead of a card. DIR holds
 # libttsim_<arch>.so and its soc_descriptor.yaml (default: ./ttsim/<arch>, as scripts/install.sh --ttsim puts them).
-# ttsim runs slow dispatch only, so traces do not run on it, and it does not model the SFPLOADMACRO instruction.
+# ttsim runs slow dispatch only, so the CLI runs eager on it by default (passing --trace fails), and it does not model the SFPLOADMACRO instruction.
 _arch=${1:-bh}
 _dir=${2:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)/ttsim/$_arch}
 if [ ! -f "$_dir/libttsim_$_arch.so" ] || [ ! -f "$_dir/soc_descriptor.yaml" ]; then

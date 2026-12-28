@@ -530,10 +530,12 @@ def test_head_masks_before_argmax(host_ops, monkeypatch):
 def test_transcribe_entry_point(tmp_path, monkeypatch, capsys):
     from tensix_runner import device, generate, models
 
+    monkeypatch.delenv("TT_METAL_SIMULATOR", raising=False)
+    monkeypatch.delenv("TT_METAL_SLOW_DISPATCH_MODE", raising=False)
     fixture(tmp_path, 4, monkeypatch)
     backend = SimpleNamespace(close_device=lambda dev: closed.append(dev))
     monkeypatch.setitem(sys.modules, "ttnn", backend)
-    seen, closed = [], []
+    seen, closed, opened, load_kw = [], [], [], []
 
     def free(window, language):
         seen.append((window.shape, language))
@@ -541,14 +543,24 @@ def test_transcribe_entry_point(tmp_path, monkeypatch, capsys):
 
     tok = SimpleNamespace(decode=lambda ids, skip_special_tokens: " ".join(map(str, ids)))
     monkeypatch.setattr(generate, "tokenizer", lambda ex: tok)
-    monkeypatch.setattr(device, "open_device", lambda index: "chip")
-    monkeypatch.setattr(models, "load", lambda ex, dev: SimpleNamespace(free_tokens=free))
+    monkeypatch.setattr(
+        device,
+        "open_device",
+        lambda index, **kw: opened.append((index, kw)) or "chip",
+    )
+    monkeypatch.setattr(
+        models,
+        "load",
+        lambda ex, dev, **kw: load_kw.append(kw) or SimpleNamespace(free_tokens=free),
+    )
     path = wav(tmp_path / "clip.wav", 1, 8, 1, 16000, b"")
     argv = ["transcribe", str(tmp_path), str(path), "--language", "en"]
     assert cli.main(argv) == 0 and not closed and not capsys.readouterr().out
     wav(path, 1, 8, 1, 16000, bytes(audio.WINDOW + 1))
     assert cli.main(argv) == 0
     assert seen == [((audio.WINDOW, 1), "en")] * 2 and closed == ["chip"]
+    assert opened == [(0, {"trace_region_size": 64 << 20})]
+    assert load_kw == [{"trace": True}]
     assert capsys.readouterr().out == "23\n24\n"
 
 

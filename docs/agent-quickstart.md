@@ -78,7 +78,7 @@ git clone --branch v0.4.0 --depth 1 https://github.com/XylolabsInc/tensix-kernel
 tensix-runner run exports/gemma-4-E2B-it-Tenstorrent-Tensix/bfp4-mlp-packed "Hello" --kernels ../tensix-kernels
 ```
 
-Without a card, use Tenstorrent's simulator ([ttsim](https://github.com/tenstorrent/ttsim)):
+Without a card, use Tenstorrent's simulator ([ttsim](https://github.com/tenstorrent/ttsim)); the CLI runs eager automatically when `TT_METAL_SIMULATOR` is set:
 
 ```sh
 scripts/install.sh --ttsim bh      # or wh

@@ -152,6 +152,30 @@ def check_modes(export, *, trace=False, speculative=False):
         raise NotImplementedError(f"{export.model_type}: {mode}")
 
 
+_SINGLE_CHIP_TRACE_TYPES = frozenset({"whisper", "qwen3_tts", "Gr00tN1d7"})
+_GR00T_EAGLE_TYPES = frozenset(
+    {"Gr00tN1d6", "gr00t_n1_6", "Gr00tN1d5", "gr00t_n1_5", "GR00T_N1", "Gr00tN1", "gr00t_n1"}
+)
+
+
+def trace_unsupported_reason(export, *, chips=1):
+    """Return a short reason string if this export cannot trace on `chips`, else None."""
+    try:
+        check_modes(export, trace=True)
+    except NotImplementedError as exc:
+        return str(exc)
+    if getattr(export, "embedding", None) is not None:
+        return "embedding does not support trace"
+    mt = getattr(export, "model_type", None)
+    if mt == "bailingmm_moe_v2_lite":
+        return "Ming-Image does not support trace"
+    if hasattr(export, "gr00t_spec") or mt in _GR00T_EAGLE_TYPES:
+        return "GR00T Eagle policies require eager execution"
+    if chips > 1 and mt in _SINGLE_CHIP_TRACE_TYPES:
+        return f"{mt}: trace requires 1 chip"
+    return None
+
+
 def min_trace_mb(export, *, chips=1, text=True):
     """Minimum device trace region (MiB) for families whose decode trace outgrows the 64 MiB default."""
     if getattr(export, "model_type", None) in ("inkling2_loop", "inkling2_loop_text", "gpt_oss"):

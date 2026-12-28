@@ -34,7 +34,7 @@ from . import paths as _paths
 _paths.ensure_kernels_on_path()
 TILE = 32
 PREFIX = "model.language_model."
-MD_DIR = _paths.mesh_graph_descriptor_dir()
+MD_DIR = ""
 
 
 def chip_sensors() -> dict[int, str]:
@@ -2755,7 +2755,11 @@ def run_4chip(args):
             )
         bench_res = {}
         if args.bench:
-            print("\n=== RUNNING PLAIN-DECODE (MTP OFF) BENCHMARK SUITE ===", flush=True)
+            mode_label = "traced decode" if args.trace else "eager (no trace)"
+            print(
+                f"\n=== RUNNING PLAIN-DECODE (MTP OFF) BENCHMARK SUITE ({mode_label}) ===",
+                flush=True,
+            )
             fox = " ".join(["The quick brown fox jumps over the lazy dog."] * 100)
             fox_ids = tok.encode(fox, add_special_tokens=False).ids
 
@@ -2873,7 +2877,9 @@ def run_4chip(args):
             p.join(timeout=30)
 
 
-def main():
+def main(argv=None):
+    from ..cli import _resolve_trace, configure_tt_logging
+
     ap = argparse.ArgumentParser()
     ap.add_argument("--store", default=_paths.default_store_dir("qwen38_store"))
     ap.add_argument(
@@ -2895,7 +2901,25 @@ def main():
     )
     ap.add_argument("--max-new-tokens", type=int, default=64)
     ap.add_argument("--max-seq", type=int, default=4224)
-    ap.add_argument("--trace", action="store_true", help="Enable TT-NN trace capture on decode")
+    trace = ap.add_mutually_exclusive_group()
+    trace.add_argument(
+        "--trace",
+        dest="trace",
+        action="store_true",
+        default=None,
+        help="Require TT-NN trace capture on decode",
+    )
+    trace.add_argument(
+        "--no-trace",
+        dest="trace",
+        action="store_false",
+        help="Run eager without TT-NN decode trace",
+    )
+    ap.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Show TT-Metal and TT-NN info and warning logs",
+    )
     ap.add_argument(
         "--fast-kernels",
         action="store_true",
@@ -2910,7 +2934,9 @@ def main():
         "--dump-checkpoints", default="", help="Path to save layer checkpoints + final logits (.pt)"
     )
     ap.add_argument("--out-json", default=_paths.default_results_path("phase3_qwen38_4chip.json"))
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    configure_tt_logging(verbose=args.verbose)
+    args.trace = _resolve_trace(args)
     run_4chip(args)
 
 

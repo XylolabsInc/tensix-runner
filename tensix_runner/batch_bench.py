@@ -63,8 +63,31 @@ def parse_args(argv=None):
         default=os.environ.get("TENSIX_KERNELS"),
         help="Path to a tensix-kernels checkout (default: $TENSIX_KERNELS).",
     )
-    p.add_argument("--trace", action="store_true", help="Replay decode steps from a device trace.")
-    p.add_argument("--trace-mb", type=int, default=64, help="Device trace region size in MiB.")
+    trace = p.add_mutually_exclusive_group()
+    trace.add_argument(
+        "--trace",
+        dest="trace",
+        action="store_true",
+        default=None,
+        help="Require traced decode (fail if the setup cannot trace).",
+    )
+    trace.add_argument(
+        "--no-trace",
+        dest="trace",
+        action="store_false",
+        help="Run eager without a device trace.",
+    )
+    p.add_argument(
+        "--trace-mb",
+        type=int,
+        default=None,
+        help="Device trace region size in MiB (default: 64, or family minimum).",
+    )
+    p.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Show TT-Metal and TT-NN info and warning logs.",
+    )
     p.add_argument(
         "--check-parity",
         action="store_true",
@@ -88,7 +111,9 @@ def parse_args(argv=None):
     for b in a.batches:
         if not 1 <= b <= 32:
             raise SystemExit(f"--batch {b}: must be in 1..32")
-    extra = 1 if a.trace else 0
+    from .cli import _slow_dispatch
+
+    extra = 0 if (a.trace is False or (a.trace is None and _slow_dispatch())) else 1
     for d in a.depths:
         if d < 0:
             raise SystemExit(f"--depth {d}: must be >= 0")
@@ -190,16 +215,26 @@ def check_parity(model, token_pool, batch_size, steps):
     return matched, total, mismatches
 
 
-def bench_batch(model, token_pool, batches, depths, tg, repeat):
+def bench_batch(model, token_pool, batches, depths, tg, repeat, *, notice=None):
     """Benchmark aggregate and per-user decode throughput for each (batch, depth) pair."""
     rows = []
     for b in batches:
         slots = tuple(range(b))
         # Untimed warmup (compiles kernels and captures trace for this batch size)
         warm_prompts = make_prompts(token_pool, b, max(depths[0], 1))
-        toks = [model.prefill(p, slot=u) for u, p in enumerate(warm_prompts)]
+        toks = []
+        for u, p in enumerate(warm_prompts):
+            if notice is not None:
+                with notice.watch():
+                    toks.append(model.prefill(p, slot=u))
+            else:
+                toks.append(model.prefill(p, slot=u))
         pos = [len(p) for p in warm_prompts]
-        model.decode_batch(toks, pos, slots=slots)
+        if notice is not None:
+            with notice.watch():
+                model.decode_batch(toks, pos, slots=slots)
+        else:
+            model.decode_batch(toks, pos, slots=slots)
         for d in depths:
             prompts = make_prompts(token_pool, b, d)
             agg_rates = []
@@ -247,14 +282,22 @@ def format_table(rows, *, traced=False):
 
 
 def main(argv=None):
+    from .cli import (
+        FirstRunNotice,
+        _raise_with_trace_oom_hint,
+        _resolve_trace,
+        configure_tt_logging,
+    )
+
     a = parse_args(argv)
+    configure_tt_logging(verbose=a.verbose)
     import ttnn
 
     from . import generate as g
     from . import kernels
     from .device import info, open_device
     from .export import Export
-    from .models import load, min_trace_mb
+    from .models import load, trace_region_mb
 
     if a.kernels:
         kernels.enable(a.kernels)
@@ -265,6 +308,8 @@ def main(argv=None):
     try:
         max_b = max(a.batches)
         check_supported_model(ex, max_users=max_b)
+        trace = _resolve_trace(a, ex)
+        a.trace = trace
         tok = g.tokenizer(ex)
         longest = max(a.depths) + max(a.batches) * 16 + a.parity_steps + 64
         text = " ".join(
@@ -272,18 +317,22 @@ def main(argv=None):
         )
         pool = tok.encode(text, add_special_tokens=False).ids
 
-        trace_mb = max(a.trace_mb, min_trace_mb(ex)) if a.trace else 0
+        trace_mb = trace_region_mb(ex, a.trace_mb, chips=a.chips) if trace else 0
         mesh_kw = {"chips": a.chips} if a.chips > 1 else {}
         dev = open_device(a.device_id, trace_region_size=trace_mb << 20, **mesh_kw)
         print(f"device: {info(dev)}", flush=True)
 
         t0 = time.monotonic()
-        model = load(ex, dev, max_seq=a.max_seq, trace=a.trace, max_users=max_b)
+        try:
+            model = load(ex, dev, max_seq=a.max_seq, trace=trace, max_users=max_b)
+        except (MemoryError, RuntimeError, ValueError) as exc:
+            _raise_with_trace_oom_hint(exc, trace_mb)
         print(
             f"{ex.root.name} loaded (max_users={max_b}) in {time.monotonic() - t0:.1f} s",
             flush=True,
         )
 
+        notice = FirstRunNotice()
         if a.check_parity:
             pb = a.parity_batch
             matched, total, mismatches = check_parity(model, pool, pb, a.parity_steps)
@@ -296,8 +345,8 @@ def main(argv=None):
                 )
                 return 1
 
-        rows = bench_batch(model, pool, a.batches, a.depths, a.tg, a.repeat)
-        print(format_table(rows, traced=a.trace), flush=True)
+        rows = bench_batch(model, pool, a.batches, a.depths, a.tg, a.repeat, notice=notice)
+        print(format_table(rows, traced=trace), flush=True)
     finally:
         try:
             if model is not None and hasattr(model, "release_trace"):

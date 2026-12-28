@@ -43,7 +43,7 @@ from .bh_kda_mla import (
     _rep_kw,
 )
 
-MD_DIR = _paths.mesh_graph_descriptor_dir()
+MD_DIR = ""
 
 
 def chip_sensors() -> dict[int, str]:
@@ -1082,7 +1082,9 @@ def build_stage_specs(
     ]
 
 
-def main():
+def main(argv=None):
+    from ..cli import _resolve_trace, configure_tt_logging
+
     ap = argparse.ArgumentParser()
     ap.add_argument("--store", default=_paths.default_store_dir("ling32_store"))
     ap.add_argument(
@@ -1099,11 +1101,31 @@ def main():
     )
     ap.add_argument("--max-new-tokens", type=int, default=64)
     ap.add_argument("--max-seq", type=int, default=4224)
-    ap.add_argument("--trace", action="store_true")
+    trace = ap.add_mutually_exclusive_group()
+    trace.add_argument(
+        "--trace",
+        dest="trace",
+        action="store_true",
+        default=None,
+        help="Require TT-NN trace capture on decode",
+    )
+    trace.add_argument(
+        "--no-trace",
+        dest="trace",
+        action="store_false",
+        help="Run eager without TT-NN decode trace",
+    )
+    ap.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Show TT-Metal and TT-NN info and warning logs",
+    )
     ap.add_argument("--bench", action="store_true")
     ap.add_argument("--dump-checkpoints", default="")
     ap.add_argument("--out-json", default=_paths.default_results_path("phase3_ling32_4chip.json"))
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    configure_tt_logging(verbose=args.verbose)
+    args.trace = _resolve_trace(args)
 
     from tokenizers import Tokenizer
 
@@ -1251,8 +1273,10 @@ def main():
 
         bench = {}
         if args.bench:
+            mode_label = "traced decode" if args.trace else "eager (no trace)"
             print(
-                "\n=== RUNNING LING-3.2-AIR PLAIN-DECODE (MTP OFF) BENCHMARK SUITE ===", flush=True
+                f"\n=== RUNNING LING-3.2-AIR PLAIN-DECODE (MTP OFF) BENCHMARK SUITE ({mode_label}) ===",
+                flush=True,
             )
             fox_ids = tok.encode(
                 " ".join(["The quick brown fox jumps over the lazy dog."] * 100),

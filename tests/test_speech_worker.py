@@ -46,7 +46,7 @@ def whisper_model(monkeypatch):
     model = SimpleNamespace(
         generation=Generation(GENERATION), free_tokens=MagicMock(return_value=[11, 50257])
     )
-    monkeypatch.setattr(models, "load", lambda export, device: model)
+    monkeypatch.setattr(models, "load", lambda export, device, **kw: model)
 
     def decode(ids, *, skip_special_tokens):
         assert skip_special_tokens
@@ -88,9 +88,9 @@ def tts_model(monkeypatch, stub_device, tt):
     )
     build_prompt = MagicMock(return_value=(row, None, row))
 
-    def generator(export, device, context, sampler):
+    def generator(export, device, context, sampler, *, trace=False):
         model = object.__new__(generator_class)
-        model.tc, model.sampler = export.text_config, sampler
+        model.tc, model.sampler, model.trace = export.text_config, sampler, trace
         model.talker = SimpleNamespace(
             max_seq=context, prompt=lambda x: x, step=lambda x, pos: x, layers={}
         )

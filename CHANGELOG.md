@@ -9,6 +9,26 @@
   The runner now uses `ttnn.experimental.all_gather_async` there. `TENSIX_CCL_ASYNC_GATHER=0` goes back.
   TT-NN 0.84 has the fix.
 
+### Changed
+
+- Traced decode is now on by default on the CLI (`run`, `chat`, `bench`, `serve`, `transcribe`,
+  `speak`, `act`, `forecast`, `batch_bench`, and the `strata` runners) wherever the model family
+  and chip count support it. Pass `--no-trace` to run eager, or `--trace` to require trace and
+  fail if unsupported. Without either switch, families that cannot trace and slow-dispatch /
+  `ttsim` runs fall back to eager with a one-line notice on stderr. If a model runs out of DRAM
+  beside the reserved trace region, the error tells you to retry with `--no-trace` instead of
+  falling back silently. Python API defaults are unchanged.
+- `run` and `chat` default to up to 2,048 new tokens when `--max-new` is omitted, or 8,192 when
+  the chat template opens a thinking block, capped at the context remaining after the prompt.
+  `--max-seq` remains 2,048 by default so KV cache size and startup time do not increase; pass a
+  larger `--max-seq` to use more of a thinking budget. One line is printed when an answer stops at
+  the token or context limit. `bench`, speech, transcription, and `serve` keep their own limits.
+- TT-Metal and TT-NN info and warning logs are hidden by default on the CLI (errors still show) by
+  setting `TT_METAL_LOGGER_LEVEL=ERROR` and `TT_LOGGER_LEVEL=ERROR` before importing `ttnn`,
+  unless `--verbose` is passed or either variable is already set. Python warnings are unchanged.
+- On hardware, the CLI prints `Compiling kernels, only on the first run` once on stderr when the
+  first device program build takes longer than five seconds.
+
 ## 0.4.0 (2026-12-28)
 
 Needs tensix-kernels v0.4.0 for the two new kernel paths.

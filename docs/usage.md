@@ -24,10 +24,12 @@ tensix-runner chat exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --system 
 tensix-runner bench exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --pp 512 --tg 128 --depth 0
 ```
 
-- `run` and `chat` apply the checkpoint's chat template (`--think` enables thinking when present) and decode greedily. `run --raw` skips the template while prepending a BOS token if the template or tokenizer expects one. `--max-seq` must be a multiple of 32.
+- `run` and `chat` apply the checkpoint's chat template (`--think` enables thinking when present) and decode greedily until a stop token. Without `--max-new`, the limit is 2,048 tokens, or 8,192 when the chat template opens a thinking block, capped at the context left after the prompt (`--max-seq`, default 2,048, still sizes the KV cache so longer thinking answers need a larger `--max-seq`). One line is printed when an answer stops at the limit. `run --raw` skips the template while prepending a BOS token if the template or tokenizer expects one. `--max-seq` must be a multiple of 32.
 - `--image` runs the vision encoder on device for Qwen3-VL, Qwen3.5, Qwen3.6, Qwen4 MoE, and Gemma 4 exports with vision weights. `--audio` runs the log-mel frontend and Conformer encoder on device for Gemma 4 exports with audio weights and combines with `--image`.
-- `bench` times prefill (`pp`) and decode (`tg`) in `llama-bench` terms, with three passages of English prose in turn. It prints the median and the range of the runs. `--text FILE` takes your own text; the text changes the prompt speed of mixture-of-experts models. Each `--pp` and `--depth` must fit within the prompt tokens, and both `--pp` and `--depth` (at least 1) plus `--tg` must fit `--max-seq`.
-- `--trace` replays decode from a device trace on hardware. [Dense four-chip decode](dense-tp4.md) defaults to a 96 MiB trace region. GPT-OSS and Inkling-2 reserve at least 256 MiB.
+- `bench` times prefill (`pp`) and decode (`tg`) in `llama-bench` terms, with three passages of English prose in turn. It prints the median and the range of the runs, and labels each run as traced or eager. `--text FILE` takes your own text; the text changes the prompt speed of mixture-of-experts models. Each `--pp` and `--depth` must fit within the prompt tokens, and both `--pp` and `--depth` (at least 1) plus `--tg` must fit `--max-seq`.
+- Traced decode is on by default in `run`, `chat`, `bench`, `serve`, `transcribe`, `speak`, `act`, `forecast`, `batch_bench`, and the `strata` runners wherever the family and chip count support it. Pass `--no-trace` to run eager, or `--trace` to require trace and fail if the export or setup cannot trace. Without either switch, a family that cannot trace (or a slow-dispatch / `ttsim` run) runs eager and prints one line on stderr. The trace region is reserved when the device opens: 64 MiB by default, 96 MiB for [dense four-chip decode](dense-tp4.md), and 256 MiB minimum for GPT-OSS and Inkling-2. If a model runs out of DRAM beside the trace region, the error tells you to retry with `--no-trace`.
+- TT-Metal and TT-NN info and warning logs are hidden by default (errors still show) unless `--verbose` is given or `TT_METAL_LOGGER_LEVEL` or `TT_LOGGER_LEVEL` is set. Python warnings are left alone.
+- When the first device program build takes longer than five seconds on hardware, the CLI prints `Compiling kernels, only on the first run` once on stderr.
 - `python -m tensix_runner.serve_worker` starts a stdin/stdout protocol 1 worker ([worker protocol](worker-protocol.md)).
 
 ## Embed text
@@ -110,7 +112,7 @@ Four chips (`--chips 4`, experimental) takes four visible devices and a 1 x 4 li
 | `python -m tensix_runner.strata.ling32_runner` | Ling-3.2-air (42 layers, 100B+) | `tp4ep4`, `tp2pp2`, `pp4` |
 | `python -m tensix_runner.strata.glm53_runner` | GLM-5.3-Flash (45 layers, 320B) | `tp4ep4`, `tp2pp2`, `pp4` |
 
-Set `TENSIX_KERNELS` and pass `--store DIR`, `--cache-dir DIR`, `--mgd FILE`, `--fabric FABRIC_1D_RING`, and `--out-json FILE` (or env vars `TENSIX_STRATA_STORE`, `TENSIX_STRATA_CACHE`, `TENSIX_1X4_MGD`, `TENSIX_STRATA_RESULTS`). Companion packers: `pack_qwen38_full`, `transcode_ling32_strata`, `pack_glm53_mckp`, `prepack_bfp4_bh_ep4` (optional `--gu-ps`), and `prepack_glm53_bh_ep4`.
+Set `TENSIX_KERNELS` and pass `--store DIR`, `--cache-dir DIR`, `--mgd FILE`, `--fabric FABRIC_1D_RING`, and `--out-json FILE` (or env vars `TENSIX_STRATA_STORE`, `TENSIX_STRATA_CACHE`, `TENSIX_1X4_MGD`, `TENSIX_STRATA_RESULTS`). Traced decode is on by default (`--no-trace` runs eager; `--verbose` shows TT-Metal and TT-NN info and warning logs). Companion packers: `pack_qwen38_full`, `transcode_ling32_strata`, `pack_glm53_mckp`, `prepack_bfp4_bh_ep4` (optional `--gu-ps`), and `prepack_glm53_bh_ep4`.
 
 ## Compare with transformers (`pcc`) and check exports
 
@@ -180,9 +182,9 @@ values in BF16 when transposing for TT-NN. BFP4 exports use native BFP4 packing.
 
 ## Command options
 
-All commands accept `-h`. `EXPORT` is an export directory; `NAME` identifies a download.
+All commands accept `-h` and `--verbose`. `EXPORT` is an export directory; `NAME` identifies a download.
 
-With `--trace`, the CLI trace region defaults to 64 MiB, or 96 MiB for enabled dense four-chip decode. GPT-OSS and Inkling-2 have a 256 MiB minimum.
+Traced decode is on by default where supported (`--no-trace` turns it off; `--trace` requires it). The CLI trace region defaults to 64 MiB, or 96 MiB for enabled dense four-chip decode. GPT-OSS and Inkling-2 have a 256 MiB minimum.
 
 | Command | Options and defaults |
 |---|---|
@@ -190,15 +192,15 @@ With `--trace`, the CLI trace region defaults to 64 MiB, or 96 MiB for enabled d
 | `info` | `--device-id 0` |
 | `check EXPORT` | `--host` or `--device` (default: packer only), `--layers` (comma-separated, default all), `--device-id 0` |
 | `pcc EXPORT` | `--layers`, `--prefill 32` (multiple of 32 for layers/drift), `--decode 2`, `--greedy 0`, `--mtp`, `--drift`, `--spec 0`, `--k 2`, `--verify 0`, `--window 0`, `--bar 0.99`, `--reference FILE`, `--reference-only`, `--device-id 0`, `--chips 1`, `--kernels PATH` (`TENSIX_KERNELS`), `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
-| `run EXPORT PROMPT` | `--image FILE`, `--raw`, `--think`, `--trace`, `--max-new 256`, `--max-seq 2048`, `--trace-mb MIB`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
-| `chat EXPORT` | `--system TEXT`, `--think`, `--trace`, `--max-new 256`, `--max-seq 2048`, `--trace-mb MIB`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
-| `bench EXPORT` | `--pp 512`, `--tg 128`, `--depth 0`, `--repeat 3`, `--text FILE`, `--max-seq 4096`, `--trace`, `--trace-mb MIB`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
-| `serve EXPORT` | `--max-seq 2048`, `--trace`, `--trace-mb MIB`, `--device-id 0`, `--chips 1` (1 or 4), `--kernels PATH`. Uses the [framed worker protocol](worker-protocol.md). |
-| `act EXPORT OBSERVATION OUTPUT` | `--eid 0`, `--profile safe\|lofi\|turbo` (default `safe`), `--device-id 0`. N1.7 also accepts `--trace` and `--trace-mb 64`. |
-| `forecast EXPORT --input FILE.csv --horizon H` | `--device-id 0` (CSV with `value` and optional `series_id`) |
+| `run EXPORT PROMPT` | `--image FILE`, `--raw`, `--think`, `--trace`/`--no-trace` (traced by default), `--max-new N` (default 2,048, or 8,192 for thinking templates, capped by `--max-seq`), `--max-seq 2048`, `--trace-mb MIB`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
+| `chat EXPORT` | `--system TEXT`, `--think`, `--trace`/`--no-trace` (traced by default), `--max-new N` (default 2,048, or 8,192 for thinking templates, capped by `--max-seq`), `--max-seq 2048`, `--trace-mb MIB`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
+| `bench EXPORT` | `--pp 512`, `--tg 128`, `--depth 0`, `--repeat 3`, `--text FILE`, `--max-seq 4096`, `--trace`/`--no-trace` (traced by default), `--trace-mb MIB`, `--device-id 0`, `--chips 1`, `--kernels PATH`, `--bfp4-lofi`, `--head-lofi`, `--topk-swar`, `--passes N` |
+| `serve EXPORT` | `--max-seq 2048`, `--trace`/`--no-trace` (traced by default when supported), `--trace-mb MIB`, `--device-id 0`, `--chips 1` (1 or 4), `--kernels PATH`. Uses the [framed worker protocol](worker-protocol.md). |
+| `act EXPORT OBSERVATION OUTPUT` | `--eid 0`, `--profile safe\|lofi\|turbo` (default `safe`), `--trace`/`--no-trace` (traced by default on N1.7; eager on Eagle), `--trace-mb 64`, `--device-id 0` |
+| `forecast EXPORT --input FILE.csv --horizon H` | `--trace`/`--no-trace` (eager by default; `--trace` fails), `--device-id 0` (CSV with `value` and optional `series_id`) |
 | `embed EXPORT TEXT...` | `--device-id 0`, `--max-seq 4096`, `--dimensions N`, `--truncate` |
-| `transcribe EXPORT FILE.wav` | `--language CODE` (Whisper), `--device-id 0`; Granite Speech adds `--prompt`, `--max-new`, `--do-sample`, `--temperature`, `--top-k`, `--seed` |
-| `speak EXPORT TEXT --out FILE.wav` | `--speaker NAME` (default `Ryan`), `--language NAME`, `--instruct TEXT`, `--ref-audio FILE.wav` with `--ref-text TEXT`, `--greedy` or `--seed N`, `--device-id 0` |
+| `transcribe EXPORT FILE.wav` | `--language CODE` (Whisper), `--trace`/`--no-trace` (traced by default on 1-chip Whisper; eager on Parakeet TDT and Granite Speech), `--trace-mb 64`, `--device-id 0`; Granite Speech adds `--prompt`, `--max-new 200`, `--do-sample`, `--temperature`, `--top-k`, `--seed` |
+| `speak EXPORT TEXT --out FILE.wav` | `--speaker NAME` (default `Ryan`), `--language NAME`, `--instruct TEXT`, `--ref-audio FILE.wav` with `--ref-text TEXT`, `--greedy` or `--seed N`, `--trace`/`--no-trace` (traced by default on 1 chip), `--trace-mb 64`, `--device-id 0` |
 | `minimax-h3-image EXPORT` | `--taps FILE` or `--prompt TEXT --text-encoder DIR`, `--vae DIR`, `--out FILE.png`, `--out-latent FILE.safetensors`, `--width 1024`, `--height 1024`, `--steps 6`, `--seed 42`, `--backend device\|torch`, `--dry-run`, `--budget`, `--device-id 0` |
 
 For `pcc`, `--greedy`, `--spec`, and `--window` are nonnegative; `--verify` is 0 or 2..32 (2..8 with kernels); `--mtp` needs `--prefill` 2..32 (2..8 with kernels). For `bench`, `--pp`, `--tg`, and `--repeat` are positive, `--depth` is nonnegative, and `--pp`/`--depth` take comma-separated lists.

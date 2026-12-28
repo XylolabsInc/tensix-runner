@@ -748,6 +748,19 @@ class _Worker:
             if metadata is not None:
                 reply["embedding"] = metadata
         except Exception as exc:  # noqa: BLE001 - A failed load is a request error.
+            if locals().get("trace") and locals().get("trace_mb"):
+                from .cli import _is_dram_oom
+
+                if _is_dram_oom(exc) and "--no-trace" not in str(exc):
+                    exc_type = (
+                        type(exc)
+                        if type(exc) in (MemoryError, RuntimeError, ValueError)
+                        else MemoryError
+                    )
+                    exc = exc_type(
+                        f"{exc} ({trace_mb} MiB is reserved for the decode trace; "
+                        "retry with --no-trace to free that DRAM)"
+                    )
             reply = _exception_reply("load", exc)
         else:
             self.export, self.device_handle, self.model = export, device_handle, model
@@ -1380,4 +1393,7 @@ def main(initial_load=None, *, kernels_path=None):
 
 
 if __name__ == "__main__":
+    from .cli import configure_tt_logging
+
+    configure_tt_logging()
     raise SystemExit(main())

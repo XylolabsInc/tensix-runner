@@ -56,7 +56,9 @@ tensix-runner info
 tensix-runner run exports/Qwen3-0.6B-Tenstorrent-Tensix/bfp4-packed "What causes tides?"
 ```
 
-`chat` and `bench` take the same folder. Without a card, `./scripts/install.sh --ttsim bh` adds Tenstorrent's Blackhole simulator (`wh` for Wormhole); run `source scripts/ttsim.sh bh` before you use it. It is slow: loading this model alone takes about a minute. [docs/usage.md](docs/usage.md) has every option, and [docs/models.md](docs/models.md) says which models run on which chips.
+On hardware, `run`, `chat`, `bench`, `serve`, `transcribe`, `speak`, `act`, and `batch_bench` use traced decode by default where the export and chip count support it (`--no-trace` turns it off; `--trace` requires it). `run` and `chat` stop at the end token, up to 2,048 new tokens by default (8,192 when the chat template opens a thinking block), bounded by the context left in `--max-seq` (default 2,048). TT-Metal and TT-NN info and warning logs are hidden unless `--verbose` is given or `TT_METAL_LOGGER_LEVEL` or `TT_LOGGER_LEVEL` is set. On a cold cache, the runner prints one line when the first kernel compilation takes longer than five seconds.
+
+`chat` and `bench` take the same folder. Without a card, `./scripts/install.sh --ttsim bh` adds Tenstorrent's Blackhole simulator (`wh` for Wormhole); run `source scripts/ttsim.sh bh` before you use it (the CLI runs eager automatically on the simulator). It is slow: loading this model alone takes about a minute. [docs/usage.md](docs/usage.md) has every option, and [docs/models.md](docs/models.md) says which models run on which chips.
 
 [Dense four-chip decode](docs/dense-tp4.md) covers single-user text generation with the supported Qwen3.8-27B and Muse-Glimmer-1.5-30B BFP4 exports.
 
