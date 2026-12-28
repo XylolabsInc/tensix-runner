@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.1
+
+### Fixed
+
+- On four chips, repeated prompts could give different tokens. On a ring, `ttnn.all_gather` (TT-NN 0.83) sends packets
+  over two routes and its completion signal over one, so the next op could read a row before all of it had arrived.
+  The runner now uses `ttnn.experimental.all_gather_async` there. `TENSIX_CCL_ASYNC_GATHER=0` goes back.
+  TT-NN 0.84 has the fix.
+
 ## 0.4.0 (2026-12-28)
 
 Needs tensix-kernels v0.4.0 for the two new kernel paths.

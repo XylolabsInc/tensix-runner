@@ -527,7 +527,7 @@ class GatedAttention:
                     ttnn.deallocate(y)
                     if tp_w == 4 and tp4_dense.selected(self.model) is not None:
                         return y_loc, tp_w
-                    y_all = ttnn.all_gather(
+                    y_all = ops.all_gather(
                         y_loc, dim=3, memory_config=out_mc, **ops._ccl_kwargs(ttnn)
                     )
                     ttnn.deallocate(y_loc)
@@ -1149,7 +1149,7 @@ class GatedDeltaNet:
                 ttnn.deallocate(o)
                 if tp_w == 4 and tp4_dense.selected(self.model) is not None:
                     return y_loc, tp_w
-                y_all = ttnn.all_gather(y_loc, dim=3, memory_config=out_mc, **ops._ccl_kwargs(ttnn))
+                y_all = ops.all_gather(y_loc, dim=3, memory_config=out_mc, **ops._ccl_kwargs(ttnn))
                 ttnn.deallocate(y_loc)
                 return y_all, tp_w
             if tp_w == 1:
@@ -1425,9 +1425,7 @@ class Qwen35Layer:
                         else self.mlp(hm, mc=l1, reduce=False, dense_out=True)
                     )
                     ttnn.deallocate(hm)
-                    m_all = ttnn.all_gather(
-                        m_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn)
-                    )
+                    m_all = ops.all_gather(m_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
                     ttnn.deallocate(m_part)
                     x_new, h_next = _frn.reduce2_add_rmsnorm(
                         m_all,
@@ -1532,13 +1530,13 @@ class Qwen35Layer:
                 "the admitted attention producer did not return four partials"
             )
         gather = dict(tp4.plan.gather)
-        gathered = ttnn.all_gather(part, dim=3, memory_config=l1, **gather)
+        gathered = ops.all_gather(part, dim=3, memory_config=l1, **gather)
         s, hm = norm(gathered, x, self.mlp_norm, eps, dense_x_out=True)
         for buffer in (part, gathered, x):
             ttnn.deallocate(buffer)
         part = self.mlp(hm, mc=l1, reduce=False, dense_out=True)
         ttnn.deallocate(hm)
-        gathered = ttnn.all_gather(part, dim=3, memory_config=l1, **gather)
+        gathered = ops.all_gather(part, dim=3, memory_config=l1, **gather)
         out_x, h_next = norm(gathered, s, next_norm, eps, dense_x_out=True)
         for buffer in (part, gathered, s):
             ttnn.deallocate(buffer)

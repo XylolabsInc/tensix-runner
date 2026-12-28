@@ -288,7 +288,7 @@ class MuseGlimmerLayer:
                     dense_out=True,
                 )
                 ttnn.deallocate(o)
-                y_all = ttnn.all_gather(
+                y_all = ops.all_gather(
                     y_part, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
                 )
                 ttnn.deallocate(y_part)
@@ -337,7 +337,7 @@ class MuseGlimmerLayer:
             if use_ff_dccl:
                 m_part = self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG, reduce=False, dense_out=True)
                 ttnn.deallocate(h)
-                m_all = ttnn.all_gather(
+                m_all = ops.all_gather(
                     m_part, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
                 )
                 ttnn.deallocate(m_part)
@@ -393,7 +393,7 @@ class MuseGlimmerLayer:
             o, self.wo, ops.fidelity_for(self.o_fmt), l1, reduce=False, dense_out=True
         )
         ttnn.deallocate(o)
-        gathered = ttnn.all_gather(part, dim=3, memory_config=l1, **gather)
+        gathered = ops.all_gather(part, dim=3, memory_config=l1, **gather)
         s, h = norm(
             gathered, x, self.post_attn_norm_dense, c.post_norm_eps, self.pre_ffn_norm, c.eps
         )
@@ -402,7 +402,7 @@ class MuseGlimmerLayer:
 
         part = self.mlp(h, mc=l1, reduce=False, dense_out=True)
         ttnn.deallocate(h)
-        gathered = ttnn.all_gather(part, dim=3, memory_config=l1, **gather)
+        gathered = ops.all_gather(part, dim=3, memory_config=l1, **gather)
         out_x, h_next = norm(
             gathered,
             s,

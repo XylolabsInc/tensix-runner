@@ -978,9 +978,7 @@ class SparseMLP:
                 ttnn.deallocate(sh_mid)
                 ttnn.deallocate(routed_p)
                 if use_dccl:
-                    y_all = ttnn.all_gather(
-                        y_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn)
-                    )
+                    y_all = ops.all_gather(y_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
                     ttnn.deallocate(y_part)
                     out = frn.reduce2_unpack(y_all, kt=self.down.n // TILE, memory_config=l1)
                     ttnn.deallocate(y_all)

@@ -214,7 +214,7 @@ class Qwen2Layer(Qwen3Layer):
             compute_kernel_config=ops.compute_config("hifi4", matmul=True, device=dev),
         )
         if not getattr(self, "head_sharded", False) and id(self.wqkv) in ops._COLUMN_SPLIT:
-            y = ttnn.all_gather(
+            y = ops.all_gather(
                 y,
                 dim=3,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,

@@ -89,7 +89,7 @@ def _linear(x, matrix, *, router=False, mc=None, residual=None, reduce=True, den
 
                 dev_x = x4.device() if hasattr(x4, "device") else None
                 n_c = chips(dev_x) if dev_x is not None else 2
-                y_ag = ttnn.all_gather(
+                y_ag = ops.all_gather(
                     y,
                     dim=len(y.shape) - 1,
                     memory_config=out_mc,
@@ -121,7 +121,7 @@ def _linear(x, matrix, *, router=False, mc=None, residual=None, reduce=True, den
 
             dev_x = x.device() if hasattr(x, "device") else None
             n_c = chips(dev_x) if dev_x is not None else 2
-            y_ag = ttnn.all_gather(
+            y_ag = ops.all_gather(
                 y,
                 dim=len(y.shape) - 1,
                 memory_config=mc or ttnn.DRAM_MEMORY_CONFIG,
@@ -2026,7 +2026,7 @@ class NemotronH(Qwen3):
             for idx_k, layer in enumerate(layers_l):
                 y_part = layer.mixer(h, cur, reduce=False, dense_out=use_dccl)
                 ttnn.deallocate(h)
-                y_all = ttnn.all_gather(y_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
+                y_all = ops.all_gather(y_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
                 ttnn.deallocate(y_part)
                 next_w = layers_l[idx_k + 1].norm if idx_k + 1 < len(layers_l) else self.final_norm
                 x_new, h = _frn.reduce2_add_rmsnorm(
@@ -2211,7 +2211,7 @@ class NemotronH(Qwen3):
                         memory_config=ttnn.DRAM_MEMORY_CONFIG,
                     )
                     ccl_kw = ops._ccl_kwargs(ttnn)
-                    pick_all = ttnn.all_gather(
+                    pick_all = ops.all_gather(
                         top, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ccl_kw
                     )
                     tok_ring.merge_advance(
@@ -2229,7 +2229,7 @@ class NemotronH(Qwen3):
                     out = int(ttnn.to_torch(s0).reshape(32, 32)[0, 0].item()) & 0xFFFFFFFF
                     with self._capture_decode() as tid:
                         local_top = self._decode_step(*self._trace_in)
-                        pick_all_t = ttnn.all_gather(
+                        pick_all_t = ops.all_gather(
                             local_top, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ccl_kw
                         )
                         tok_ring.merge_advance(

@@ -1895,7 +1895,7 @@ class Qwen4SparseMLP:
                 )
                 ttnn.deallocate(h)
                 if is_tp:
-                    y_all = ttnn.all_gather(
+                    y_all = ops.all_gather(
                         out, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
                     )
                     ttnn.deallocate(out)
@@ -1924,7 +1924,7 @@ class Qwen4SparseMLP:
             )
             ttnn.deallocate(h)
             if use_dccl:
-                y_all = ttnn.all_gather(
+                y_all = ops.all_gather(
                     out, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
                 )
                 ttnn.deallocate(out)
@@ -1990,9 +1990,7 @@ class Qwen4SparseMLP:
                     )
                     ttnn.deallocate(sh_h)
                     ttnn.deallocate(routed_p)
-                    y_all = ttnn.all_gather(
-                        y_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn)
-                    )
+                    y_all = ops.all_gather(y_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
                     ttnn.deallocate(y_part)
                     return y_all, tp_m
                 frn = kernels.fast_rmsnorm_mod()
@@ -2012,9 +2010,7 @@ class Qwen4SparseMLP:
                 ttnn.deallocate(sh_h)
                 ttnn.deallocate(routed_p)
                 if use_dccl:
-                    y_all = ttnn.all_gather(
-                        y_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn)
-                    )
+                    y_all = ops.all_gather(y_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
                     ttnn.deallocate(y_part)
                     out = frn.reduce2_unpack(y_all, kt=down_dec.n // TILE, memory_config=l1)
                     ttnn.deallocate(y_all)

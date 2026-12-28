@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import torch
 
 from . import kernels, weights
+from .ccl import all_gather
 from .device import decode_collective, decode_planned, program_l1, worker_grid
 
 TILE = 32
@@ -809,7 +810,7 @@ def all_reduce_fast(y_local, *, residual=None, residual2=None, mc=None):
         and int(y_local.shape[-1]) % TILE == 0
     )
     if is_1row:
-        y_all = ttnn.all_gather(
+        y_all = all_gather(
             y_local,
             dim=len(y_local.shape) - 1,
             memory_config=ttnn.L1_MEMORY_CONFIG,
@@ -896,7 +897,7 @@ def reduce_add_rmsnorm_fast(y_local, x_res, w_norm, eps: float, *, mc=None):
             if x_res.memory_config().buffer_type == ttnn.BufferType.L1
             else ttnn.to_memory_config(x_res, l1)
         )
-        y_all = ttnn.all_gather(
+        y_all = all_gather(
             y_local,
             dim=len(y_local.shape) - 1,
             memory_config=l1,
@@ -949,9 +950,7 @@ def linear(
                 frn = kernels.fast_rmsnorm_mod()
                 if frn is not None and hasattr(frn, "reduce2_unpack"):
                     y_local = w(x, fidelity, loc_mc, dense_out=True)
-                    y_all = ttnn.all_gather(
-                        y_local, dim=3, memory_config=loc_mc, **_ccl_kwargs(ttnn)
-                    )
+                    y_all = all_gather(y_local, dim=3, memory_config=loc_mc, **_ccl_kwargs(ttnn))
                     ttnn.deallocate(y_local)
                     y = frn.reduce2_unpack(y_all, kt=w.n // TILE, memory_config=out_mc)
                     ttnn.deallocate(y_all)
@@ -964,7 +963,7 @@ def linear(
             dev_x = x.device() if hasattr(x, "device") else None
             n_chips = chips(dev_x) if dev_x is not None else 2
             ccl_kw = _ccl_kwargs(ttnn, op="all_gather", n_chips=n_chips, device=dev_x)
-            y = ttnn.all_gather(y_local, dim=len(y_local.shape) - 1, memory_config=out_mc, **ccl_kw)
+            y = all_gather(y_local, dim=len(y_local.shape) - 1, memory_config=out_mc, **ccl_kw)
             ttnn.deallocate(y_local)
             if residual is not None:
                 z = ttnn.add(residual, y, memory_config=out_mc)
@@ -1010,7 +1009,7 @@ def linear(
     )
     if split:
         dev_y = y.device() if hasattr(y, "device") else None
-        y = ttnn.all_gather(
+        y = all_gather(
             y,
             dim=3,
             memory_config=mc or ttnn.DRAM_MEMORY_CONFIG,
@@ -1283,7 +1282,7 @@ class SwiGLU:
                         x, self._fidelity(self.fmts[0]), self._glu_act, out_mc
                     )
                     dev_a = a_local.device() if hasattr(a_local, "device") else None
-                    a = ttnn.all_gather(
+                    a = all_gather(
                         a_local,
                         dim=3,
                         memory_config=out_mc,

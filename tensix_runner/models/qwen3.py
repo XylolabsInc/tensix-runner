@@ -646,7 +646,7 @@ class Qwen3Layer:
                     o, self.wo, ops.fidelity_for(self.o_fmt), l1, reduce=False, dense_out=True
                 )
                 ttnn.deallocate(o)
-                y_all = ttnn.all_gather(y_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
+                y_all = ops.all_gather(y_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
                 ttnn.deallocate(y_part)
                 s, h = _frn.reduce2_add_rmsnorm(
                     y_all,
@@ -662,7 +662,7 @@ class Qwen3Layer:
                 ttnn.deallocate(x)
                 m_part = self.mlp(h, mc=l1, reduce=False, dense_out=True)
                 ttnn.deallocate(h)
-                m_all = ttnn.all_gather(m_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
+                m_all = ops.all_gather(m_part, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
                 ttnn.deallocate(m_part)
                 x_new, h_next = _frn.reduce2_add_rmsnorm(
                     m_all,
@@ -1791,7 +1791,7 @@ class Qwen3:
                     ccl_kw = ops._ccl_kwargs(
                         ttnn, op="all_gather", n_chips=n_ch, device=self.device
                     )
-                    pick_all = ttnn.all_gather(
+                    pick_all = ops.all_gather(
                         top, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ccl_kw
                     )
                     tok_ring.merge_advance(
@@ -1809,7 +1809,7 @@ class Qwen3:
                     out = int(ttnn.to_torch(s0).reshape(32, 32)[0, 0].item()) & 0xFFFFFFFF
                     with tp4_dense.capture_trace(ttnn, self, dense=tp4_dense.admitted(self)) as tid:
                         local_top = self._decode_step(*self._trace_in)
-                        pick_all_t = ttnn.all_gather(
+                        pick_all_t = ops.all_gather(
                             local_top, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, **ccl_kw
                         )
                         tok_ring.merge_advance(

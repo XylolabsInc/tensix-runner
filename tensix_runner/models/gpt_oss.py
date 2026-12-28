@@ -759,7 +759,7 @@ class GptOssLayer:
                 from dense_reader import fast_rmsnorm as _frn
 
                 r2n_c = int(os.environ.get("TENSIX_R2N_CORES", "0") or 0) or None
-                y_all = ttnn.all_gather(y_part, dim=3, memory_config=mc, **ops._ccl_kwargs(ttnn))
+                y_all = ops.all_gather(y_part, dim=3, memory_config=mc, **ops._ccl_kwargs(ttnn))
                 ttnn.deallocate(y_part)
                 residual, h = _frn.reduce2_add_rmsnorm(
                     y_all,

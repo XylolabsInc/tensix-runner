@@ -556,7 +556,7 @@ class Glm53StageHost:
         )
         e4 = ttnn.reshape(e, (1, 1, e.shape[-2], e.shape[-1]))
         if self.chips > 1:
-            ef = ttnn.all_gather(e4, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ef = ops.all_gather(e4, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(e4)
             e4 = ef
         e1 = ops.rows(e4, 1)
@@ -637,7 +637,7 @@ class Glm53StageHost:
             ttnn.deallocate(tok_t)
             e4 = ttnn.reshape(e, (1, 1, e.shape[-2], e.shape[-1]))
             if self.chips > 1:
-                ef = ttnn.all_gather(e4, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                ef = ops.all_gather(e4, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
                 ttnn.deallocate(e4)
                 e4 = ef
             e_pad = ops.rows(e4, t_pad)

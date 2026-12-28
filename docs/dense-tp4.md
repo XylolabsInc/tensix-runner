@@ -26,8 +26,7 @@ loaded. On four chips, Qwen3.5-type and Muse-Glimmer models also print `DECODE_P
 `ADMISSION_S` and the reason, including for an export that is not on the list. A preparation or capacity rejection uses stock decode.
 
 The fused path is on by default. `TENSIX_TP4_DENSE_CCL=0` before load turns it off. The selection is fixed at load.
-Tokens can differ between the two paths. With the stock path, Muse-Glimmer-1.5-30B can give different tokens when
-the same prompt is repeated.
+Tokens can differ between the two paths.
 
 `chat` and `serve` choose the same default trace space. `serve` loads the export and accepts
 [framed worker requests](worker-protocol.md) on stdin and stdout.

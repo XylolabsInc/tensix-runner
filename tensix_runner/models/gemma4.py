@@ -798,7 +798,7 @@ class Gemma4Layer:
                     dense_out=True,
                 )
                 ttnn.deallocate(o)
-                y_all = ttnn.all_gather(
+                y_all = ops.all_gather(
                     y_part, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
                 )
                 ttnn.deallocate(y_part)
@@ -901,7 +901,7 @@ class Gemma4Layer:
                 if use_ff_dccl:
                     m_part = self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG, reduce=False, dense_out=True)
                     ttnn.deallocate(h)
-                    m_all = ttnn.all_gather(
+                    m_all = ops.all_gather(
                         m_part, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
                     )
                     ttnn.deallocate(m_part)
@@ -916,7 +916,7 @@ class Gemma4Layer:
                     r_part = self.experts(s, z, router_x=rx, reduce=False, dense_out=True)
                     ttnn.deallocate(z)
                     ttnn.deallocate(rx)
-                    r_all = ttnn.all_gather(
+                    r_all = ops.all_gather(
                         r_part, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
                     )
                     ttnn.deallocate(r_part)
@@ -1029,7 +1029,7 @@ class Gemma4Layer:
                 ):
                     m_part = self.mlp(h, mc=ttnn.L1_MEMORY_CONFIG, reduce=False, dense_out=True)
                     ttnn.deallocate(h)
-                    m_all = ttnn.all_gather(
+                    m_all = ops.all_gather(
                         m_part, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG, **ops._ccl_kwargs(ttnn)
                     )
                     ttnn.deallocate(m_part)
@@ -1432,7 +1432,7 @@ class Gemma4(Qwen3):
             blocks = [part for _, part in table_logits(h, table)]
             y = blocks[0] if len(blocks) == 1 else ttnn.concat(blocks, dim=-1)
             if not self.compact and getattr(self.khead, "n_chips", 1) > 1:
-                y_g = ttnn.all_gather(y, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                y_g = ops.all_gather(y, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
                 ttnn.deallocate(y)
                 y = y_g
             if y.shape[-1] != self.cfg.vocab:
