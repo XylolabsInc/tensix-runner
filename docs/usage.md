@@ -199,7 +199,7 @@ Traced decode is on by default where supported (`--no-trace` turns it off; `--tr
 | `act EXPORT OBSERVATION OUTPUT` | `--eid 0`, `--profile safe\|lofi\|turbo` (default `safe`), `--trace`/`--no-trace` (traced by default on N1.7; eager on Eagle), `--trace-mb 64`, `--device-id 0` |
 | `forecast EXPORT --input FILE.csv --horizon H` | `--trace`/`--no-trace` (eager by default; `--trace` fails), `--device-id 0` (CSV with `value` and optional `series_id`) |
 | `embed EXPORT TEXT...` | `--device-id 0`, `--max-seq 4096`, `--dimensions N`, `--truncate` |
-| `transcribe EXPORT FILE.wav` | `--language CODE` (Whisper), `--trace`/`--no-trace` (traced by default on 1-chip Whisper; eager on Parakeet TDT and Granite Speech), `--trace-mb 64`, `--device-id 0`; Granite Speech adds `--prompt`, `--max-new 200`, `--do-sample`, `--temperature`, `--top-k`, `--seed` |
+| `transcribe EXPORT FILE.wav` | `--language CODE` (Whisper, Cohere Transcribe 2.0), `--trace`/`--no-trace` (traced by default on 1-chip Whisper; eager on Parakeet TDT, Granite Speech and Cohere Transcribe 2.0), `--trace-mb 64`, `--device-id 0`; Granite Speech adds `--prompt`, `--max-new 200`, `--do-sample`, `--temperature`, `--top-k`, `--seed` |
 | `speak EXPORT TEXT --out FILE.wav` | `--speaker NAME` (default `Ryan`), `--language NAME`, `--instruct TEXT`, `--ref-audio FILE.wav` with `--ref-text TEXT`, `--greedy` or `--seed N`, `--trace`/`--no-trace` (traced by default on 1 chip), `--trace-mb 64`, `--device-id 0` |
 | `minimax-h3-image EXPORT` | `--taps FILE` or `--prompt TEXT --text-encoder DIR`, `--vae DIR`, `--out FILE.png`, `--out-latent FILE.safetensors`, `--width 1024`, `--height 1024`, `--steps 6`, `--seed 42`, `--backend device\|torch`, `--dry-run`, `--budget`, `--device-id 0` |
 

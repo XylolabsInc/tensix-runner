@@ -4,6 +4,7 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -170,6 +171,34 @@ def test_cohere_v2_timestamps_prompt_and_single_bucket_lifecycle():
     assert calls == ["ran"]
     sbt.release()
     assert freed == ["buf_a", "buf_b"]
+
+
+def test_cohere_v2_transcribe_splits_at_the_quietest_place(tmp_path):
+    rate = 16000
+    audio = np.ones((70 * rate, 2), np.float32) * 0.5
+    audio[27 * rate : 27 * rate + 1600] = 0.0
+    parts = ct2.split_audio(audio.mean(-1))
+    assert len(parts[0]) == 27 * rate + 800
+    assert sum(map(len, parts)) == 70 * rate and max(map(len, parts)) <= 30 * rate
+    assert ct2.split_audio(np.zeros(100, np.float32)) == []
+
+    seen, shown = [], []
+    vocab = {"\u2581": 13764, "<|startofcontext|>": 7, "<|startoftranscript|>": 4}
+    vocab |= {"<|pnc|>": 5, "<|verbatim|>": 221, "<|unklang|>": 21, "<|ko|>": 110}
+    tok = SimpleNamespace(
+        get_vocab=lambda: vocab, decode=lambda ids, skip_special_tokens: f" part\n{ids[0]} "
+    )
+
+    class Model:
+        def transcribe_ids(self, part, prompt, *, check_canceled=None):
+            seen.append((len(part), prompt[-1]))
+            return [len(seen)]
+
+    args = ("x.wav", "ko", lambda: (Model(), tok), shown.append)
+    assert ct2.transcribe(*args, read_audio=lambda path: (audio, rate)) == 70
+    assert shown == ["part 1", "part 2", "part 3"] and {p for _, p in seen} == {110}
+    with pytest.raises(ValueError, match="--language"):
+        ct2.transcribe("x.wav", "xx", None, None)
 
 
 def test_gr00t_eagle_specs_and_head_padding():

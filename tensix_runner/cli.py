@@ -1596,11 +1596,54 @@ def _granite_transcribe(a):
             ex.close()
 
 
+def _cohere_transcribe(a):
+    from types import SimpleNamespace
+
+    from .device import open_device
+    from .generate import tokenizer
+    from .models.cohere_transcribe_v2 import CohereTranscribeV2, transcribe
+
+    if (
+        a.do_sample
+        or a.num_beams != 1
+        or a.task != "transcribe"
+        or a.timestamps
+        or a.previous
+        or a.prompt_ids is not None
+        or a.spec
+        or a.prompt is not None
+        or (a.temperature, a.top_k, a.seed) != (None, None, None)
+    ):
+        raise NotImplementedError("Cohere Transcribe 2.0 takes --language and --device-id only")
+    if a.trace is True:
+        raise NotImplementedError("cohere_asr_v2: trace")
+    a.trace = _resolve_trace(a, reason="cohere_asr_v2: trace")
+    root = Path(a.export).expanduser()
+    dev = None
+
+    def load_model():
+        nonlocal dev
+        tok = tokenizer(SimpleNamespace(root=root))
+        dev = open_device(a.device_id, **_mesh(a))
+        return CohereTranscribeV2(root, dev), tok
+
+    try:
+        transcribe(a.wav, a.language, load_model, lambda text: print(text, flush=True))
+    finally:
+        if dev is not None:
+            import ttnn
+
+            ttnn.close_device(dev)
+
+
 def cmd_transcribe(a):
     from .export import checkpoint_model_type
 
-    if checkpoint_model_type(a.export) == "granite_speech":
+    family = checkpoint_model_type(a.export)
+    if family == "granite_speech":
         return _granite_transcribe(a)
+    if family == "cohere_asr_v2":
+        return _cohere_transcribe(a)
     if a.prompt is not None or (a.temperature, a.top_k, a.seed) != (None, None, None):
         raise NotImplementedError("--prompt and sampling options require Granite Speech")
     from .device import open_device

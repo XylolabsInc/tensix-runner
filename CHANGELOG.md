@@ -34,6 +34,8 @@
 
 ### Added
 
+- `transcribe` runs Cohere Transcribe 2.0 Nano, with the language detected or set with `--language`. Recordings over
+  30 seconds are cut at quiet places.
 - Qwen3 exports with YaRN position encoding (kanana-2-3b-instruct).
 - Pebble-10M, Pebble-10M-Chat, Pebble-25M, and Pebble-25M-Chat load their BFP4 and BFP8 exports on
   the stock TT-NN path. The runner keeps Mamba2 state and causal attention history on device.

@@ -35,6 +35,10 @@ LOG_GUARD = 2.0**-24
 TMAX = 512
 EOS = 3
 TILE = 32
+MAX_SAMPLES = 30 * 16000
+SEARCH = 5 * 16000
+QUIET = 1600
+LANGUAGES = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"]
 DEFAULT_BUCKETS = (32, 64, 96, 128, 160, 192, 224, 256, 384)
 
 
@@ -263,6 +267,42 @@ def build_prompt_ids(vocab_map, *, language="auto", mode="verbatim"):
         if tok in vocab_map:
             ids.append(int(vocab_map[tok]))
     return ids
+
+
+def split_audio(samples):
+    """Cut 16 kHz mono samples into parts of at most 30 s, at the quietest 0.1 s of the last 5 s."""
+    parts = []
+    while len(samples) > MAX_SAMPLES:
+        tail = samples[MAX_SAMPLES - SEARCH : MAX_SAMPLES].reshape(-1, QUIET)
+        cut = MAX_SAMPLES - SEARCH + int((tail**2).mean(-1).argmin()) * QUIET + QUIET // 2
+        parts.append(samples[:cut])
+        samples = samples[cut:]
+    if len(samples) >= WIN:
+        parts.append(samples)
+    return parts
+
+
+def transcribe(path, language, load_model, on_segment, *, read_audio=None, check_canceled=None):
+    """Emit the text of each part of the WAV in order; return the input duration in seconds."""
+    from ..whisper_audio import read_wav, resample
+
+    if language is not None and language not in LANGUAGES:
+        raise ValueError(f"--language must be one of {', '.join(LANGUAGES)}, got {language!r}")
+    samples, rate = (read_wav if read_audio is None else read_audio)(path)
+    audio_seconds = len(samples) / rate
+    if check_canceled is not None:
+        check_canceled()
+    parts = split_audio(resample(samples, rate, check_canceled=check_canceled).mean(-1))
+    if not parts:
+        return audio_seconds
+    model, tok = load_model()
+    prompt = build_prompt_ids(tok.get_vocab(), language=language)
+    for part in parts:
+        ids = model.transcribe_ids(part, prompt, check_canceled=check_canceled)
+        text = " ".join(tok.decode(ids, skip_special_tokens=True).splitlines()).strip()
+        if text:
+            on_segment(text)
+    return audio_seconds
 
 
 @contextmanager
@@ -808,6 +848,29 @@ class CohereTranscribeV2:
             "kc": [self._up(z) for _ in range(self.ndl)],
             "vc": [self._up(z) for _ in range(self.ndl)],
         }
+
+    def transcribe_ids(self, waveform, prompt, *, check_canceled=None):
+        """Greedy token IDs of at most 30 s of 16 kHz mono audio, without the end token."""
+        ttnn = self.ttnn
+        lp = bucket_of(len(waveform))
+        n_t = self._as_sample_count(len(waveform))
+        feat = self.frontend(rows_of(waveform, lp), n_t, lp)
+        enc, cmask = self.encode_features(self.subsample(feat, n_t, lp), n_t, lp)
+        st = self.init_decode_state(enc, cmask, lp)
+        for pos, token in enumerate(prompt):
+            logits = self.decode_step_logits(token, pos, st)
+        out = []
+        for pos in range(len(prompt), TMAX + 1):
+            if check_canceled is not None:
+                check_canceled()
+            top = ttnn.argmax(ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT), dim=-1)
+            token = int(ttnn.to_torch(top).reshape(-1)[0])
+            if token == EOS:
+                break
+            out.append(token)
+            if pos < TMAX:
+                logits = self.decode_step_logits(token, pos, st)
+        return out
 
 
 class SingleBucketTrace:
