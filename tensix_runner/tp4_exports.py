@@ -115,15 +115,16 @@ BFP4_EXPORTS = {
         ),
     ),
     "muse_glimmer": PackedExport(
-        "Xylolabs/Muse-Glimmer-30B-Tenstorrent-Tensix",
-        "6f181d1336fa26982e85e24c5835853b9c628f61",
+        "Xylolabs/Muse-Glimmer-1.5-30B-Tenstorrent-Tensix",
+        "789ccb11982919141f1aaadafe029e3678861544",
         (
-            "190826dc834c13c86b8dc68e775a888a852d7c34",
-            "d827218872430be139789acddba202f63652fb7d",
-            "1586ee35972bcb230aff3e1f04744806ad32b681",
-            "21b93e11a348bcb846150f2da003d2f1899d0157",
+            "1115488af63bc63522559286f82e36655ed01cbb",
+            "264f1c37de8117fcf2a96721df92f6ccb21984a0",
+            "6a6f4e61e6f59df562ccb72949e923c95c52cc58",
+            "400fa07dc59a0047aad49dd3724e2a2371f1f9de",
         ),
         (
+            2689663128,
             2689676520,
             272258568,
             272258568,
@@ -177,7 +178,7 @@ BFP4_EXPORTS = {
             272258584,
             272258584,
             272258584,
-            6533450824,
+            3843787344,
         ),
     ),
 }

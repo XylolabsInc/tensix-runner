@@ -4,12 +4,14 @@
 
 import hashlib
 import json
+import re
 import struct
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
+from pathlib import Path
 from textwrap import dedent
 from threading import Event
 from types import ModuleType, SimpleNamespace
@@ -122,6 +124,20 @@ def test_export_identity_checks_all_metadata_and_shards(tmp_path):
     (tmp_path / "config.json").write_bytes(b"config.json")
     (tmp_path / "model-00002-of-00002.safetensors").write_bytes(b"0" * 14)
     assert not spec.matches(ex)
+
+
+@pytest.mark.parametrize("exports, bits", [(tp4_exports.BFP4_EXPORTS, 4), (BFP8_EXPORTS, 8)])
+def test_listed_exports_are_the_documented_ones(exports, bits):
+    text = " ".join((Path(__file__).parents[1] / "docs" / "dense-tp4.md").read_text().split())
+    sentence = text[text.index("`bfp4-packed` exports") : text.index("Use TT-NN 0.83.0")]
+    part = sentence.split("the `bfp8-packed` export")[0 if bits == 4 else 1]
+    names = {
+        e.repo.removeprefix("Xylolabs/").removesuffix("-Tenstorrent-Tensix")
+        for e in exports.values()
+    }
+    assert names == set(re.findall(r"(?:Qwen|Muse-Glimmer)[\w.-]*\w", part))
+    for e in exports.values():
+        assert len(e.revision) == 40 and all(len(b) == 40 for b in e.blob_ids)
 
 
 def admitted_model(monkeypatch, kind="qwen3_5", ranks=4):
