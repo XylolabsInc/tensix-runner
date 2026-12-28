@@ -89,7 +89,7 @@ def test_checks_every_ring_edge_and_the_fabric():
     assert not tp4_dense._route(ttnn, model, plan)
 
 
-def test_per_rank_l1_and_locked_step_budget():
+def test_per_rank_l1_and_locked_step_budget(monkeypatch):
     mesh = RankMesh()
     l1 = device.ProgramL1(1024, 1024, 970, 32, (11, 10), "blackhole")
     ttnn = mock_route()
@@ -104,6 +104,14 @@ def test_per_rank_l1_and_locked_step_budget():
         raise RuntimeError("requires AllocatorMode::HYBRID")
 
     ttnn.device.experimental_get_l1_occupied_ranges = no_rank_ranges
+    assert tp4_dense.rank_free_l1(ttnn, mesh, l1) == (512,) * 4
+
+    def not_asked(*_):
+        raise AssertionError("asked for ranges of a lockstep mesh")
+
+    ttnn.device.experimental_get_l1_occupied_ranges = not_asked
+    mesh.id = lambda: 7
+    monkeypatch.setattr(tp4_dense, "LOCKSTEP_MESHES", {7})
     assert tp4_dense.rank_free_l1(ttnn, mesh, l1) == (512,) * 4
 
 

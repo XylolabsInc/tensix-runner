@@ -76,11 +76,14 @@ def open_device(device_id=0, l1_small_size=24576, trace_region_size=0, chips=1):
             ttnn.set_fabric_config(f_cfg, router_config=rcfg)
         else:
             ttnn.set_fabric_config(f_cfg)
-        return ttnn.open_mesh_device(
+        mesh = ttnn.open_mesh_device(
             ttnn.MeshShape(1, chips),
             l1_small_size=l1_small_size,
             trace_region_size=trace_region_size,
         )
+        if hasattr(mesh, "id"):
+            tp4_dense.LOCKSTEP_MESHES.add(mesh.id())
+        return mesh
     return ttnn.open_device(
         device_id=device_id, l1_small_size=l1_small_size, trace_region_size=trace_region_size
     )

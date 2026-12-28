@@ -76,16 +76,24 @@ def _route(ttnn, model, plan):
     )
 
 
+# Ids of the meshes device.open_device opened: one lockstep allocator, so no L1 ranges per chip to ask for.
+LOCKSTEP_MESHES = set()
+
+
 def rank_free_l1(ttnn, mesh, l1):
     """Free bytes at the aligned program base of the least-free core on each rank."""
     base = ttnn.get_allocator_base_address(mesh, ttnn.BufferType.L1)
     base = -(-base // l1.alignment) * l1.alignment
     probe = ttnn.device.experimental_get_l1_occupied_ranges
-    try:
-        core_ranges = [probe(mesh, ttnn.MeshCoordinate(0, i)) for i in range(4)]
-    except RuntimeError as error:
-        if "AllocatorMode::HYBRID" not in str(error) or mesh.get_submeshes():
-            raise
+    core_ranges = None
+    # TT-NN prints a refused query as a critical error, so it isn't asked on the runner's own meshes.
+    if not hasattr(mesh, "id") or mesh.id() not in LOCKSTEP_MESHES or mesh.get_submeshes():
+        try:
+            core_ranges = [probe(mesh, ttnn.MeshCoordinate(0, i)) for i in range(4)]
+        except RuntimeError as error:
+            if "AllocatorMode::HYBRID" not in str(error) or mesh.get_submeshes():
+                raise
+    if core_ranges is None:
         # The legacy root mesh has one lockstep allocator and no rank-scoped allocations.
         # Its live buffers use the same address on each rank.
         frontier = mesh.lowest_occupied_compute_l1_address()

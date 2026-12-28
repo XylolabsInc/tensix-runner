@@ -131,6 +131,7 @@ class FirstRunNotice:
         self.delay = delay
         self.stream = stream
         self._announced = False
+        self._told = False
         self._lock = threading.Lock()
         self._timer = None
 
@@ -159,6 +160,13 @@ class FirstRunNotice:
     def stop(self):
         with self._lock:
             self._cancel_locked()
+
+    def compiled(self):
+        """True once after the line was printed: the times just measured contain the compiling."""
+        with self._lock:
+            new = self._announced and not self._told
+            self._told = self._announced
+            return new
 
     @contextmanager
     def watch(self):
@@ -1720,10 +1728,12 @@ def _open_model(a, ex=None):
         raise
 
 
-def _summary(out, t_pf, t_dec, n_prompt, trace=False):
+def _summary(out, t_pf, t_dec, n_prompt, trace=False, compiled=False):
     dec = max(len(out) - 1, 0)
     rate = f", decode {dec / t_dec:.2f} tok/s" if dec and t_dec > 0 else ""
     how = "traced decode" if trace else "eager, no trace"
+    if compiled:
+        how += "; times include compiling, the next run is faster"
     return f"[{n_prompt} prompt tokens in {t_pf:.2f} s, {len(out)} new{rate}; {how}]"
 
 
@@ -1881,12 +1891,13 @@ def cmd_run(a):
         finally:
             notice.stop()
         stream.finish()
+        summary = _summary(out, t_pf, t_dec, len(ids), a.trace, notice.compiled())
         cut = limit > 0 and len(out) == limit and out[-1] not in stop
         if cut:
             print("\n" + _limit_notice(limit, seq_limit, capped_by_context), flush=True)
-            print(_summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
+            print(summary, flush=True)
         else:
-            print("\n" + _summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
+            print("\n" + summary, flush=True)
     finally:
         _close_generation(ex, dev, model)
     return 0
@@ -1956,12 +1967,13 @@ def cmd_chat(a):
             finally:
                 notice.stop()
             s.finish()
+            summary = _summary(out, t_pf, t_dec, len(ids), a.trace, notice.compiled())
             cut = limit > 0 and len(out) == limit and out[-1] not in stop
             if cut:
                 print("\n" + _limit_notice(limit, seq_limit, capped_by_context), flush=True)
-                print(_summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
+                print(summary, flush=True)
             else:
-                print("\n" + _summary(out, t_pf, t_dec, len(ids), a.trace), flush=True)
+                print("\n" + summary, flush=True)
             if single_turn:
                 msgs.clear()
             elif getattr(ex, "model_type", None) == "gigachat4":
