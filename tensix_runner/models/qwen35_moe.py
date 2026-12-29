@@ -9,6 +9,7 @@ the top-k selection. Only the expert coefficients and shared sigmoid are rounded
 import os
 from math import ceil
 
+import numpy as np
 import torch
 
 from .. import kernels, ops, weights
@@ -242,6 +243,51 @@ def expert_matrices(ex, layer):
     gu = torch.cat((up.transpose(1, 2), gate.transpose(1, 2)), dim=2)
     down = ex.get(ex.name(layer, EXPERT_DOWN))
     return gu, down.transpose(1, 2).contiguous()
+
+
+def stored_expert_tiles(ex, layer, fmt, chips=1, shared=()):
+    """The layer's experts as the pack holds them, for moe8.pack_host_tiles: per chip the matrices
+    (gate, up, down), one uint8 tile array per expert, split along the inner width with zero tiles up to
+    the next multiple of `chips`. `shared` names the shared expert's gate, up and down tensors and appends
+    it as the last expert. None when a tensor is not stored as transposed tiles in fmt. The stored bytes
+    are checked against bf16_sha256 first."""
+    names = [ex.name(layer, EXPERT_GATE_UP), ex.name(layer, EXPERT_DOWN), *shared]
+    records = getattr(ex, "records", None)
+    if records is None or ex.unpacks_records:
+        return None
+    from ..packed_export import verify
+
+    for name in names:
+        rec = records.get(name)
+        if rec is None or rec["orientation"] != "transposed" or rec["format"] != fmt:
+            return None
+
+    def tiles(name):
+        src, rec = ex.packed_source(name)[:], records[name]
+        verify(name, src, rec)  # the bytes in memory, which go to the chip as they are
+        return src.numpy().reshape(-1, *rec["tiles"], TILE_BYTES[fmt])
+
+    gu, down, *rest = (tiles(name) for name in names)
+    width = gu.shape[2] // 2
+    gate, up, down = list(gu[:, :, :width]), list(gu[:, :, width:]), list(down)
+    for part, one in zip((gate, up, down), rest, strict=False):
+        part.append(one[0])
+    if any(a.shape[1] != width for a in (*gate, *up)) or any(a.shape[0] != width for a in down):
+        return None
+    local = ceil(width / chips)
+
+    def cut(a, axis, r):
+        a = a[r * local : (r + 1) * local] if axis == 0 else a[:, r * local : (r + 1) * local]
+        if a.shape[axis] == local:
+            return a
+        pad = [(0, 0)] * a.ndim
+        pad[axis] = (0, local - a.shape[axis])
+        return np.pad(a, pad)
+
+    return [
+        tuple([cut(a, axis, r) for a in part] for part, axis in ((gate, 1), (up, 1), (down, 0)))
+        for r in range(chips)
+    ]
 
 
 def router_matrix(ex, layer):
@@ -514,15 +560,43 @@ class SparseMLP:
 
         n_chips = chips(dev)
         self.mesh_tp = False
-        cached_dir = expert_cache_dir(ex, i)
-        cached = cached_pack(cached_dir, fmt)
+        fold = bool(can_fold and self.fused_router is not None)
         use_mesh_tp = (
             n_chips > 1
             and self.cfg.width % TILE == 0
             and hasattr(self.moe8, "pack_upload_mesh")
             and os.environ.get("TENSIX_MESH_MOE_TP", "1") != "0"
         )
-        if use_mesh_tp:
+        stored = None
+        if hasattr(self.moe8, "pack_host_tiles"):
+            stored = stored_expert_tiles(
+                ex,
+                i,
+                fmt,
+                n_chips if use_mesh_tp else 1,
+                [ex.name(i, p) for p in (gate, up, down)] if fold else (),
+            )
+        # Stored tiles need no packing, so nothing is read from or written to the cache then.
+        cached_dir = None if stored else expert_cache_dir(ex, i)
+        cached = cached_pack(cached_dir, fmt)
+        if stored:
+            cpb = min(3, tiles // banks)
+            if use_mesh_tp:
+                cpb = min(
+                    int(os.environ.get("TENSIX_MOE_PACK_CPB", "0") or 0) or max(1, cpb),
+                    max(1, tiles // banks),
+                )
+            hosts = [
+                self.moe8.pack_host_tiles(*part, banks, cores_per_bank=cpb, **pack_kw)
+                for part in stored
+            ]
+            self.shared_folded, self.mesh_tp = fold, use_mesh_tp
+            if use_mesh_tp:
+                self.pack = self.moe8.pack_upload_mesh(dev, hosts)
+            else:
+                self.pack = self.moe8.pack_upload(dev, hosts[0])
+            del stored, hosts
+        elif use_mesh_tp:
             import json as _json
 
             import numpy as _np

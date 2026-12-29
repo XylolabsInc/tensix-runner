@@ -9,6 +9,9 @@
 - Qwen4 MoE: the n-gram table is held in BFP4 where 256 MiB stay free in each memory bank, which keeps the values of a BFP4
   export, and in 2 bits otherwise: Qwen4-35B-A3B gets BFP4 on two chips and 2 bits on one. `TENSIX_PLE_BITS=2` or `4` sets
   it. BFP4 needs the next tensix-kernels release.
+- Qwen3.5 MoE and Qwen4 MoE: experts that `tensix_pack.json` lists in the format the kernels use are copied to the chips as
+  stored instead of being decoded and packed again, on one chip and on several. `TENSIX_MOE_CACHE_DIR` is not used for them.
+  This needs the next tensix-kernels release. The check of stored tiles against `bf16_sha256` runs in up to eight threads.
 
 ### Fixed
 

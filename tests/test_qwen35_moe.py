@@ -24,6 +24,7 @@ from tensix_runner.models.qwen35_moe import (
     pack_options,
     prompt_capacity,
     router_matrix,
+    stored_expert_tiles,
     validate_weights,
 )
 from tensix_runner.pcc import pcc
@@ -275,6 +276,48 @@ def test_pack_input(checkpoint):
     assert gu.is_contiguous() and down.is_contiguous()
     assert torch.equal(torch.cat((gate, up), dim=1), stored)
     assert torch.equal(down.transpose(1, 2), d)
+
+
+def test_stored_expert_tiles(tmp_path):
+    """Per chip the stored tiles hold the values expert_matrices gives, the shared expert last."""
+    from packed_twin import pack_twin
+
+    from tensix_runner.packed_export import _matrix
+
+    source = make_export(tmp_path / "bf16", nested=True)
+    pack_twin(source, tmp_path / "packed")
+    ex, plain = Export(tmp_path / "packed"), Export(source)
+    names = [ex.name(0, SHARED + p + "_proj") for p in ("gate", "up", "down")]
+    gu, down = expert_matrices(plain, 0)
+    s_gate, s_up, s_down = (plain.get(name).T for name in names)
+    up, gate = gu.chunk(2, dim=2)
+    want = [torch.cat((a, b[None])) for a, b in ((gate, s_gate), (up, s_up), (down, s_down))]
+
+    def values(parts):
+        out = []
+        for a in parts:
+            r, c = a.shape[:2]
+            out.append(
+                _matrix(torch.from_numpy(a.reshape(r * c, -1).copy()), "bfp4", (r * 32, c * 32))
+            )
+        return torch.stack(out)
+
+    for chips in (1, 2, 3):  # 64 inner values are two tiles: the third chip gets zeros
+        parts = stored_expert_tiles(ex, 0, "bfp4", chips, names)
+        assert len(parts) == chips
+        for k, axis in ((0, 2), (1, 2), (2, 1)):
+            full = torch.cat([values(part[k]) for part in parts], dim=axis)
+            n = want[k].shape[axis]
+            assert torch.equal(full.narrow(axis, 0, n), want[k])
+            assert not full.narrow(axis, n, full.shape[axis] - n).any()
+    assert len(stored_expert_tiles(ex, 0, "bfp4")[0][0]) == gu.shape[0]
+    assert stored_expert_tiles(ex, 0, "bfp8") is None
+    assert stored_expert_tiles(plain, 0, "bfp4") is None
+    name = ex.name(0, EXPERT_DOWN)
+    ex.records[name]["bf16_sha256"] = "0" * 64
+    ex._verified.clear()
+    with pytest.raises(ExportError, match="bf16_sha256"):
+        stored_expert_tiles(ex, 0, "bfp4")
 
 
 def check_native_grid(gu, down, fmt="bfp4"):

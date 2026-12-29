@@ -12,10 +12,13 @@ exists."""
 
 import hashlib
 import json
+import os
 import re
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import numpy as np
 import torch
 
 PACK = "tensix_pack.json"
@@ -270,12 +273,41 @@ def _matrices(name, src, rec, out=None):
         yield dest
 
 
+def _stored_matrices(src, rec):
+    """The bf16 bytes of each matrix of a transposed tensor in stored order, decoded in threads: a table
+    gives the bits of one bfp8 value, or of the two bfp4 values of a byte, from exponent and byte."""
+    fmt, (r, c) = rec["format"], rec["tiles"]
+    bits = _lut(fmt).view(torch.int16).numpy().view(np.uint16)
+    if fmt == "bfp4":
+        byte = np.arange(1 << 16)
+        low, high = (bits[(byte >> 8 << 4) | (byte >> s & 15)] for s in (0, 4))
+        bits = np.stack([low, high], axis=-1).view(np.uint32)[:, 0]
+    count = rec["stored_shape"][0] if len(rec["stored_shape"]) == 3 else 1
+
+    def one(tiles):
+        exponents = tiles[:, :, :64].reshape(r, c, 2, 2, FACE, 1).astype(np.uint16) << 8
+        codes = tiles[:, :, 64:].reshape(r, c, 2, 2, FACE, -1)
+        # [tile row, tile column, face row, face column, row, column] to stored [column, row]
+        values = bits[exponents | codes].view(np.uint16)
+        return np.ascontiguousarray(values.transpose(1, 3, 5, 0, 2, 4)).data.cast("B")
+
+    workers = min(8, os.cpu_count() or 1)
+    with ThreadPoolExecutor(workers) as pool:
+        for a in range(0, count, 2 * workers):
+            part = src[a : a + 2 * workers] if len(rec["stored_shape"]) == 3 else src[:]
+            yield from pool.map(one, part.numpy().reshape(-1, r, c, TILE_BYTES[fmt]))
+
+
 def verify(name, src, rec):
-    """Check a packed tensor against `bf16_sha256`, holding one decoded matrix at a time."""
+    """Check a packed tensor against `bf16_sha256`, holding a few decoded matrices at a time."""
     _check_source(name, src, rec)
     digest = hashlib.sha256()
-    for matrix in _matrices(name, src, rec):
-        digest.update(_bytes(matrix))
+    if rec["orientation"] == "transposed":
+        for matrix in _stored_matrices(src, rec):
+            digest.update(matrix)
+    else:
+        for matrix in _matrices(name, src, rec):
+            digest.update(_bytes(matrix))
     if digest.hexdigest() != rec["bf16_sha256"]:
         raise _error(f"{name}: decoded values differ from bf16_sha256")
 
