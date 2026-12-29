@@ -87,6 +87,29 @@ def _unique_records(pairs):
     return records
 
 
+def expert_cache_dir(ex, layer):
+    """The folder for one layer's packed experts under TENSIX_MOE_CACHE_DIR, or None when it is not set.
+
+    Models of one architecture share every shape, so each set of weights gets its own subfolder:
+    tensix_pack.json holds a SHA-256 of every tensor, and without it the shards' names, sizes, times and last 64 KiB count."""
+    base = os.environ.get("TENSIX_MOE_CACHE_DIR") or os.environ.get("TENSIX_MOE_CACHE")
+    if not base:
+        return None
+    root = Path(ex.root)
+    try:
+        identity = (root / "tensix_pack.json").read_bytes()
+    except FileNotFoundError:
+        shards = []
+        for name in sorted(set(ex.weight_map.values())):
+            with open(root / name, "rb") as f:
+                stat = os.fstat(f.fileno())
+                f.seek(max(0, stat.st_size - 65536))
+                tail = hashlib.sha256(f.read()).hexdigest()
+            shards.append((name, stat.st_size, stat.st_mtime_ns, tail))
+        identity = json.dumps([shards, ex.weight_map], sort_keys=True).encode()
+    return Path(base) / hashlib.sha256(identity).hexdigest()[:16] / f"layer_{layer:02d}"
+
+
 class Export:
     # Defaults for objects built without __init__ (tests) and for every non-speech export.
     speech = False

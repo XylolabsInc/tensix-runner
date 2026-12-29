@@ -6,13 +6,12 @@ normalization and the weighted sum stay on the device for both TT-NN and moe8.
 
 import math
 import os
-from pathlib import Path
 
 import torch
 
 from .. import kernels, ops, weights
 from ..device import decode_planned, worker_grid
-from ..export import ExportError
+from ..export import ExportError, expert_cache_dir
 from .glm47_export import GLU, TILE
 
 
@@ -183,8 +182,7 @@ def pack_experts(model, specs, layer=None, dtype=None):
     cpb = min(3, max(1, grid.x * grid.y // banks))
     dt = ttnn.bfloat8_b if dtype in ("bfp8", ttnn.bfloat8_b) else ttnn.bfloat4_b
     dt_name = "bfp8" if dt == ttnn.bfloat8_b else "bfp4"
-    base = os.environ.get("TENSIX_MOE_CACHE_DIR") or os.environ.get("TENSIX_MOE_CACHE")
-    cdir = Path(base) / f"layer_{layer:02d}" if (base and layer is not None) else None
+    cdir = expert_cache_dir(model.export, layer) if layer is not None else None
     if (
         n_chips > 1
         and model.cfg.expert % TILE == 0

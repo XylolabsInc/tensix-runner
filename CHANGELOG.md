@@ -14,6 +14,9 @@
 
 - gpt-oss: `run` and `chat` print the model's thinking between `<think>` and `</think>` and then the answer. Until now the
   names of the sections, `analysis` and `assistantfinal`, stood in the text.
+- `TENSIX_MOE_CACHE_DIR`: each set of weights now has its own subfolder. Until now two models with equal expert shapes, such as
+  a model and its fine-tune, used the same files, and the second one could load the experts of the first. Packs stored by
+  earlier versions are not read; delete their `layer_NN` folders.
 
 ## 0.4.1 (2026-12-29)
 

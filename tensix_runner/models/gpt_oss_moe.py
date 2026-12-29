@@ -5,12 +5,11 @@ the export through the stock matmuls or the optional banked BFP4 kernel pack."""
 
 import math
 import os
-from pathlib import Path
 
 import torch
 
 from .. import kernels, ops, weights
-from ..export import EXPERT_DOWN, EXPERT_GU, ExportError
+from ..export import EXPERT_DOWN, EXPERT_GU, ExportError, expert_cache_dir
 
 TILE = 32
 PICKS = 4
@@ -110,13 +109,6 @@ def _verify_kernel_pack(pack, gate_up, down, gu_bias, layer):
                 raise ExportError(f"layer {layer} expert {e} {name}: inexact banked pack")
 
 
-def _cache_dir(layer):
-    base = os.environ.get("TENSIX_MOE_CACHE_DIR") or os.environ.get("TENSIX_MOE_CACHE")
-    if not base:
-        return None
-    return Path(base) / f"layer_{layer:02d}"
-
-
 def _load_tp_host(cdir):
     import json
 
@@ -161,7 +153,7 @@ def kernel_pack_mesh(ex, layer, c, device, n_chips):
     )
     i_loc = math.ceil(c.intermediate / (n_chips * TILE)) * TILE
     down_name = ex.name(layer, EXPERT_DOWN)
-    cdir = _cache_dir(layer)
+    cdir = expert_cache_dir(ex, layer)
     shard_dirs = None
     if cdir is not None:
         # A layer number and a dtype do not identify an export or a bank layout.
@@ -234,7 +226,7 @@ def kernel_pack(ex, layer, c, device):
     dtype = ttnn.bfloat8_b if fmt == "bfp8" else ttnn.bfloat4_b
     b = ex.get(name + "_bias")
     gu_bias = torch.cat((b[:, 1::2], b[:, ::2]), dim=-1)
-    cdir = _cache_dir(layer)
+    cdir = expert_cache_dir(ex, layer)
     cache_ok = cdir is not None
     if cdir is not None and (cdir / "meta.json").is_file():
         from moe import moe8

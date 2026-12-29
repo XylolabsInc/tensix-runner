@@ -17,12 +17,12 @@ against free and contiguous DRAM per bank. A 12 GiB chip can load a subset of ei
 import logging
 import os
 from contextlib import contextmanager
-from pathlib import Path
 
 import torch
 
 from .. import kernels, ops, weights
 from ..device import chips, info
+from ..export import expert_cache_dir
 from ..kv import PagedKV
 from .nemotron_h_export import ATTENTION, MAMBA, MLP, MOE, TILE, expert_proj
 from .nemotron_h_prefill import PrefillCapacityError, PromptPrefill, load_kernels, supported_export
@@ -962,8 +962,7 @@ class MoE:
                 self.mesh_tp = tp > 1
                 self.sh_up_fmt = w.ex.formats.get((w.i, "mixer.shared_experts.up_proj"), "bfp4")
                 self.sh_dn_fmt = w.ex.formats.get((w.i, "mixer.shared_experts.down_proj"), "bfp4")
-                base = os.environ.get("TENSIX_MOE_CACHE_DIR") or os.environ.get("TENSIX_MOE_CACHE")
-                cdir = Path(base) / f"layer_{w.i:02d}" if base else None
+                cdir = expert_cache_dir(w.ex, w.i)
                 from ..device import chips
 
                 exp_dt = ttnn.bfloat8_b if exp_up_fmt == "bfp8" else ttnn.bfloat4_b

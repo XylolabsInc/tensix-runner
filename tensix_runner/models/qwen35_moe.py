@@ -8,12 +8,11 @@ the top-k selection. Only the expert coefficients and shared sigmoid are rounded
 
 import os
 from math import ceil
-from pathlib import Path
 
 import torch
 
 from .. import kernels, ops, weights
-from ..export import EXPERT_DOWN, EXPERT_GATE_UP, ExportError
+from ..export import EXPERT_DOWN, EXPERT_GATE_UP, ExportError, expert_cache_dir
 
 TILE = ops.TILE
 TILE_BYTES = {"bf16": 2048, "bfp8": 1088, "bfp4": 576}
@@ -515,10 +514,7 @@ class SparseMLP:
 
         n_chips = chips(dev)
         self.mesh_tp = False
-        moe_cache_root = os.environ.get("TENSIX_MOE_CACHE") or os.environ.get(
-            "TENSIX_MOE_CACHE_DIR"
-        )
-        cached_dir = Path(moe_cache_root) / f"layer_{i:02d}" if moe_cache_root else None
+        cached_dir = expert_cache_dir(ex, i)
         cached = cached_pack(cached_dir, fmt)
         use_mesh_tp = (
             n_chips > 1

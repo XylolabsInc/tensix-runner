@@ -3,6 +3,7 @@
 """Sharded GPT-OSS exports on both exponent axes, YaRN, expert routing and Harmony turns."""
 
 import json
+import os
 import sys
 from datetime import datetime
 from types import SimpleNamespace
@@ -972,6 +973,27 @@ def test_tp_expert_pack_reads_rank_slices_and_rejects_stale_cache(
     source.write_bytes(b"new weights")
     run()
     assert len(packed) == 4 * chips
+
+
+def test_expert_cache_folder_names_the_weights(tmp_path, monkeypatch):
+    from tensix_runner.export import expert_cache_dir
+
+    monkeypatch.setenv("TENSIX_MOE_CACHE_DIR", str(tmp_path / "cache"))
+    exports = []
+    for name in ("base", "tuned"):
+        root = tmp_path / name
+        root.mkdir()
+        (root / "model.safetensors").write_bytes(name.encode().ljust(64))
+        os.utime(root / "model.safetensors", ns=(0, 0))
+        exports.append(SimpleNamespace(root=root, weight_map={"w": "model.safetensors"}))
+    base, tuned = (expert_cache_dir(ex, 3) for ex in exports)
+    assert base != tuned and base.name == "layer_03" and base == expert_cache_dir(exports[0], 3)
+    for ex, digest in zip(exports, ("a", "b"), strict=True):
+        (ex.root / "tensix_pack.json").write_text(digest * 64)
+        os.utime(ex.root / "tensix_pack.json", ns=(0, 0))
+    assert expert_cache_dir(exports[0], 3) != expert_cache_dir(exports[1], 3)
+    monkeypatch.delenv("TENSIX_MOE_CACHE_DIR")
+    assert expert_cache_dir(exports[0], 3) is None
 
 
 def test_min_trace_mb_covers_the_decode_trace():

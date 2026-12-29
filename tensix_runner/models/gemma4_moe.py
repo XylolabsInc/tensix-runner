@@ -7,13 +7,12 @@ format. Both read the same folded down weights and return one weighted hidden ro
 import inspect
 import math
 import os
-from pathlib import Path
 
 import torch
 
 from .. import kernels, ops, weights
 from ..device import worker_grid
-from ..export import ROUTER_VECTORS, ExportError
+from ..export import ROUTER_VECTORS, ExportError, expert_cache_dir
 
 GU, DOWN = "experts.gate_up_proj", "experts.down_proj"
 BRANCH_NORMS = (
@@ -210,8 +209,7 @@ class ExpertBanks:
         if kernel_pack(ex, layer, c, nb):
             fmt = ex.formats[layer, GU]
             dt = ttnn.bfloat8_b if fmt == "bfp8" else ttnn.bfloat4_b
-            mc_root = os.environ.get("TENSIX_MOE_CACHE") or os.environ.get("TENSIX_MOE_CACHE_DIR")
-            cdir = Path(mc_root) / f"layer_{layer:02d}" if mc_root else None
+            cdir = expert_cache_dir(ex, layer)
             kw_dt = {"dtype": dt} if fmt == "bfp8" else {}
             cpb_want = min(
                 (int(os.environ.get("TENSIX_MOE_PACK_CPB", "") or 0) or 3),
