@@ -35,7 +35,7 @@ These steps are for Ubuntu or Debian on x86-64. They install the runner and TT-N
 sudo apt update && sudo apt install -y curl git libatomic1 libmpc3 xz-utils
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-git clone --branch v0.4.1 --depth 1 https://github.com/XylolabsInc/tensix-runner.git
+git clone --branch v0.5.0 --depth 1 https://github.com/XylolabsInc/tensix-runner.git
 cd tensix-runner
 ./scripts/install.sh
 source .venv/bin/activate
