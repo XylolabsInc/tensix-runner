@@ -1,12 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.5.1 (2026-12-30)
 
 ### Added
 
 - Qwen4 MoE: the first start keeps the packed n-gram table beside the export (`ngram-table-4bit-HASH.bin`, 11.5 GB for
   Qwen4-35B-A3B; 6.4 GB in 2 bits), and later starts load it instead of packing it again. `TENSIX_PLE_CACHE=FILE` puts it
   elsewhere. In a folder without write access or space the runner packs the table at every start.
+  Qwen4-35B-A3B on two chips loaded in 558 s the first time and in 115 s after that.
+
+### Fixed
+
+- Kolibri-1.1 starts with `--kernels`. It needs tensix-kernels v0.5.1.
 
 ## 0.5.0 (2026-12-29)
 
