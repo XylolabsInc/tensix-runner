@@ -379,6 +379,9 @@ def test_ngram_table_bits(tmp_path, monkeypatch):
     got = qwen4_moe.PleLayer._pack_table(layer, parts, {"names": ["a", "b"]}, 2, out)
     whole = qwen4_moe.pack_ple_int2_b32_sym(torch.cat(list(parts.values())))
     assert torch.equal(got, qwen4_moe.pack_ple_int2_pages(*whole))
+    parts["b"].zero_()
+    with pytest.raises(ExportError, match="b: only zeros from row 0"):
+        qwen4_moe.PleLayer._pack_table(layer, parts, {"names": ["a", "b"]}, 2, out)
 
 
 # --- export loading & validation contract -------------------------------------------------------

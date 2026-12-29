@@ -51,6 +51,7 @@ PLE_ROW_BYTES = PLE_ROW_WORDS * 4  # 40 B/row
 PLE_PAGE_WORDS = PLE_PAGE_ROWS * PLE_ROW_WORDS  # 160 uint32 words
 PLE_PAGE_BYTES = PLE_PAGE_ROWS * PLE_ROW_BYTES  # 640 B/page
 PLE_PAGES = {2: (16, 640), 4: (8, 576)}  # bits of the n-gram table: rows and bytes of a page
+PLE_CHECK_PAGES = 32768  # a table cache with this many empty pages in a row is refused
 # Left free in each DRAM bank before the 4-bit table is chosen on its own: the estimate has no prompt buffers and no vision
 PLE_RESERVE = 256 * 1024**2
 PLE_SIDECAR_BIN = "qwen4_ple_int2_b32_sym.bin"
@@ -2398,6 +2399,11 @@ class PleLayer:
             if cache_bin and Path(cache_bin).is_file() and Path(cache_bin).stat().st_size == size:
                 raw = torch.from_file(cache_bin, shared=False, size=size // 4, dtype=torch.int32)
                 host = raw.reshape(-1, page_bytes // 4).clone()
+                for start in range(0, len(host), PLE_CHECK_PAGES):
+                    if not host[start : start + PLE_CHECK_PAGES].any():
+                        raise ValueError(
+                            f"TENSIX_PLE_CACHE={cache_bin}: parts are empty, delete it"
+                        )
             else:
                 host = self._pack_table(ex, tinfo, bits, torch.zeros(size // 4, dtype=torch.int32))
             pages = ttnn.as_tensor(
@@ -2439,6 +2445,11 @@ class PleLayer:
             shard = ex.get(name)
             for start in range(0, shard.shape[0], 262144):
                 part = shard[start : start + 262144]
+                if not part.any():  # full size without content, as a broken download can leave it
+                    file = getattr(ex, "weight_map", {}).get(name, "")
+                    raise ExportError(
+                        f"{file} {name}: only zeros from row {start}, download it again"
+                    )
                 if bits == 4:
                     pages = self.ple_gather_k.pack_ple_bfp4_pages(part)
                 else:
