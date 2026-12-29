@@ -11,6 +11,8 @@ FAMILIES = {
     "qwen2": "qwen2",
     "spark2_5": "spark2_5",
     "nemotron_h": "nemotron_h",
+    "nemotron_h_puzzle": "nemotron_h",
+    "nemotron_h_omni": "nemotron_h",
     "pebble_10m": "pebble",
     "pebble_25m": "pebble",
     "qwen3": "qwen3",
@@ -114,6 +116,8 @@ def check_modes(export, *, trace=False, speculative=False):
         "mobilellm_r2",
         "raon1_nano",
         "raon1_mini",
+        "nemotron_h_puzzle",
+        "nemotron_h_omni",
         "kanana2_o",
         "kanana2_o_text",
         "qwen3_omni_moe",
@@ -199,7 +203,13 @@ def trace_unsupported_reason(export, *, chips=1):
 
 def min_trace_mb(export, *, chips=1, text=True):
     """Minimum device trace region (MiB) for families whose decode trace outgrows the 64 MiB default."""
-    if getattr(export, "model_type", None) in ("inkling2_loop", "inkling2_loop_text", "gpt_oss"):
+    if getattr(export, "model_type", None) in (
+        "inkling2_loop",
+        "inkling2_loop_text",
+        "gpt_oss",
+        "nemotron_h_puzzle",
+        "nemotron_h_omni",
+    ):
         return 256
     if chips == 4 and text:
         from .. import kernels, tp4_dense

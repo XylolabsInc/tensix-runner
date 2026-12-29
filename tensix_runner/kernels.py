@@ -378,7 +378,9 @@ class Weight:
     width-sharded by default (subblock-major fast_linear when available), or interleaved with the
     runner's exact packer."""
 
-    def __init__(self, device, w, fmt, *, interleaved=False, fast=True, mesh_axis="col"):
+    def __init__(
+        self, device, w, fmt, *, interleaved=False, fast=True, mesh_axis="col", replicate_mesh=False
+    ):
         import ttnn
 
         from .device import chips
@@ -396,7 +398,7 @@ class Weight:
             dtype = {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}[fmt]
             fl = fast_linear_mod() if fast else None
             if fl is not None and w.ndim == 2 and w.shape[1] % 32 == 0:
-                n_chips = 1 if mesh_axis == "none" else chips(device)
+                n_chips = 1 if mesh_axis == "none" and not replicate_mesh else chips(device)
                 kw = (
                     {
                         "mesh_chips": n_chips,
@@ -681,7 +683,9 @@ class FastHead:
 
     Processes 1..32 rows in one DRAM weight pass (one lmhead_topk_op + one head_pick.pick)."""
 
-    def __init__(self, device, w, table=None, fmt="bfp4", *, rescore=True, batch=False):
+    def __init__(
+        self, device, w, table=None, fmt="bfp4", *, rescore=True, batch=False, bfp4_scan=None
+    ):
         import torch
         import ttnn
         from lm_head_topk.fast_head import FastDeviceHead
@@ -717,7 +721,8 @@ class FastHead:
             cpb = min(6, max(2, workers // banks))
             widths = (2, 3, 4, 5, 6, 8, 9, 1)
         kw = next(v for v in widths if (dim // 32) % v == 0)
-        bfp4_scan = rescore and os.environ.get("TENSIX_FAST_HEAD_BFP4_SCAN", "1") != "0"
+        if bfp4_scan is None:
+            bfp4_scan = rescore and os.environ.get("TENSIX_FAST_HEAD_BFP4_SCAN", "1") != "0"
         scan_dtype = ttnn.bfloat4_b if (bfp4_scan or fmt == "bfp4") else ttnn.bfloat8_b
         scan_fid = "lofi" if scan_dtype == ttnn.bfloat4_b else "hifi4"
         self.head = FastDeviceHead(

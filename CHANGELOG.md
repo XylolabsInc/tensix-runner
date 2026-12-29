@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Nemotron-3.5-Bolt-74B-A9B on four chips (240, 304 and 496 experts per layer, expert output scale up to 16). It needs tensix-kernels v0.5.2.
+
 ## 0.5.1 (2026-12-30)
 
 ### Added

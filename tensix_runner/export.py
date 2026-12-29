@@ -26,6 +26,7 @@ EXPERT_GATE_UP = EXPERT_GU
 EXPERT_DOWN = "mlp.experts.down_proj"
 QWEN35_MOE = ("qwen3_5_moe", "qwen3_5_moe_text")
 QWEN4_MOE = ("qwen4_moe", "qwen4_moe_text")
+NEMOTRON_H = ("nemotron_h", "nemotron_h_puzzle", "nemotron_h_omni")
 GRANITE_VISION = "modernvbertr2_granite_naflex_qformer"
 ROUTER_VECTORS = ("router.scale", "router.per_expert_scale")
 
@@ -207,7 +208,7 @@ class Export:
                         "glm4v",
                         "glm4v_text",
                         "gpt_oss",
-                        "nemotron_h",
+                        *NEMOTRON_H,
                         "chronos3",
                         "whisper",
                         "flung",
@@ -415,7 +416,7 @@ class Export:
 
             self.prefix = "model."
             self.glm47 = Layout(self)
-        elif model_type == "nemotron_h":
+        elif model_type in NEMOTRON_H:
             from .models.nemotron_h_export import Layout
 
             self.prefix = "backbone."
@@ -531,6 +532,11 @@ class Export:
                     f"{self.root}: qwen3_omni_moe requires thinker_config.text_config"
                 )
             return thinker["text_config"]
+        if self.config.get("model_type") == "nemotron_h_omni":
+            llm = self.config.get("llm_config")
+            if not isinstance(llm, dict):
+                raise ExportError(f"{self.root}: nemotron_h_omni requires llm_config")
+            return llm
         return self.config.get("text_config", self.config)
 
     @property
@@ -545,6 +551,10 @@ class Export:
             "bailingmm_moe_v2_lite",
         ):
             return self.config["model_type"]
+        if self.config.get("model_type") == "nemotron_h_omni":
+            inner = self.text_config.get("model_type")
+            if inner in (None, "nemotron_h"):
+                return "nemotron_h_omni"
         return self.text_config.get("model_type") or self.config.get("model_type")
 
     @property
@@ -580,7 +590,7 @@ class Export:
         if glm4v:
             self.glm4v_projections = {}
         out = {}
-        nemotron = self.model_type == "nemotron_h"
+        nemotron = self.model_type in NEMOTRON_H
         seen_layers = set()
         layers = self.manifest.get("layers", {})
         if "layers" not in self.manifest and "formats" in self.manifest:
@@ -997,7 +1007,7 @@ class Export:
             raise NotImplementedError("Chronos-3 takes series values")
         if self.model_type in ("minimax_h3_image_pruned_dit", "minimax_h3_image"):
             raise NotImplementedError("MiniMax-H3-Image takes text embeddings")
-        if self.model_type == "nemotron_h":
+        if self.model_type in NEMOTRON_H:
             return f"{self.prefix}embeddings.weight"
         if FAMILIES.get(self.model_type) == "pebble":
             return "wte.weight"
@@ -1023,7 +1033,7 @@ class Export:
         if value is None:
             nested = (
                 self.text_config
-                if self.config.get("model_type") == "qwen3_omni_moe"
+                if self.config.get("model_type") in ("qwen3_omni_moe", "nemotron_h_omni")
                 else self.config.get("text_config")
             )
             value = nested.get("tie_word_embeddings") if isinstance(nested, dict) else None
@@ -1129,7 +1139,7 @@ class Export:
                 elif layers is None or idx in layers:
                     yield idx, proj, fmt, tensor_name_for(kind, idx, proj)
             return
-        nemotron = self.model_type == "nemotron_h"
+        nemotron = self.model_type in NEMOTRON_H
         maxwell = self.model_type == "maxwell_moe"
         for (layer, proj), fmt in sorted(self.formats.items()):
             if proj in ROUTER_VECTORS or (layers is not None and layer not in layers):
@@ -1144,7 +1154,7 @@ class Export:
             if nemotron and proj.startswith("mixer.experts."):
                 from .models.nemotron_h_export import expert_proj
 
-                for e in range(self.layout.cfg.experts):
+                for e in range(self.layout.cfg.layer_experts(layer)):
                     expanded = expert_proj(proj, e)
                     yield layer, expanded, fmt, self.name(layer, expanded)
             else:

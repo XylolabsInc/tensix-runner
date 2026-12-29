@@ -1,20 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-"""Nemotron-H Nano and Lightning on one chip, and the dense Nemotron-3-Nano-4B.
+"""Nemotron-H (Nano 30B/4B, Lightning 30B) and Nemotron-H-Puzzle (Bolt-74B-A9B on 4 chips).
 
-The 30B-A3B exports order 23 Mamba-2 and 23 MoE blocks around six causal attention blocks; the 4B
-export orders 21 Mamba-2 and 17 dense ReLU-squared MLP blocks around four. Each block
-normalizes once and adds one mixer output to its bf16 residual. A Mamba mixer carries three raw
-convolution rows and fp32 [batch, head, state coordinate, channel] history. Attention has its own
-paged KV pair and uses the projected heads directly. Six sigmoid-selected ReLU-squared experts
-and one always-on shared expert contribute to each MoE row.
-
-Select layers with head=False for layer comparisons. Full weights take 17.681 GiB (Nano) or
-18.192 GiB (Lightning), before caches and workspaces. The loader checks the selected allocations
-against free and contiguous DRAM per bank. A 12 GiB chip can load a subset of either export.
+Supports:
+- Uniform Nemotron-H exports (Nano 30B-A3B, Lightning 30B, dense Nano 4B) on 1-4 chips.
+- Heterogeneous Nemotron-H-Puzzle exports (Bolt-74B-A9B) on four chips. Bolt ranks experts by
+  sigmoid score plus bias and scales the selected weights by 5.0. It shards the expert
+  intermediate width and replicates the latent projections.
 """
 
 import logging
+import math
 import os
 from contextlib import contextmanager
 
@@ -159,17 +155,32 @@ class LayerWeights:
     def get(self, suffix):
         return self.ex.get(self.prefix + suffix)
 
-    def matrix(self, proj, data=None, fmt=None, *, mesh_axis="col"):
+    def matrix(self, proj, data=None, fmt=None, *, mesh_axis="col", replicate_mesh=False):
         import ttnn
 
         w = self.get(proj + ".weight") if data is None else data
         fmt = fmt or self.ex.formats[self.i, "mixer." + proj]
-        if (
+        can_pack = (
             kernels.enabled()
             and kernels.fast_linear_mod() is not None
             and w.ndim == 2
             and w.shape[1] % TILE == 0
-        ):
+        )
+        if replicate_mesh and mesh_axis == "none" and chips(self.device) > 1:
+            if can_pack and os.environ.get("TENSIX_MESH_FAST_LINEAR", "1") != "0":
+                return kernels.Weight(
+                    self.device, w, fmt, interleaved=False, mesh_axis="none", replicate_mesh=True
+                )
+            mat = ttnn.as_tensor(
+                w.T.contiguous(),
+                dtype=weights.dtype(fmt),
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.device),
+            )
+            return ttnn.reshape(mat, (1, 1, *mat.shape)) if kernels.enabled() else mat
+        if can_pack:
             return ops.matrix(self.device, w, fmt, mesh_axis=mesh_axis)
         mat = ops.matrix(self.device, w, fmt, kernel=False)
         return ttnn.reshape(mat, (1, 1, *mat.shape)) if kernels.enabled() else mat
@@ -854,21 +865,49 @@ def _sparse_grid(tiles, grid):
 
 
 class MoE:
-    """Six routed squared-ReLU experts per row and a unit-weight shared expert."""
+    """Routed squared-ReLU experts (optionally in latent space) and a unit-weight shared expert."""
+
+    fc1 = None
+    fc2 = None
+    latent_size = None
+    gate_cpb = 1
+
+    @property
+    def _picks(self):
+        return self.__dict__.get("picks", self.cfg.picks)
+
+    @property
+    def _n_experts(self):
+        return self.__dict__.get("n_experts", self.cfg.experts)
+
+    @property
+    def _routed_width(self):
+        return self.__dict__.get("routed_width", self.cfg.routed)
 
     def __init__(self, model, w):
         import ttnn
 
         c = self.cfg = model.cfg
+        self.n_experts = n_exp = c.layer_experts(w.i)
+        self.routed_width = routed_w = c.layer_routed(w.i)
+        self.picks = picks = c.layer_picks(w.i)
+        self.latent_size = c.latent_size
+        exp_dim = self.latent_size or c.dim
+        if self.latent_size is not None:
+            self.fc1 = w.matrix("fc1_latent_proj", mesh_axis="none", replicate_mesh=True)
+            self.fc2 = w.matrix("fc2_latent_proj", mesh_axis="none", replicate_mesh=True)
+        else:
+            self.fc1 = self.fc2 = None
+
         gw = w.get("gate.weight")
-        kt_r, nt_r = c.dim // TILE, c.experts // TILE
+        kt_r, nt_r = c.dim // TILE, math.ceil(n_exp / TILE)
         ibw = next((d for d in (32, 28, 24, 22, 16, 14, 12, 8, 7, 6, 4, 2, 1) if kt_r % d == 0), 1)
         from ..device import chips as _mesh_chips
 
         if (
             kernels.enabled()
-            and nt_r >= 1
-            and nt_r <= 8
+            and n_exp % TILE == 0
+            and 1 <= nt_r <= 8
             and os.environ.get("TENSIX_NEMOTRON_FAST_ROUTER", "1") != "0"
         ):
             if _mesh_chips(model.device) > 1:
@@ -894,13 +933,17 @@ class MoE:
                 mcast_in0=True,
             )
         else:
-            self.gate = w.matrix("gate", fmt="bf16")
+            if getattr(c, "puzzle", False):
+                self.gate = w.matrix("gate", fmt="bf16", mesh_axis="none", replicate_mesh=True)
+            else:
+                self.gate = w.matrix("gate", fmt="bf16")
             self.gate_pc = None
         self.gate_sk = None
         self.gate_banks = None
+        self.gate_cpb = 1
         if (
             kernels.enabled()
-            and c.experts % TILE == 0
+            and 1 <= n_exp <= 512
             and c.dim % TILE == 0
             and os.environ.get("TENSIX_NEMOTRON_FUSED_ROUTER", "1") != "0"
         ):
@@ -911,19 +954,26 @@ class MoE:
                     router_fused, "moe_router_fused"
                 ):
                     rb = moe8.resolve_banks(model.device)
-                    if rb >= c.experts // TILE:
+                    cpb_r = max(1, math.ceil(nt_r / rb)) if c.puzzle else 1
+                    fits = rb >= nt_r
+                    if c.puzzle:
+                        grid = model.device.compute_with_storage_grid_size()
+                        fits = rb * cpb_r <= grid.x * grid.y
+                    if fits:
                         self.gate_sk = router_fused.pack_router_splitk(
-                            model.device, gw, banks=rb, cores_per_bank=1
+                            model.device, gw, banks=rb, cores_per_bank=cpb_r
                         )
                         self.gate_banks = rb
+                        self.gate_cpb = cpb_r
             except (ImportError, ValueError, RuntimeError):
                 self.gate_sk = None
                 self.gate_banks = None
+                self.gate_cpb = 1
         self.bias = _tile(
             model.device, w.get("gate.e_score_correction_bias").view(1, 1, 1, -1), ttnn.float32
         )
         self.numbers = _tile(
-            model.device, torch.arange(c.experts).float().view(1, 1, 1, -1), ttnn.float32
+            model.device, torch.arange(n_exp).float().view(1, 1, 1, -1), ttnn.float32
         )
         self.pack = None
         self.mesh_tp = False
@@ -940,25 +990,26 @@ class MoE:
         )
         fold_shared = (
             use_banked
+            and self.latent_size is None
             and self.gate_sk is not None
             and os.environ.get("TENSIX_NEMOTRON_FOLD_SHARED", "1") != "0"
             and c.shared > 0
-            and c.shared % c.routed == 0
-            and c.picks + (c.shared // c.routed) <= 16
+            and c.shared % routed_w == 0
+            and picks + (c.shared // routed_w) <= 16
             and w.ex.formats.get((w.i, "mixer.shared_experts.up_proj")) == exp_up_fmt
             and w.ex.formats.get((w.i, "mixer.shared_experts.down_proj")) == exp_up_fmt
         )
-        shared_folded_n = (c.shared // c.routed) if fold_shared else 0
-        e_pack = c.experts + shared_folded_n
+        shared_folded_n = (c.shared // routed_w) if fold_shared else 0
+        e_pack = n_exp + shared_folded_n
+        tp = getattr(model, "tp_chips", 1)
         if use_banked:
             try:
                 from moe import moe8, moe_relu2
 
-                tiles = c.dim // TILE
+                tiles = exp_dim // TILE
                 banks = min(tiles, moe8.resolve_banks(model.device))
                 cpb_env = int(os.environ.get("TENSIX_MOE_PACK_CPB", "0") or 0)
                 cpb = min(cpb_env or 5, max(1, (tiles + banks - 1) // banks))
-                tp = getattr(model, "tp_chips", 1)
                 self.mesh_tp = tp > 1
                 self.sh_up_fmt = w.ex.formats.get((w.i, "mixer.shared_experts.up_proj"), "bfp4")
                 self.sh_dn_fmt = w.ex.formats.get((w.i, "mixer.shared_experts.down_proj"), "bfp4")
@@ -973,10 +1024,10 @@ class MoE:
 
                     import numpy as _np
 
-                    i_full = c.routed
+                    i_full = routed_w
                     i_pad = ((i_full + n_chips * TILE - 1) // (n_chips * TILE)) * (n_chips * TILE)
                     i_loc = i_pad // n_chips
-                    e_pack = c.experts + shared_folded_n
+                    e_pack = n_exp + shared_folded_n
                     shard_dirs = (
                         [cdir / f"tp{n_chips}_s{r}" for r in range(n_chips)]
                         if cdir is not None
@@ -987,7 +1038,7 @@ class MoE:
                     ):
                         from moe import moe8 as _moe8
 
-                        cols = _moe8._split(c.dim // TILE, banks)
+                        cols = _moe8._split(exp_dim // TILE, banks)
                         dn_core = [_moe8._split(cc, cpb) for _, cc in cols]
                         dn_width = max(cc for _, cc in cols)
                         hosts = []
@@ -997,6 +1048,7 @@ class MoE:
                                 meta.get("banks") != banks
                                 or meta.get("cpb") != cpb
                                 or meta.get("E") != e_pack
+                                or int(meta.get("H", 0)) != exp_dim
                                 or int(meta.get("I", 0)) != i_loc
                                 or meta.get("dtype", "bfp4") != exp_up_fmt
                             ):
@@ -1023,9 +1075,9 @@ class MoE:
                         if len(hosts) == n_chips:
                             self.pack = moe_relu2.pack_relu2_upload_mesh(model.device, hosts)
                     if self.pack is None:
-                        up_t = torch.zeros((e_pack, c.dim, i_pad), dtype=torch.bfloat16)
-                        dn_t = torch.zeros((e_pack, i_pad, c.dim), dtype=torch.bfloat16)
-                        for e in range(c.experts):
+                        up_t = torch.zeros((e_pack, exp_dim, i_pad), dtype=torch.bfloat16)
+                        dn_t = torch.zeros((e_pack, i_pad, exp_dim), dtype=torch.bfloat16)
+                        for e in range(n_exp):
                             up_t[e, :, :i_full].copy_(
                                 w.get(expert_proj("experts.up_proj", e) + ".weight").T
                             )
@@ -1037,8 +1089,8 @@ class MoE:
                             sh_dn = w.get("shared_experts.down_proj.weight").T
                             for s_idx in range(shared_folded_n):
                                 s0, s1 = s_idx * i_full, (s_idx + 1) * i_full
-                                up_t[c.experts + s_idx, :, :i_full].copy_(sh_up[:, s0:s1])
-                                dn_t[c.experts + s_idx, :i_full, :].copy_(sh_dn[s0:s1, :])
+                                up_t[n_exp + s_idx, :, :i_full].copy_(sh_up[:, s0:s1])
+                                dn_t[n_exp + s_idx, :i_full, :].copy_(sh_dn[s0:s1, :])
                         hosts = []
                         for r in range(n_chips):
                             lo, hi = r * i_loc, (r + 1) * i_loc
@@ -1062,24 +1114,26 @@ class MoE:
                             )
                             if (
                                 cand.get("E") == e_pack
+                                and cand.get("H") == exp_dim
+                                and cand.get("I") == routed_w
                                 and cand.get("dtype", ttnn.bfloat4_b) == exp_dt
                             ):
                                 self.pack = cand
                         except Exception:  # noqa: BLE001
                             self.pack = None
                     if self.pack is None:
-                        up_t = torch.empty((e_pack, c.dim, c.routed), dtype=torch.bfloat16)
-                        dn_t = torch.empty((e_pack, c.routed, c.dim), dtype=torch.bfloat16)
-                        for e in range(c.experts):
+                        up_t = torch.empty((e_pack, exp_dim, routed_w), dtype=torch.bfloat16)
+                        dn_t = torch.empty((e_pack, routed_w, exp_dim), dtype=torch.bfloat16)
+                        for e in range(n_exp):
                             up_t[e].copy_(w.get(expert_proj("experts.up_proj", e) + ".weight").T)
                             dn_t[e].copy_(w.get(expert_proj("experts.down_proj", e) + ".weight").T)
                         if shared_folded_n > 0:
                             sh_up = w.get("shared_experts.up_proj.weight").T
                             sh_dn = w.get("shared_experts.down_proj.weight").T
                             for s_idx in range(shared_folded_n):
-                                s0, s1 = s_idx * c.routed, (s_idx + 1) * c.routed
-                                up_t[c.experts + s_idx].copy_(sh_up[:, s0:s1])
-                                dn_t[c.experts + s_idx].copy_(sh_dn[s0:s1, :])
+                                s0, s1 = s_idx * routed_w, (s_idx + 1) * routed_w
+                                up_t[n_exp + s_idx].copy_(sh_up[:, s0:s1])
+                                dn_t[n_exp + s_idx].copy_(sh_dn[s0:s1, :])
                         if cdir is not None:
                             cdir.mkdir(parents=True, exist_ok=True)
                         self.pack = moe_relu2.pack_relu2(
@@ -1094,9 +1148,13 @@ class MoE:
                 if self.pack is not None:
                     self.shared_folded_n = shared_folded_n
             except (ImportError, ValueError):
+                if c.puzzle and tp > 1:
+                    raise
                 self.pack = None
         if self.pack is None:
-            self.up, self.down = (w.experts(d + "_proj", c.experts) for d in ("up", "down"))
+            if c.puzzle and tp > 1:
+                raise RuntimeError("Nemotron-H-Puzzle tensor parallelism requires banked expert weights")
+            self.up, self.down = (w.experts(d + "_proj", n_exp) for d in ("up", "down"))
         if getattr(self, "mesh_tp", False):
             self.shared_up = w.matrix("shared_experts.up_proj", mesh_axis="col")
             self.shared_down = w.matrix("shared_experts.down_proj", mesh_axis="row")
@@ -1119,7 +1177,7 @@ class MoE:
                 mcast_in0=True,
             )
 
-        self.up_plan, self.down_plan = plan(c.routed), plan(c.dim)
+        self.up_plan, self.down_plan = plan(routed_w), plan(exp_dim)
         self.compute = ops.compute_config(matmul=True, device=model.device)
 
     def _ids(self, logits, scores):
@@ -1127,10 +1185,12 @@ class MoE:
         import ttnn
 
         c = self.cfg
+        n_picks = self._picks
+        n_exp = self._n_experts
         if kernels.enabled():
             from moe.moe8 import route
 
-            shape = ttnn.Shape([1, 1, logits.shape[-2], c.picks])
+            shape = ttnn.Shape([1, 1, logits.shape[-2], n_picks])
 
             def buffer(dtype):
                 return ttnn.allocate_tensor_on_device(
@@ -1138,23 +1198,25 @@ class MoE:
                 )
 
             ids = buffer(ttnn.uint16)
+            extra = {"experts": n_exp} if (getattr(c, "puzzle", False) or n_exp % TILE != 0) else {}
             route(
                 logits,
                 ids,
                 buffer(ttnn.bfloat16),
-                c.picks,
+                n_picks,
                 kind="sigmoid",
                 bias=self.bias,
                 norm=True,
                 scale=c.scale,
+                **extra,
             )
             return ids
         keys = ttnn.add(scores, self.bias)
         picks = []
-        for _ in range(c.picks):
+        for _ in range(n_picks):
             best = ttnn.max(keys, dim=-1, keepdim=True)
             tied = ttnn.eq(keys, best)
-            index = ttnn.min(ttnn.where(tied, self.numbers, float(c.experts)), dim=-1, keepdim=True)
+            index = ttnn.min(ttnn.where(tied, self.numbers, float(n_exp)), dim=-1, keepdim=True)
             picks.append(index)
             keys = ttnn.where(ttnn.eq(self.numbers, index), float("-inf"), keys)
         return ttnn.typecast(ttnn.concat(picks, dim=-1), ttnn.uint16)
@@ -1164,6 +1226,7 @@ class MoE:
         import ttnn
 
         c = self.cfg
+        n_picks = self._picks
         logits = _linear(h, self.gate, router=True)
         scores = ttnn.sigmoid(logits)
         ids = self._ids(logits, scores)
@@ -1173,7 +1236,7 @@ class MoE:
         ids = ttnn.typecast(ids, ttnn.float32)
         membership = ttnn.eq(self.numbers, ids[..., :1])
         coefficients = ttnn.multiply(membership, weights[..., :1])
-        for j in range(1, c.picks):
+        for j in range(1, n_picks):
             match = ttnn.eq(self.numbers, ids[..., j : j + 1])
             membership = ttnn.add(membership, match)
             coefficients = ttnn.add(coefficients, ttnn.multiply(match, weights[..., j : j + 1]))
@@ -1201,6 +1264,7 @@ class MoE:
         from moe import moe8, moe_fast, moe_relu2
 
         c, rows = self.cfg, h.shape[-2]
+        n_picks, n_exp = self._picks, self._n_experts
         kt_up = self.pack["H"] // TILE
         up_kw_env = int(os.environ.get("TENSIX_MOE_UP_KW", "0") or 0)
         up_kw = up_kw_env if (up_kw_env > 0 and kt_up % up_kw_env == 0) else self._best_kw(kt_up)
@@ -1214,7 +1278,7 @@ class MoE:
                 if getattr(self, "gate_sk", None) is not None
                 else 0
             )
-            k_tot = c.picks + n_sh
+            k_tot = n_picks + n_sh
             shape = (1, 1, 1, k_tot)
             opts = {"layout": ttnn.TILE_LAYOUT, "device": h.device(), "memory_config": l1}
             ids = ttnn.empty(shape, dtype=ttnn.uint16, **opts)
@@ -1227,14 +1291,14 @@ class MoE:
                     self.gate_sk,
                     ids,
                     scores,
-                    e=c.experts,
-                    k=c.picks,
+                    e=n_exp,
+                    k=n_picks,
                     kind="sigmoid",
                     score_bias=self.bias,
                     norm=True,
                     scale=c.scale,
                     banks=self.gate_banks,
-                    cores_per_bank=1,
+                    cores_per_bank=self.gate_cpb,
                     fixed_ones=n_sh,
                 )
             else:
@@ -1249,30 +1313,36 @@ class MoE:
                     )
                 else:
                     logits = _linear(h, self.gate, router=True, mc=l1)
+                extra = {"experts": n_exp} if (getattr(c, "puzzle", False) or n_exp % TILE != 0) else {}
                 moe8.route(
                     logits,
                     ids,
                     scores,
-                    c.picks,
+                    n_picks,
                     kind="sigmoid",
                     bias=self.bias,
                     norm=True,
                     scale=c.scale,
+                    **extra,
                 )
                 ttnn.deallocate(logits)
+            h_exp = _linear(h, self.fc1, mc=l1) if self.fc1 is not None else h
             g_grid = h.device().compute_with_storage_grid_size()
             max_up_cpb = (g_grid.x * g_grid.y) // self.pack["banks"]
             g_up, _ = moe_relu2.up_groups(it_dn, self.pack["banks"])
-            default_up_cpb = (
-                min(k_tot * g_up, max_up_cpb)
-                if (g_up > 1 and g_grid.x * g_grid.y >= 100)
-                else min(8 if n_sh else 6, k_tot, max_up_cpb)
-            )
+            if self.latent_size is not None and g_up == 1:
+                default_up_cpb = min(k_tot, max_up_cpb)
+            else:
+                default_up_cpb = (
+                    min(k_tot * g_up, max_up_cpb)
+                    if (g_up > 1 and g_grid.x * g_grid.y >= 100)
+                    else min(8 if n_sh else 6, k_tot, max_up_cpb)
+                )
             up_cpb = int(os.environ.get("TENSIX_MOE_UP_CPB", "0") or 0) or default_up_cpb
             if up_kw_env == 0 and kt_up % 3 == 0 and up_cpb >= 8 and up_kw >= 6:
                 up_kw = 3
             act = moe_relu2.up_relu2_fast(
-                h,
+                h_exp,
                 self.pack,
                 ids,
                 scores,
@@ -1283,6 +1353,8 @@ class MoE:
                 fidelity=exp_fid,
                 memory_config=l1,
             )
+            if h_exp is not h:
+                ttnn.deallocate(h_exp)
             ttnn.deallocate(scores)
             dn_kw_env = int(os.environ.get("TENSIX_MOE_DN_KW", "0") or 0)
             dn_kw_eff = (
@@ -1291,17 +1363,21 @@ class MoE:
             dn_ring = int(os.environ.get("TENSIX_MOE_DN_RING", "2") or 2)
             mesh_tp = getattr(self, "mesh_tp", False)
             use_dn_dense = bool(
-                dense_out and n_sh > 0 and ((mesh_tp and not reduce) or not mesh_tp)
+                dense_out
+                and n_sh > 0
+                and self.fc2 is None
+                and ((mesh_tp and not reduce) or not mesh_tp)
             )
             use_res_in_dn = (
                 residual is not None
                 and n_sh > 0
+                and self.fc2 is None
                 and residual.dtype == ttnn.bfloat16
                 and residual.layout == ttnn.TILE_LAYOUT
                 and not mesh_tp
                 and not use_dn_dense
             )
-            routed = moe_fast.down_fast(
+            routed_exp = moe_fast.down_fast(
                 act,
                 self.pack,
                 ids,
@@ -1318,6 +1394,11 @@ class MoE:
             )
             ttnn.deallocate(act)
             ttnn.deallocate(ids)
+            if self.fc2 is not None:
+                routed = _linear(routed_exp, self.fc2, mc=l1)
+                ttnn.deallocate(routed_exp)
+            else:
+                routed = routed_exp
             if n_sh > 0:
                 if mesh_tp and not reduce:
                     return routed
@@ -1399,28 +1480,40 @@ class MoE:
             "device": h.device(),
             "memory_config": ttnn.DRAM_MEMORY_CONFIG,
         }
-        ids = ttnn.zeros((1, 1, TILE, c.picks), dtype=ttnn.uint16, **opts)
-        scores = ttnn.zeros((1, 1, TILE, c.picks), dtype=ttnn.bfloat16, **opts)
+        ids = ttnn.zeros((1, 1, TILE, n_picks), dtype=ttnn.uint16, **opts)
+        scores = ttnn.zeros((1, 1, TILE, n_picks), dtype=ttnn.bfloat16, **opts)
+        extra = {"experts": n_exp} if (getattr(c, "puzzle", False) or n_exp % TILE != 0) else {}
         moe8.route(
             logits,
             ids,
             scores,
-            c.picks,
+            n_picks,
             kind="sigmoid",
             bias=self.bias,
             norm=True,
             scale=c.scale,
+            **extra,
         )
         ttnn.deallocate(logits)
+        h_exp = _linear(h_pad, self.fc1) if self.fc1 is not None else h_pad
         act = moe_relu2.up_relu2_rows(
-            h_pad, self.pack, ids, scores, c.picks, rows, kw=up_kw, fidelity=exp_fid
+            h_exp, self.pack, ids, scores, n_picks, rows, kw=up_kw, fidelity=exp_fid
         )
+        if h_exp is not h_pad:
+            ttnn.deallocate(h_exp)
         if h_pad is not h:
             ttnn.deallocate(h_pad)
         ttnn.deallocate(scores)
-        routed = moe8.down_rows(act, self.pack, ids, c.picks, rows, kw=dn_kw, fidelity=exp_fid)
+        routed_exp = moe8.down_rows(
+            act, self.pack, ids, n_picks, rows, kw=dn_kw, fidelity=exp_fid
+        )
         ttnn.deallocate(act)
         ttnn.deallocate(ids)
+        if self.fc2 is not None:
+            routed = _linear(routed_exp, self.fc2)
+            ttnn.deallocate(routed_exp)
+        else:
+            routed = routed_exp
         if getattr(self, "mesh_tp", False):
             sh_up = _local_linear(h, self.shared_up, self.sh_up_fmt)
             sh_act = self._activate(sh_up)
@@ -1449,22 +1542,33 @@ class MoE:
 
         if getattr(self, "pack", None) is not None:
             return self._chunk_banked(h, residual=residual, reduce=reduce, dense_out=dense_out)
-        c, rows = self.cfg, h.shape[-2]
+        rows = h.shape[-2]
+        n_exp = self._n_experts
+        routed_w = self._routed_width
         coefficients, mask = self._route(h)
+        h_exp = _linear(h, self.fc1) if self.fc1 is not None else h
         kw = {
             "sparsity": mask,
             "is_input_b_sparse": True,
             "dtype": ttnn.bfloat16,
             "compute_kernel_config": self.compute,
         }
-        up = ttnn.sparse_matmul(ops.rows(h, TILE), self.up, program_config=self.up_plan, **kw)
-        activated = self._activate(ttnn.reshape(up, (1, c.experts, TILE, c.routed)))
+        up = ttnn.sparse_matmul(ops.rows(h_exp, TILE), self.up, program_config=self.up_plan, **kw)
+        if h_exp is not h:
+            ttnn.deallocate(h_exp)
+        activated = self._activate(ttnn.reshape(up, (1, n_exp, TILE, routed_w)))
         down = ttnn.sparse_matmul(
             activated, self.down, program_config=self.down_plan, is_input_a_sparse=True, **kw
         )
-        scale = ttnn.reshape(ttnn.transpose(coefficients, -2, -1), (1, c.experts, rows, 1))
+        scale = ttnn.reshape(ttnn.transpose(coefficients, -2, -1), (1, n_exp, rows, 1))
         weighted = ttnn.multiply(_rows(down, 0, rows), scale, dtype=ttnn.float32)
-        routed = ttnn.sum(weighted, dim=1, keepdim=True)
+        routed_exp = ttnn.sum(weighted, dim=1, keepdim=True)
+        routed = routed_exp
+        if self.fc2 is not None:
+            latent = ttnn.typecast(routed_exp, ttnn.bfloat16)
+            ttnn.deallocate(routed_exp)
+            routed = _linear(latent, self.fc2)
+            ttnn.deallocate(latent)
         shared = _linear(self._activate(_linear(h, self.shared_up)), self.shared_down)
         out = ttnn.add(routed, shared, dtype=ttnn.bfloat16)
         if residual is not None:
@@ -1481,7 +1585,7 @@ class MoE:
             h,
             self.pack,
             logits,
-            c.picks,
+            self._picks,
             act="relu2",
             route_kw={
                 "kind": "sigmoid",
@@ -1528,6 +1632,8 @@ class MoE:
         if (
             getattr(self, "pack", None) is not None
             and h.shape[-2] > TILE
+            and self._picks <= 8
+            and self.latent_size is None
             and os.environ.get("TENSIX_MOE_GROUPED_RELU2", "1") != "0"
         ):
             return self._prefill_grouped(h, residual=residual)
@@ -1600,7 +1706,7 @@ class Layer:
 
 
 class NemotronH(Qwen3):
-    """Eager single-sequence runner sharing the embedding, head and decode layouts with Qwen3."""
+    """Eager and traced single-sequence runner sharing embedding, head and decode layouts with Qwen3."""
 
     _mamba_requested = False
     _mamba_kernels = None
@@ -1633,6 +1739,11 @@ class NemotronH(Qwen3):
             self._mamba_requested = True
             self._mamba_kernels = load_kernels()
             self._mamba_replicas, self._mamba_constants = {}, {}
+        routed_tp_ok = (
+            all(c.layer_routed(i) % (TILE * n_chips) == 0 for i in ids if c.types[i] == MOE)
+            if c.puzzle
+            else (c.routed == 0 or c.routed % TILE == 0)
+        )
         tp_ok = (
             n_chips > 1
             and kernels.enabled()
@@ -1642,9 +1753,15 @@ class NemotronH(Qwen3):
                 (c.heads % n_chips == 0 and c.kv_heads % n_chips == 0)
                 or ops.tp_head_plan(c.heads, c.kv_heads, c.head_dim, n_chips) is not None
             )
-            and (c.routed == 0 or c.routed % TILE == 0)
+            and routed_tp_ok
             and (c.shared == 0 or (c.shared // TILE) % n_chips == 0)
         )
+        if c.puzzle and n_chips > 1 and (
+            not tp_ok
+            or kernels.fast_linear_mod() is None
+            or os.environ.get("TENSIX_MESH_FAST_LINEAR", "1") == "0"
+        ):
+            raise ValueError("Nemotron-H-Puzzle requires tile-aligned tensor parallel weights and mesh fast_linear")
         self.tp_chips = n_chips if tp_ok else 1
         if n_chips == 1:
             make_plan = export.layout.plan
@@ -1676,19 +1793,23 @@ class NemotronH(Qwen3):
             self.final_norm = ops.norm_weight(device, export.get(export.prefix + "norm_f.weight"))
             w = export.get(export.head_name)
             if kernels.enabled():
+                fallback = {"fmt": export.head_format} if c.puzzle else {}
                 if w.shape[-1] % TILE == 0:
                     try:
-                        self.khead = kernels.FastHead(device, w, None, fmt=export.head_format)
+                        fh_kw = {"fmt": export.head_format}
+                        if c.puzzle and export.head_format == "bfp8":
+                            fh_kw["bfp4_scan"] = False
+                        self.khead = kernels.FastHead(device, w, None, **fh_kw)
                     except (ImportError, ValueError, RuntimeError, TypeError):
-                        self.khead = kernels.Head(device, w, pack_blocks=True)
+                        self.khead = kernels.Head(device, w, pack_blocks=True, **fallback)
                 else:
-                    self.khead = kernels.Head(device, w, pack_blocks=True)
+                    self.khead = kernels.Head(device, w, pack_blocks=True, **fallback)
             else:
                 self.head = ops.matrix(device, w, export.head_format, kernel=False)
 
     def packed_equal(self, i, proj, name):
         """Compare one indexed matrix against its real resident layout, including fused columns,
-        both halves of the Mamba input, individual expert batches and the head's rescore rows.
+        both halves of the Mamba input, latent projections, individual expert batches and the head.
         """
         import ttnn
 
@@ -1770,6 +1891,10 @@ class NemotronH(Qwen3):
             return equal(mix.qkv[..., lo:hi])
         if layer.kind == MLP:
             return equal(getattr(mix, proj.removeprefix("mixer.").removesuffix("_proj")))
+        if proj == "mixer.fc1_latent_proj":
+            return equal(mix.fc1)
+        if proj == "mixer.fc2_latent_proj":
+            return equal(mix.fc2)
         _, group, *suffix = proj.split(".")
         direction = suffix[-1].removesuffix("_proj")
         if group == "experts":
