@@ -49,7 +49,8 @@ All model families supported by `tensix-runner` across Blackhole, Wormhole, and 
 | MobileLLM-R2 | MobileLLM-R2-2.5B-base (`bfp4`) | Blackhole | layers (0, 1, 15, 31) |
 | Nemotron-H | NVIDIA-Nemotron-3-Nano-30B-A3B (BFP4) | Blackhole | layers |
 | Nemotron-H | NVIDIA-Nemotron-3-Nano-4B (BFP8) | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
-| Kolibri-1.1 | Kolibri-1.1 (experts of 24 layers BFP8, of 23 layers BFP4) | Blackhole | full model on two chips (`--kernels`, tensix-kernels v0.5.1) |
+| Nemotron-H | NVIDIA-Nemotron-3.5-Bolt-74B-A9B (BFP8) | Blackhole | full model on four chips, traced (`--kernels`, tensix-kernels v0.5.2) |
+| Kolibri-1.1 | Kolibri-1.1 (experts of 24 layers BFP8, of 23 layers BFP4) | Blackhole | full model on two chips, traced (`--kernels`, tensix-kernels v0.5.1) |
 | Maxwell MoE | Maxwell-V1-Flash (BFP4 experts) | Blackhole | full model: greedy 8 equal on a Blackhole chip; context up to 2048 |
 | Hunyuan dense | Hy-MT3-7B (BFP4) | Blackhole | layers |
 | Aion Instruct | Aion-1.0-Instruct-2.3B (BFP4) | Blackhole, Wormhole | layers (0, 2) |
