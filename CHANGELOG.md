@@ -13,6 +13,8 @@
   kernels use are copied to the chips as stored instead of being decoded and packed again, on one chip and on several.
   `TENSIX_MOE_CACHE_DIR` is not used for them. This needs the next tensix-kernels release. The check of stored tiles against
   `bf16_sha256` runs in up to eight threads.
+  Load times on a QuietBox 2, before and after: Qwen-AgentWorld-35B-A3B 718 and 140 s (BFP4, one chip), 468 and 89 s (BFP8, two
+  chips); GLM-4.7-Flash 1,602 and 83 s; MiniCPM5-15B-A2.5B 666 and 45 s.
 - Kolibri-1.1 (`kolibri1_1`, `bienenelfe1_1`): prompt and answer up to 2,176 tokens together. The keys and values of the
   sparse attention layers are rounded to NVFP4 on the way into the cache, as in training and in Transformers.
 

@@ -21,6 +21,7 @@ All model families supported by `tensix-runner` across Blackhole, Wormhole, and 
 | Qwen3.5 (text, image prompts, MTP drafting) | Qwen3.5-9B | Blackhole | layers |
 | Qwen3.5 (text, image prompts, MTP drafting) | Qwen3.5-27B | Blackhole | layers |
 | Qwen3.5 MoE (text and image prompts) | Qwen3.6-35B-A3B (BFP4) | Blackhole | layers (0, 3) with `--kernels` |
+| Qwen3.5 MoE | Qwen-AgentWorld-35B-A3B (BFP4, BFP8) | Blackhole | full model (traced, `--kernels`), BFP8 on two chips |
 | Gemma 4 (text, image and audio prompts) | gemma-4-E2B | Blackhole, Wormhole | full model |
 | Gemma 4 (text, image and audio prompts) | gemma-4-E4B | Blackhole, Wormhole | full model on Blackhole, layers on Wormhole |
 | Gemma 4 | gemma-4-12B | Blackhole, Wormhole | layers |
