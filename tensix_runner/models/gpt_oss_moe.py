@@ -5,6 +5,7 @@ the export through the stock matmuls or the optional banked BFP4 kernel pack."""
 
 import math
 import os
+import shutil
 
 import torch
 
@@ -272,7 +273,12 @@ def kernel_pack(ex, layer, c, device):
         cdir.mkdir(parents=True, exist_ok=True)
         kw["cache"] = cdir
     pack = kernels.pack_moe(device, gu, down, **kw)
-    _verify_kernel_pack(pack, gu, down, gu_bias, layer)
+    try:
+        _verify_kernel_pack(pack, gu, down, gu_bias, layer)
+    except ExportError:
+        if "cache" in kw:  # written before the check: the next start packs this layer again
+            shutil.rmtree(cdir, ignore_errors=True)
+        raise
     return pack
 
 
