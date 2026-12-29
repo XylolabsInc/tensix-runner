@@ -16,10 +16,15 @@ generic TT-NN fallback so the model runs both standalone and with the new kernel
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import inspect
 import json
 import math
 import os
+import shutil
+import time
+import uuid
 from dataclasses import dataclass
 from functools import partial
 from math import ceil
@@ -294,6 +299,30 @@ def ple_sidecar_metadata(ex) -> dict | None:
         if isinstance(data, dict):
             return data
     return None
+
+
+def _save_table(host: torch.Tensor, path: Path):
+    """Keep the packed n-gram table for the next start. Where that is not possible, only the file is missing."""
+    part = path.with_name(f"{path.name}.{uuid.uuid4().hex[:12]}.part")
+    try:
+        for old in path.parent.glob(
+            f"{path.name}.*.part"
+        ):  # left by a start that was ended while it wrote
+            with contextlib.suppress(OSError):  # another start may have removed it
+                if time.time() - old.stat().st_mtime > 3600:
+                    old.unlink()
+        if shutil.disk_usage(path.parent).free < host.numel() * 4 + (2 << 30):
+            raise OSError("less than 2 GiB would stay free")
+        with open(part, "wb") as f:
+            host.numpy().tofile(f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(part, path)
+        print(f"n-gram table kept for the next start: {path}", flush=True)
+    except OSError as error:
+        print(f"n-gram table not kept for the next start: {error}", flush=True)
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
 
 
 def ple_table_info(ex, layer: int, c: Config) -> dict:
@@ -2395,17 +2424,21 @@ class PleLayer:
             bits = self.model.ple_bits
             page_bytes = PLE_PAGES[bits][1]
             size = ple_table_bytes(tinfo["total_rows"], bits)
-            cache_bin = os.environ.get("TENSIX_PLE_CACHE")
-            if cache_bin and Path(cache_bin).is_file() and Path(cache_bin).stat().st_size == size:
-                raw = torch.from_file(cache_bin, shared=False, size=size // 4, dtype=torch.int32)
-                host = raw.reshape(-1, page_bytes // 4).clone()
-                for start in range(0, len(host), PLE_CHECK_PAGES):
-                    if not host[start : start + PLE_CHECK_PAGES].any():
-                        raise ValueError(
-                            f"TENSIX_PLE_CACHE={cache_bin}: parts are empty, delete it"
-                        )
+            sample = self._sample_table(ex, tinfo, bits)
+            named = os.environ.get("TENSIX_PLE_CACHE")
+            if named:
+                path = Path(named)
             else:
+                key = hashlib.sha256(b"".join(rows.numpy().tobytes() for _, rows in sample))
+                path = ex.root / f"ngram-table-{bits}bit-{key.hexdigest()[:16]}.bin"
+            host = self._kept_table(path, size, page_bytes, sample)
+            if host is None and named and path.exists():
+                raise ValueError(
+                    f"TENSIX_PLE_CACHE={path}: not the table of this export, delete it"
+                )
+            if host is None:
                 host = self._pack_table(ex, tinfo, bits, torch.zeros(size // 4, dtype=torch.int32))
+                _save_table(host, path)
             pages = ttnn.as_tensor(
                 host,
                 dtype=ttnn.uint32,
@@ -2435,6 +2468,42 @@ class PleLayer:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
+    def _pack_rows(self, part: torch.Tensor, bits: int) -> torch.Tensor:
+        if bits == 4:
+            return self.ple_gather_k.pack_ple_bfp4_pages(part)
+        return pack_ple_int2_pages(*pack_ple_int2_b32_sym(part))
+
+    def _sample_table(self, ex, tinfo, bits: int) -> list[tuple[int, torch.Tensor]]:
+        """64 packed rows at 16 places of every shard, with the row they start at in the table."""
+        row_words = PLE_PAGES[bits][1] // 4 // PLE_PAGES[bits][0]
+        sample, at = [], 0
+        for name in tinfo["names"]:
+            shard = ex.part(name)
+            rows = shard.get_shape()[0]
+            for start in sorted({(rows - 64) * k // 15 if rows > 64 else 0 for k in range(16)}):
+                part = shard[start : start + 64]
+                packed = self._pack_rows(part, bits).reshape(-1, row_words)[: len(part)]
+                sample.append((at + start, packed.clone()))
+            at += rows
+        return sample
+
+    def _kept_table(self, path: Path, size: int, page_bytes: int, sample) -> torch.Tensor | None:
+        """The table that an earlier start left in `path`, or None if it is not this one or has empty parts."""
+        try:
+            if not path.is_file() or path.stat().st_size != size:
+                return None
+            flat = torch.from_file(str(path), shared=False, size=size // 4, dtype=torch.int32)
+        except (OSError, RuntimeError):
+            return None
+        host = flat.reshape(-1, page_bytes // 4).clone()
+        rows = host.reshape(-1, sample[0][1].shape[1])
+        if not all(torch.equal(rows[at : at + len(part)], part) for at, part in sample):
+            return None
+        for start in range(0, len(host), PLE_CHECK_PAGES):
+            if not host[start : start + PLE_CHECK_PAGES].any():
+                return None
+        return host
+
     def _pack_table(self, ex, tinfo, bits: int, out: torch.Tensor) -> torch.Tensor:
         """Pack the table's shards into `out`, one flat int32 buffer, and return it as pages."""
         page_bytes = PLE_PAGES[bits][1]
@@ -2450,10 +2519,7 @@ class PleLayer:
                     raise ExportError(
                         f"{file} {name}: only zeros from row {start}, download it again"
                     )
-                if bits == 4:
-                    pages = self.ple_gather_k.pack_ple_bfp4_pages(part)
-                else:
-                    pages = pack_ple_int2_pages(*pack_ple_int2_b32_sym(part))
+                pages = self._pack_rows(part, bits)
                 n = part.shape[0]
                 rows[at : at + n] = pages.reshape(-1, row_words)[:n]
                 at += n
