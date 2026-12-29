@@ -2323,7 +2323,10 @@ def _trace_args(p, *, automatic=False):
     )
     help_text = "the device's trace region, MiB"
     if automatic:
-        help_text += " (default 64, or 96 for dense four-chip decode)"
+        help_text += (
+            " (default 64, 96 for dense four-chip decode, 256 for Kolibri-1.1 or Bienenelfe-1.1,"
+            " minimum 256 for GPT-OSS and Inkling-2)"
+        )
     p.add_argument(
         "--trace-mb", type=int, default=argparse.SUPPRESS if automatic else 64, help=help_text
     )

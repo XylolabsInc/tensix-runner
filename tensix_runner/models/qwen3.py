@@ -1726,8 +1726,8 @@ class Qwen3:
     def decode_traced(self, token, pos):
         """decode() replayed from a trace: the first call runs the step eagerly on persistent
         inputs (the token id, the position), then captures the same step; later calls copy the
-        new id and position into those inputs and replay. When FastHead and ple.tok_ring are
-        available, sequential decode advances (token, pos) on the device inside the trace so
+        new id and position into those inputs and replay. With a supported head and ple.tok_ring,
+        sequential decode advances (token, pos) on the device inside the trace so
         host H2D copies are skipped unless a caller supplies a non-sequential (token, pos)."""
         import ttnn
 
@@ -1744,8 +1744,7 @@ class Qwen3:
             self._trace_next = None
             top = self._decode_step(*self._trace_in)
 
-            # MiniCPM5 keeps its exact FP32 logits. Its scalar UINT32 argmax
-            # can feed the ring directly when the first word is in DRAM.
+            # A scalar UINT32 argmax of FP32 logits can feed the ring directly.
             scalar_pick = (
                 self.khead is None
                 and getattr(self, "_trace_scalar_pick", False)
@@ -1787,7 +1786,19 @@ class Qwen3:
 
             n_ch = _chips(self.device)
             kh_ch = int(getattr(self.khead, "n_chips", 1)) if self.khead is not None else 1
-            if tok_ring is not None and n_ch == 1 and kh_ch == 1 and hasattr(tok_ring, "advance"):
+            # A head that already gathered its logits has the same global ID on
+            # every rank. Each rank can advance locally with the single-chip ABI.
+            replicated_pick = (
+                n_ch > 1
+                and scalar_pick
+                and getattr(self, "_trace_replicated_pick", False)
+                and os.environ.get("TENSIX_TRACED_MESH_ADVANCE", "1") != "0"
+            )
+            if (
+                tok_ring is not None
+                and ((n_ch == 1 and kh_ch == 1) or replicated_pick)
+                and hasattr(tok_ring, "advance")
+            ):
                 ids, cur, idx = self._trace_in
                 if (
                     ids.dtype == ttnn.uint32
@@ -1806,7 +1817,7 @@ class Qwen3:
                     )
                     ttnn.end_trace_capture(self.device, tid, cq_id=0)
                     self._trace = tid
-                    self._trace_aa = "single"
+                    self._trace_aa = "mesh" if replicated_pick else "single"
                     self._trace_next = (out, pos + 1)
                     return out
 
@@ -1897,7 +1908,8 @@ class Qwen3:
             ttnn.execute_trace(self.device, self._trace, cq_id=0, blocking=False)
             if aa == "mesh":
                 s0 = ttnn.get_device_tensors(self._trace_out)[0]
-                out = int(ttnn.to_torch(s0).reshape(32, 32)[0, 0].item()) & 0xFFFFFFFF
+                # Both a merged FastHead record and a replicated argmax start with the ID.
+                out = int(ttnn.to_torch(s0).reshape(-1)[0].item()) & 0xFFFFFFFF
             else:
                 out = self._read_top1(self._trace_out)
             self._trace_next = (out, pos + 1)

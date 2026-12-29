@@ -99,6 +99,8 @@ def check_modes(export, *, trace=False, speculative=False):
     if speculative and getattr(export, "model_type", None) in (
         "gpt_oss",
         "minicpm5_moe",
+        "kolibri1_1",
+        "bienenelfe1_1",
         "flung",
         "lfm2",
         "lfm3",
@@ -170,8 +172,6 @@ def check_modes(export, *, trace=False, speculative=False):
         "unlimited_svg",
         "qwen3_omni_moe",
         "qwen3_omni_moe_text",
-        "kolibri1_1",
-        "bienenelfe1_1",
     ):
         mode = "trace" if trace else "speculative decode and MTP"
         raise NotImplementedError(f"{export.model_type}: {mode}")
@@ -220,8 +220,11 @@ def min_trace_mb(export, *, chips=1, text=True):
 
 
 def trace_region_mb(export, override, *, chips=1, text=True):
-    """Size the default for the selected path and preserve explicit TP4 regions."""
+    """Size the default for the selected path and preserve explicit overrides above the floor."""
     if override is None:
+        # Leave room for the four NVFP4 chains in addition to the MoE layers.
+        if FAMILIES.get(getattr(export, "model_type", None)) == "kolibri":
+            return 256
         return max(64, min_trace_mb(export, chips=chips, text=text))
     return max(override, min_trace_mb(export))
 

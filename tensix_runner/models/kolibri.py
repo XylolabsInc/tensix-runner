@@ -513,7 +513,24 @@ def stock_sigmoid_logit_add_route(logits, bias, c):
 
 class KolibriKernelExperts(moe.KernelExperts):
     """Routed experts packed via glm47_moe.pack_experts (BFP8/BFP4, 1/2/4 chips TP along I)
-    with `sigmoid_logit_add` routing via moe8.route and TP4 all-reduce."""
+    with `sigmoid_logit_add` routing via moe8.route."""
+
+    def __init__(self, model, layer, bias):
+        super().__init__(model, layer, bias)
+        self.fast = None
+        if (
+            isinstance(self.pack, dict)
+            and not self.pack.get("kblock", False)
+            and not self.pack.get("dn8", False)
+            and not self.pack.get("gu_bias", False)
+            and 1 <= self.cfg.k <= 16
+        ):
+            try:
+                from moe import moe_fast
+            except ImportError:
+                return
+            if hasattr(moe_fast, "gate_up_fast") and hasattr(moe_fast, "down_fast"):
+                self.fast = moe_fast
 
     def route(self, logits):
         import ttnn
@@ -548,27 +565,17 @@ class KolibriKernelExperts(moe.KernelExperts):
         )
         return ids, w
 
-    def __call__(self, x, ids, w, *, mc=None, return_local=False):
+    def __call__(self, x, ids, w, *, mc=None, return_local=False, dense_out=False):
         import ttnn
 
         c, rows = self.cfg, x.shape[-2]
         mesh_tp = bool(isinstance(self.pack, dict) and self.pack.get("mesh_tp", False))
+        if dense_out and not (rows == 1 and mesh_tp and return_local and self.fast is not None):
+            raise ValueError("packed expert output requires a local fast TP decode row")
         options = {"fidelity": "hifi4", "memory_config": ttnn.DRAM_MEMORY_CONFIG}
         if rows == 1:
-            try:
-                from moe import moe_fast as mf
-            except ImportError:
-                mf = None
-            if (
-                mf is not None
-                and hasattr(mf, "gate_up_fast")
-                and hasattr(mf, "down_fast")
-                and isinstance(self.pack, dict)
-                and not self.pack.get("kblock", False)
-                and not self.pack.get("dn8", False)
-                and not self.pack.get("gu_bias", False)
-                and 1 <= c.k <= 16
-            ):
+            mf = self.fast
+            if mf is not None:
                 kt = self.pack["H"] // TILE
                 it = self.pack["I"] // TILE
                 kw_gu = max(v for v in (8, 4, 2, 1) if kt % v == 0)
@@ -611,11 +618,12 @@ class KolibriKernelExperts(moe.KernelExperts):
                     fidelity=fast_fid,
                     compact=True,
                     memory_config=out_mc,
+                    dense_out=dense_out,
                 )
                 ttnn.deallocate(h)
                 if mesh_tp:
                     if return_local:
-                        return ops.rows(out, 1)
+                        return out if dense_out else ops.rows(out, 1)
                     return ops.all_reduce_fast(ops.rows(out, 1), mc=mc or ttnn.L1_MEMORY_CONFIG)
                 return out
             h = self.moe8.gate_up(x, self.pack, ids, w, c.k, act="silu", **options)
@@ -676,6 +684,10 @@ class KolibriSparseMLP:
             self.experts, self.kernel = moe.StockExperts(model, layer), False
 
     def logits(self, x):
+        if self.kernel and x.shape[-2] == 1 and isinstance(self.router, kernels.Weight):
+            import ttnn
+
+            return self.router(x, "hifi4", ttnn.L1_MEMORY_CONFIG, out32=True)
         return moe.router_logits(x, self.router, self.cfg)
 
     def select(self, x):
@@ -685,10 +697,10 @@ class KolibriSparseMLP:
             return self.experts.route(logits)
         return stock_sigmoid_logit_add_route(logits, self.bias, self.cfg)
 
-    def _routed(self, x, *, mc=None, return_local=False):
+    def _routed(self, x, *, mc=None):
         ids, w = self.select(x)
         if self.kernel:
-            return self.experts(x, ids, w, mc=mc, return_local=return_local)
+            return self.experts(x, ids, w, mc=mc)
         return self.experts(x, ids, w)
 
     def __call__(self, x, *, mc=None):
@@ -701,14 +713,39 @@ class KolibriSparseMLP:
             and isinstance(self.experts.pack, dict)
             and self.experts.pack.get("mesh_tp", False)
         )
-        # TP4 single-token decode: fuse local shared + local routed before a single all-reduce.
+        # Both fast writers pack tile t's row zero into row t % 32 of tile t // 32.
+        # Keep the local BF16 add before the cross-chip sum, even when packed.
         if n == 1 and mesh_tp and self.shared.can_call_local_row():
             l1 = ttnn.L1_MEMORY_CONFIG
-            sh_loc = ops.rows(self.shared.call_local(x, mc=l1), 1)
-            rt_loc = self._routed(x, mc=l1, return_local=True)
+            down = self.shared.down
+            frn = kernels.fast_rmsnorm_mod()
+            packed = (
+                mc == l1
+                and self.experts.fast is not None
+                and getattr(down, "_fast", None) is not None
+                and down._fast.get("mesh_chips") == 2
+                and width == down.n == self.experts.pack["H"]
+                and width % TILE == 0
+                and hasattr(frn, "reduce2_unpack")
+                and os.environ.get("TENSIX_TP2_DENSE_CCL", "1") != "0"
+            )
+            if packed:
+                sh_loc = self.shared(x, mc=l1, reduce=False, dense_out=True)
+            else:
+                sh_loc = ops.rows(self.shared.call_local(x, mc=l1), 1)
+            ids, w = self.select(x)
+            rt_loc = self.experts(x, ids, w, mc=l1, return_local=True, dense_out=packed)
+            ttnn.deallocate(ids)
+            ttnn.deallocate(w)
             y_loc = ttnn.add(sh_loc, rt_loc, memory_config=l1)
             ttnn.deallocate(sh_loc)
             ttnn.deallocate(rt_loc)
+            if packed:
+                y_all = ops.all_gather(y_loc, dim=3, memory_config=l1, **ops._ccl_kwargs(ttnn))
+                ttnn.deallocate(y_loc)
+                y = frn.reduce2_unpack(y_all, kt=width // TILE, memory_config=l1)
+                ttnn.deallocate(y_all)
+                return y
             return ops.all_reduce_fast(y_loc, mc=mc or l1)
 
         blocks = []
@@ -1099,6 +1136,30 @@ class KolibriLayer:
         o = ops.rows(ttnn.to_memory_config(o, o_mc), users)
         return self._rest(x, o)
 
+    def _post_add(self, x, y, weight, mc):
+        """Consume x and y, preserving BF16 rounding between the post-norm and add."""
+        import ttnn
+
+        eps = self.model.cfg.eps
+        frn = kernels.fast_rmsnorm_mod() if mc is not None else None
+        if (
+            frn is not None
+            and x.shape[-1] % TILE == 0
+            and tuple(x.shape) == tuple(y.shape) == (1, 1, 1, x.shape[-1])
+            and x.dtype == y.dtype == ttnn.bfloat16
+            and x.layout == y.layout == ttnn.TILE_LAYOUT
+            and x.memory_config() == y.memory_config() == ttnn.L1_MEMORY_CONFIG
+        ):
+            out = frn.rms_norm(y, weight, eps, residual=x, memory_config=mc)
+            ttnn.deallocate(y)
+        else:
+            normed = ops.rms_norm(y, weight, eps, mc)
+            ttnn.deallocate(y)
+            out = ttnn.add(x, normed, **({"memory_config": mc} if mc is not None else {}))
+            ttnn.deallocate(normed)
+        ttnn.deallocate(x)
+        return out
+
     def _rest(self, x, o):
         """Sandwich norm residual wiring:
         mid = x + post_attn_norm(o_proj(o))
@@ -1113,31 +1174,22 @@ class KolibriLayer:
 
         y_attn = ops.rows(ops.linear(o, self.wo, ops.fidelity_for(self.o_fmt), mc), n)
         ttnn.deallocate(o)
-        y_attn_n = ops.rms_norm(y_attn, self.norms["post_attn_norm"], c.eps, mc)
-        ttnn.deallocate(y_attn)
-        mid = ttnn.add(x, y_attn_n, **({"memory_config": mc} if mc is not None else {}))
-        ttnn.deallocate(x)
-        ttnn.deallocate(y_attn_n)
+        mid = self._post_add(x, y_attn, self.norms["post_attn_norm"], mc)
 
         h_mlp = ops.rms_norm(mid, self.norms["post_attention_layernorm"], c.eps, mc)
         y_mlp = ops.rows(self.mlp(h_mlp, mc=mc), n)
         ttnn.deallocate(h_mlp)
-        y_mlp_n = ops.rms_norm(y_mlp, self.norms["post_ffn_norm"], c.eps, mc)
-        ttnn.deallocate(y_mlp)
-        out = ttnn.add(mid, y_mlp_n, **({"memory_config": mc} if mc is not None else {}))
-        ttnn.deallocate(mid)
-        ttnn.deallocate(y_mlp_n)
-        return out
+        return self._post_add(mid, y_mlp, self.norms["post_ffn_norm"], mc)
 
 
 class Kolibri(MiniCPM5):
     """Kolibri-1.1 (Bienenelfe-1.1), with dense attention in the indexed layers."""
 
     _layer_type = KolibriLayer
+    # logits() gathers the entire vocabulary before the FP32 argmax on each chip.
+    _trace_replicated_pick = True
 
     def __init__(self, export, device, max_seq=1024, layers=None, head=True, trace=False):
-        if trace:
-            raise NotImplementedError("kolibri1_1: trace is not supported; use --no-trace")
         c = Config(export.text_config)
         c.check_max_seq(max_seq)
         ids = list(range(c.layers) if layers is None else sorted(set(layers)))
@@ -1154,7 +1206,7 @@ class Kolibri(MiniCPM5):
                 self.kv_consumers.add(src)
                 self.kv_last_consumer[src] = i
 
-        Qwen3._load(self, export, device, max_seq, ids, head, False, c, inv=c.inv_freq(max_seq))
+        Qwen3._load(self, export, device, max_seq, ids, head, trace, c, inv=c.inv_freq(max_seq))
         self._ranks = {}
 
     def kv_source(self, i):
@@ -1177,7 +1229,8 @@ class Kolibri(MiniCPM5):
                     ),
                 )
                 ttnn.deallocate(local)
-                return out
+                # Keep padding rows out of the scalar argmax even if a collective exposes them.
+                return ops.rows(out, 1) if h.shape[-2] == 1 and out.shape[-2] != 1 else out
             return local
         local = ttnn.linear(
             h,
@@ -1233,7 +1286,10 @@ class Kolibri(MiniCPM5):
             ttnn.deallocate(x)
             x = x_l1
         mcs = self.decode_configs(users)
-        cos, sin = self.rope.decode(idx, mcs["rope"])
+        # idx gathers the current RoPE rows. The paged writers and SDPA read cur
+        # directly, including the moving left edge. Within check_max_seq's limit
+        # the indexed selection is exactly [0, cur] (window 0 in sdpa_sink).
+        cos, sin = self._decode_rotary(idx, mcs)
         try:
             for i in sorted(self.layers):
                 x = self.layers[i].decode(x, cos, sin, cur, mcs)
@@ -1247,8 +1303,10 @@ class Kolibri(MiniCPM5):
         """Run all loaded layers for a single decode step at integer position `pos`."""
         import ttnn
 
-        if pos >= self.max_seq:
-            raise ValueError(f"decode position {pos} exceeds max_seq {self.max_seq}")
+        if not 0 <= pos < self.max_seq:
+            raise ValueError(f"decode position {pos} outside [0, {self.max_seq})")
+        if self._trace is not None:
+            self.release_trace()
         cur, idx = self.position(pos)
         try:
             return self._decode_layers(x, cur, idx, users=1)
@@ -1265,8 +1323,10 @@ class Kolibri(MiniCPM5):
     @planned_decode
     def decode(self, token, pos, *, sample=None):
         """Decode one token at `pos` and return the next token id (greedy or sampled on device)."""
-        if pos >= self.max_seq:
-            raise ValueError(f"decode position {pos} exceeds max_seq {self.max_seq}")
+        if not 0 <= pos < self.max_seq:
+            raise ValueError(f"decode position {pos} outside [0, {self.max_seq})")
+        if not self.trace and self._trace is not None:
+            self.release_trace()
         return super().decode(token, pos, sample=sample)
 
 
