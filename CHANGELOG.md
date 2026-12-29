@@ -12,6 +12,8 @@
 - Qwen3.5 MoE and Qwen4 MoE: experts that `tensix_pack.json` lists in the format the kernels use are copied to the chips as
   stored instead of being decoded and packed again, on one chip and on several. `TENSIX_MOE_CACHE_DIR` is not used for them.
   This needs the next tensix-kernels release. The check of stored tiles against `bf16_sha256` runs in up to eight threads.
+- Kolibri-1.1 (`kolibri1_1`, `bienenelfe1_1`): prompt and answer up to 2,176 tokens together. The keys and values of the
+  sparse attention layers are rounded to NVFP4 on the way into the cache, as in training and in Transformers.
 
 ### Fixed
 

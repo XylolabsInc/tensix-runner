@@ -60,6 +60,7 @@ class KolibriRefConfig:
     index_num_sink_tokens: int = 8
     index_num_heads: int | None = None
     tie_word_embeddings: bool = False
+    kv_cache_qat: bool = True
 
     def __post_init__(self) -> None:
         if self.num_attention_heads % self.num_key_value_heads != 0:
@@ -149,6 +150,7 @@ class KolibriRefConfig:
                 else heads // kv_heads
             ),
             tie_word_embeddings=bool(cfg.get("tie_word_embeddings", False)),
+            kv_cache_qat=bool(cfg.get("kv_cache_qat", True)),
         )
 
     @property
@@ -239,6 +241,20 @@ def sigmoid_logit_add_route(
     if norm_topk_prob:
         topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
     return topk_ids, topk_weights
+
+
+def nvfp4_fake_quantize(x: torch.Tensor) -> torch.Tensor:
+    """Round to NVFP4 and back: E2M1 values with one E4M3 scale per 16 consecutive values of the last
+    dimension, ties to even. The model was trained with its sparse layers' keys and values, and the
+    index's queries, keys and block means, rounded like this."""
+    blocks = x.float().unflatten(-1, (-1, 16))
+    scale = (blocks.abs().amax(-1, keepdim=True) / 6).clamp(2**-9, 448)
+    scale = scale.to(torch.float8_e4m3fn).float()
+    scaled = blocks / scale
+    size = scaled.abs().clamp(max=6)
+    step = torch.where(size < 2, 0.5, torch.where(size < 4, 1.0, 2.0))
+    rounded = torch.round(size / step) * step
+    return (rounded.copysign(scaled) * scale).flatten(-2).to(x.dtype)
 
 
 def index_score(q_route: torch.Tensor, keys: torch.Tensor, head_dim: int) -> torch.Tensor:
@@ -361,6 +377,8 @@ class KolibriRefAttention(nn.Module):
         # Complete blocks strictly below hi: [num_blocks, D] arithmetic mean on KV head 0.
         k_blocks = k_all[: num_blocks * comp, 0, :].reshape(num_blocks, comp, c.head_dim)
         summaries = k_blocks.mean(dim=1)
+        if c.kv_cache_qat:
+            summaries = nvfp4_fake_quantize(summaries)
         block_scores = index_score(q_route, summaries, c.head_dim)
         keep_blocks = min(c.index_pool_size // comp, num_blocks)
         chosen = torch.argsort(-block_scores, stable=True)[:keep_blocks]
@@ -416,6 +434,8 @@ class KolibriRefAttention(nn.Module):
                 cos, sin = rope_cos_sin(positions, c.head_dim, c.rope_theta)
                 q = apply_rope(q, cos, sin)
                 k = apply_rope(k, cos, sin)
+            elif c.kv_cache_qat:
+                k, v = nvfp4_fake_quantize(k), nvfp4_fake_quantize(v)
             if self.layer_idx in kv_cache:
                 prev_k, prev_v = kv_cache[self.layer_idx]
                 k_all = torch.cat((prev_k, k), dim=0)
@@ -444,12 +464,14 @@ class KolibriRefAttention(nn.Module):
                 idx = torch.arange(start, pos + 1, device=x.device, dtype=torch.long)
                 out_heads[t] = self._attend_positions(q[t], k_all, v_all, idx)
         else:
-            idx_heads = c.routing_heads
+            q_route = q[:, : c.routing_heads]
+            if c.kv_cache_qat:
+                q_route = nvfp4_fake_quantize(q_route)
             if self.is_indexer:
                 pools: list[torch.Tensor] = []
                 for t in range(T):
                     hi = int(positions[t].item()) + 1
-                    pools.append(self._build_stage1_pool(q[t, :idx_heads], k_all, hi))
+                    pools.append(self._build_stage1_pool(q_route[t], k_all, hi))
                 index_pools[self.layer_idx] = pools
             else:
                 if self.index_source not in index_pools:
@@ -462,9 +484,7 @@ class KolibriRefAttention(nn.Module):
             records = [] if route_log is not None else None
             for t in range(T):
                 hi = int(positions[t].item()) + 1
-                route, used_sparse = self._select_stage2_route(
-                    q[t, :idx_heads], k_all, pools[t], hi
-                )
+                route, used_sparse = self._select_stage2_route(q_route[t], k_all, pools[t], hi)
                 out_heads[t] = self._attend_positions(q[t], k_all, v_all, route)
                 if records is not None:
                     records.append(

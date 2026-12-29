@@ -36,7 +36,7 @@ def _tiny_config(
         num_hidden_layers=6,
         num_attention_heads=4,
         num_key_value_heads=2,
-        head_dim=4,
+        head_dim=16,
         rms_norm_eps=1e-6,
         rope_theta=10000.0,
         sliding_window=sliding_window,

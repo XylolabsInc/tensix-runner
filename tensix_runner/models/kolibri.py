@@ -61,6 +61,41 @@ LAYER_NORMS = (
     "post_ffn_norm",
 )
 COMPACT_EXPERTS = tuple(f"mlp.experts.{proj}" for proj in GLU)
+# E2M1 thresholds over the block's scale, whether a tie goes up (to the even code), and the step up.
+E2M1 = (
+    (0.25, False, 0.5),
+    (0.75, True, 0.5),
+    (1.25, False, 0.5),
+    (1.75, True, 0.5),
+    (2.5, False, 1.0),
+    (3.5, True, 1.0),
+    (5.0, False, 2.0),
+)
+
+
+def nvfp4_round(x):
+    """bf16 rows rounded to NVFP4 and back, as transformers' `nvfp4_fake_quantize`: E2M1 values with one
+    E4M3 scale per 16 consecutive values of the last dimension, ties to even. Every value compared or
+    returned is exact in bf16; only the scale, the largest magnitude / 6, is rounded in fp32."""
+    import ttnn
+
+    shape = list(x.shape)
+    blocks = ttnn.reshape(x, (1, 1, torch.Size(shape).numel() // 16, 16))
+    size = ttnn.abs(blocks)
+    top = ttnn.typecast(ttnn.max(size, dim=-1, keepdim=True), ttnn.float32)
+    top = ttnn.clamp(ttnn.multiply(top, 1 / 6), min=2.0**-9, max=448.0)
+    # Four significant bits by Veltkamp's splitting; below 2^-6 E4M3 has steps of 2^-9.
+    wide = ttnn.multiply(top, 2.0**20 + 1)
+    normal = ttnn.subtract(wide, ttnn.subtract(wide, top))
+    small = ttnn.subtract(ttnn.add(top, 24576.0), 24576.0)
+    scale = ttnn.typecast(ttnn.where(ttnn.lt(top, 2.0**-6), small, normal), ttnn.bfloat16)
+    code = None
+    for limit, tie_up, step in E2M1:
+        above = (ttnn.ge if tie_up else ttnn.gt)(size, ttnn.multiply(scale, limit))
+        above = ttnn.multiply(above, step)
+        code = above if code is None else ttnn.add(code, above)
+    y = ttnn.multiply(code, scale)
+    return ttnn.reshape(ttnn.where(ttnn.lt(blocks, 0.0), ttnn.neg(y), y), shape)
 
 
 def complete_formats(formats, tc):
@@ -180,6 +215,7 @@ class Config(Qwen3Config):
             raise NotImplementedError(f"kolibri1_1: norm_topk_prob={self.norm!r}")
         self.scale = 1.0
         self.groups = None
+        self.round_kv = bool(tc.get("kv_cache_qat", True))
 
         widths = {
             "hidden_size": self.dim,
@@ -717,6 +753,9 @@ class KolibriLayer:
         self.is_sparse_attn = c.is_sparse_attn(i)
         self.src = c.kv_source(i)
         self.owns_kv = self.src == i
+        # Trained with NVFP4 keys and values in the sparse layers; only sparse layers share them, so
+        # rounding once, on the way into the cache, serves every reader.
+        self.round_kv = c.round_kv and self.is_sparse_attn and self.owns_kv
         self.hd = c.head_dim
         self.scale = c.attention_scale
         self.window = None if self.is_sparse_attn else c.window
@@ -849,6 +888,25 @@ class KolibriLayer:
         )
         return ttnn.to_memory_config(y, mc)
 
+    def _write_rounded(self, k, v, pos, users, mcs):
+        """Round one step's interleaved K and V [1, users, heads or 32, head_dim] and write them."""
+        import ttnn
+
+        n = self.local_kv_heads
+        both = ttnn.concat(
+            [ttnn.slice(t, [0, 0, 0, 0], [1, users, n, self.hd]) for t in (k, v)], dim=2
+        )
+        both = nvfp4_round(both)
+        rows = [
+            ttnn.interleaved_to_sharded(
+                ttnn.slice(both, [0, 0, a, 0], [1, users, a + n, self.hd]), mcs["heads"]
+            )
+            for a in (0, n)
+        ]
+        self.kv.update(*rows, pos, users)
+        for t in rows:
+            ttnn.deallocate(t)
+
     def prefill(self, x, cos, sin):
         """Prefill rows x [1, 1, T, dim] from position 0."""
         import ttnn
@@ -863,6 +921,8 @@ class KolibriLayer:
             k = self._head_norm(k, self.k_norm, False)
             if self.rotary:
                 k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, is_decode_mode=False)
+            if self.round_kv:
+                k, v = nvfp4_round(k), nvfp4_round(v)
             self.kv.fill(k, v)
             if self.i in m.kv_consumers:
                 for t in m.prefill_kv.pop(self.i, ()):
@@ -931,7 +991,7 @@ class KolibriLayer:
                 )
             cache = (
                 {"k": self.kv.k, "v": self.kv.v, "pos": pos, "page_table": self.kv.table(1)}
-                if self.kv is not None
+                if self.kv is not None and not self.round_kv
                 else None
             )
             lh = self.local_heads
@@ -948,7 +1008,7 @@ class KolibriLayer:
             rot_dim = self.hd if self.rotary else 0
             hpc = kernels.attn_hpc(qkv.device(), lh, lkv, self.hd)
             cs = kernels.attn_col_split(qkv.device(), lh, lkv, self.hd, rotary_dim=rot_dim, hpc=hpc)
-            q_dram, _, _, _ = self.attn_prep_k.attention_prep(
+            q_dram, k, v, _ = self.attn_prep_k.attention_prep(
                 ops.rows(qkv, 1),
                 cos_i,
                 sin_i,
@@ -969,6 +1029,8 @@ class KolibriLayer:
                 col_split=cs,
             )
             ttnn.deallocate(qkv)
+            if self.round_kv:
+                self._write_rounded(k, v, pos, users, mcs)
             if cos_i is not None and cos_i is not cos:
                 ttnn.deallocate(cos_i)
             if sin_i is not None and sin_i is not sin:
@@ -1025,7 +1087,11 @@ class KolibriLayer:
             k = self._head_norm(k, self.k_norm, True)
             if self.rotary:
                 k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, is_decode_mode=True)
-            self.kv.update(k, v, pos, users)
+            if self.round_kv:
+                k, v = (ttnn.sharded_to_interleaved(t, ttnn.L1_MEMORY_CONFIG) for t in (k, v))
+                self._write_rounded(k, v, pos, users, mcs)
+            else:
+                self.kv.update(k, v, pos, users)
             ttnn.deallocate(k)
             ttnn.deallocate(v)
             kv = self.kv

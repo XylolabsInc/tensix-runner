@@ -19,7 +19,7 @@ from tensix_runner.bfp import bfp
 from tensix_runner.export import Export, ExportError
 from tensix_runner.models import FAMILIES, check_modes, load
 from tensix_runner.models import kolibri as K
-from tensix_runner.models.kolibri_ref import sigmoid_logit_add_route
+from tensix_runner.models.kolibri_ref import nvfp4_fake_quantize, sigmoid_logit_add_route
 
 
 def _published_config():
@@ -600,6 +600,46 @@ def test_four_chip_tp4_load_and_sharding(tiny_export, monkeypatch):
         ex.close()
 
 
+def _torch_ttnn():
+    """The ttnn ops of `nvfp4_round` on torch tensors, bf16 comparisons returning bf16 ones and zeros."""
+
+    def compare(op):
+        return lambda a, b: op(a, b).to(a.dtype)
+
+    return SimpleNamespace(
+        float32=torch.float32,
+        bfloat16=torch.bfloat16,
+        reshape=lambda x, shape: x.reshape(tuple(shape)),
+        abs=torch.abs,
+        neg=torch.neg,
+        max=lambda x, dim, keepdim: x.amax(dim, keepdim=keepdim),
+        typecast=lambda x, dtype: x.to(dtype),
+        clamp=lambda x, min, max: x.clamp(min, max),
+        multiply=torch.mul,
+        add=torch.add,
+        subtract=torch.sub,
+        where=lambda c, a, b: torch.where(c != 0, a, b),
+        lt=compare(torch.lt),
+        gt=compare(torch.gt),
+        ge=compare(torch.ge),
+    )
+
+
+def test_nvfp4_round_matches_the_reference(monkeypatch):
+    """Every bf16 mantissa of the block's largest value, with random and tied neighbours."""
+    monkeypatch.setitem(sys.modules, "ttnn", _torch_ttnn())
+    gen = torch.Generator().manual_seed(0)
+    for exponent in range(-14, 13):
+        top = (torch.arange(128, 256).float() * 2.0 ** (exponent - 7)).reshape(128, 1, 1)
+        x = (torch.rand(128, 16, 16, generator=gen) * 2 - 1) * top
+        x[:, :4] = top * torch.arange(16) / 24
+        x[..., :1] = top
+        x = x.bfloat16().reshape(1, 4, 32, 256)
+        assert torch.equal(K.nvfp4_round(x), nvfp4_fake_quantize(x)), exponent
+    zeros = torch.zeros(1, 4, 32, 128, dtype=torch.bfloat16)
+    assert torch.equal(K.nvfp4_round(zeros), zeros)
+
+
 def test_stock_prefill_and_decode_wiring(tiny_export, monkeypatch):
     """Run stock TT-NN prefill and decode through all 4 layers with fake ttnn."""
     root, _c, _ = tiny_export
@@ -651,12 +691,17 @@ def test_stock_prefill_and_decode_wiring(tiny_export, monkeypatch):
             )
 
             model = K.load(ex, dev, max_seq=64, head=True)
+            assert [i for i, layer in model.layers.items() if layer.round_kv] == [2]
+            rounded = []
+            m.setattr(K, "nvfp4_round", lambda x: rounded.append(2) or x)
 
             # Prefill 8 tokens across all 4 layers.
             tok = model.prefill([1, 2, 3, 4, 5, 6, 7, 8])
             assert isinstance(tok, int)
             assert model.prefill_kv == {}  # cleaned up after last consumer (layer 3)
 
+            # Keys and values are rounded in layer 2 only: sparse, with its own cache.
+            assert rounded == [2, 2]
             # RoPE called only on layers 0 & 1 (2 calls each for k and q = 4 calls), NOT on 2 & 3.
             rope_calls = [c_ for c_ in calls if c_[0] == "rope"]
             assert len(rope_calls) == 4
@@ -676,6 +721,7 @@ def test_stock_prefill_and_decode_wiring(tiny_export, monkeypatch):
             # Only 3 KV-owning layers (0, 1, 2) call paged_update_cache (2 calls each: K and V);
             # layer 3 borrows layer 2's KV without calling paged_update_cache.
             assert sum(1 for name, _, _ in calls if name == "paged_update_cache") == 6
+            assert len(rounded) == 3  # one step rounds both at once
             assert sum(1 for name, _, _ in calls if name == "paged_sdpa_decode") == 4
             assert sum(1 for name, _, _ in calls if name == "rope") == 4
     finally:
