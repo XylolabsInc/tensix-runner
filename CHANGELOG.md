@@ -9,9 +9,10 @@
 - Qwen4 MoE: the n-gram table is held in BFP4 where 256 MiB stay free in each memory bank, which keeps the values of a BFP4
   export, and in 2 bits otherwise: Qwen4-35B-A3B gets BFP4 on two chips and 2 bits on one. `TENSIX_PLE_BITS=2` or `4` sets
   it. BFP4 needs the next tensix-kernels release.
-- Qwen3.5 MoE and Qwen4 MoE: experts that `tensix_pack.json` lists in the format the kernels use are copied to the chips as
-  stored instead of being decoded and packed again, on one chip and on several. `TENSIX_MOE_CACHE_DIR` is not used for them.
-  This needs the next tensix-kernels release. The check of stored tiles against `bf16_sha256` runs in up to eight threads.
+- Qwen3.5 MoE, Qwen4 MoE, GLM-4.7-Flash, MiniCPM5 and Kolibri-1.1: experts that `tensix_pack.json` lists in the format the
+  kernels use are copied to the chips as stored instead of being decoded and packed again, on one chip and on several.
+  `TENSIX_MOE_CACHE_DIR` is not used for them. This needs the next tensix-kernels release. The check of stored tiles against
+  `bf16_sha256` runs in up to eight threads.
 - Kolibri-1.1 (`kolibri1_1`, `bienenelfe1_1`): prompt and answer up to 2,176 tokens together. The keys and values of the
   sparse attention layers are rounded to NVFP4 on the way into the cache, as in training and in Transformers.
 

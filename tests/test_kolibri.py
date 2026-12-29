@@ -600,6 +600,43 @@ def test_four_chip_tp4_load_and_sharding(tiny_export, monkeypatch):
         ex.close()
 
 
+def test_stored_expert_tiles(tiny_export, tmp_path):
+    """The stored tiles of a layer's experts, split over two chips, hold the values the decoding path packs."""
+    from packed_twin import dict_formats, pack_twin, positive_zeros
+
+    from tensix_runner.models import glm47_moe
+    from tensix_runner.packed_export import _matrix
+
+    root, c, _ = tiny_export
+    dict_formats(root)
+    positive_zeros(root)
+    pack_twin(root, tmp_path / "packed")
+    ex, plain = Export(tmp_path / "packed"), Export(root)
+    keys = [f"mlp.experts.{e}.{proj}.weight" for e in range(c.experts) for proj in K.GLU]
+    specs = {key: SimpleNamespace(name=f"{ex.prefix}layers.1.{key}") for key in keys}
+    fmt = ex.records[specs[keys[0]].name]["format"]
+    other = "bfp4" if fmt == "bfp8" else "bfp8"
+    gu, down = glm47_moe.expert_values(plain, specs, c)
+    up, gate = gu.chunk(2, dim=2)
+
+    def values(a):
+        rows, cols = a.shape[:2]
+        tiles = torch.from_numpy(a.reshape(rows * cols, -1).copy())
+        return _matrix(tiles, fmt, (rows * 32, cols * 32))
+
+    parts = glm47_moe.stored_expert_tiles(ex, specs, c, fmt, 2)
+    for k, (want, axis) in enumerate(((gate, 1), (up, 1), (down, 0))):
+        for e in range(c.experts):
+            got = torch.cat([values(part[k][e]) for part in parts], dim=axis)
+            assert torch.equal(got.narrow(axis, 0, c.expert), want[e])
+            assert not got.narrow(axis, c.expert, got.shape[axis] - c.expert).any()
+    assert glm47_moe.stored_expert_tiles(ex, specs, c, other) is None
+    assert glm47_moe.stored_expert_tiles(plain, specs, c, fmt) is None
+    ex.records[specs[keys[0]].name]["bf16_sha256"] = "0" * 64
+    with pytest.raises(ExportError, match="bf16_sha256"):
+        glm47_moe.stored_expert_tiles(ex, specs, c, fmt)
+
+
 def _torch_ttnn():
     """The ttnn ops of `nvfp4_round` on torch tensors, bf16 comparisons returning bf16 ones and zeros."""
 

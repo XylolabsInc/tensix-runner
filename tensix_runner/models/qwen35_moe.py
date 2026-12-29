@@ -245,6 +245,29 @@ def expert_matrices(ex, layer):
     return gu, down.transpose(1, 2).contiguous()
 
 
+def split_expert_tiles(gate, up, down, chips=1):
+    """Stored tiles of a layer's experts (gate and up [H, I, bytes], down [I, H, bytes], one array each)
+    as moe8.pack_host_tiles takes them, per chip: split along the inner width, with zero tiles up to the
+    next multiple of `chips`. None when the experts' widths differ."""
+    width = gate[0].shape[1]
+    if any(a.shape[1] != width for a in (*gate, *up)) or any(a.shape[0] != width for a in down):
+        return None
+    local = ceil(width / chips)
+
+    def cut(a, axis, r):
+        a = a[r * local : (r + 1) * local] if axis == 0 else a[:, r * local : (r + 1) * local]
+        if a.shape[axis] == local:
+            return a
+        pad = [(0, 0)] * a.ndim
+        pad[axis] = (0, local - a.shape[axis])
+        return np.pad(a, pad)
+
+    return [
+        tuple([cut(a, axis, r) for a in part] for part, axis in ((gate, 1), (up, 1), (down, 0)))
+        for r in range(chips)
+    ]
+
+
 def stored_expert_tiles(ex, layer, fmt, chips=1, shared=()):
     """The layer's experts as the pack holds them, for moe8.pack_host_tiles: per chip the matrices
     (gate, up, down), one uint8 tile array per expert, split along the inner width with zero tiles up to
@@ -272,22 +295,7 @@ def stored_expert_tiles(ex, layer, fmt, chips=1, shared=()):
     gate, up, down = list(gu[:, :, :width]), list(gu[:, :, width:]), list(down)
     for part, one in zip((gate, up, down), rest, strict=False):
         part.append(one[0])
-    if any(a.shape[1] != width for a in (*gate, *up)) or any(a.shape[0] != width for a in down):
-        return None
-    local = ceil(width / chips)
-
-    def cut(a, axis, r):
-        a = a[r * local : (r + 1) * local] if axis == 0 else a[:, r * local : (r + 1) * local]
-        if a.shape[axis] == local:
-            return a
-        pad = [(0, 0)] * a.ndim
-        pad[axis] = (0, local - a.shape[axis])
-        return np.pad(a, pad)
-
-    return [
-        tuple([cut(a, axis, r) for a in part] for part, axis in ((gate, 1), (up, 1), (down, 0)))
-        for r in range(chips)
-    ]
+    return split_expert_tiles(gate, up, down, chips)
 
 
 def router_matrix(ex, layer):

@@ -167,6 +167,38 @@ def verify_stripes(host, gu, down, specs):
             )
 
 
+def stored_expert_tiles(export, specs, c, fmt, chips=1):
+    """The layer's experts as the pack holds them, one record per matrix, for moe8.pack_host_tiles; None
+    when one is not stored as transposed tiles in fmt. The stored bytes are checked against bf16_sha256
+    first, eight matrices at a time."""
+    records = getattr(export, "records", None)
+    if records is None or export.unpacks_records:
+        return None
+    names = [
+        [specs[f"mlp.experts.{e}.{proj}.weight"].name for e in range(c.experts)] for proj in GLU
+    ]
+    for name in (n for part in names for n in part):
+        rec = records.get(name)
+        if rec is None or rec["orientation"] != "transposed" or rec["format"] != fmt:
+            return None
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ..packed_export import verify
+    from .qwen35_moe import split_expert_tiles
+
+    def tiles(name, src):
+        rec = records[name]
+        verify(name, src, rec)  # the bytes in memory, which go to the chip as they are
+        return src.numpy().reshape(*rec["tiles"], -1)
+
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+        gate, up, down = (
+            list(pool.map(tiles, part, (export.packed_source(name)[:] for name in part)))
+            for part in names
+        )
+    return split_expert_tiles(gate, up, down, chips)
+
+
 def pack_experts(model, specs, layer=None, dtype=None):
     """Verify moe8's host half of pack before uploading its resident expert pack (1 or N chips)."""
     import ttnn
@@ -182,13 +214,27 @@ def pack_experts(model, specs, layer=None, dtype=None):
     cpb = min(3, max(1, grid.x * grid.y // banks))
     dt = ttnn.bfloat8_b if dtype in ("bfp8", ttnn.bfloat8_b) else ttnn.bfloat4_b
     dt_name = "bfp8" if dt == ttnn.bfloat8_b else "bfp4"
-    cdir = expert_cache_dir(model.export, layer) if layer is not None else None
-    if (
+    split = (
         n_chips > 1
         and model.cfg.expert % TILE == 0
         and hasattr(moe8, "pack_upload_mesh")
         and os.environ.get("TENSIX_MESH_MOE_TP", "1") != "0"
-    ):
+    )
+    stored = None
+    if hasattr(moe8, "pack_host_tiles"):
+        parts = n_chips if split else 1
+        stored = stored_expert_tiles(model.export, specs, model.cfg, dt_name, parts)
+    if stored is not None:
+        hosts = [
+            moe8.pack_host_tiles(*part, banks, cores_per_bank=cpb, dtype=dt) for part in stored
+        ]
+        if not split:
+            return moe8.pack_upload(dev, hosts[0])
+        pack = moe8.pack_upload_mesh(dev, hosts)
+        pack["mesh_tp"] = True
+        return pack
+    cdir = expert_cache_dir(model.export, layer) if layer is not None else None
+    if split:
         shard_dirs = (
             [cdir / f"tp{n_chips}_s{r}" for r in range(n_chips)] if cdir is not None else None
         )
