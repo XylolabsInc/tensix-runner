@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-"""First-chip bring-up check for Kolibri-1.1 / Bienenelfe-1.1.
+"""Compares two layers of Kolibri-1.1 (Bienenelfe-1.1) on the chips with the PyTorch reference.
 
 Compares Tensix device layer outputs from `tensix_runner.models.kolibri.Kolibri` against the
 plain PyTorch FP32 reference (`tensix_runner.models.kolibri_ref.KolibriRefModel`) on two layers
@@ -8,8 +8,8 @@ of the real exported weights (for example `--layers 0,4` for a sliding dense lay
 layer, or `--layers 4,9` for a KV-donor indexed MoE layer + KV-sharing indexed MoE layer).
 
 Only the selected layers are loaded onto CPU (FP32 reference) and onto the Blackhole mesh
-(BFP8 weights, shard by shard through `Export` / `host_memory.safe_open`), keeping host RAM
-and load time small for the first hardware run.
+(BFP8 weights, shard by shard through `Export` / `host_memory.safe_open`), which keeps host
+memory and load time small.
 
 Example:
     python tools/compare_kolibri_layers.py /path/to/bienenelfe-1.1-bfp8 \\

@@ -305,7 +305,7 @@ def _fake_device(n_chips=1):
     return dev
 
 
-# --- 1. Registration, Config, and Stage-1 max_seq refusal ---------------------------------------
+# --- 1. Registration, Config, and the longest max_seq -------------------------------------------
 
 
 def test_registration_and_modes():
@@ -326,7 +326,7 @@ def test_registration_and_modes():
             check_modes(ex, speculative=True)
 
 
-def test_published_config_and_stage1_max_seq_refusal():
+def test_published_config_and_longest_max_seq():
     c = K.Config(_published_config())
     assert (c.layers, c.dim, c.heads, c.kv_heads, c.head_dim) == (50, 2560, 48, 4, 128)
     assert (c.experts, c.k, c.expert, c.shared, c.dense) == (384, 6, 512, 512, 3584)
@@ -344,7 +344,7 @@ def test_published_config_and_stage1_max_seq_refusal():
     with pytest.raises(NotImplementedError) as exc_info:
         c.check_max_seq(2208)
     msg = str(exc_info.value)
-    assert "2184" in msg and "2208" in msg
+    assert "2176" in msg and "2208" in msg
     assert "\n" not in msg and msg.endswith(".") and ". " not in msg
     assert msg.replace("Kolibri-1.1", "").count(".") == 1
 

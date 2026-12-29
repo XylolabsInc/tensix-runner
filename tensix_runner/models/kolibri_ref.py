@@ -2,8 +2,7 @@
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Plain PyTorch FP32 reference for Kolibri-1.1 (Bienenelfe-1.1).
 
-Built strictly from the verified facts in FACTS.md (audited from
-maker/code, Aleph-Alpha/aleph-alpha-inference commit 31f8bd1252cec06eaf9354b73063b371b80e6e1d):
+The model's rules, as in Aleph-Alpha/aleph-alpha-inference at 31f8bd1252cec06eaf9354b73063b371b80e6e1d:
 - Sandwich norm: 4 RMSNorms per layer (offset 0.0), post_attn_norm and post_ffn_norm before residual add.
 - Sliding layers: per-head q_norm and k_norm before NeoX split-half RoPE (theta=10000), sliding window
   0 <= q - k < sliding_window (513), attention scale head_dim ** -0.5.

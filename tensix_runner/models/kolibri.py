@@ -1,36 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-"""Kolibri-1.1 (Bienenelfe-1.1, model_type `kolibri1_1` / `bienenelfe1_1`) for tensix-runner.
+"""Kolibri-1.1 (Bienenelfe-1.1, `model_type` `kolibri1_1` or `bienenelfe1_1`).
 
-Target layout: 4 Blackhole chips (1x4 TP4 mesh) with BFP8 weights (also supports 1 or 2 chips
-and stock TT-NN fallback).
+A mixture-of-experts model with 384 experts, grouped-query attention, and four norms per layer.
+Three kinds of layers share one KV cache class (`kv.PagedKV`): sliding-window layers with RoPE, and
+indexed layers without positions, some of which use the keys and values of an earlier layer.
 
-Closer existing model and why:
-- `minicpm5.py` + `minicpm5_moe.py` is the closer structural match: standard GQA (48 Q heads,
-  4 KV heads, head_dim 128; no MLA) built on `Qwen3`/`Qwen3Layer`, `PagedKV`, `HfRope`,
-  `StockExperts` fallback, `KernelExperts` supporting both BFP8 and BFP4, FP32 `logits` /
-  `_head_top1` / `sampler`, and `router_ids`.
-- Reused directly from other runner/kernel modules without duplicating implementations:
-  - `qwen3.Qwen3`, `qwen3.Config` (base model lifecycle, embed/position/ids/decode_configs)
-  - `minicpm5.MiniCPM5` (`logits`, `_head_top1`, `sampler`, `router_ids`, `prefill`/`decode` shape)
-  - `minicpm5_moe.router_logits`, `minicpm5_moe.StockExperts`, `minicpm5_moe.expert_format`
-  - `glm47_moe.pack_experts` (multi-chip TP4 `moe8.pack_upload_mesh` sharding along `I` in BFP8)
-    and its TP4 local-sum + `ops.all_reduce_fast` pattern
-  - `ops.SwiGLU` (TP4 `glu_fused` + row-parallel `down` + `call_local`), `ops.tp_head_plan`,
-    `ops.matrix`, `ops.linear`, `ops.rms_norm`, `ops.norm_weight`, `ops.all_reduce_fast`
-  - `kv.PagedKV`, `rope.HfRope`, `host_memory.safe_open` (via `Export`)
-  - `kernels/moe/moe8.py` (`route(..., kind="sigmoid_logit_add")`, `gate_up`, `down`,
-    `gate_up_rows`, `down_rows`), `kernels/moe/moe_fast.py` (`gate_up_fast`, `down_fast`),
-    `kernels/attention/prep.py` (`attention_prep`, `gated_join`), and
-    `kernels/attention/sdpa_sink.py` (`paged_sdpa_sink_decode`)
-
-First stage scope:
-- Contexts up to `dense_limit = index_topk + index_num_local_tokens + index_num_sink_tokens`
-  (2184 tokens for Kolibri-1.1; maximum tile-aligned `max_seq` is 2176), where all 10 indexed
-  attention layers still run exact dense causal attention (FACTS.md Section 1.7). Any larger
-  `max_seq` is refused with one sentence.
-- Nothing computes on the host while the model runs: all norms, projections, attention, router
-  top-k (`sigmoid_logit_add`), expert gather/sum, and head argmax/sampling run on device.
+- Attention, routing (`sigmoid_logit_add`), experts, norms and the choice of the token run on the
+  chips. BFP8 and BFP4 experts load, also mixed by layer, on 1, 2 or 4 Blackhole chips.
+- Up to `dense_limit = index_topk + index_num_local_tokens + index_num_sink_tokens` tokens (2,184)
+  the indexed layers attend to every earlier token, so they run as dense causal attention. Longer
+  contexts are refused; the largest `max_seq` in whole tiles is 2,176.
+- The keys and values of the indexed layers are rounded to NVFP4 before they enter the cache, as
+  the model was trained.
 """
 
 from __future__ import annotations
@@ -115,7 +97,7 @@ def complete_formats(formats, tc):
 
 
 class Config(Qwen3Config):
-    """Kolibri-1.1 / Bienenelfe-1.1 config validated against the facts in FACTS.md."""
+    """The configuration of Kolibri-1.1 (Bienenelfe-1.1), checked for what this loader supports."""
 
     def __init__(self, tc):
         mt = tc.get("model_type")
@@ -251,8 +233,8 @@ class Config(Qwen3Config):
             raise ValueError(f"max_seq {max_seq!r} must be a positive multiple of {TILE}")
         if max_seq > self.dense_limit:
             raise NotImplementedError(
-                f"Kolibri-1.1 first stage supports max_seq up to {self.dense_limit} tokens "
-                f"where indexed layers still use dense attention, got {max_seq}."
+                f"Kolibri-1.1 runs with a max_seq of up to {self.dense_limit // TILE * TILE} "
+                f"tokens, prompt and answer together, got {max_seq}."
             )
         if self.max_positions is not None and max_seq > self.max_positions:
             raise ValueError(
@@ -1149,13 +1131,13 @@ class KolibriLayer:
 
 
 class Kolibri(MiniCPM5):
-    """Kolibri-1.1 / Bienenelfe-1.1 runner model (first stage: dense indexed attention <= 2184)."""
+    """Kolibri-1.1 (Bienenelfe-1.1), with dense attention in the indexed layers."""
 
     _layer_type = KolibriLayer
 
     def __init__(self, export, device, max_seq=1024, layers=None, head=True, trace=False):
         if trace:
-            raise NotImplementedError("kolibri1_1: trace is not enabled in the first stage")
+            raise NotImplementedError("kolibri1_1: trace is not supported; use --no-trace")
         c = Config(export.text_config)
         c.check_max_seq(max_seq)
         ids = list(range(c.layers) if layers is None else sorted(set(layers)))
