@@ -35,7 +35,7 @@ These steps are for Ubuntu or Debian on x86-64. They install the runner and TT-N
 sudo apt update && sudo apt install -y curl git libatomic1 libmpc3 xz-utils
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-git clone --branch v0.5.3 --depth 1 https://github.com/XylolabsInc/tensix-runner.git
+git clone --branch v0.5.4 --depth 1 https://github.com/XylolabsInc/tensix-runner.git
 cd tensix-runner
 ./scripts/install.sh
 source .venv/bin/activate
@@ -61,6 +61,16 @@ On hardware, `run`, `chat`, `bench`, `serve`, `transcribe`, `speak`, `act`, and 
 `chat` and `bench` take the same folder. Without a card, `./scripts/install.sh --ttsim bh` adds Tenstorrent's Blackhole simulator (`wh` for Wormhole); run `source scripts/ttsim.sh bh` before you use it (the CLI runs eager automatically on the simulator). It is slow: loading this model alone takes about a minute. [docs/usage.md](docs/usage.md) has every option, and [docs/models.md](docs/models.md) says which models run on which chips.
 
 [Dense four-chip decode](docs/dense-tp4.md) covers single-user text generation with the supported Qwen3.8-27B and Muse-Glimmer-1.5-30B BFP4 exports.
+
+## Photo background removal
+
+Download the [BEN3 BFP8 export](https://huggingface.co/Xylolabs/BEN3-Tenstorrent-Tensix) and run it on one Blackhole chip.
+
+```sh
+tensix-runner remove-background BEN3-Tenstorrent-Tensix photo.jpg --out cutout.png
+```
+
+Add `--mask mask.png` to save the alpha plane separately. See [usage](docs/usage.md#remove-a-background) for mask selection and timing.
 
 ## Results on a TT-QuietBox 2 (Blackhole)
 
@@ -127,7 +137,7 @@ Runner commits and dates for each row are in
 
 Nemotron-3-Nano-4B and Nemotron-3-Nano-30B-A3B read prompts through [Mamba-2 in chunks](docs/usage.md#nemotron-3-nano-mamba-2-prefill) in their supported single-chip exports.
 
-Covers 50+ exports across dense and MoE LLMs (Qwen3/3.5/3.6/2.5, Qwen4 MoE, Gemma 4, Llama 3.x, Nanbeige4.3, Mistral, Mixtral, Phi-4, GLM-4.7/4.6V, MiniCPM5, Granite, Ministral 3, gpt-oss, Nemotron-H, Maxwell, LFM2, LFM3, GigaChat4, Hunyuan, HY-V3, KORMo, Aion Instruct, flint, Inkling-2, FLUNG-8B, Ling-3.0, MobileLLM-R2, Raon-1, Muse-Glimmer, Spark-X2.6, LemonDecider, and the text decoders of PaddleOCR-VL, Granite Docling v2 and Granite Vision 5.0), multimodal VLMs and embeddings (Qwen3-VL, Qwen3 text embeddings, Granite Embedding Vision), speech (Whisper, Granite Speech, Cohere Transcribe 2.0, Parakeet TDT, Qwen3-TTS), vision/diffusion (Z-Image-Turbo, Ming-Image, Kandinsky ImageSR 2.0, experimental MiniMax-H3-Image), robotics (GR00T, RLDX-1.1), and forecasting (Chronos-3). See [docs/models.md](docs/models.md) for the full chip and `ttsim` matrix.
+Covers 50+ exports across dense and MoE LLMs (Qwen3/3.5/3.6/2.5, Qwen4 MoE, Gemma 4, Llama 3.x, Nanbeige4.3, Mistral, Mixtral, Phi-4, GLM-4.7/4.6V, MiniCPM5, Granite, Ministral 3, gpt-oss, Nemotron-H, Maxwell, LFM2, LFM3, GigaChat4, Hunyuan, HY-V3, KORMo, Aion Instruct, flint, Inkling-2, FLUNG-8B, Ling-3.0, MobileLLM-R2, Raon-1, Muse-Glimmer, Spark-X2.6, LemonDecider, and the text decoders of PaddleOCR-VL, Granite Docling v2 and Granite Vision 5.0), multimodal VLMs and embeddings (Qwen3-VL, Qwen3 text embeddings, Granite Embedding Vision), speech (Whisper, Granite Speech, Cohere Transcribe 2.0, Parakeet TDT, Qwen3-TTS), vision/diffusion (Z-Image-Turbo, Ming-Image, Kandinsky ImageSR 2.0, BEN3 background removal, experimental MiniMax-H3-Image), robotics (GR00T, RLDX-1.1), and forecasting (Chronos-3). See [docs/models.md](docs/models.md) for the full chip and `ttsim` matrix.
 
 Text decoders for Unlimited-SVG, Kanana-2-O 1.3B and dots.scribe are experimental. Unlimited-SVG takes text prompts only and refuses a prompt that contains the literal text `<image>`: the tokenizer turns it into the image token, and the original's `infer()` uses that tag only as the place to insert an image.
 

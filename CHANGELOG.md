@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.4 (2026-12-31)
+
+### Added
+
+- `tensix-runner remove-background` runs the BEN3 BFP8 export at 1024 × 1024 on one Blackhole chip. It writes a
+  transparent PNG and can also save the alpha mask. The encoder keeps its activations in DRAM to fit the full-resolution pass within L1.
+
 ## 0.5.3 (2026-12-30)
 
 ### Changed
