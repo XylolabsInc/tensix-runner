@@ -250,6 +250,7 @@ def _host(monkeypatch):
         to_device=lambda x, *args, **kw: x,
         to_layout=lambda x, _: x,
         to_torch=lambda x: x,
+        clone=torch.clone,
         deallocate=lambda x: None,
         unsqueeze_to_4D=lambda x: x.unsqueeze(0),
         reshape=reshape,

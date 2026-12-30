@@ -374,7 +374,8 @@ def test_ngram_table_bits(tmp_path, monkeypatch):
     parts = {
         name: torch.randn(rows, 128).to(torch.bfloat16) for name, rows in (("a", 24), ("b", 9))
     }
-    layer = SimpleNamespace(ple_gather_k=None)
+    layer = qwen4_moe.PleLayer.__new__(qwen4_moe.PleLayer)
+    layer.ple_gather_k = None
     out = torch.zeros(qwen4_moe.ple_table_bytes(33, 2) // 4, dtype=torch.int32)
     got = qwen4_moe.PleLayer._pack_table(layer, parts, {"names": ["a", "b"]}, 2, out)
     whole = qwen4_moe.pack_ple_int2_b32_sym(torch.cat(list(parts.values())))
