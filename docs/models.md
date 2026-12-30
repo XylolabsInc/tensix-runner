@@ -34,7 +34,7 @@ All model families supported by `tensix-runner` across Blackhole, Wormhole, and 
 | Mistral | Mistral-7B-Instruct-v0.3 | Blackhole, Wormhole | layers |
 | Phi-4 | Phi-4-mini-instruct (BFP4) | Blackhole | layers (0, 31) with `--max-seq 4128` |
 | Qwen2.5 | Qwen2.5-7B-Instruct | Blackhole | layers |
-| GLM-4.7-Flash | GLM-4.7-Flash (BFP4) | Blackhole | layers |
+| GLM-4.7-Flash | GLM-4.7-Flash (BFP4) | Blackhole | full model on one and two chips, traced (`--kernels`, tensix-kernels v0.5.3) |
 | MiniCPM5 MoE | MiniCPM5-15B-A2.5B (BFP8; BFP4 experts run on layers 0 and 1) | Blackhole, Wormhole | full model on Blackhole, layers (0, 1) on Wormhole |
 | Granite | granite-3.3-8b-instruct (BFP8) | Blackhole | layers |
 | Ministral 3 | Ministral-3-14B-Instruct-2512 (text BFP4) | Blackhole | layers (0, 39) |

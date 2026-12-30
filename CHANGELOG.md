@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.3 (2026-12-30)
+
+### Changed
+
+- GLM-4.7-Flash on one and two Blackhole chips joins the attention projections into one matrix, keeps the latent cache through the prompt and folds the shared
+  expert into the routed ones. It is the default with `--kernels` and tensix-kernels v0.5.3; `TENSIX_GLM47_FAST=0` selects the
+  earlier path. Tokens can differ between the two.
+- Nemotron-H: experts that `tensix_pack.json` lists in the format the chips use are loaded without decoding and packing them again, on one chip and
+  in tensor parallel. The first load of Nemotron-3.5-Lightning-30B-A3B BFP4 takes 64 s, 671 s before. It needs tensix-kernels v0.5.3.
+
+### Fixed
+
+- A prompt that fills `max_seq` no longer frees the rotary table, which made the next request on the same model fail.
+
 ## 0.5.2 (2026-12-30)
 
 ### Added

@@ -2,7 +2,7 @@
 
 The runner can fuse dense all-gather and RMSNorm for single-user text decode with the
 `bfp4-packed` exports of Qwen3.8-27B and Muse-Glimmer-1.5-30B and the `bfp8-packed` export of
-Muse-Glimmer-1.5-30B. Use TT-NN 0.83.0 and the v0.5.2 tensix-kernels checkout. Replace `FOLDER` with the packed export folder and `PATH`
+Muse-Glimmer-1.5-30B. Use TT-NN 0.83.0 and the v0.5.3 tensix-kernels checkout. Replace `FOLDER` with the packed export folder and `PATH`
 with the kernels checkout.
 
 ```sh
