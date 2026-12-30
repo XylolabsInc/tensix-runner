@@ -125,6 +125,9 @@ class HfRope:
         import ttnn
 
         assert start % 32 == 0 and n % 32 == 0 and start + n <= self.max_seq, (start, n)
+        if n == self.max_seq:
+            # A slice of the whole table is the table itself, and callers free what they get here.
+            return ttnn.clone(self.cos_tile), ttnn.clone(self.sin_tile)
         end = [1, 1, start + n, self.head_dim]
         return (
             ttnn.slice(self.cos_tile, [0, 0, start, 0], end),
