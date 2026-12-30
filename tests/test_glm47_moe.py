@@ -314,7 +314,7 @@ def test_glm_decode_local_router_and_single_reduce(monkeypatch):
     monkeypatch.setitem(sys.modules, "ttnn", tt)
     monkeypatch.setattr(g.ops, "rows", lambda t, _: t)
     mlp = object.__new__(g.SparseMLP)
-    mlp.pack = {"mesh_tp": True}
+    mlp.pack, mlp.folded = {"mesh_tp": True}, False
     mlp.router = lambda x, fid, mc, out32: (fid, mc, out32)
     row = torch.linspace(-1, 1, 64, dtype=torch.bfloat16).reshape(1, 1, 1, -1)
     assert mlp.logits(row) == ("hifi4", "dram", True)
@@ -337,3 +337,20 @@ def test_glm_decode_local_router_and_single_reduce(monkeypatch):
     expected = row * 0.375 + row * 1.25
     assert torch.equal(mlp(row, 1, True, residual=row), (expected + expected) + row)
     assert calls == ["l1"]
+
+
+def test_glm_fast_path_selection(monkeypatch, tmp_path):
+    from tensix_runner import kernels
+    from tensix_runner.models import glm47
+
+    ops = SimpleNamespace(flash_mla_prefill=1, paged_flash_multi_latent_attention_decode=1)
+    monkeypatch.setitem(sys.modules, "ttnn", SimpleNamespace(transformer=ops))
+    monkeypatch.setattr(kernels, "where", lambda: str(tmp_path))
+    monkeypatch.setattr(kernels, "fast_linear_mod", lambda: object())
+    monkeypatch.setattr(kernels, "fast_rmsnorm_mod", lambda: object())
+    assert "v0.5.3" in glm47.fast_missing(1)  # older kernels keep the earlier path
+    (tmp_path / "attention").mkdir()
+    (tmp_path / "attention" / "mla_decode.py").touch()
+    assert glm47.fast_missing(1) is None and glm47.fast_missing(2) is None
+    monkeypatch.setenv("TENSIX_MESH_MOE_TP", "0")
+    assert glm47.fast_missing(1) is None and "layout" in glm47.fast_missing(2)

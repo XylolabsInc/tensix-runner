@@ -6,6 +6,7 @@ sigmoid-routed experts. The eager embedding, final norm and greedy head use the 
 """
 
 import math
+import os
 
 import torch
 
@@ -135,8 +136,6 @@ class Layer:
             norm("self_attn.q_a_layernorm"),
             norm("self_attn.kv_a_layernorm"),
         )
-        import os
-
         import ttnn
 
         from ..device import chips
@@ -153,9 +152,26 @@ class Layer:
         )
         self.local_heads = self.cfg.heads // n_chips if self.head_sharded else self.cfg.heads
 
-        self.q_a, self.q_b = matrix("self_attn.q_a_proj"), matrix(Q_B)
-        self.kv_a, self.kv_b = matrix(KV_A), matrix("self_attn.kv_b_proj")
+        if getattr(model, "fast", False):
+            self.q_b = matrix(Q_B)
+            if n_chips == 2 and not self.head_sharded:
+                raise ValueError("TENSIX_GLM47_FAST requires head sharding on two chips")
+            q_spec = specs["self_attn.q_a_proj.weight"]
+            kv_spec = specs[KV_A + ".weight"]
+            q_raw, kv_raw = ex.get(q_spec.name), ex.get(kv_spec.name)
+            q_spec.packed(q_raw)
+            kv_spec.packed(kv_raw)
+            self.qkv_a = kernels.Weight(
+                dev, torch.cat([q_spec.order(q_raw), kv_spec.order(kv_raw)]),
+                q_spec.fmt, mesh_axis="none", replicate_mesh=True,
+            )
+        else:
+            self.q_a, self.q_b = matrix("self_attn.q_a_proj"), matrix(Q_B)
+            self.kv_a, self.kv_b = matrix(KV_A), matrix("self_attn.kv_b_proj")
         kv_b_raw = ex.get(specs["self_attn.kv_b_proj.weight"].name)
+        if getattr(model, "fast", False):
+            # The latent paths use the same stored values via W_UK and W_UV.
+            specs["self_attn.kv_b_proj.weight"].packed(kv_b_raw)
         kv_b_3d = kv_b_raw.reshape(
             self.cfg.heads, self.cfg.content + self.cfg.value, self.cfg.kv_rank
         )
@@ -254,6 +270,12 @@ class Layer:
 
     def prefill(self, x, cos, sin, valid):
         """Attend causally from position zero, overwriting the old prompt's pages."""
+        attention = (
+            self._latent_prefill if getattr(self.model, "fast", False) else self._expanded_prefill
+        )
+        return self.finish(x, attention(x, cos, sin), valid, False)
+
+    def _expanded_prefill(self, x, cos, sin):
         import ttnn
 
         c = self.cfg
@@ -271,10 +293,140 @@ class Layer:
         )
         o = ttnn.experimental.nlp_concat_heads(a, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         del q, k, v, a, latent, kr
-        return self.finish(x, o, valid, False)
+        return o
+
+    def _latent_prefill(self, x, cos, sin):
+        import ttnn
+
+        c = self.cfg
+        n = x.shape[-2]
+        hifi4 = ops.compute_config("hifi4")
+        low = ops.linear(self._normed(x), self.qkv_a)
+        q_low = columns(low, 0, c.q_rank)
+        kv = columns(low, c.q_rank, c.q_rank + c.cache_dim)
+        del low
+        q_latent = ops.rows(ops.rms_norm(q_low, self.q_norm, 1e-6), n)
+        q = heads(self.q_b(q_latent, "hifi4", ttnn.DRAM_MEMORY_CONFIG), self.local_heads, c.head_dim)
+        latent = ops.rows(ops.rms_norm(columns(kv, 0, c.kv_rank), self.kv_norm, 1e-6), n)
+        kr = self._rotate(columns(kv, c.kv_rank, c.cache_dim), cos, sin, False)
+        qr = self._rotate(columns(q, c.content, c.head_dim), cos, sin, False)
+        qa = ttnn.matmul(columns(q, 0, c.content), self.w_uk, compute_kernel_config=hifi4)
+        del q, kv, q_low, q_latent
+        kv_row = ttnn.concat([latent, kr], dim=3)
+        self.cache.fill(kv_row)
+        q_row = ttnn.concat([qa, qr], dim=3)
+        del qa, qr, latent, kr
+        a = ttnn.transformer.flash_mla_prefill(
+            q_row, kv_row, head_dim_v=c.kv_rank, is_causal=True,
+            scale=c.head_dim**-0.5, program_config=self.model.sdpa,
+            compute_kernel_config=hifi4,
+        )
+        del q_row, kv_row
+        v = ttnn.matmul(a, self.w_uv, compute_kernel_config=hifi4)
+        o = ttnn.experimental.nlp_concat_heads(v, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        del a, v
+        return o
+
+    def fast_decode_attention(self, h, cos, sin, pos):
+        import ttnn
+        from attention import mla_decode
+
+        q_flat, low, latent = self._fast_decode_projection(h)
+        q = self._prepare_mla(q_flat, low, latent, cos, sin, pos)
+        del q_flat, low, latent
+        a = self._decode_mla(q, pos)
+        ttnn.deallocate(q)
+        o = mla_decode.expand_value(a, self.w_uv, heads=self.local_heads)
+        ttnn.deallocate(a)
+        return o
+
+    def _fast_decode_projection(self, h):
+        import ttnn
+
+        c = self.cfg
+        l1 = ttnn.L1_MEMORY_CONFIG
+        low = self.qkv_a(h, "hifi4", l1)
+        q_low = columns(low, 0, c.q_rank)
+        q_latent = ops.rows(ops.rms_norm(q_low, self.q_norm, 1e-6, mc=l1), 1)
+        q_flat = self.q_b(q_latent, "hifi4", l1)
+        del q_low, q_latent
+        kv_low = columns(low, c.q_rank, c.q_rank + c.kv_rank)
+        latent = ops.rows(ops.rms_norm(kv_low, self.kv_norm, 1e-6, mc=l1), 1)
+        return q_flat, low, latent
+
+    def _prepare_mla(self, q_flat, low, latent, cos, sin, pos):
+        from attention import mla_decode
+
+        c = self.cfg
+        return mla_decode.prepare(
+            q_flat, self.w_uk, cos, sin, low, latent, self.cache.pages, pos,
+            heads=self.local_heads, rotary_col=c.q_rank + c.kv_rank,
+        )
+
+    def _decode_mla(self, q, pos):
+        import ttnn
+
+        c = self.cfg
+        return ttnn.transformer.paged_flash_multi_latent_attention_decode(
+            q, self.cache.pages, head_dim_v=c.kv_rank, page_table_tensor=self.model.table,
+            cur_pos_tensor=pos, is_causal=True, scale=c.head_dim**-0.5,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+            compute_kernel_config=ops.compute_config("hifi4"), program_config=self.model.sdpa,
+        )
+
+    def _fast_residual(self, partial, x, norm, *, dense_x_out=True):
+        import ttnn
+
+        frn = kernels.fast_rmsnorm_mod()
+        l1 = ttnn.L1_MEMORY_CONFIG
+        if self.model.n_chips == 1:
+            out = frn.dense_add_rmsnorm(
+                partial, x, norm, self.cfg.eps, memory_config=l1, dense_x_out=dense_x_out,
+            )
+            ttnn.deallocate(partial)
+            return out
+        ccl = ops._ccl_kwargs(ttnn, n_chips=2, device=self.model.device)
+        combined = ops.all_gather(partial, dim=3, memory_config=l1, **ccl)
+        ttnn.deallocate(partial)
+        out = frn.reduce2_add_rmsnorm(
+            combined, x, norm, self.cfg.eps, dense_in=True, memory_config=l1,
+            dense_x_out=dense_x_out,
+        )
+        ttnn.deallocate(combined)
+        return out
+
+    def fast_decode_finish(self, x, o, next_norm):
+        residual, h = self.fast_decode_output(x, o, dense_x_out=next_norm is not None)
+        return self.fast_decode_mlp(residual, h, next_norm)
+
+    def fast_decode_output(self, x, o, *, dense_x_out=True):
+        import ttnn
+
+        y = self.o_proj(o, "hifi4", ttnn.L1_MEMORY_CONFIG, dense_out=True)
+        return self._fast_residual(y, x, self.mlp_norm, dense_x_out=dense_x_out)
+
+    def fast_decode_mlp(self, residual, h, next_norm):
+        import ttnn
+
+        l1 = ttnn.L1_MEMORY_CONFIG
+        sparse = isinstance(self.mlp, SparseMLP)
+        if next_norm is None:
+            if sparse:
+                out = self.mlp(h, 1, True, residual=residual)
+            else:
+                out = ttnn.add(residual, self.mlp(h, 1, True), memory_config=l1)
+            return out, None
+        if sparse:
+            y = self.mlp.routed(h, 1, True, dense_out=True)
+        else:
+            y = self.mlp(h, 1, True, mc=l1, reduce=False, dense_out=True)
+        return self._fast_residual(y, residual, next_norm)
 
     def decode(self, x, cos, sin, pos, absolute=None):
         """Attend to the paged latent cache (absorbed MLA when W_UK/W_UV and flash MLA are available)."""
+        return self.finish(x, self._decode_attention(x, cos, sin, pos, absolute), 1, True)
+
+    def _decode_attention(self, x, cos, sin, pos, absolute=None):
         import ttnn
 
         c = self.cfg
@@ -360,7 +512,7 @@ class Layer:
             o = ttnn.to_layout(ttnn.reshape(rm, (1, 1, 1, lh * c.value)), ttnn.TILE_LAYOUT)
             if dealloc is not None:
                 dealloc(rm)
-            return self.finish(x, o, 1, True)
+            return o
 
         lh = getattr(self, "local_heads", c.heads)
         rows = self.cache.update(row, pos, absolute)
@@ -379,10 +531,18 @@ class Layer:
         rm = ttnn.to_layout(a, ttnn.ROW_MAJOR_LAYOUT)
         o = ttnn.to_layout(ttnn.reshape(rm, (1, 1, 1, lh * c.value)), ttnn.TILE_LAYOUT)
         del q, k, v, a, rm, rows
-        return self.finish(x, o, 1, True)
+        return o
 
     def finish(self, x, o, valid, decode):
         """Add the attention projection, then the dense or routed MLP and its residual."""
+        import ttnn
+
+        residual, h = self._output_norm(x, o, decode)
+        if isinstance(self.mlp, SparseMLP):
+            return self.mlp(h, valid, decode, residual=residual)
+        return ttnn.add(residual, ops.rows(self.mlp(h, valid, decode), x.shape[-2]))
+
+    def _output_norm(self, x, o, decode):
         import ttnn
 
         n = x.shape[-2]
@@ -397,9 +557,7 @@ class Layer:
             residual, h = ops.reduce_add_rmsnorm_fast(
                 y_loc, x, self.mlp_norm, self.cfg.eps, mc=ttnn.L1_MEMORY_CONFIG
             )
-            if isinstance(self.mlp, SparseMLP):
-                return self.mlp(h, valid, decode, residual=residual)
-            return ttnn.add(residual, ops.rows(self.mlp(h, valid, decode), n))
+            return residual, h
         if decode and n == 1 and isinstance(self.o_proj, kernels.Weight):
             l1 = ttnn.L1_MEMORY_CONFIG
             residual = ops.linear(o, self.o_proj, mc=l1, residual=x)
@@ -407,9 +565,25 @@ class Layer:
         else:
             residual = ttnn.add(x, ops.rows(ops.linear(o, self.o_proj), n))
             h = ops.rows(ops.rms_norm(residual, self.mlp_norm, self.cfg.eps), n)
-        if isinstance(self.mlp, SparseMLP):
-            return self.mlp(h, valid, decode, residual=residual)
-        return ttnn.add(residual, ops.rows(self.mlp(h, valid, decode), n))
+        return residual, h
+
+
+def fast_missing(n_chips):
+    """What the fused latent-attention path lacks here, or None."""
+    import ttnn
+
+    root = kernels.where()
+    if root is None or not os.path.isfile(os.path.join(root, "attention", "mla_decode.py")):
+        return "tensix-kernels v0.5.3 or later (--kernels)"
+    if kernels.fast_linear_mod() is None or kernels.fast_rmsnorm_mod() is None:
+        return "the dense reader of tensix-kernels"
+    ops_needed = ("flash_mla_prefill", "paged_flash_multi_latent_attention_decode")
+    if not all(hasattr(ttnn.transformer, name) for name in ops_needed):
+        return "a TT-NN release with flash MLA"
+    layout = ("TENSIX_MESH_MOE_TP", "TENSIX_MESH_ROW_DOWN", "TENSIX_MESH_HEAD_SHARD")
+    if n_chips == 2 and any(os.environ.get(name, "1") == "0" for name in layout):
+        return "the default two-chip tensor parallel layout"
+    return None
 
 
 class Glm47(Qwen3):
@@ -432,6 +606,17 @@ class Glm47(Qwen3):
             spec.validate(export)
         require_capacity(device, layout, ids, head, max_seq)
         import ttnn
+        from ..device import chips
+
+        # The fused latent-attention path, on by default where the installed kernels and TT-NN have it.
+        # TENSIX_GLM47_FAST=0 selects the earlier path, =1 raises when something is missing.
+        want, self.fast = os.environ.get("TENSIX_GLM47_FAST"), False
+        if want != "0" and chips(device) in (1, 2) and ops._is_blackhole(device):
+            self.n_chips = chips(device)
+            missing = fast_missing(self.n_chips)
+            if missing and want == "1":
+                raise RuntimeError(f"TENSIX_GLM47_FAST needs {missing}")
+            self.fast = missing is None
 
         blocks = math.ceil(max_seq / TILE)
         self.table = ttnn.from_torch(
@@ -470,6 +655,8 @@ class Glm47(Qwen3):
     @planned_decode
     def check_decode(self, i, x, token, p):
         pos, idx = self.position(p)
+        if self.fast:
+            return self._fast_decode_layers(x, pos, idx, layers=(self.layers[i],))[0]
         return self.layers[i].decode(x, *self.rope.decode(idx, self.rope_shard), pos, p)
 
     def prefill_layers(self, x, valid=None):
@@ -488,6 +675,8 @@ class Glm47(Qwen3):
 
     @planned_decode
     def _decode_layers(self, x, cur, idx):
+        if self.fast:
+            return self._fast_decode_layers(x, cur, idx)[0]
         cos, sin = self.rope.decode(idx, self.rope_shard)
         for layer in self.layers.values():
             x = layer.decode(x, cos, sin, cur)
@@ -496,10 +685,54 @@ class Glm47(Qwen3):
     @planned_decode
     def decode_layers(self, x, pos):
         cur, idx = self.position(pos)
+        if self.fast:
+            return self._fast_decode_layers(x, cur, idx)[0]
         cos, sin = self.rope.decode(idx, self.rope_shard)
         for layer in self.layers.values():
             x = layer.decode(x, cos, sin, cur, pos)
         return x
+
+    def _fast_decode_layers(self, x, cur, idx, *, final_norm=None, layers=None):
+        import ttnn
+
+        layers = tuple(self.layers.values()) if layers is None else layers
+        l1 = ttnn.L1_MEMORY_CONFIG
+        x = ttnn.to_memory_config(x, l1)
+        if not layers:
+            h = ops.rms_norm(x, final_norm, self.cfg.eps, mc=l1) if final_norm is not None else None
+            return x, h
+        cos, sin = self._fast_decode_rope(idx)
+        h = layers[0]._normed(x, mc=l1)
+        for i, layer in enumerate(layers):
+            next_norm = layers[i + 1].attn_norm if i + 1 < len(layers) else final_norm
+            o = layer.fast_decode_attention(h, cos, sin, cur)
+            ttnn.deallocate(h)
+            x, h = layer.fast_decode_finish(x, o, next_norm)
+            ttnn.deallocate(o)
+        return x, h
+
+    def _fast_decode_rope(self, idx):
+        import ttnn
+
+        return tuple(
+            ttnn.unsqueeze_to_4D(ttnn.embedding(
+                idx, table, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG,
+            ))
+            for table in (self.rope.cos_rows, self.rope.sin_rows)
+        )
+
+    @planned_decode
+    def _decode_step(self, ids, cur, idx):
+        if not self.fast:
+            return super()._decode_step(ids, cur, idx)
+        import ttnn
+
+        x = self.embed(ids, rows=1, mc=ttnn.L1_MEMORY_CONFIG)
+        x, h = self._fast_decode_layers(x, cur, idx, final_norm=self.final_norm)
+        ttnn.deallocate(x)
+        top = self._head_top1(h)
+        ttnn.deallocate(h)
+        return top
 
     @planned_decode
     def decode(self, token, pos):

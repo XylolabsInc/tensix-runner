@@ -10,7 +10,7 @@ import os
 import torch
 
 from .. import kernels, ops, weights
-from ..device import decode_planned, worker_grid
+from ..device import chips, decode_planned, worker_grid
 from ..export import ExportError, expert_cache_dir
 from .glm47_export import GLU, TILE
 
@@ -23,11 +23,11 @@ class PromptGLU(ops.SwiGLU):
         self._glu_weight = glu_weight
         self.bfp4_lofi = False  # SwiGLU's fidelity choice reads it: GLM keeps HiFi4
 
-    def __call__(self, x, valid=None, decode=False):
+    def __call__(self, x, valid=None, decode=False, **kwargs):
         if getattr(self, "_glu_weight", None) is not None:
-            return super().__call__(x)
+            return super().__call__(x, **kwargs)
         if decode or not isinstance(self.gate, kernels.Weight):
-            return super().__call__(x)
+            return super().__call__(x, **kwargs)
         import ttnn
         from prefill_glu import glu_matmul
 
@@ -152,14 +152,15 @@ def unstripe(host):
             yield e, proj, tiles.transpose(1, 2).reshape(nr * TILE, nc * TILE)
 
 
-def verify_stripes(host, gu, down, specs):
+def verify_stripes(host, gu, down, specs, *, shared=False):
     """Compare all striped values to each projection's standalone TT-NN pack and stored values."""
     width = host["I"]
     for e, proj, actual in unstripe(host):
         value = {"up_proj": gu[e, :, :width], "gate_proj": gu[e, :, width:], "down_proj": down[e]}[
             proj
         ]
-        spec = specs[f"mlp.experts.{e}.{proj}.weight"]
+        prefix = "mlp.shared_experts" if shared and e == host["E"] - 1 else f"mlp.experts.{e}"
+        spec = specs[f"{prefix}.{proj}.weight"]
         canonical = weights.unpack(weights.pack(value.T, spec.fmt))
         if not torch.equal(canonical, value) or not torch.equal(actual, canonical):
             raise ExportError(
@@ -167,7 +168,7 @@ def verify_stripes(host, gu, down, specs):
             )
 
 
-def stored_expert_tiles(export, specs, c, fmt, chips=1):
+def stored_expert_tiles(export, specs, c, fmt, chips=1, *, shared=False):
     """The layer's experts as the pack holds them, one record per matrix, for moe8.pack_host_tiles; None
     when one is not stored as transposed tiles in fmt. The stored bytes are checked against bf16_sha256
     first, eight matrices at a time."""
@@ -196,16 +197,27 @@ def stored_expert_tiles(export, specs, c, fmt, chips=1):
             list(pool.map(tiles, part, (export.packed_source(name)[:] for name in part)))
             for part in names
         )
+    if shared:
+        from moe import moe8
+
+        for proj, part in zip(GLU, (gate, up, down), strict=True):
+            spec = specs[f"mlp.shared_experts.{proj}.weight"]
+            raw = export.get(spec.name)
+            canonical = weights.unpack(spec.packed(raw))
+            packed = moe8.bfp4_tiles(canonical)
+            actual = torch.from_numpy(moe8.bfp4_values(packed))
+            actual = actual.transpose(1, 2).reshape(canonical.shape)
+            if not torch.equal(actual, canonical):
+                raise ExportError(f"{spec.name}: shared stripe moved a stored value")
+            part.append(packed)
     return split_expert_tiles(gate, up, down, chips)
 
 
-def pack_experts(model, specs, layer=None, dtype=None):
+def pack_experts(model, specs, layer=None, dtype=None, *, shared=False):
     """Verify moe8's host half of pack before uploading its resident expert pack (1 or N chips)."""
     import ttnn
     from common.device import dram_banks
     from moe import moe8
-
-    from ..device import chips
 
     dev = model.device
     n_chips = chips(dev)
@@ -223,13 +235,47 @@ def pack_experts(model, specs, layer=None, dtype=None):
     stored = None
     if hasattr(moe8, "pack_host_tiles"):
         parts = n_chips if split else 1
-        stored = stored_expert_tiles(model.export, specs, model.cfg, dt_name, parts)
+        stored = stored_expert_tiles(model.export, specs, model.cfg, dt_name, parts, shared=shared)
     if stored is not None:
         hosts = [
             moe8.pack_host_tiles(*part, banks, cores_per_bank=cpb, dtype=dt) for part in stored
         ]
         if not split:
             return moe8.pack_upload(dev, hosts[0])
+        pack = moe8.pack_upload_mesh(dev, hosts)
+        pack["mesh_tp"] = True
+        return pack
+    if shared:
+        # Keep folded packs separate from the baseline cache. Split at the same tile
+        # boundaries as the stored-tile path and verify the complete pack before splitting.
+        gu, down = expert_values(model.export, specs, model.cfg)
+        gate, up, dn = (
+            model.export.get(specs[f"mlp.shared_experts.{proj}.weight"].name).T
+            for proj in GLU
+        )
+        gu = torch.cat((gu, torch.cat((up, gate), dim=1)[None]), dim=0)
+        down = torch.cat((down, dn[None]), dim=0)
+        host = moe8.pack_host(gu, down, banks, cores_per_bank=cpb, dtype=dt)
+        verify_stripes(host, gu, down, specs, shared=True)
+        if not split:
+            return moe8.pack_upload(dev, host)
+        # Reuse the verified tile-aligned columns; each projection keeps its BFP blocks.
+        del host
+        hosts = [
+            moe8.pack_host(
+                torch.cat((up_part, gate_part), dim=2),
+                down_part.contiguous(),
+                banks,
+                cores_per_bank=cpb,
+                dtype=dt,
+            )
+            for up_part, gate_part, down_part in zip(
+                gu[:, :, :model.cfg.expert].chunk(n_chips, dim=2),
+                gu[:, :, model.cfg.expert:].chunk(n_chips, dim=2),
+                down.chunk(n_chips, dim=1),
+                strict=True,
+            )
+        ]
         pack = moe8.pack_upload_mesh(dev, hosts)
         pack["mesh_tp"] = True
         return pack
@@ -348,8 +394,12 @@ class SparseMLP:
             device=dev,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        self.shared = load_glu(model, specs, "mlp.shared_experts")
-        self.pack = pack_experts(model, specs, layer=layer) if kernels.enabled() else None
+        self.folded = getattr(model, "fast", False)
+        self.shared = None if self.folded else load_glu(model, specs, "mlp.shared_experts")
+        self.pack = (
+            pack_experts(model, specs, layer=layer, shared=self.folded)
+            if kernels.enabled() else None
+        )
         if self.pack is None:
             self.experts = [load_glu(model, specs, f"mlp.experts.{e}") for e in range(c.experts)]
 
@@ -380,6 +430,16 @@ class SparseMLP:
             compute_kernel_config=ops.compute_config("hifi4", matmul=True, device=x.device()),
         )
 
+    def route_options(self):
+        c = self.cfg
+        options = dict(
+            kind="sigmoid", experts=c.experts, bias=self.bias, norm=c.norm,
+            scale=c.scale, groups=c.groups,
+        )
+        if self.folded:
+            options["slot"] = c.experts
+        return options
+
     def kernel_route(self, logits):
         """Write the chosen expert IDs and scaled weights into moe8's device buffers."""
         import ttnn
@@ -394,7 +454,7 @@ class SparseMLP:
 
         def slots(dtype):
             return ttnn.empty(
-                [1, 1, rows, c.k],
+                [1, 1, rows, c.k + self.folded],
                 dtype=dtype,
                 layout=ttnn.TILE_LAYOUT,
                 device=self.device,
@@ -402,24 +462,14 @@ class SparseMLP:
             )
 
         ids, w = slots(ttnn.uint16), slots(ttnn.bfloat16)
-        moe8.route(
-            logits,
-            ids,
-            w,
-            c.k,
-            kind="sigmoid",
-            experts=c.experts,
-            bias=self.bias,
-            norm=c.norm,
-            scale=c.scale,
-            groups=c.groups,
-        )
+        moe8.route(logits, ids, w, c.k, **self.route_options())
         return ids, w
 
-    def routed(self, x, rows, decode, *, return_local=False):
+    def routed(self, x, rows, decode, *, return_local=False, dense_out=False):
         import ttnn
 
         c = self.cfg
+        k = c.k + self.folded
         logits = ops.rows(self.logits(x), rows)
         if self.pack is not None:
             from moe import moe8
@@ -438,7 +488,7 @@ class SparseMLP:
                     and not self.pack.get("kblock", False)
                     and not self.pack.get("dn8", False)
                     and not self.pack.get("gu_bias", False)
-                    and 1 <= c.k <= 16
+                    and 1 <= k <= 16
                 ):
                     kt = self.pack["H"] // TILE
                     it = self.pack["I"] // TILE
@@ -447,8 +497,8 @@ class SparseMLP:
                     g_grid = worker_grid(self.device)
                     max_cpb = max(1, (g_grid.x * g_grid.y) // self.pack["banks"])
                     cpb_gu = (
-                        min(c.k, max_cpb)
-                        if (g_grid.x * g_grid.y >= 100 and c.k >= 4)
+                        min(k, max_cpb)
+                        if (g_grid.x * g_grid.y >= 100 and k >= 4)
                         else self.pack["cpb"]
                     )
                     g_cnt = moe8.gu_groups(it, self.pack["banks"])[0]
@@ -458,7 +508,7 @@ class SparseMLP:
                             self.pack,
                             ids,
                             w,
-                            c.k,
+                            k,
                             cpb=cpb_gu,
                             kw=kw_gu,
                             ring=1,
@@ -473,7 +523,7 @@ class SparseMLP:
                             self.pack,
                             ids,
                             w,
-                            c.k,
+                            k,
                             act="silu",
                             cpb=cpb_gu,
                             fidelity="hifi4",
@@ -484,15 +534,18 @@ class SparseMLP:
                         h,
                         self.pack,
                         ids,
-                        c.k,
+                        k,
                         kw=kw_dn,
                         ring=2,
                         fidelity="hifi3",
                         compact=True,
+                        dense_out=dense_out,
                         memory_config=ttnn.L1_MEMORY_CONFIG,
                     )
                     if hasattr(ttnn, "deallocate"):
                         ttnn.deallocate(h)
+                    if dense_out:
+                        return out
                     if mesh_tp and return_local:
                         return ops.rows(out, 1)
                     return (
@@ -500,9 +553,11 @@ class SparseMLP:
                         if mesh_tp
                         else out
                     )
+                if dense_out:
+                    raise RuntimeError("GLM dense residuals require the fast expert down kernel")
                 mesh_tp = bool(isinstance(self.pack, dict) and self.pack.get("mesh_tp", False))
-                h = moe8.gate_up(x, self.pack, ids, w, c.k, act="silu", **options)
-                out = moe8.down(h, self.pack, ids, c.k, **options)
+                h = moe8.gate_up(x, self.pack, ids, w, k, act="silu", **options)
+                out = moe8.down(h, self.pack, ids, k, **options)
                 if hasattr(ttnn, "deallocate"):
                     ttnn.deallocate(h)
                 return (
@@ -511,8 +566,8 @@ class SparseMLP:
                     else out
                 )
             mesh_tp = bool(isinstance(self.pack, dict) and self.pack.get("mesh_tp", False))
-            h = moe8.gate_up_rows(x, self.pack, ids, w, c.k, rows, act="silu", **options)
-            out = moe8.down_rows(h, self.pack, ids, c.k, rows, **options)
+            h = moe8.gate_up_rows(x, self.pack, ids, w, k, rows, act="silu", **options)
+            out = moe8.down_rows(h, self.pack, ids, k, rows, **options)
             if hasattr(ttnn, "deallocate"):
                 ttnn.deallocate(h)
             return ops.all_reduce_fast(out, mc=ttnn.DRAM_MEMORY_CONFIG) if mesh_tp else out
@@ -528,9 +583,45 @@ class SparseMLP:
             acc = ttnn.add(acc, ttnn.multiply(y, coeff))
         return ttnn.typecast(acc, ttnn.bfloat16)
 
+    def grouped_prompt(self, x, valid):
+        """Dispatch one prompt chunk on device and reuse each expert's weights across its rows."""
+        import ttnn
+        from moe import moe_grouped
+
+        parts = []
+        for start in range(0, valid, 512):
+            rows = min(512, valid - start)
+            block = x if rows == x.shape[-2] else ttnn.slice(
+                x, [0, 0, start, 0], [1, 1, start + rows, self.cfg.dim]
+            )
+            if rows <= TILE:
+                out = self.routed(block, rows, False)
+            else:
+                logits = self.logits(block)
+                out, _ = moe_grouped.moe(
+                    block, self.pack, logits, self.cfg.k,
+                    route_kw=self.route_options(), fidelity="hifi4", rows_per_call=512,
+                )
+                ttnn.deallocate(logits)
+                if self.pack.get("mesh_tp", False):
+                    out = ops.all_reduce_fast(out, mc=ttnn.DRAM_MEMORY_CONFIG)
+            parts.append(ops.rows(out, rows))
+        out = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
+        # Attention and the residual use the original tile-rounded prompt length.
+        if valid < x.shape[-2]:
+            out = ttnn.fill_implicit_tile_padding(out, 0.0)
+        return ops.rows(out, x.shape[-2])
+
     def __call__(self, x, valid, decode, *, residual=None):
         """Run route and experts a tile at a time. Only valid rows of the tail enter moe8."""
         import ttnn
+
+        if self.folded:
+            out = self.routed(x, 1, True) if decode else self.grouped_prompt(x, valid)
+            if residual is None:
+                return out
+            mc = ttnn.L1_MEMORY_CONFIG if decode else ttnn.DRAM_MEMORY_CONFIG
+            return ttnn.add(residual, out, memory_config=mc)
 
         if (
             decode
