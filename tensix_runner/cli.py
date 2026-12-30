@@ -19,6 +19,8 @@ tensix-runner image EXPORT_DIR PROMPT --out FILE.png
     generate one PNG with Z-Image-Turbo or Ming-Image (RGBA)
 tensix-runner minimax-h3-image EXPORT [--taps FILE] [--vae DIR] [--out FILE.png]
     run pruned MiniMax-H3-Image DiT (rank-8 AdaLN + 6-step PDD) and optional 24L ViT VAE
+tensix-runner remove-background EXPORT PICTURE --out FILE.png [--mask FILE.png]
+    cut the foreground out of one picture with BEN3 (RGBA PNG)
 tensix-runner run EXPORT PROMPT [--max-new N] [--raw] [--think]     one prompt, greedy
 tensix-runner chat EXPORT [--system TEXT]                           a conversation on the terminal
 tensix-runner transcribe EXPORT FILE.wav [--language CODE]   text from consecutive audio windows
@@ -892,10 +894,15 @@ def cmd_check(a):
             )
             print(f"{ex.root.name}: {n} of {n} matrices exact ({how})", flush=True)
             return 0
-        if getattr(ex, "model_type", None) in ("minimax_h3_image_pruned_dit", "minimax_h3_image"):
-            from .models.minimax_h3_image import validate_export_layout
+        if getattr(ex, "model_type", None) in (
+            "minimax_h3_image_pruned_dit",
+            "minimax_h3_image",
+            "ben3",
+        ):
+            if ex.model_type != "ben3":
+                from .models.minimax_h3_image import validate_export_layout
 
-            validate_export_layout(ex)
+                validate_export_layout(ex)
             if a.host:
                 from .bfp import on_grid
 
@@ -1578,6 +1585,8 @@ def _text_only(ex):
         raise NotImplementedError("use act or check for GR00T policies")
     if getattr(ex, "model_type", None) in ("minimax_h3_image_pruned_dit", "minimax_h3_image"):
         raise NotImplementedError("use minimax-h3-image or check for MiniMax-H3-Image")
+    if getattr(ex, "model_type", None) == "ben3":
+        raise NotImplementedError("use remove-background or check for BEN3")
 
 
 def _generation_export(a):
@@ -2376,6 +2385,12 @@ def cmd_minimax_h3_image(a):
     return run_cli(a)
 
 
+def cmd_remove_background(a):
+    from .models.ben3 import run_cli
+
+    return run_cli(a)
+
+
 def cmd_image(a):
     interrupted = False
 
@@ -2741,6 +2756,29 @@ def main(argv=None):
     )
     p.add_argument("--device-id", type=int, default=0, metavar="N", help="device index")
     p.set_defaults(fn=cmd_minimax_h3_image)
+    p = sub.add_parser(
+        "remove-background",
+        help="cut the foreground out of one picture with BEN3",
+        allow_abbrev=False,
+    )
+    p.add_argument("export", metavar="EXPORT_DIR", help="the export's directory")
+    p.add_argument("picture", metavar="PICTURE", help="any image file Pillow reads")
+    p.add_argument("--out", required=True, metavar="FILE.png", help="destination RGBA PNG")
+    p.add_argument("--mask", metavar="FILE.png", help="also write the alpha plane alone")
+    p.add_argument(
+        "--hypothesis",
+        type=int,
+        choices=(0, 1, 2),
+        help="use this mask instead of the one the model ranks first",
+    )
+    p.add_argument(
+        "--runs", type=int, default=0, metavar="N", help="time N more passes over the picture"
+    )
+    p.add_argument(
+        "--trace", action="store_true", help="record the commands once and replay them (for --runs)"
+    )
+    p.add_argument("--device-id", type=int, default=0, metavar="N", help="device index")
+    p.set_defaults(fn=cmd_remove_background)
     p = sub.add_parser("transcribe", help="transcribe consecutive 30-second WAV windows")
     p.add_argument("export")
     p.add_argument("wav")

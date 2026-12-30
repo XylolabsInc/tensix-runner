@@ -68,6 +68,7 @@ All model families supported by `tensix-runner` across Blackhole, Wormhole, and 
 | Parakeet TDT | parakeet-tdt-0.6b-v3 (FP32, RNE9 matrices) | Blackhole, Wormhole | full model (transcription) on Blackhole, layers on Wormhole |
 | GR00T | GR00T-N1.7 / N1.6 / N1.5 / N1-2B (BFP8, BFP4) | Blackhole | tiny end-to-end |
 | Kandinsky ImageSR 2.0 | Kandinsky-ImageSR-2.0 (BFP8, BFP4) | Blackhole | tiny end-to-end |
+| BEN3 background removal | BEN3 (BFP8) | Blackhole | complete 1024 × 1024 inference on one chip |
 | MiniMax-H3-Image (`minimax-h3-image`, experimental) | MiniMax-H3-Image (pruned DiT: BFP8, BFP4-mixed) | Blackhole (budgeted) | host and mock-TTNN parity only (not run on silicon or ttsim yet) |
 | LemonDecider | LemonDecider-4B-preview (BFP8, BFP4) | Blackhole | tiny end-to-end |
 | Qwen3-TTS | Qwen3-TTS-12Hz-0.6B-CustomVoice (BFP4) | Blackhole | full model (speech) |

@@ -69,6 +69,7 @@ FAMILIES = {
     "flung": "flung",
     "minimax_h3_image_pruned_dit": "minimax_h3_image",
     "minimax_h3_image": "minimax_h3_image",
+    "ben3": "ben3",
     "inkling2_loop": "inkling2_loop",
     "inkling2_loop_text": "inkling2_loop",
     "modernvbertr2_granite_naflex_qformer": "granite_vision",

@@ -219,6 +219,7 @@ class Export:
                         "flung",
                         "minimax_h3_image_pruned_dit",
                         "minimax_h3_image",
+                        "ben3",
                         GRANITE_VISION,
                         "minicpm5_moe",
                         "gigachat4",
@@ -392,6 +393,18 @@ class Export:
                     rest = name.removeprefix("blocks.").removesuffix(".weight")
                     layer_str, proj = rest.split(".", 1)
                     self.formats[(int(layer_str), proj)] = fmt
+            return
+        if model_type == "ben3":
+            from .models.ben3 import Config, matrix_formats
+
+            self.prefix = "encoder."
+            self.ben3_config = Config.read(self.config)
+            self.ben3_formats = matrix_formats(self.manifest)
+            self.formats = {}
+            for name, fmt in self.ben3_formats.items():
+                if name.startswith("encoder.layer."):
+                    layer, proj = name.removeprefix("encoder.layer.").split(".", 1)
+                    self.formats[(int(layer), proj.removesuffix(".weight"))] = fmt
             return
         if model_type in ("minimax_h3_image_pruned_dit", "minimax_h3_image"):
             from .models.minimax_h3_image import parse_manifest_formats
@@ -797,6 +810,8 @@ class Export:
             raise NotImplementedError("Chronos-3 has a forecast head")
         if self.model_type in ("minimax_h3_image_pruned_dit", "minimax_h3_image"):
             raise NotImplementedError("MiniMax-H3-Image is a diffusion model and has no LM head")
+        if self.model_type == "ben3":
+            raise NotImplementedError("BEN3 segments pictures and has no LM head")
         if self.inkling is not None:
             return self.inkling.precision_of("unembed.weight")
         if self.model_type == "granite_speech" and "lm_head" not in self.manifest:
@@ -1058,6 +1073,8 @@ class Export:
             raise NotImplementedError("Chronos-3 has a forecast head")
         if self.model_type in ("minimax_h3_image_pruned_dit", "minimax_h3_image"):
             raise NotImplementedError("MiniMax-H3-Image is a diffusion model and has no LM head")
+        if self.model_type == "ben3":
+            raise NotImplementedError("BEN3 segments pictures and has no LM head")
         if self.model_type == "flung":
             if "output_head.proj.weight" not in self.weight_map:
                 raise ExportError(f"{self.root}: missing output_head.proj.weight")
@@ -1133,6 +1150,16 @@ class Export:
                         yield layer, proj, fmt, name
                 elif layers is None:
                     yield 0, name.removesuffix(".weight"), fmt, name
+            return
+        if self.model_type == "ben3":
+            for name, fmt in self.ben3_formats.items():
+                layer, _, proj = name.removeprefix("encoder.layer.").partition(".")
+                if not layer.isdigit():
+                    layer, proj = 0, name
+                    if layers is not None:
+                        continue
+                if layers is None or int(layer) in layers:
+                    yield int(layer), proj.removesuffix(".weight"), fmt, name
             return
         if self.model_type in ("minimax_h3_image_pruned_dit", "minimax_h3_image"):
             from .models.minimax_h3_image import tensor_name_for
