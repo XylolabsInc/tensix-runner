@@ -16,6 +16,7 @@ import os
 import re
 import struct
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -273,16 +274,20 @@ def _matrices(name, src, rec, out=None):
         yield dest
 
 
-def _stored_matrices(src, rec):
-    """The bf16 bytes of each matrix of a transposed tensor in stored order, decoded in threads: a table
-    gives the bits of one bfp8 value, or of the two bfp4 values of a byte, from exponent and byte."""
-    fmt, (r, c) = rec["format"], rec["tiles"]
+@lru_cache(maxsize=2)
+def _stored_lut(fmt):
     bits = _lut(fmt).view(torch.int16).numpy().view(np.uint16)
     if fmt == "bfp4":
         byte = np.arange(1 << 16)
         low, high = (bits[(byte >> 8 << 4) | (byte >> s & 15)] for s in (0, 4))
         bits = np.stack([low, high], axis=-1).view(np.uint32)[:, 0]
-    count = rec["stored_shape"][0] if len(rec["stored_shape"]) == 3 else 1
+    return bits
+
+
+def _stored_matrices(src, rec):
+    """Decode transposed tiles directly to the stored-order bf16 bytes for hashing."""
+    fmt, (r, c) = rec["format"], rec["tiles"]
+    bits = _stored_lut(fmt)
 
     def one(tiles):
         exponents = tiles[:, :, :64].reshape(r, c, 2, 2, FACE, 1).astype(np.uint16) << 8
@@ -291,10 +296,15 @@ def _stored_matrices(src, rec):
         values = bits[exponents | codes].view(np.uint16)
         return np.ascontiguousarray(values.transpose(1, 3, 5, 0, 2, 4)).data.cast("B")
 
+    if len(rec["stored_shape"]) == 2:
+        part = src if isinstance(src, torch.Tensor) else src[:]
+        yield one(part.numpy().reshape(r, c, TILE_BYTES[fmt]))
+        return
+    count = rec["stored_shape"][0]
     workers = min(8, os.cpu_count() or 1)
     with ThreadPoolExecutor(workers) as pool:
         for a in range(0, count, 2 * workers):
-            part = src[a : a + 2 * workers] if len(rec["stored_shape"]) == 3 else src[:]
+            part = src[a : a + 2 * workers]
             yield from pool.map(one, part.numpy().reshape(-1, r, c, TILE_BYTES[fmt]))
 
 

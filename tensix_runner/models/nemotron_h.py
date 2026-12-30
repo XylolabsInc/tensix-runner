@@ -12,6 +12,7 @@ Supports:
 import logging
 import math
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import torch
@@ -155,11 +156,40 @@ class LayerWeights:
     def get(self, suffix):
         return self.ex.get(self.prefix + suffix)
 
+    def stored_tiles(self, proj, fmt):
+        """Verified packed tiles in [in, out] order, when the fast linear path can use them."""
+        if (
+            not kernels.enabled()
+            or not hasattr(kernels.fast_linear_mod(), "pack_weight_tiles")
+            or (chips(self.device) > 1 and os.environ.get("TENSIX_MESH_FAST_LINEAR", "1") == "0")
+            or not getattr(self.ex, "records", None)
+            or self.ex.unpacks_records
+        ):
+            return None
+        name = self.prefix + proj + ".weight"
+        rec = self.ex.records.get(name)
+        if (
+            rec is None
+            or rec["format"] != fmt
+            or rec["orientation"] != "transposed"
+            or len(rec["stored_shape"]) != 2
+        ):
+            return None
+        from ..packed_export import verify
+
+        src = self.ex.packed_source(name)[:]
+        verify(name, src, rec)
+        return src.reshape(*rec["tiles"], -1)
+
     def matrix(self, proj, data=None, fmt=None, *, mesh_axis="col", replicate_mesh=False):
         import ttnn
 
-        w = self.get(proj + ".weight") if data is None else data
         fmt = fmt or self.ex.formats[self.i, "mixer." + proj]
+        if data is None and (mesh_axis != "none" or replicate_mesh):
+            tiles = self.stored_tiles(proj, fmt)
+            if tiles is not None:
+                return kernels.Weight.from_tiles(self.device, tiles, fmt, mesh_axis=mesh_axis)
+        w = self.get(proj + ".weight") if data is None else data
         can_pack = (
             kernels.enabled()
             and kernels.fast_linear_mod() is not None
@@ -222,6 +252,72 @@ class Mamba:
     def loc_conv(self):
         return self.loc_inner + 2 * self.loc_group_state
 
+    def _load_in_proj(self, w):
+        c, tp = self.cfg, self.tp
+        proj = "in_proj"
+        (out, _) = w.ex.shape(w.prefix + proj + ".weight")
+        xd_dim = out - c.inner
+        xd_loc = xd_dim // tp
+        self.xd_dim = math.ceil(xd_loc / TILE) * TILE if tp > 1 else xd_loc
+        pad = self.xd_dim - xd_loc
+        li, lgs, lh = self.loc_inner, self.loc_group_state, self.loc_ssm_heads
+        fuse = (
+            kernels.enabled()
+            and c.kernel_scan(True)
+            and self.xd_dim % TILE == 0
+            and li % TILE == 0
+            and os.environ.get("TENSIX_NEMOTRON_FUSE_INPROJ", "1") != "0"
+        )
+        z_ranges = [(r * li, (r + 1) * li) for r in range(tp)]
+        xd_ranges = (
+            [[(c.inner, out)]]
+            if tp == 1
+            else [
+                [
+                    (start + r * size, start + (r + 1) * size)
+                    for start, size in (
+                        (c.inner, li),
+                        (2 * c.inner, lgs),
+                        (2 * c.inner + c.group_state, lgs),
+                        (c.inner + c.conv, lh),
+                    )
+                ]
+                for r in range(tp)
+            ]
+        )
+        tiles = None
+        if all(lo % TILE == hi % TILE == 0 for spans in xd_ranges for lo, hi in spans):
+            tiles = w.stored_tiles(proj, self.in_fmt)
+        if tiles is not None:
+            z = [tiles[:, lo // TILE : hi // TILE] for lo, hi in z_ranges]
+            xd = [[tiles[:, lo // TILE : hi // TILE] for lo, hi in spans] for spans in xd_ranges]
+            if pad:
+                zeros = tiles.new_zeros((tiles.shape[0], pad // TILE, tiles.shape[2]))
+                for parts in xd:
+                    parts.append(zeros)
+
+            def matrix(parts):
+                data = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+                return kernels.Weight.from_tiles(self.device, data, self.in_fmt)
+
+        else:
+            win = w.get(proj + ".weight")
+            z = [win[lo:hi] for lo, hi in z_ranges]
+            xd = [[win[lo:hi] for lo, hi in spans] for spans in xd_ranges]
+            if pad:
+                zeros = win.new_zeros((pad, win.shape[1]))
+                for parts in xd:
+                    parts.append(zeros)
+
+            def matrix(parts):
+                data = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+                return w.matrix(proj, data)
+
+        if fuse:
+            fused = [part for xd_r, z_r in zip(xd, z, strict=True) for part in (*xd_r, z_r)]
+            return None, None, matrix(fused)
+        return matrix(z), matrix([part for rank in xd for part in rank]), None
+
     def __init__(self, model, w):
         import ttnn
 
@@ -229,71 +325,8 @@ class Mamba:
         self.cfg, self.device = c, dev = model.cfg, model.device
         tp = self.tp = getattr(model, "tp_chips", 1)
         self.in_fmt = w.ex.formats[w.i, "mixer.in_proj"]
-        win = w.get("in_proj.weight")
-        xd_dim = win.shape[0] - c.inner
-        xd_loc = xd_dim // tp
-        xd_pad = ((xd_loc + TILE - 1) // TILE) * TILE if tp > 1 else xd_loc
-        self.xd_dim = xd_pad
-        self.win_fused = None
-        if tp > 1:
-            xd_raw = win[c.inner :]
-            z_raw = win[: c.inner]
-            li, lgs, lh = self.loc_inner, self.loc_group_state, self.loc_ssm_heads
-            pad_n = xd_pad - xd_loc
-            xd_parts = []
-            for r in range(tp):
-                blk = torch.cat(
-                    [
-                        xd_raw[r * li : (r + 1) * li],
-                        xd_raw[c.inner + r * lgs : c.inner + (r + 1) * lgs],
-                        xd_raw[
-                            c.inner + c.group_state + r * lgs : c.inner
-                            + c.group_state
-                            + (r + 1) * lgs
-                        ],
-                        xd_raw[c.conv + r * lh : c.conv + (r + 1) * lh],
-                    ],
-                    dim=0,
-                )
-                if pad_n:
-                    blk = torch.cat([blk, blk.new_zeros(pad_n, blk.shape[1])], dim=0)
-                xd_parts.append(blk)
-            if (
-                kernels.enabled()
-                and c.kernel_scan(True)
-                and self.xd_dim % TILE == 0
-                and li % TILE == 0
-                and os.environ.get("TENSIX_NEMOTRON_FUSE_INPROJ", "1") != "0"
-            ):
-                z_parts = [z_raw[r * li : (r + 1) * li] for r in range(tp)]
-                fused_tp = torch.cat(
-                    [torch.cat([xd_parts[r], z_parts[r]], dim=0) for r in range(tp)],
-                    dim=0,
-                ).contiguous()
-                self.win_fused = w.matrix("in_proj", fused_tp, mesh_axis="col")
-                self.z = None
-                self.xd = None
-            else:
-                self.z = w.matrix("in_proj", z_raw, mesh_axis="col")
-                self.xd = w.matrix(
-                    "in_proj", torch.cat(xd_parts, dim=0).contiguous(), mesh_axis="col"
-                )
-            self.out = w.matrix("out_proj", mesh_axis="row")
-        elif (
-            kernels.enabled()
-            and c.kernel_scan(True)
-            and xd_dim % TILE == 0
-            and c.inner % TILE == 0
-            and os.environ.get("TENSIX_NEMOTRON_FUSE_INPROJ", "1") != "0"
-        ):
-            self.win_fused = w.matrix("in_proj", torch.cat([win[c.inner :], win[: c.inner]], dim=0))
-            self.z = None
-            self.xd = None
-            self.out = w.matrix("out_proj")
-        else:
-            self.z = w.matrix("in_proj", win[: c.inner])
-            self.xd = w.matrix("in_proj", win[c.inner :])
-            self.out = w.matrix("out_proj")
+        self.z, self.xd, self.win_fused = self._load_in_proj(w)
+        self.out = w.matrix("out_proj", mesh_axis="row" if tp > 1 else "col")
         self.kernel_scan = c.kernel_scan(kernels.enabled())
         # ttsim's Wormhole refuses a bf16 row broadcast into an fp32 product (tensix_movb2d).
         # There the stock convolution multiplies fp32 rows by fp32 taps: the same products.
@@ -710,22 +743,33 @@ class Attention:
         self.head_sharded = plan is not None
         if self.head_sharded:
             self.local_heads, self.local_kv_heads, kv_slices = plan
-            hd = c.head_dim
-            q_w = w.get("q_proj.weight")
-            k_w = w.get("k_proj.weight")
-            v_w = w.get("v_proj.weight")
-            q_ch = q_w.chunk(n_chips, dim=0)
-            k_ch = [k_w[s0 * hd : s1 * hd] for s0, s1 in kv_slices]
-            v_ch = [v_w[s0 * hd : s1 * hd] for s0, s1 in kv_slices]
-            w_cat = torch.cat(
-                [torch.cat([q_ch[r], k_ch[r], v_ch[r]], dim=0) for r in range(n_chips)], dim=0
-            ).contiguous()
-            self.qkv = w.matrix("q_proj", w_cat, mesh_axis="col")
-            self.out = w.matrix("o_proj", mesh_axis="row")
         else:
             self.local_heads, self.local_kv_heads = c.heads, c.kv_heads
-            self.qkv = w.matrix("q_proj", torch.cat([w.get(f"{p}_proj.weight") for p in "qkv"]))
-            self.out = w.matrix("o_proj")
+            kv_slices = [(0, c.kv_heads)]
+        projections = ("q_proj", "k_proj", "v_proj")
+
+        def fuse_columns(q, k, v, axis, tile_width):
+            q_parts = q.chunk(len(kv_slices), dim=axis)
+            k, v = k.movedim(axis, 0), v.movedim(axis, 0)
+            parts = [
+                part
+                for q_part, (lo, hi) in zip(q_parts, kv_slices, strict=True)
+                for part in (
+                    q_part.movedim(axis, 0),
+                    k[lo * c.head_dim // tile_width : hi * c.head_dim // tile_width],
+                    v[lo * c.head_dim // tile_width : hi * c.head_dim // tile_width],
+                )
+            ]
+            return torch.cat(parts, dim=0).movedim(0, axis)
+
+        tiles = [w.stored_tiles(proj, self.q_fmt) for proj in projections]
+        if all(part is not None for part in tiles):
+            qkv = fuse_columns(*tiles, axis=1, tile_width=TILE)
+            self.qkv = kernels.Weight.from_tiles(dev, qkv, self.q_fmt)
+        else:
+            data = [w.get(proj + ".weight") for proj in projections]
+            self.qkv = w.matrix("q_proj", fuse_columns(*data, axis=0, tile_width=1))
+        self.out = w.matrix("o_proj", mesh_axis="row" if self.head_sharded else "col")
         self.loc_heads, self.loc_kv_heads = self.local_heads, self.local_kv_heads
         self.kv = PagedKV(dev, self.local_kv_heads, c.head_dim, model.max_seq)
         self.scale = c.head_dim**-0.5
@@ -862,6 +906,63 @@ def _sparse_grid(tiles, grid):
             if remainder == 0 and y <= grid[1]:
                 return (x, y), per_core
     raise ValueError(f"cannot place {tiles} output tiles on grid {grid}")
+
+
+def _stored_relu2_experts(w, experts, hidden, width, folded, fmt):
+    """Return a lazy stream of the layer's transposed tile pairs, if every split uses whole tiles."""
+    if not getattr(w.ex, "records", None) or w.ex.unpacks_records or hidden % TILE or width % TILE:
+        return None
+
+    def pair(up, down, cols):
+        names = [w.prefix + proj + ".weight" for proj in (up, down)]
+        for name, shape in zip(names, ([hidden, cols], [cols, hidden]), strict=True):
+            rec = w.ex.records.get(name)
+            if (
+                rec is None
+                or rec["format"] != fmt
+                or rec["orientation"] != "transposed"
+                or rec["packed_shape"] != shape
+                or len(rec["stored_shape"]) != 2
+            ):
+                return None
+        return names
+
+    routed = [
+        pair(expert_proj("experts.up_proj", e), expert_proj("experts.down_proj", e), width)
+        for e in range(experts)
+    ]
+    shared = (
+        pair("shared_experts.up_proj", "shared_experts.down_proj", width * folded) if folded else None
+    )
+    if any(names is None for names in routed) or (folded and shared is None):
+        return None
+
+    def stream():
+        from ..packed_export import verify
+
+        def read(names):
+            return [(name, w.ex.packed_source(name)[:]) for name in names]
+
+        def checked(pair):
+            tiles = []
+            for name, src in pair:
+                rec = w.ex.records[name]
+                verify(name, src, rec)
+                tiles.append(src.numpy().reshape(*rec["tiles"], -1))
+            return tiles
+
+        workers = min(8, os.cpu_count() or 1)
+        with ThreadPoolExecutor(workers) as pool:
+            for start in range(0, experts, workers):
+                yield from pool.map(checked, map(read, routed[start : start + workers]))
+        if shared is not None:
+            up, down = checked(read(shared))
+            it = width // TILE
+            for s in range(folded):
+                lo, hi = s * it, (s + 1) * it
+                yield up[:, lo:hi], down[lo:hi]
+
+    return stream()
 
 
 class MoE:
@@ -1019,7 +1120,33 @@ class MoE:
                 exp_dt = ttnn.bfloat8_b if exp_up_fmt == "bfp8" else ttnn.bfloat4_b
                 exp_tb = moe8.DTYPE_TB[exp_dt]
                 n_chips = chips(model.device)
-                if self.mesh_tp and n_chips > 1:
+                shards = n_chips if self.mesh_tp else 1
+                stored = (
+                    _stored_relu2_experts(w, n_exp, exp_dim, routed_w, shared_folded_n, exp_up_fmt)
+                    if hasattr(moe_relu2, "pack_relu2_host_tiles")
+                    else None
+                )
+                if stored is not None:
+                    host_cpb = cpb if shards > 1 else moe8._clamp_cpb(model.device, banks, cpb)
+                    try:
+                        hosts = moe_relu2.pack_relu2_host_tiles(
+                            stored,
+                            (e_pack, exp_dim, routed_w),
+                            banks,
+                            cpb=host_cpb,
+                            dtype=exp_dt,
+                            shards=shards,
+                            cache=cdir / "stored" if cdir is not None else None,
+                        )
+                    finally:
+                        stored.close()
+                    self.pack = (
+                        moe_relu2.pack_relu2_upload_mesh(model.device, hosts)
+                        if shards > 1
+                        else moe_relu2.pack_relu2_upload(model.device, hosts[0])
+                    )
+                    del hosts
+                elif self.mesh_tp and n_chips > 1:
                     import json as _json
 
                     import numpy as _np
@@ -1740,7 +1867,7 @@ class NemotronH(Qwen3):
             self._mamba_kernels = load_kernels()
             self._mamba_replicas, self._mamba_constants = {}, {}
         routed_tp_ok = (
-            all(c.layer_routed(i) % (TILE * n_chips) == 0 for i in ids if c.types[i] == MOE)
+            all(c.layer_routed(i) % TILE == 0 for i in ids if c.types[i] == MOE)
             if c.puzzle
             else (c.routed == 0 or c.routed % TILE == 0)
         )

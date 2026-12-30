@@ -96,6 +96,11 @@ def expert_cache_dir(ex, layer):
     base = os.environ.get("TENSIX_MOE_CACHE_DIR") or os.environ.get("TENSIX_MOE_CACHE")
     if not base:
         return None
+    identity = ex.expert_cache_identity if isinstance(ex, Export) else _expert_cache_identity(ex)
+    return Path(base) / identity / f"layer_{layer:02d}"
+
+
+def _expert_cache_identity(ex):
     root = Path(ex.root)
     try:
         identity = (root / "tensix_pack.json").read_bytes()
@@ -108,7 +113,7 @@ def expert_cache_dir(ex, layer):
                 tail = hashlib.sha256(f.read()).hexdigest()
             shards.append((name, stat.st_size, stat.st_mtime_ns, tail))
         identity = json.dumps([shards, ex.weight_map], sort_keys=True).encode()
-    return Path(base) / hashlib.sha256(identity).hexdigest()[:16] / f"layer_{layer:02d}"
+    return hashlib.sha256(identity).hexdigest()[:16]
 
 
 class Export:
@@ -1214,6 +1219,10 @@ class Export:
                     w = pad_gate(w)
             yield f"{label} {proj}", w
 
+    @cached_property
+    def expert_cache_identity(self):
+        return _expert_cache_identity(self)
+
     def _open_shard(self, shard):
         from safetensors import SafetensorError
 
@@ -1237,8 +1246,7 @@ class Export:
         if shard not in self._handles:
             self._handles[shard] = self._open_shard(shard)
         handle = self._handles[shard]
-        names = handle.keys()
-        if name not in names:
+        if name not in handle:
             raise ExportError(f"{self.root}: no tensor {name} in {shard}")
         return handle
 

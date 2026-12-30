@@ -20,6 +20,10 @@ class _Slice:
 class Shard:
     def __init__(self, handle):
         self._handle = handle
+        self._names = frozenset(handle.keys())
+
+    def __contains__(self, name):
+        return name in self._names
 
     def get_tensor(self, name):
         return self._handle.get_tensor(name).clone()

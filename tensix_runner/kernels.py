@@ -439,6 +439,25 @@ class Weight:
         return weight
 
     @classmethod
+    def from_tiles(cls, device, tiles, fmt, *, mesh_axis="col"):
+        """Upload checked [in tiles, out tiles, tile bytes] in the fast linear layout."""
+        import ttnn
+
+        from .device import chips
+
+        fl = fast_linear_mod()
+        dtype = {"bfp4": ttnn.bfloat4_b, "bfp8": ttnn.bfloat8_b}[fmt]
+        weight = cls.__new__(cls)
+        weight.n = tiles.shape[1] * 32
+        weight._fast = fl.pack_weight_tiles(
+            device, tiles, dtype, mesh_chips=chips(device), mesh_axis=mesh_axis
+        )
+        weight.t = weight._fast["w"]
+        weight.mesh_split = weight._fast["mesh_split"]
+        weight.mesh_axis = weight._fast["mesh_axis"]
+        return weight
+
+    @classmethod
     def from_packed(cls, device, packed):
         """Upload a checked host TT-NN pack [in, out] in the dense reader's bank layout."""
         import ttnn
