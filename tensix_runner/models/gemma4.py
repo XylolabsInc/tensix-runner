@@ -70,6 +70,11 @@ from .qwen3 import TILE, Qwen3, head_for
 SLIDING, FULL = "sliding_attention", "full_attention"
 
 
+def _tp4_dense_fuse_enabled():
+    """The four-chip decode path of the 31B model with fused post/pre RMSNorm; 0 turns it off."""
+    return os.environ.get("TENSIX_GEMMA4_TP4_DENSE_FUSE", "1") != "0"
+
+
 class Config:
     def __init__(self, tc):
         self.dim = tc["hidden_size"]
@@ -578,7 +583,7 @@ class Gemma4Layer:
         ttnn.deallocate(a)
         return self._rest(x, o, ple)
 
-    def decode(self, x, cos, sin, pos, mcs, ple):
+    def decode(self, x, cos, sin, pos, mcs, ple, *, h_in=None, next_norm=None):
         """x [1, 1, users, dim] at the positions in pos (int32 [users] on the device), with the
         layer's per-layer input [1, 1, users, ple_dim] (None without per-layer inputs)."""
         import ttnn
@@ -586,15 +591,20 @@ class Gemma4Layer:
         c = self.model.cfg
         users, sh = mcs["users"], mcs[self.hd]
         use_l1 = users == 1 and isinstance(self.wq, kernels.Weight)
-        h = ops.rows(
-            self._norm(x, "input_layernorm", ttnn.L1_MEMORY_CONFIG if use_l1 else None), users
+        h = (
+            h_in
+            if h_in is not None
+            else ops.rows(
+                self._norm(x, "input_layernorm", ttnn.L1_MEMORY_CONFIG if use_l1 else None), users
+            )
         )
         if getattr(self, "attn_prep_k", None) is not None and users == 1:
             if getattr(self, "head_sharded", False):
                 qkv = self.wq(h, self._fidelity(self.q_fmt), ttnn.L1_MEMORY_CONFIG)
             else:
                 qkv = ops.linear(h, self.wq, self._fidelity(self.q_fmt), ttnn.L1_MEMORY_CONFIG)
-            ttnn.deallocate(h)
+            if h_in is None:
+                ttnn.deallocate(h)
             cos_i = (
                 ttnn.sharded_to_interleaved(cos, ttnn.DRAM_MEMORY_CONFIG)
                 if cos.memory_config().is_sharded()
@@ -699,6 +709,8 @@ class Gemma4Layer:
                     a, None, heads=lh, head_dim=self.hd, memory_config=o_mc
                 )
                 ttnn.deallocate(a)
+            if next_norm is not None:
+                return self._rest_tp4_dense_fuse(x, o, next_norm)
             return self._rest(x, o, ple)
         qkv = self._qkv(h, ttnn.L1_MEMORY_CONFIG)
         ttnn.deallocate(h)
@@ -739,6 +751,52 @@ class Gemma4Layer:
         )
         o = ops.rows(ttnn.to_memory_config(o, o_mc), users)
         return self._rest(x, o, ple)
+
+    def _rest_tp4_dense_fuse(self, x, o, next_norm):
+        """4-chip dense gather + fused FP32-residual post-norm/scalar/pre-norm for wo and MLP."""
+        import ttnn
+
+        fr = kernels.fast_rmsnorm_mod()
+        eps = self.model.cfg.eps
+        l1 = ttnn.L1_MEMORY_CONFIG
+        ccl_kw = ops._ccl_kwargs(ttnn, op="all_gather", n_chips=4, device=o.device())
+
+        part = ops.linear(o, self.wo, self._fidelity(self.o_fmt), l1, reduce=False, dense_out=True)
+        ttnn.deallocate(o)
+        gathered = ops.all_gather(part, dim=3, memory_config=l1, **ccl_kw)
+        ttnn.deallocate(part)
+        s, h = fr.reduce4_post_pre_rmsnorm_fp32(
+            gathered,
+            x,
+            self.post_attn_norm_dense,
+            eps,
+            self.norms["pre_feedforward_layernorm"],
+            eps,
+            scalar=1.0,
+            dense_x_out=True,
+            memory_config=l1,
+        )
+        ttnn.deallocate(gathered)
+        ttnn.deallocate(x)
+
+        part = self.mlp(h, mc=l1, reduce=False, dense_out=True)
+        ttnn.deallocate(h)
+        gathered = ops.all_gather(part, dim=3, memory_config=l1, **ccl_kw)
+        ttnn.deallocate(part)
+        out_x, h_next = fr.reduce4_post_pre_rmsnorm_fp32(
+            gathered,
+            s,
+            self.post_ffn_norm_dense,
+            eps,
+            next_norm,
+            eps,
+            scalar=self.scalar,
+            dense_x_out=True,
+            memory_config=l1,
+        )
+        ttnn.deallocate(gathered)
+        ttnn.deallocate(s)
+        return out_x, h_next
 
     def _rest(self, x, o, ple):
         """The output projection, the MLP and the per-layer input (where the model has them), each
@@ -1341,8 +1399,51 @@ class Gemma4(Qwen3):
                 else:
                     self.head, self.khead = head_for(self, ex, device)
 
+        self._tp4_dense_fuse = False
+        if _tp4_dense_fuse_enabled() and self._can_tp4_dense_fuse():
+            fr = kernels.fast_rmsnorm_mod()
+            for i, layer in self.layers.items():
+                layer.post_attn_norm_dense = fr.pack_dense_norm_weight(
+                    device, ex.get(ex.name(i, "post_attention_layernorm")), offset=0.0
+                )
+                layer.post_ffn_norm_dense = fr.pack_dense_norm_weight(
+                    device, ex.get(ex.name(i, "post_feedforward_layernorm")), offset=0.0
+                )
+            self._tp4_dense_fuse = True
+
         if trace or kernels.enabled() or ops._is_blackhole(device):
             self._decode_plan = prepare_decode(self)
+
+    def _can_tp4_dense_fuse(self):
+        fr = kernels.fast_rmsnorm_mod() if kernels.enabled() else None
+        if (
+            self.n_chips != 4
+            or self.cfg.dim != 5376  # measured on the 31B model only
+            or fr is None
+            or not hasattr(fr, "reduce4_post_pre_rmsnorm_fp32")
+            or not hasattr(fr, "pack_dense_norm_weight")
+            or self.cfg.moe
+            or self.cfg.ple_dim
+            or self.compact
+            or not self.fp32_residual
+            or getattr(self, "final_norm", None) is None
+            or getattr(self, "khead", None) is None
+            or not hasattr(self.khead, "pick_device")
+            or set(self.layers) != set(range(self.cfg.layers))
+        ):
+            return False
+        for layer in self.layers.values():
+            for w in (layer.wo, layer.mlp.down):
+                if (
+                    layer.attn_prep_k is None
+                    or not isinstance(w, kernels.Weight)
+                    or not getattr(w, "mesh_split", False)
+                    or getattr(w, "mesh_axis", "col") != "row"
+                    or getattr(w, "_fast", None) is None
+                    or int(w._fast.get("mesh_chips", 0)) != 4
+                ):
+                    return False
+        return True
 
     def _narrow(self, x):
         """A bfloat16 copy of the float32 residual stream (fp32_residual) for a norm or a matmul."""
@@ -1672,6 +1773,50 @@ class Gemma4(Qwen3):
                 ttnn.deallocate(t)
         self.prefill_kv.clear()
         return x
+
+    @planned_decode
+    def _decode_step(self, ids, cur, idx):
+        """Single-user decode step; the four-chip 31B model takes the fused norm path."""
+        if not getattr(self, "_tp4_dense_fuse", False):
+            return super()._decode_step(ids, cur, idx)
+        import ttnn
+
+        l1 = ttnn.L1_MEMORY_CONFIG
+        x0 = self.embed(ids, rows=1)
+        mcs = self.decode_configs(1)
+        rope = {
+            k: (
+                ttnn.unsqueeze_to_4D(
+                    ttnn.embedding(idx, r.cos_rows, layout=ttnn.TILE_LAYOUT, memory_config=l1)
+                ),
+                ttnn.unsqueeze_to_4D(
+                    ttnn.embedding(idx, r.sin_rows, layout=ttnn.TILE_LAYOUT, memory_config=l1)
+                ),
+            )
+            for k, r in self.ropes.items()
+        }
+        ids_l = sorted(self.layers)
+        h = ops.rows(self.layers[ids_l[0]]._norm(x0, "input_layernorm", l1), 1)
+        x = ttnn.typecast(x0, ttnn.float32, memory_config=l1)
+        ttnn.deallocate(x0)
+        for k, i in enumerate(ids_l):
+            next_w = (
+                self.layers[ids_l[k + 1]].norms["input_layernorm"]
+                if k + 1 < len(ids_l)
+                else self.final_norm
+            )
+            x, h_next = self.layers[i].decode(
+                x, *rope[self.layers[i].type], cur, mcs, None, h_in=h, next_norm=next_w
+            )
+            ttnn.deallocate(h)
+            h = h_next
+        for cos_t, sin_t in rope.values():
+            ttnn.deallocate(cos_t)
+            ttnn.deallocate(sin_t)
+        ttnn.deallocate(x)
+        top = self._head_top1(h)
+        ttnn.deallocate(h)
+        return top
 
     @planned_decode
     def _decode_layers(self, x, cur, idx, users=1):

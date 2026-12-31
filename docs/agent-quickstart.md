@@ -44,10 +44,10 @@ cat /sys/module/tenstorrent/version                           # needs the device
 cat '/sys/class/tenstorrent/tenstorrent!0/tt_fw_bundle_ver'   # needs the device: firmware bundle, 19.15.0.0 for the results in the README
 ```
 
-Install the host-only environment from the v0.6.0 tag. It has no ttnn and opens no device:
+Install the host-only environment from the v0.6.1 tag. It has no ttnn and opens no device:
 
 ```sh
-git clone --branch v0.6.0 --depth 1 https://github.com/XylolabsInc/tensix-runner.git && cd tensix-runner
+git clone --branch v0.6.1 --depth 1 https://github.com/XylolabsInc/tensix-runner.git && cd tensix-runner
 uv sync --locked --python 3.12 --extra test   # the versions uv.lock pins; torch from PyTorch's CPU index
 source .venv/bin/activate
 ```
@@ -74,7 +74,7 @@ tensix-runner chat exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --system 
 tensix-runner bench exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --pp 512 --tg 128 --depth 0
 tensix-runner pcc exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --greedy 8
 tensix-runner download gemma-4-E2B-it-Tenstorrent-Tensix --variant bfp4-mlp-packed
-git clone --branch v0.6.0 --depth 1 https://github.com/XylolabsInc/tensix-kernels.git ../tensix-kernels
+git clone --branch v0.6.1 --depth 1 https://github.com/XylolabsInc/tensix-kernels.git ../tensix-kernels
 tensix-runner run exports/gemma-4-E2B-it-Tenstorrent-Tensix/bfp4-mlp-packed "Hello" --kernels ../tensix-kernels
 ```
 

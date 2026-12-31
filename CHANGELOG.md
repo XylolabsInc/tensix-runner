@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.1 (2027-01-01)
+
+### Changed
+
+- The 31B Gemma 4 model on four Blackhole chips runs its decode step with one kernel for each post-norm, residual add and
+  next pre-norm, on tensix-kernels v0.6.1. With `--kernels` and the default ring fabric, decode went from 22.71 to 19.24 ms
+  a token against the 0.6.0 path on the same build (gemma-4-31B-it, BFP4 MLP export, 512-token prompt).
+  `TENSIX_GEMMA4_TP4_DENSE_FUSE=0` selects the 0.6.0 path.
+  The logits differ slightly from that path (KL 0.0004 or less, same top token at 511 of 512 positions on each of two chat
+  prompts), so long greedy text can differ.
+
 ## 0.6.0 (2026-12-31)
 
 ### Changed
