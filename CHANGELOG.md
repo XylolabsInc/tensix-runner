@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `TT_METAL_ENABLE_L1_DATA_CACHE_*` variables are removed from the environment at start, with one line saying so. The
+  kernels expect Blackhole's L1 data cache off, TT-NN's default.
+
 ## 0.5.4 (2026-12-31)
 
 ### Added
