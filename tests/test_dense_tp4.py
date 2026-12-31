@@ -137,7 +137,7 @@ def test_export_identity_checks_all_metadata_and_shards(tmp_path):
 @pytest.mark.parametrize("exports, bits", [(tp4_exports.BFP4_EXPORTS, 4), (BFP8_EXPORTS, 8)])
 def test_listed_exports_are_the_documented_ones(exports, bits):
     text = " ".join((Path(__file__).parents[1] / "docs" / "dense-tp4.md").read_text().split())
-    sentence = text[text.index("`bfp4-packed` exports") : text.index("Use TT-NN 0.83.0")]
+    sentence = text[text.index("`bfp4-packed` exports") : text.index("Use TT-NN 0.85.0")]
     part = sentence.split("the `bfp8-packed` export")[0 if bits == 4 else 1]
     names = {
         e.repo.removeprefix("Xylolabs/").removesuffix("-Tenstorrent-Tensix")

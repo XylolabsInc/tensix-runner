@@ -108,7 +108,9 @@ TT_VISIBLE_DEVICES=2,3 TT_MESH_GRAPH_DESC_PATH=$D/p300_mesh_graph_descriptor.tex
 
 Two chips (`--chips 2`) opens two visible chips on one p300c board as a 1 x 2 mesh over 1D fabric. Matrices split output columns across chips in whole tiles (preserving exact BFP block packing), products all-gather over Ethernet, and embeddings, norms, attention, KV cache, and sampling replicate. Matrices whose width does not split in whole tiles stay whole on both chips. MoE expert weights stay replicated.
 
-Four chips (`--chips 4`, experimental) takes four visible devices and opens them as a 1 x 4 mesh. Without `TT_MESH_GRAPH_DESC_PATH`, the runner uses TT-NN's `p300_x2_1x4_mesh_graph_descriptor.textproto` for two p300c cards, which declares a line. `p300_x2_mesh_graph_descriptor.textproto` declares 2 x 2 chips, so the 1 x 4 mesh closes to a ring. Output widths divisible by 128 split four ways; other widths and KV cache stay replicated. Check greedy tokens before benchmarking a new placement. See [dense four-chip decode](dense-tp4.md) for supported exports and `--kernels` usage.
+Four chips (`--chips 4`, experimental) takes four visible devices and opens them as a 1 x 4 mesh. Without `TT_MESH_GRAPH_DESC_PATH`, the runner uses its bundled `mesh/p300_x2_1x4.textproto` for two p300c cards. It declares a line. `p300_x2_mesh_graph_descriptor.textproto` declares 2 x 2 chips, so the 1 x 4 mesh closes to a ring. Output widths divisible by 128 split four ways; other widths and KV cache stay replicated. Check greedy tokens before benchmarking a new placement. See [dense four-chip decode](dense-tp4.md) for supported exports and `--kernels` usage.
+
+On four Blackhole chips, GPT-OSS-20B uses native all-gather and Moreh sum for eligible grouped MoE prompt rows. Set `TENSIX_085_MOE_NATIVE_GATHER=0` to use broadcast and concat, or `TENSIX_085_MOE_MOREH_SUM=0` to use TT-NN sum. Set both to `0` to use the composite all-reduce.
 
 ## Four-chip Strata runners
 

@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tensix-runner"
-version = "0.5.4"
+version = "0.6.0"
 description = "Run Xylolabs' BFP4/BFP8 Hugging Face exports on Tenstorrent Tensix devices (Wormhole, Blackhole) through upstream ttnn"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
-# ttnn 0.83.0 ships wheels for CPython 3.12 (and 3.10) on Linux x86_64; newer Pythons wait on Tenstorrent's wheels
+# ttnn 0.85.0 ships wheels for CPython 3.12 (and 3.10) on Linux x86_64; newer Pythons wait on Tenstorrent's wheels
 requires-python = ">=3.12"
 authors = [{ name = "Jiyong Youn (hletrd), Xylolabs Inc." }]
 keywords = ["tenstorrent", "tensix", "ttnn", "tt-metal", "llm", "inference", "block floating point"]
@@ -31,7 +31,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-ttnn = ["ttnn==0.83.0; python_version == '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'"]
+ttnn = [
+  "ttnn==0.85.0; python_version == '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "torch==2.16.0; python_version == '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
 # the references the layer checks compare against (transformers on the same export, on the CPU)
 # LFM3 PCC checks its own 5.25 minimum for the native cache API.
 ref = ["transformers>=5.0", "torchvision"]
@@ -48,9 +51,9 @@ packages = ["tensix_runner"]
 include = ["tensix_runner", "scripts", "tests", "tools/zimage", "docs", "README.md", "CHANGELOG.md", "LICENSE", "NOTICE", "uv.lock"]
 
 [tool.uv]
-# uv.lock resolves for the one platform install.sh supports (ttnn 0.83.0's wheels)
+# uv.lock resolves for the one platform install.sh supports (ttnn 0.85.0's wheels)
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.12'"]
-# ttnn 0.83.0 needs numpy<2 and chronos-forecasting 3.0.0 numpy>=2: one environment holds one of them
+# ttnn 0.85.0 needs numpy<2 and chronos-forecasting 3.0.0 numpy>=2: one environment holds one of them
 conflicts = [[{ extra = "ttnn" }, { extra = "forecast-ref" }]]
 
 # torch and torchvision for the CPU, from PyTorch's index only; everything else from PyPI

@@ -5,7 +5,7 @@
 import os
 import sys
 
-__version__ = "0.5.4"
+__version__ = "0.6.0"
 
 # the Hugging Face namespace of the exports (scripts and the CLI take --repo to override it)
 HF_NAMESPACE = "Xylolabs"

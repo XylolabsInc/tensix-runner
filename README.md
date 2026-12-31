@@ -29,13 +29,13 @@ Set up https://github.com/XylolabsInc/tensix-runner by following its docs/agent-
 
 ## Slowstart for humans
 
-These steps are for Ubuntu or Debian on x86-64. They install the runner and TT-NN with [uv](https://docs.astral.sh/uv/), download Qwen3-0.6B (0.9 GB) and check its first layer on the CPU, so you can do this before you have a card:
+These steps are for Ubuntu or Debian on x86-64. They install the runner and TT-NN 0.85.0 with [uv](https://docs.astral.sh/uv/), download Qwen3-0.6B (0.9 GB) and check its first layer on the CPU, so you can do this before you have a card:
 
 ```sh
 sudo apt update && sudo apt install -y curl git libatomic1 libmpc3 xz-utils
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
-git clone --branch v0.5.4 --depth 1 https://github.com/XylolabsInc/tensix-runner.git
+git clone --branch v0.6.0 --depth 1 https://github.com/XylolabsInc/tensix-runner.git
 cd tensix-runner
 ./scripts/install.sh
 source .venv/bin/activate

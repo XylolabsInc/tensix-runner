@@ -57,8 +57,9 @@ def open_device(device_id=0, l1_small_size=24576, trace_region_size=0, chips=1):
                 / "mesh_graph_descriptors"
                 / "p300_x2_1x4_mesh_graph_descriptor.textproto"
             )
-            if cand.is_file():
-                os.environ["TT_MESH_GRAPH_DESC_PATH"] = str(cand)
+            if not cand.is_file():
+                cand = Path(__file__).resolve().parent / "mesh" / "p300_x2_1x4.textproto"
+            os.environ["TT_MESH_GRAPH_DESC_PATH"] = str(cand)
         ring_default = chips == 4 and _kernels.enabled()
         default_fab = "FABRIC_1D_RING" if ring_default else "FABRIC_1D"
         f_name = os.environ.get("TENSIX_FABRIC_CONFIG", default_fab).strip().upper()

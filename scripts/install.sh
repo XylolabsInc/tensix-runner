@@ -3,16 +3,16 @@
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 #
 # install.sh [--ttsim bh|wh] [--venv DIR]: a Python 3.12 virtual environment from uv.lock with tensix-runner,
-# ttnn 0.83.0 (Linux x86_64 only) and torch for the CPU, then SFPI 7.96.0 unpacked into ttnn's runtime directory (the ttnn
+# ttnn 0.85.0 (Linux x86_64 only) and torch for the CPU, then SFPI 8.6.0 unpacked into ttnn's runtime directory (the ttnn
 # wheel does not ship it). With --ttsim, also
 # Tenstorrent's simulator for Blackhole (bh) or Wormhole (wh) under ./ttsim/<arch>/, with the SoC descriptor it
 # reads beside it. Then `source scripts/ttsim.sh bh` (or wh) before running anything on the simulator.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 TTSIM_VERSION=v1.16.0
-SFPI_VERSION=7.96.0
-SFPI_SHA256=e66f4452a3cb50ed1477e690e5af1e2dbdc06894c2472e11dc91c8038a9d1d9e
-TT_METAL_VERSION=v0.83.0
+SFPI_VERSION=8.6.0
+SFPI_SHA256=f5aa33087bab1d27005f15f41b3e3e135ad7d56a17b1f2d2459eff6338d63ec1
+TT_METAL_VERSION=v0.85.0
 venv=.venv
 sim=
 while [ $# -gt 0 ]; do
@@ -24,7 +24,7 @@ while [ $# -gt 0 ]; do
 done
 case $sim in '' | bh | wh) ;; *) echo "install.sh: --ttsim takes bh or wh" >&2; exit 2 ;; esac
 if [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
-	echo "install.sh: ttnn 0.83.0 ships wheels for Linux x86_64 only" >&2
+	echo "install.sh: ttnn 0.85.0 ships wheels for Linux x86_64 only" >&2
 	exit 1
 fi
 if ! command -v uv >/dev/null; then
@@ -35,7 +35,7 @@ fi
 # rest from PyPI), with tensix-runner itself editable. --locked fails if pyproject.toml and uv.lock
 # disagree. The sync is exact: it removes packages uv.lock does not list from an existing $venv.
 UV_PROJECT_ENVIRONMENT="$venv" uv sync --locked --python 3.12 --extra ttnn --extra ref --extra test
-rt=$("$venv/bin/python" -c 'import os, ttnn; print(os.path.join(os.path.dirname(ttnn.__file__), "runtime"))')
+rt=$("$venv/bin/python" -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("ttnn").origin).parent / "runtime")')
 tmp=$(mktemp -d)
 stage=
 cleanup() { rm -rf "$tmp"; [ -z "$stage" ] || rm -rf "$stage"; }
@@ -50,6 +50,7 @@ if ! grep -Fxq "Version: $SFPI_VERSION" "$rt/sfpi/README.md" 2>/dev/null; then
 	curl -fsSL -o "$tmp/sfpi.txz" \
 		"https://github.com/tenstorrent/sfpi/releases/download/$SFPI_VERSION/sfpi_${SFPI_VERSION}_x86_64_debian.txz"
 	echo "$SFPI_SHA256  $tmp/sfpi.txz" | sha256sum -c --quiet || exit 1
+	mkdir -p "$rt"
 	stage=$(mktemp -d "$rt/.sfpi.XXXXXX")
 	tar -xJf "$tmp/sfpi.txz" -C "$stage"
 	grep -Fxq "Version: $SFPI_VERSION" "$stage/sfpi/README.md"

@@ -15,6 +15,47 @@ from ..export import EXPERT_DOWN, EXPERT_GU, ExportError, expert_cache_dir
 TILE = 32
 PICKS = 4
 ROWS_PER_CALL = 32
+MOREH_SUM_085 = "TENSIX_085_MOE_MOREH_SUM"
+NATIVE_GATHER_085 = "TENSIX_085_MOE_NATIVE_GATHER"
+
+
+def _reduce_grouped_prompt(y, *, decode):
+    """Reduce the four-chip GPT-OSS-20B prompt partials on TT-NN 0.85."""
+    import ttnn
+
+    from ..device import chips
+
+    mc = ttnn.DRAM_MEMORY_CONFIG
+    moreh = os.environ.get(MOREH_SUM_085, "1") == "1"
+    native = os.environ.get(NATIVE_GATHER_085, "1") == "1"
+    if (
+        decode
+        or not (moreh or native)
+        or tuple(y.shape) != (1, 1, ROWS_PER_CALL, 2880)
+        or y.dtype != ttnn.bfloat16
+        or y.layout != ttnn.TILE_LAYOUT
+        or y.memory_config() != mc
+    ):
+        return ops.all_reduce_fast(y, mc=mc)
+    dev = y.device()
+    if chips(dev) != 4 or not ops._is_blackhole(dev):
+        return ops.all_reduce_fast(y, mc=mc)
+
+    shape = tuple(y.shape)
+    partial = ttnn.reshape(y, (1, *shape))
+    if native:
+        gathered = ttnn.all_gather(partial, dim=0, memory_config=mc)
+    else:
+        kwargs = ops._ccl_kwargs(ttnn, op="all_reduce", n_chips=4, device=dev)
+        parts = ttnn.all_broadcast(partial, memory_config=mc, **kwargs)
+        gathered = ttnn.concat(parts, dim=0)
+        del parts
+    del partial
+    ttnn.deallocate(y)
+    local_sum = ttnn.operations.moreh.sum if moreh else ttnn.sum
+    result = local_sum(gathered, dim=0, keepdim=True, memory_config=mc)
+    ttnn.deallocate(gathered)
+    return ttnn.reshape(result, shape)
 
 
 def tile_tensor(device, value, dtype=None):
@@ -801,7 +842,7 @@ class Experts:
             rows_per_call=ROWS_PER_CALL,
         )
         if getattr(self, "mesh_tp", False):
-            y = ops.all_reduce_fast(y, mc=ttnn.DRAM_MEMORY_CONFIG)
+            y = _reduce_grouped_prompt(y, decode=decode)
         y = moe_grouped.add_down_bias(
             y, buffers, getattr(self, "down_bias_rep", self.down_bias), PICKS
         )

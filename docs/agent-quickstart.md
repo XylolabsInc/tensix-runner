@@ -36,18 +36,18 @@ The smoke test needs no card. Running a model needs ttsim, or a Blackhole or Wor
 Prerequisites:
 
 ```sh
-uname -sm                     # Linux x86_64 (ttnn 0.83.0 ships no other wheels)
+uname -sm                     # Linux x86_64 (ttnn 0.85.0 ships no other wheels)
 uv --version                  # uv 0.9.8 (tested)
-python3.12 --version          # Python 3.12.x (requires-python >= 3.12; ttnn 0.83.0 has 3.12 wheels)
+python3.12 --version          # Python 3.12.x (requires-python >= 3.12; ttnn 0.85.0 has 3.12 wheels)
 df -Pk . | awk 'NR==2 {print ($4 >= 8388608) ? "disk-ok" : "need 8 GiB"}'   # disk-ok
 cat /sys/module/tenstorrent/version                           # needs the device: TT-KMD, 2.12.0 for the results in the README
 cat '/sys/class/tenstorrent/tenstorrent!0/tt_fw_bundle_ver'   # needs the device: firmware bundle, 19.15.0.0 for the results in the README
 ```
 
-Install the host-only environment from the v0.5.4 tag. It has no ttnn and opens no device:
+Install the host-only environment from the v0.6.0 tag. It has no ttnn and opens no device:
 
 ```sh
-git clone --branch v0.5.4 --depth 1 https://github.com/XylolabsInc/tensix-runner.git && cd tensix-runner
+git clone --branch v0.6.0 --depth 1 https://github.com/XylolabsInc/tensix-runner.git && cd tensix-runner
 uv sync --locked --python 3.12 --extra test   # the versions uv.lock pins; torch from PyTorch's CPU index
 source .venv/bin/activate
 ```
@@ -65,16 +65,16 @@ tensix-runner check exports/Qwen3-0.6B-Tenstorrent-Tensix/bfp4-packed --host --l
 Needs the device (or ttsim). These steps install and import ttnn:
 
 ```sh
-scripts/install.sh                 # .venv from uv.lock: tensix-runner, ttnn 0.83.0, torch (CPU), transformers, pytest; SFPI 7.96.0
+scripts/install.sh                 # .venv from uv.lock: tensix-runner, ttnn 0.85.0, torch (CPU), transformers, pytest; SFPI 8.6.0
 source .venv/bin/activate
-tensix-runner info                 # prints "ttnn 0.83.0: " and what the device reports
+tensix-runner info                 # prints "ttnn 0.85.0: " and what the device reports
 tensix-runner download Qwen3-4B-Tenstorrent-Tensix --variant bfp4-mlp-packed
 tensix-runner run exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed "What is the capital of France?"
 tensix-runner chat exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --system "You are concise."
 tensix-runner bench exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --pp 512 --tg 128 --depth 0
 tensix-runner pcc exports/Qwen3-4B-Tenstorrent-Tensix/bfp4-mlp-packed --greedy 8
 tensix-runner download gemma-4-E2B-it-Tenstorrent-Tensix --variant bfp4-mlp-packed
-git clone --branch v0.5.3 --depth 1 https://github.com/XylolabsInc/tensix-kernels.git ../tensix-kernels
+git clone --branch v0.6.0 --depth 1 https://github.com/XylolabsInc/tensix-kernels.git ../tensix-kernels
 tensix-runner run exports/gemma-4-E2B-it-Tenstorrent-Tensix/bfp4-mlp-packed "Hello" --kernels ../tensix-kernels
 ```
 
@@ -95,7 +95,7 @@ Common failures:
 - `ModuleNotFoundError: No module named 'ttnn'` → `info`, `run`, `chat`, `bench`, `pcc` and `check` without `--host` need `scripts/install.sh`.
 - `Unknown variant 'bfp4'. Available export folders are bfp4-mlp-packed, bfp4-packed, bfp8-packed.` → pass one of the listed folders to `--variant`.
 - `Choose an export folder with --variant (bfp4-mlp-packed, bfp4-packed, bfp8-packed).` → the repo has several folders; add `--variant`.
-- `install.sh: ttnn 0.83.0 ships wheels for Linux x86_64 only` → install the ttnn environment on a Linux x86_64 host.
+- `install.sh: ttnn 0.85.0 ships wheels for Linux x86_64 only` → install the ttnn environment on a Linux x86_64 host.
 - `ttsim.sh: no libttsim_bh.so and soc_descriptor.yaml in` → run `scripts/install.sh --ttsim bh` first.
 
 Outputs:

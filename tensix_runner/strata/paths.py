@@ -60,7 +60,7 @@ def mesh_graph_descriptor_dir() -> str:
 
 
 def default_1x4_mgd(override: str | None = None) -> str:
-    """Resolve a 1x4 mesh graph descriptor path via CLI override, `TENSIX_1X4_MGD`, or ttnn's fabric dir."""
+    """Resolve a 1x4 mesh graph descriptor path via CLI override, `TENSIX_1X4_MGD`, TT-NN's fabric dir, or the bundled file."""
     if override:
         return str(override)
     env = os.environ.get("TENSIX_1X4_MGD", "").strip()
@@ -71,8 +71,7 @@ def default_1x4_mgd(override: str | None = None) -> str:
         cand = Path(md_dir) / "p300_x2_1x4_mesh_graph_descriptor.textproto"
         if cand.exists():
             return str(cand)
-        return str(Path(md_dir) / "p300_x2_mesh_graph_descriptor.textproto")
-    return "p300_x2_mesh_graph_descriptor.textproto"
+    return str(Path(__file__).resolve().parents[1] / "mesh" / "p300_x2_1x4.textproto")
 
 
 def default_cache_dir(name: str, cache_root: str | Path | None = None) -> str:
