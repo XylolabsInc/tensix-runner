@@ -5,7 +5,7 @@
 ### Changed
 
 - TT-NN 0.85.0, with tensix-kernels v0.6.0. A four-chip line mesh descriptor ships with the runner, since the wheel
-  has none.
+  no longer has one.
 - GPT-OSS-20B on four chips adds up its prompt experts with TT-NN's native all-gather and `moreh.sum`.
   `TENSIX_085_MOE_NATIVE_GATHER=0` and `TENSIX_085_MOE_MOREH_SUM=0` select the earlier ops.
 

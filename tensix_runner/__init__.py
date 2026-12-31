@@ -13,9 +13,9 @@ HF_NAMESPACE = "Xylolabs"
 # The kernels expect Blackhole's L1 data cache off, TT-NN's default. TT-Metal turns it on for TT_METAL_ENABLE_L1_DATA_CACHE_*,
 # so these are removed here, before TT-NN is loaded.
 _removed = sorted(k for k in os.environ if k.startswith("TT_METAL_ENABLE_L1_DATA_CACHE"))
-for _name in _removed:
-    del os.environ[_name]
 if _removed and "ttnn" in sys.modules:  # TT-Metal may have read them already
     raise RuntimeError(f"tensix-runner: unset {', '.join(_removed)}: TT-NN was imported before tensix_runner, and the kernels need the L1 data cache off")
+for _name in _removed:
+    del os.environ[_name]
 if _removed:
     print(f"tensix-runner: removed {', '.join(_removed)} from the environment, its kernels need the L1 data cache off", file=sys.stderr)
