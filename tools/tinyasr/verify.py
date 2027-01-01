@@ -2,6 +2,7 @@
 # Copyright (c) 2027 Jiyong Youn (hletrd), Xylolabs Inc.
 """Queue-only integration checks on the assembled bundles and shared device caches."""
 
+import argparse
 import io
 import json
 import os
@@ -9,6 +10,8 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+
+PACKS = ("ko", "en-es-it-pt")
 
 
 def frame(request):
@@ -108,19 +111,37 @@ def interleave(bundle, rows, count):
         ex.close()
 
 
+def verify(pack, output):
+    bundle = Path("bundles") / f"tinyasr-{pack.split('-')[0]}-tt-model"
+    rows = json.loads(Path(f"results/{pack}.cpu.json").read_text())["items"]
+    trials = json.loads(Path(f"results/{pack}.timing.json").read_text())["trials"]
+    count = max(r["streams"] for r in trials if r["meets_p95"])
+    print(f"{pack}: framed worker", flush=True)
+    report = {"worker_matches": worker(bundle, rows[:2])}
+    print(f"{pack}: CLI check and PCC", flush=True)
+    report.update(check_cli(bundle, Path("eval") / rows[0]["file"]))
+    print(f"{pack}: interleave {count} streams", flush=True)
+    report["interleaved"] = interleave(bundle, rows, count)
+    print(pack, report, flush=True)
+    (output / f"{pack}.verify.json").write_text(json.dumps(report, indent=2) + "\n")
+
+
 def main():
-    for pack in ("ko", "en-es-it-pt"):
-        bundle = Path("bundles") / f"tinyasr-{pack.split('-')[0]}-tt-model"
-        rows = json.loads(Path(f"results/{pack}.cpu.json").read_text())["items"]
-        trials = json.loads(Path(f"results/{pack}.timing.json").read_text())["trials"]
-        count = max(r["streams"] for r in trials if r["meets_p95"])
-        report = {"worker_matches": worker(bundle, rows[:2])}
-        print(pack, report, flush=True)
-        report.update(check_cli(bundle, Path("eval") / rows[0]["file"]))
-        print(pack, report, flush=True)
-        report["interleaved"] = interleave(bundle, rows, count)
-        print(pack, report, flush=True)
-        Path(f"results/{pack}.verify.json").write_text(json.dumps(report, indent=2) + "\n")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pack", choices=PACKS)
+    parser.add_argument("--output", type=Path, default=Path("results"))
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=True)
+    if args.pack:
+        verify(args.pack, args.output)
+    else:
+        # Interleaving opens TTNN in-process. Let that process exit before the next
+        # pack starts its worker so the next device open has no prior owner alive.
+        for pack in PACKS:
+            subprocess.run(
+                [sys.executable, "-Bu", __file__, "--pack", pack, "--output", str(args.output)],
+                check=True,
+            )
 
 
 if __name__ == "__main__":
