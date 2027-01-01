@@ -317,7 +317,7 @@ def test_http_transcribe(fixture):
     source = Path(__file__).resolve().parents[1] / "tools/tinyasr/bundle/app.py"
     app = runpy.run_path(str(source))["app"]
 
-    async def post(data):
+    async def request(method, path, data=b""):
         messages = iter(
             [
                 {"type": "http.request", "body": data[:33], "more_body": True},
@@ -332,14 +332,14 @@ def test_http_transcribe(fixture):
         async def send(msg):
             sent.append(msg)
 
-        await app(
-            {"type": "http", "method": "POST", "path": "/v1/audio/transcriptions"}, receive, send
-        )
+        await app({"type": "http", "method": method, "path": path}, receive, send)
         start, body = sent
         return start["status"], json.loads(body["body"])
 
     wav = (fixture / "clip.wav").read_bytes()
-    assert asyncio.run(post(wav))[0] == 503
+    assert asyncio.run(request("GET", "/health")) == (503, {"error": "model offline"})
     app.model = Scripted()
-    assert asyncio.run(post(b"bad"))[0] == 400
-    assert asyncio.run(post(wav)) == (200, {"text": "a"})
+    assert asyncio.run(request("GET", "/health")) == (200, {"status": "ok"})
+    route = "/v1/audio/transcriptions"
+    assert asyncio.run(request("POST", route, b"bad"))[0] == 400
+    assert asyncio.run(request("POST", route, wav)) == (200, {"text": "a"})

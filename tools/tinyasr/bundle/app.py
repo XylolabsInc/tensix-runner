@@ -53,11 +53,11 @@ class App:
         if scope["type"] == "lifespan":
             return await self.lifespan(receive, send)
 
-        async def reply(status, **payload):
+        async def reply(status_code, /, **payload):
             await send(
                 {
                     "type": "http.response.start",
-                    "status": status,
+                    "status": status_code,
                     "headers": [(b"content-type", b"application/json")],
                 }
             )

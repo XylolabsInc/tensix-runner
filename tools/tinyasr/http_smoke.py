@@ -2,6 +2,7 @@
 # Copyright (c) 2027 Jiyong Youn (hletrd), Xylolabs Inc.
 """Queue-only test of a local v6 server, including startup and shutdown."""
 
+import argparse
 import http.client
 import json
 import os
@@ -12,17 +13,23 @@ import time
 from pathlib import Path
 
 
-def request(port, method, path, body=None):
-    client = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+def request(port, method, path, body=None, *, timeout=120):
+    client = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         client.request(method, path, body, {"Content-Type": "audio/wav"})
         response = client.getresponse()
-        return response.status, json.loads(response.read())
+        payload = response.read()
+        try:
+            return response.status, json.loads(payload)
+        except ValueError as exc:
+            raise ValueError(
+                f"{method} {path} returned HTTP {response.status} with non-JSON body {payload[:200]!r}"
+            ) from exc
     finally:
         client.close()
 
 
-def check(pack):
+def check(pack, output):
     bundle = Path("bundles") / f"tinyasr-{pack.split('-')[0]}-tt-model"
     rows = json.loads(Path(f"results/{pack}.cpu.json").read_text())["items"]
     with socket.socket() as sock:
@@ -34,12 +41,15 @@ def check(pack):
     )
     try:
         deadline = time.monotonic() + 180
-        while time.monotonic() < deadline and proc.poll() is None:
+        while (remaining := deadline - time.monotonic()) > 0 and proc.poll() is None:
             try:
-                if request(port, "GET", "/health") == (200, {"status": "ok"}):
-                    break
+                health = request(port, "GET", "/health", timeout=remaining)
             except ConnectionRefusedError:
                 time.sleep(0.25)
+            else:
+                if health != (200, {"status": "ok"}):
+                    raise ValueError(f"{pack} GET /health returned {health}")
+                break
         else:
             raise RuntimeError(f"{pack} failed to start")
         route = "/v1/audio/transcriptions"
@@ -57,10 +67,14 @@ def check(pack):
             proc.terminate()
         proc.wait(timeout=60)
     report = dict(health=200, invalid_wav=bad, matching_files=matched)
-    Path(f"results/{pack}.http.json").write_text(json.dumps(report, indent=2) + "\n")
+    (output / f"{pack}.http.json").write_text(json.dumps(report, indent=2) + "\n")
     print(pack, report, flush=True)
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=Path("results"))
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=True)
     for pack in ("ko", "en-es-it-pt"):
-        check(pack)
+        check(pack, args.output)
