@@ -36,6 +36,7 @@ _FP32_MAX = float.fromhex("0x1.fffffep127")
 _SPEECH_REQUESTS = {
     "whisper": "transcribe",
     "parakeet_tdt": "transcribe",
+    "tinyasr": "transcribe",
     "qwen3_tts": "speak",
     "granite_speech": "transcribe",
 }
@@ -672,6 +673,8 @@ class _Worker:
                     raise ValueError("embedding requires trace:false, trace_mb:0 and kernels:false")
                 tok = embedding.tokenizer(export)
             chronos = model_type == "chronos3"
+            if model_type == "tinyasr" and chips != 1:
+                raise ValueError("TinyASR requires one chip")
             speech = model_type in _SPEECH_REQUESTS
             trace = request["trace"]
             if speech and (request["kernels"] or trace):
@@ -719,6 +722,9 @@ class _Worker:
                 if model_type == "whisper":
                     model = models.load(export, device_handle)
                     max_seq = export.speech_config.target
+                elif model_type == "tinyasr":
+                    model = models.load(export, device_handle)
+                    max_seq = model.cfg.context
                 elif model_type == "parakeet_tdt":
                     from .models.parakeet_tdt import WINDOW, lengths
 
@@ -1154,6 +1160,19 @@ class _Worker:
             return self._granite_transcribe(request, segments)
         if any(k in request for k in ("prompt", "max_new", "temperature", "top_k", "seed")):
             raise ValueError("prompt, max_new and sampling fields require Granite Speech")
+        if self._model_type == "tinyasr":
+            from .models.tinyasr import RATE, audio
+            from .models.tinyasr import transcribe as tinyasr_transcribe
+
+            samples = audio(request["audio"], partial(_read_audio, read_wav))
+            text = tinyasr_transcribe(
+                self.model, samples, request.get("language"), self._check_canceled
+            )
+            return {
+                "type": "transcript",
+                "segments": [text] if text else [],
+                "audio_seconds": len(samples) / RATE,
+            }
         if self._model_type == "parakeet_tdt":
             from .models.parakeet_tdt import transcribe as parakeet_transcribe
 

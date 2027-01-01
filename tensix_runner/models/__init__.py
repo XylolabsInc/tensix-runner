@@ -8,6 +8,7 @@ FAMILIES = {
     "chronos3": "chronos3",
     "whisper": "whisper",
     "parakeet_tdt": "parakeet_tdt",
+    "tinyasr": "tinyasr",
     "qwen2": "qwen2",
     "spark2_5": "spark2_5",
     "nemotron_h": "nemotron_h",
@@ -164,6 +165,7 @@ def check_modes(export, *, trace=False, speculative=False):
         "lemondecider",
         "lemon_decider",
         "parakeet_tdt",
+        "tinyasr",
         "modernvbertr2_granite_naflex_qformer",
         "flint",
         "bailing_hybrid",
@@ -281,6 +283,12 @@ def load(export, device, **kw):
         if "max_seq" in kw:
             raise NotImplementedError("Whisper requires transcribe or pcc --audio")
         return Whisper(export, device, **kw)
+    if family == "tinyasr":
+        from .tinyasr_device import TinyASR
+
+        if "max_seq" in kw or "trace" in kw:
+            raise NotImplementedError("TinyASR requires transcribe or pcc --audio")
+        return TinyASR(export, device, **kw)
     if family == "parakeet_tdt":
         from .parakeet_tdt import Parakeet
 

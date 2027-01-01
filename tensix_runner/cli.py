@@ -49,7 +49,9 @@ DEFAULT_MAX_NEW = 2048
 THINKING_MAX_NEW = 8192
 FIRST_RUN_MESSAGE = "Compiling kernels, only on the first run"
 FIRST_RUN_DELAY_S = 5.0
-_SERVE_SPEECH_TYPES = frozenset({"whisper", "parakeet_tdt", "qwen3_tts", "granite_speech"})
+_SERVE_SPEECH_TYPES = frozenset(
+    {"whisper", "parakeet_tdt", "tinyasr", "qwen3_tts", "granite_speech"}
+)
 _THINKING_TAGS = (
     ("<think>", "</think>"),
     ("<thought>", "</thought>"),
@@ -300,6 +302,8 @@ def _check_layers(ex, layers):
         return
     if not layers:
         raise SystemExit("--layers requires at least one layer number")
+    if getattr(ex, "model_type", None) == "tinyasr":
+        raise NotImplementedError("TinyASR checks the full model")
     if getattr(ex, "model_type", None) == "whisper":
         ex.speech_config.select("encoder", layers)
         return
@@ -809,6 +813,16 @@ def cmd_check(a):
 
             ex.close()
             return check_policy(a.export, layers, a.host, a.device, a.device_id)
+        if getattr(ex, "model_type", None) == "tinyasr":
+            from .models.tinyasr_device import check_weights
+
+            if a.device:
+                from .device import open_device
+
+                dev = open_device(a.device_id)
+            count = check_weights(ex, a.host, dev)
+            print(f"{ex.root.name}: {count} exact TinyASR tensor layouts")
+            return 0
         if getattr(ex, "model_type", None) == "parakeet_tdt":
             from .models.parakeet_tdt import check_matrices
 
@@ -1156,6 +1170,15 @@ def cmd_pcc(a):
         return command(a)
     if any(getattr(a, k, None) is not None for k in ("input", "horizon", "base")):
         raise NotImplementedError("forecast PCC options require Chronos-3")
+    if checkpoint_model_type(a.export) == "tinyasr":
+        from . import tinyasr_pcc
+        from .export import Export
+
+        ex = Export(a.export)
+        try:
+            return tinyasr_pcc.check(ex, a)
+        finally:
+            ex.close()
     if checkpoint_model_type(a.export) == "parakeet_tdt":
         from . import parakeet_pcc
         from .export import Export
@@ -1573,6 +1596,8 @@ def _stream(ex, tok, stop):
 
 
 def _text_only(ex):
+    if getattr(ex, "model_type", None) == "tinyasr":
+        raise NotImplementedError("TinyASR requires transcribe or pcc --audio")
     if getattr(ex, "model_type", None) == "whisper":
         raise NotImplementedError("Whisper requires transcribe or pcc --audio")
     if getattr(ex, "model_type", None) == "parakeet_tdt":
@@ -1717,7 +1742,10 @@ def cmd_transcribe(a):
     from .models.whisper_config import Generation, settings
     from .whisper_audio import transcribe
 
-    parakeet = checkpoint_model_type(a.export) == "parakeet_tdt"
+    parakeet = family == "parakeet_tdt"
+    tinyasr = family == "tinyasr"
+    if tinyasr and getattr(a, "chips", 1) != 1:
+        raise NotImplementedError("TinyASR requires one chip")
     if (
         a.do_sample
         or a.num_beams != 1
@@ -1727,6 +1755,8 @@ def cmd_transcribe(a):
         or a.prompt_ids is not None
         or a.spec
     ):
+        if tinyasr:
+            raise NotImplementedError("TinyASR supports greedy transcription only")
         raise NotImplementedError(
             "Parakeet TDT supports greedy transcription with independent windows"
             if parakeet
@@ -1734,15 +1764,15 @@ def cmd_transcribe(a):
         )
     if parakeet and a.language is not None:
         raise NotImplementedError("Parakeet TDT detects the language; --language is unsupported")
-    if parakeet:
+    if parakeet or tinyasr:
         if a.trace is True:
-            raise NotImplementedError("parakeet_tdt: trace")
-        a.trace = _resolve_trace(a, reason="parakeet_tdt: trace")
+            raise NotImplementedError(f"{family}: trace")
+        a.trace = _resolve_trace(a, reason=f"{family}: trace")
     ex = Export(a.export)
     dev = None
     model = None
     try:
-        trace = _resolve_trace(a, ex) if not parakeet else False
+        trace = _resolve_trace(a, ex) if not (parakeet or tinyasr) else False
         a.trace = trace
         if trace and getattr(a, "chips", 1) > 1:
             raise NotImplementedError(f"{ex.model_type}: trace requires 1 chip")
@@ -1758,18 +1788,29 @@ def cmd_transcribe(a):
                 model = load(ex, dev, trace=True) if trace else load(ex, dev)
             except (MemoryError, RuntimeError, ValueError) as exc:
                 _raise_with_trace_oom_hint(exc, trace_mb)
-            return model, tokenizer(ex)
+            return model, None if tinyasr else tokenizer(ex)
 
         def show(text):
             print(text, flush=True)
 
+        if tinyasr:
+            from .models.tinyasr import audio
+            from .models.tinyasr import transcribe as tinyasr_transcribe
+
+            samples = audio(a.wav)
+            if a.language not in (None, ex.tinyasr_config.language):
+                raise ValueError(f"expected --language {ex.tinyasr_config.language}")
+            show(tinyasr_transcribe(load_model()[0], samples, a.language))
+            return 0
         if ex.model_type == "parakeet_tdt":
             from .models.parakeet_tdt import transcribe as parakeet_transcribe
 
             parakeet_transcribe(a.wav, load_model, show)
             return 0
         if ex.model_type != "whisper":
-            raise NotImplementedError("transcribe requires a Whisper or Parakeet TDT export")
+            raise NotImplementedError(
+                "transcribe requires a Whisper, TinyASR or Parakeet TDT export"
+            )
         generation = Generation(settings(ex.root, "generation_config.json"), ex.speech_config.vocab)
         transcribe(generation, a.wav, a.language, load_model, show)
     finally:
@@ -2779,7 +2820,7 @@ def main(argv=None):
     )
     p.add_argument("--device-id", type=int, default=0, metavar="N", help="device index")
     p.set_defaults(fn=cmd_remove_background)
-    p = sub.add_parser("transcribe", help="transcribe consecutive 30-second WAV windows")
+    p = sub.add_parser("transcribe", help="transcribe a WAV with a speech model")
     p.add_argument("export")
     p.add_argument("wav")
     p.add_argument("--language", help="language code (default: detect for each window)")
@@ -2891,6 +2932,17 @@ def main(argv=None):
     configure_tt_logging(verbose=a.verbose)
     if a.cmd == "check" and a.device and a.kernels is None:
         a.kernels = os.environ.get("TENSIX_KERNELS")
+    if (
+        getattr(a, "kernels", None)
+        and hasattr(a, "export")
+        and checkpoint_model_type(a.export) == "tinyasr"
+    ):
+        # Speech uses the FP32 operations in tensix-kernels, bypassing the BFP dense reader.
+        root = Path(a.kernels).expanduser().resolve()
+        if not (root / "tensix_kernels" / "speech.py").is_file():
+            raise FileNotFoundError(f"{root}: TinyASR requires tensix_kernels/speech.py")
+        sys.path.insert(0, str(root))
+        a.kernels = None
     if a.cmd in ("run", "chat", "bench", "check", "pcc") and (
         checkpoint_model_type(a.export) == "unlimited_svg"
     ):

@@ -25,7 +25,11 @@ class ResampleError(ValueError):
 
 def read_wav(path):
     """Read interleaved RIFF PCM or IEEE float (including extensible WAV) as [samples, channels]."""
-    raw = Path(path).read_bytes()
+    return decode_wav(Path(path).read_bytes(), path)
+
+
+def decode_wav(raw, path="<memory>"):
+    """Decode WAV bytes received from a file or a speech request."""
     if raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
         raise ValueError(f"{path}: expected a little-endian RIFF WAV")
     end = 8 + struct.unpack_from("<I", raw, 4)[0]

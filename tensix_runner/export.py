@@ -64,12 +64,21 @@ def check_text_prompt(export, tokens):
             raise ValueError(f"{family}: {name}={token} is unsupported in text prompts{hint}")
 
 
+def _tinyasr(config):
+    return config.get("format") in ("TZF3", "TZF7") and config.get("architecture") in (
+        "zipformer",
+        "zapformer",
+    )
+
+
 def checkpoint_model_type(root):
     """Read the outer checkpoint type before opening weights or importing a decoder."""
     try:
         config = json.loads((Path(root).expanduser() / "config.json").read_text())
     except (OSError, ValueError):
         return None
+    if isinstance(config, dict) and _tinyasr(config):
+        return "tinyasr"
     return config.get("model_type") if isinstance(config, dict) else None
 
 
@@ -136,6 +145,8 @@ class Export:
             self.config = json.loads(cfg.read_text())
             if not isinstance(self.config, dict):
                 raise ExportError(f"{cfg}: expected a JSON object")
+            if _tinyasr(self.config):
+                self.config["model_type"] = "tinyasr"
             if _tokenizer and self.config.get("model_type") != "qwen3_tts_tokenizer_12hz":
                 raise NotImplementedError("unsupported speech tokenizer")
             self.speech = self.config.get("model_type") in ("qwen3_tts", "qwen3_tts_tokenizer_12hz")
@@ -295,6 +306,16 @@ class Export:
             self.chronos3 = Layout(self, index_data.get("metadata"))
             self.formats = self.chronos3.formats
             self.prefix = ""
+            return
+        if model_type == "tinyasr":
+            from .models.tinyasr import Config
+
+            try:
+                self.tinyasr_config = Config.read(self.root, self.config)
+            except (KeyError, ValueError, OSError, TypeError) as e:
+                raise ExportError(f"{self.root}: invalid TinyASR export: {e}") from e
+            self.prefix = ""
+            self.formats = {}
             return
         if model_type == "parakeet_tdt":
             from .models.parakeet_tdt import Config
