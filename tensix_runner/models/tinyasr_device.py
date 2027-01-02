@@ -85,7 +85,8 @@ class TinyASR(Transducer):
         self.device = device
         self.cfg = ex.tinyasr_config
         self.precise = precise
-        self.compute = ops.compute_config("hifi4", matmul=True, device=device)
+        self.compute = ops.compute_config("hifi4")
+        self.matmul_compute = ops.compute_config("hifi4", matmul=True, device=device)
         self.params = {}
         self.tables = {}
         self.zeros_cache = {}
@@ -192,7 +193,9 @@ class TinyASR(Transducer):
     def mm(self, x, w):
         if self.precise:
             return split_product(x, split(w), self.device)
-        return self.tt.matmul(x, w, compute_kernel_config=self.compute, dtype=self.tt.float32)
+        return self.tt.matmul(
+            x, w, compute_kernel_config=self.matmul_compute, dtype=self.tt.float32
+        )
 
     def linear(self, x, p):
         y = self.mm(x, self.w(p + ".weight"))

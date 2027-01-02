@@ -239,6 +239,35 @@ def test_protocol(fixture, stub_device, monkeypatch):
         worker._unload()
 
 
+def test_softmax_retains_fp32_when_simulated_matmul_does_not(fixture, emulated, monkeypatch):
+    # Reproduce Wormhole simulation's matmul-only accumulation restriction.
+    monkeypatch.setattr(
+        chip.ops,
+        "compute_config",
+        lambda *a, matmul=False, **kw: SimpleNamespace(fp32_dest_acc_en=not matmul),
+    )
+
+    def softmax(x, *, dim, compute_kernel_config, **kw):
+        assert compute_kernel_config.fp32_dest_acc_en
+        return x.softmax(dim)
+
+    def matmul(x, w, *, compute_kernel_config, **kw):
+        assert not compute_kernel_config.fp32_dest_acc_en
+        return x @ w
+
+    monkeypatch.setattr(emulated, "softmax", softmax)
+    monkeypatch.setattr(emulated, "matmul", matmul)
+    ex = Export(fixture)
+    try:
+        model = chip.TinyASR(ex, None)
+        x = torch.tensor([[1.0, 2.0]])
+        torch.testing.assert_close(model.softmax(x), x.softmax(-1))
+        torch.testing.assert_close(model.mm(x, x.T), x @ x.T)
+        assert model.compute.fp32_dest_acc_en  # Relative softmax uses this too.
+    finally:
+        ex.close()
+
+
 @pytest.mark.parametrize("pack", ["ko", "en-es-it-pt"])
 def test_full_graph(emulated, pack):
     path = os.environ.get("TINYASR_FLOAT32")
