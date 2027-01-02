@@ -17,7 +17,22 @@ class App:
     model = device = export = None
 
     def start(self):
-        root = Path(os.environ.get("TT_MODEL_WEIGHTS_DIR", Path(__file__).parent / "weights"))
+        local = os.environ.get("TT_MODEL_WEIGHTS_DIR") or os.environ.get("MODEL_WEIGHTS_DIR")
+        root = Path(local) if local else Path(__file__).parent / "weights"
+        if not root.is_dir():
+            from huggingface_hub import snapshot_download
+
+            spec = os.environ.get("HF_MODEL", "TelegramMessenger/TinyASR")
+            root = Path(spec)
+            if not root.is_dir():
+                root = Path(
+                    snapshot_download(
+                        spec,
+                        revision="@REV@",
+                        allow_patterns=["checkpoints/float32/@PACK@/*", "LICENSE"],
+                        local_files_only=os.environ.get("HF_HUB_OFFLINE") == "1",
+                    )
+                )
         pack = root / "checkpoints/float32/@PACK@"
         self.export = Export(pack if pack.is_dir() else root)
         if self.export.tinyasr_config.language != "@LANG@":
@@ -40,7 +55,7 @@ class App:
         await receive()
         try:
             self.start()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 -- report any ASGI startup failure
             self.close()
             await send({"type": "lifespan.startup.failed", "message": str(exc)})
             return

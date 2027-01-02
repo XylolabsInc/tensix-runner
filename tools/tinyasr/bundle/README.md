@@ -5,11 +5,14 @@ This offline bundle uses the original FP32 @PACK@ weights from
 It supports @LANG@ greedy transcription of mono 16 kHz WAV input. The chip computes the
 log-mel frontend and the network. The host supplies audio and keeps the greedy token history.
 
-Run `bash install.sh /path/to/runner-venv` to check a provisioned Python 3.12 runner environment.
-Set `TT_PYTHON` to the same environment's Python executable at runtime.
+Run `bash install.sh` to create the bundle's Python 3.12 venv with CPU torch, stock TTNN
+and SFPI 8.6.0. This needs `uv` and network access to the package indexes and GitHub.
+An optional path selects a different venv; set `TT_PYTHON` to its Python when using that path.
 Use `bash run.sh --wav speech.wav` for one file. Use `bash run.sh --worker` for
 tensix-runner framed requests over stdin and stdout. Use a protocol 1 `transcribe` request.
-Use `--weights-dir` for an external checkpoint or source tree. No network access is required.
+Use `--weights-dir` for an external checkpoint or source tree. Inference is offline once
+dependencies and weights are installed. Thin builds carry an immutable upstream weight pointer;
+set `--weights-dir` for the worker or `HF_MODEL` for the ASGI app to use a local source tree.
 
 For the v6 ASGI entry point, run `bash run.sh --http --port 8000` with the same interpreter.
 The server binds to loopback by default and processes one request at a time. Send a raw WAV

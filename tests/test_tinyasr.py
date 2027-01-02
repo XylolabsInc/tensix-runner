@@ -165,32 +165,35 @@ def test_tdt_zero_duration_limit():
 
 @pytest.fixture
 def fixture(tmp_path):
-    c = dict(
-        n_langs=1,
-        shared=3104,
-        lang_size=0,
-        context=6,
-        chunk=16,
-        left_context=128,
-        n_stacks=4,
-        dec_conv2_k=4,
-        output_downsampling_factor=2,
-    )
+    c = {
+        "n_langs": 1,
+        "shared": 3104,
+        "lang_size": 0,
+        "context": 6,
+        "chunk": 16,
+        "left_context": 128,
+        "n_stacks": 4,
+        "dec_conv2_k": 4,
+        "output_downsampling_factor": 2,
+    }
     for i in range(4):
-        for name, value in dict(
-            encoder_dim=[256, 384, 512, 384][i],
-            num_encoder_layers=[3, 4, 12, 4][i],
-            downsampling_factor=[1, 2, 4, 2][i],
-            num_heads=4,
-            query_head_dim=48,
-            value_head_dim=64,
-            pos_head_dim=4,
-            cnn_module_kernel=[31, 31, 0, 31][i],
-        ).items():
+        for name, value in {
+            "encoder_dim": [256, 384, 512, 384][i],
+            "num_encoder_layers": [3, 4, 12, 4][i],
+            "downsampling_factor": [1, 2, 4, 2][i],
+            "num_heads": 4,
+            "query_head_dim": 48,
+            "value_head_dim": 64,
+            "pos_head_dim": 4,
+            "cnn_module_kernel": [31, 31, 0, 31][i],
+        }.items():
             c[f"{name}.{i}"] = value
-    config = dict(
-        format="TZF7", architecture="zapformer", text_config={"lang.0": "ko"}, runtime_config=c
-    )
+    config = {
+        "format": "TZF7",
+        "architecture": "zapformer",
+        "text_config": {"lang.0": "ko"},
+        "runtime_config": c,
+    }
     (tmp_path / "config.json").write_text(json.dumps(config))
     (tmp_path / "tokens.json").write_text(json.dumps(["<blk>"] + ["▁a"] * 3103))
     save_file({"decoder.conv.weight": torch.randn(512, 4, 3)}, tmp_path / "model.safetensors")
@@ -253,7 +256,8 @@ def test_full_graph(emulated, pack):
         ex.close()
 
 
-def test_bundle_with_http_wheels(tmp_path, monkeypatch):
+@pytest.mark.parametrize("thin", [False, True])
+def test_bundle_with_http_wheels(tmp_path, monkeypatch, thin):
     import runpy
 
     folder = Path(__file__).resolve().parents[1] / "tools/tinyasr"
@@ -264,6 +268,9 @@ def test_bundle_with_http_wheels(tmp_path, monkeypatch):
     weights = source / "checkpoints/float32" / pack
     weights.mkdir(parents=True)
     (source / "LICENSE").write_text("fixture")
+    (source / "NOTICE").write_text("upstream attribution\n")
+    constraints = tmp_path / "constraints.txt"
+    constraints.write_text("torch==2.16.0\n")
     for name in ("config.json", "tokens.json", "model.safetensors"):
         (weights / name).write_bytes(b"fixture")
     sha = builder["digest"](weights / "model.safetensors")
@@ -284,12 +291,18 @@ def test_bundle_with_http_wheels(tmp_path, monkeypatch):
         results=tmp_path,
         wheels=wheels,
         metrics_only=False,
+        thin=thin,
+        constraints=constraints,
     )
     builder["build"](args, pack)
     root = args.output / "tinyasr-en-tt-model"
     manifest = json.loads((root / "tt_kernel_manifest.json").read_text())
     config = json.loads((root / "bundle_config.json").read_text())
     assert manifest["name"] == root.name == config["bundle_name"] == config["served_model_name"]
+    assert (root / "weights").exists() is not thin
+    assert json.loads((root / "weight_hashes.json").read_text())["model.safetensors"] == sha
+    assert (root / "NOTICE.upstream").read_bytes() == (source / "NOTICE").read_bytes()
+    assert (root / "constraints.txt").read_bytes() == constraints.read_bytes()
     deps = manifest["deps"]
     assert (deps["kind"], deps["app"]) == ("tt-dit-server", "app:app")
     assert deps["wheels"] and all((root / p).is_file() for p in deps["wheels"])

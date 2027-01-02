@@ -55,19 +55,27 @@ def build(args, pack):
         raise ValueError(f"wrong upstream checkpoint for {pack}")
     patterns = [f"{subdir}/{f}" for f in files] + ["LICENSE", "checkpoints/manifest.json"]
     if args.metrics_only:
-        if digest(root / "weights" / files[1]) != SHA[pack]:
+        stored = root / "weights" / files[1]
+        actual = (
+            digest(stored)
+            if stored.is_file()
+            else json.loads((root / "weight_hashes.json").read_text())[files[1]]
+        )
+        if actual != SHA[pack]:
             raise ValueError(f"incorrect bundle checkpoint for {pack}")
         dump(root / "measurements.json", measurements(args.results, pack))
         return
-    if (root / "weights").exists():
+    thin = getattr(args, "thin", False)
+    if root.exists():
         raise FileExistsError(f"{root}: choose a new output directory or --metrics-only")
     root.mkdir(parents=True, exist_ok=True)
     dump(root / "measurements.json", measurements(args.results, pack))
-    (root / "weights").mkdir()
-    for f in files:
-        shutil.copyfile(weights / f, root / "weights" / f)
-    if digest(root / "weights" / files[1]) != SHA[pack]:
-        raise ValueError("bundle copy mismatch")
+    if not thin:
+        (root / "weights").mkdir()
+        for f in files:
+            shutil.copyfile(weights / f, root / "weights" / f)
+        if digest(root / "weights" / files[1]) != SHA[pack]:
+            raise ValueError("bundle copy mismatch")
     src = Path(__file__).resolve().parents[2]
     kernels = args.kernels
     for project, pkg in ((src, "tensix_runner"), (kernels, "tensix_kernels")):
@@ -79,6 +87,8 @@ def build(args, pack):
         for doc in ("NOTICE", "LICENSE"):
             shutil.copyfile(project / doc, root / "extra_code" / f"{doc}.{pkg}")
     shutil.copyfile(args.source / "LICENSE", root / "LICENSE")
+    if (args.source / "NOTICE").is_file():
+        shutil.copyfile(args.source / "NOTICE", root / "NOTICE.upstream")
     (root / "NOTICE").write_text(
         f"TinyASR by Telegram, {REPO} at {REV}. Unmodified FP32 weights and tokens.\n"
         "Streaming implementation by Xylolabs Inc., using tensix-runner and tensix-kernels.\n"
@@ -105,76 +115,78 @@ def build(args, pack):
         "numpy\ntokenizers>=0.23,<1.0\nhuggingface_hub>=0.30\njinja2>=3.1\npillow\n"
         + ("" if wheel_paths else "uvicorn==0.58.0\n")
     )
+    if getattr(args, "constraints", None):
+        shutil.copyfile(args.constraints, root / "constraints.txt")
     dump(
         root / "bundle_config.json",
-        dict(
-            bundle_name=name,
-            engine="tensix-runner",
-            served_model_name=name,
-            base_model=REPO,
-            weights_repo=REPO,
-            weights_revision=REV,
-            weights_subdir=subdir,
-            allow_patterns=patterns,
-            chips=1,
-            mesh_topology="P150",
-            trace=False,
-            trace_mb=0,
-            use_kernels=True,
-            language=lang,
-            task="transcribe",
-        ),
+        {
+            "bundle_name": name,
+            "engine": "tensix-runner",
+            "served_model_name": name,
+            "base_model": REPO,
+            "weights_repo": REPO,
+            "weights_revision": REV,
+            "weights_subdir": subdir,
+            "allow_patterns": patterns,
+            "chips": 1,
+            "mesh_topology": "P150",
+            "trace": False,
+            "trace_mb": 0,
+            "use_kernels": True,
+            "language": lang,
+            "task": "transcribe",
+        },
     )
     dump(
         root / "tt_kernel_manifest.json",
-        dict(
-            schema_version="6",
-            name=name,
-            tt_metal_version="0.85.0",
-            arch="blackhole",
-            device_count=1,
-            producer=dict(
-                tt_kernel_version="local-tinyasr-builder",
-                created_at=datetime.now(UTC).isoformat(),
-                hostname=None,
-            ),
-            weights=dict(
-                repo_id=REPO,
-                revision=REV,
-                allow_patterns=patterns,
-                ignore_patterns=None,
-                repo_type="model",
-            ),
-            auxiliary_weights=[],
-            mesh=dict(devices=1, topology="P150", fabric=None),
-            entrypoint=None,
-            resources=dict(
-                max_num_seqs=1,
-                trace_region_bytes=0,
-                tt_additional_config={},
-                extra_args=[],
-                command_override={},
-            ),
-            capabilities={},
-            env={},
-            bundled=None,
-            deps=dict(
-                python="3.12",
-                requirements="requirements.txt",
-                wheels=wheel_paths,
-                wheels_dir="wheels" if wheel_paths else None,
-                models_wheels=[],
-                vllm=None,
-                model_dir=".",
-                extra_code_dir="extra_code",
-                verify=["import tensix_runner, tensix_kernels.speech, torch, safetensors"],
-                kind="tt-dit-server",
-                app="app:app",
-                card=dict(pipeline_tag="automatic-speech-recognition", base_model=[REPO]),
-            ),
-        ),
+        {
+            "schema_version": "6",
+            "name": name,
+            "tt_metal_version": "0.85.0",
+            "arch": "blackhole",
+            "device_count": 1,
+            "producer": {
+                "tt_kernel_version": "local-tinyasr-builder",
+                "created_at": datetime.now(UTC).isoformat(),
+                "hostname": None,
+            },
+            "weights": {
+                "repo_id": REPO,
+                "revision": REV,
+                "allow_patterns": patterns,
+                "ignore_patterns": None,
+                "repo_type": "model",
+            },
+            "auxiliary_weights": [],
+            "mesh": {"devices": 1, "topology": "P150", "fabric": None},
+            "entrypoint": None,
+            "resources": {
+                "max_num_seqs": 1,
+                "trace_region_bytes": 0,
+                "tt_additional_config": {},
+                "extra_args": [],
+                "command_override": {},
+            },
+            "capabilities": {},
+            "env": {},
+            "bundled": None,
+            "deps": {
+                "python": "3.12",
+                "requirements": "requirements.txt",
+                "wheels": wheel_paths,
+                "wheels_dir": "wheels" if wheel_paths else None,
+                "models_wheels": [],
+                "vllm": None,
+                "model_dir": ".",
+                "extra_code_dir": "extra_code",
+                "verify": ["import tensix_runner, tensix_kernels.speech, torch, safetensors"],
+                "kind": "tt-dit-server",
+                "app": "app:app",
+                "card": {"pipeline_tag": "automatic-speech-recognition", "base_model": [REPO]},
+            },
+        },
     )
-    dump(root / "weight_hashes.json", {name: digest(root / "weights" / name) for name in files})
+    dump(root / "weight_hashes.json", {name: digest(weights / name) for name in files})
 
 
 if __name__ == "__main__":
@@ -188,6 +200,10 @@ if __name__ == "__main__":
         parser.add_argument("--" + key, type=Path, default=Path(default))
     parser.add_argument("--wheels", type=Path, help="directory staged by http_wheels.py")
     parser.add_argument("--metrics-only", action="store_true")
+    parser.add_argument(
+        "--thin", action="store_true", help="keep weights as a pinned upstream pointer"
+    )
+    parser.add_argument("--constraints", type=Path, help="resolved runtime dependency constraints")
     args = parser.parse_args()
     for pack in SHA:
         build(args, pack)
