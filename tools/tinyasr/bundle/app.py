@@ -4,6 +4,10 @@
 
 import json
 import os
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from tensix_runner.device import open_device
@@ -17,8 +21,41 @@ from tensix_runner.whisper_audio import decode_wav
 os.environ.pop("LD_PRELOAD", None)
 
 
+@contextmanager
+def progress(label, interval=10):
+    """Report liveness from a separate process even while TTNN holds the GIL."""
+    started = time.monotonic()
+    print(f"TinyASR: {label}", file=sys.stderr, flush=True)
+    ticker = """import select, sys, time
+label, interval = sys.argv[1], float(sys.argv[2])
+started = time.monotonic()
+while not select.select([sys.stdin], [], [], interval)[0]:
+    print(f"TinyASR: {label} - still working ({time.monotonic()-started:.0f}s elapsed)",
+          file=sys.stderr, flush=True)
+"""
+    # The isolated child does only status I/O, never model or device work.
+    reporter = subprocess.Popen(
+        [sys.executable, "-I", "-u", "-c", ticker, label, str(interval)],
+        stdin=subprocess.PIPE,
+    )
+    complete = False
+    try:
+        yield
+        complete = True
+    finally:
+        reporter.stdin.close()
+        reporter.wait(timeout=5)
+        status = "complete" if complete else "failed"
+        print(
+            f"TinyASR: {label} {status} ({time.monotonic()-started:.1f}s)",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 class App:
     model = device = export = None
+    warmed = False
 
     def start(self):
         local = os.environ.get("TT_MODEL_WEIGHTS_DIR") or os.environ.get("MODEL_WEIGHTS_DIR")
@@ -58,7 +95,9 @@ class App:
     async def lifespan(self, receive, send):
         await receive()
         try:
-            self.start()
+            label = "Model/device setup; first start may compile kernels for several minutes"
+            with progress(label):
+                self.start()
         except Exception as exc:  # noqa: BLE001 -- report any ASGI startup failure
             self.close()
             await send({"type": "lifespan.startup.failed", "message": str(exc)})
@@ -109,7 +148,15 @@ class App:
         except (ValueError, NotImplementedError) as exc:
             return await reply(400, error=str(exc))
         # Inference runs serially on the thread that opened the device.
-        return await reply(200, text=transcribe(self.model, samples))
+        label = "Transcription"
+        if not self.warmed:
+            label = (
+                "First transcription; compiling device kernels as needed (may take several minutes)"
+            )
+        with progress(label):
+            text = transcribe(self.model, samples)
+        self.warmed = True
+        return await reply(200, text=text)
 
 
 app = App()

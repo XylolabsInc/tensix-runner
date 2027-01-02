@@ -364,3 +364,20 @@ def test_http_transcribe(fixture, monkeypatch):
     route = "/v1/audio/transcriptions"
     assert asyncio.run(request("POST", route, b"bad"))[0] == 400
     assert asyncio.run(request("POST", route, wav)) == (200, {"text": "a"})
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux GIL-holding sleep")
+def test_http_progress_while_python_thread_is_blocked(capfd):
+    import ctypes
+    import runpy
+
+    source = Path(__file__).resolve().parents[1] / "tools/tinyasr/bundle/app.py"
+    progress = runpy.run_path(str(source))["progress"]
+    # PyDLL keeps the GIL, like a long native compiler call can do.
+    libc = ctypes.PyDLL(None)
+    with progress("Compiling test kernels", interval=0.02):
+        libc.usleep(200_000)
+    stderr = capfd.readouterr().err
+    assert "Compiling test kernels" in stderr
+    assert "still working" in stderr
+    assert "complete" in stderr
