@@ -323,12 +323,20 @@ def test_audio_bytes(fixture):
         asr.audio(b"bad", decode_wav)
 
 
-def test_http_transcribe(fixture):
+def test_http_transcribe(fixture, monkeypatch):
     import asyncio
     import runpy
+    import subprocess
 
     source = Path(__file__).resolve().parents[1] / "tools/tinyasr/bundle/app.py"
+    monkeypatch.setenv("LD_PRELOAD", "/manager/ttnn/build/lib/_ttnncpp.so")
     app = runpy.run_path(str(source))["app"]
+    # Compiler/linker children must start without the manager's TTNN preload.
+    inherited = subprocess.check_output(
+        [sys.executable, "-c", 'import os; print(os.environ.get("LD_PRELOAD", ""))'],
+        text=True,
+    )
+    assert inherited.strip() == ""
 
     async def request(method, path, data=b""):
         messages = iter(

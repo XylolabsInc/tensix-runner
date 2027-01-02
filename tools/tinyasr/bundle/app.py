@@ -12,6 +12,10 @@ from tensix_runner.models import load
 from tensix_runner.models.tinyasr import audio, transcribe
 from tensix_runner.whisper_audio import decode_wav
 
+# The manager preloads TTNN for Python TLS allocation. It is already mapped in
+# this process; SFPI compiler/linker children must not preload the Python runtime.
+os.environ.pop("LD_PRELOAD", None)
+
 
 class App:
     model = device = export = None
