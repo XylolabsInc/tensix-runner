@@ -19,17 +19,24 @@
 
 Run language, vision, speech and other models on Tenstorrent Blackhole or Wormhole chips. The weights are in BFP4 or BFP8, the chips' 4-bit and 8-bit formats, and TT-NN, Tenstorrent's library, runs them. Qwen3-4B with packed BFP4 MLP weights decodes at [105.0 tokens/s](#results-on-a-tt-quietbox-2-blackhole) on one Blackhole chip with our [kernels](https://github.com/XylolabsInc/tensix-kernels) (batch 1, traced, 180 W limit, MTP off).
 
-## Quickstart with agents
+## Getting started
 
-Give your coding agent this prompt:
+Pick the path that fits your environment and validation needs—human, agent, or hybrid.
 
-```text
-Set up https://github.com/XylolabsInc/tensix-runner by following its docs/agent-quickstart.md
+### Quickstart (hardware ready)
+
+Assuming a Blackhole or Wormhole card with Tenstorrent's driver and firmware ([tt-installer](https://github.com/tens
+torrent/tt-installer)) on Ubuntu/Debian x86-64:
+
+```sh
+git clone --branch v0.6.1 --depth 1 [https://github.com/XylolabsInc/tensix-runner.git](https://github.com/XylolabsInc/tensix-runner.git) && cd tensix-runner && ./scripts/install.sh
+.venv/bin/tensix-runner download Qwen3-0.6B-Tenstorrent-Tensix --variant bfp4-packed
+.venv/bin/tensix-runner run exports/Qwen3-0.6B-Tenstorrent-Tensix/bfp4-packed "What causes tides?"
 ```
 
-## Slowstart for humans
+### Step-by-step setup and verification
 
-These steps are for Ubuntu or Debian on x86-64. They install the runner and TT-NN 0.85.0 with [uv](https://docs.astral.sh/uv/), download Qwen3-0.6B (0.9 GB) and check its first layer on the CPU, so you can do this before you have a card:
+For a fresh Ubuntu or Debian x86-64 host, a full check before touching hardware, or a methodical runbook, use these steps install system prerequisites, the runner, and TT-NN 0.85.0 with [uv](https://docs.astral.sh/uv/), download Qwen3-0.6B (0.9 GB), and check its first layer on the CPU before running on a card:
 
 ```sh
 sudo apt update && sudo apt install -y curl git libatomic1 libmpc3 xz-utils
@@ -55,6 +62,18 @@ With a Blackhole or Wormhole card, install Tenstorrent's driver and firmware wit
 tensix-runner info
 tensix-runner run exports/Qwen3-0.6B-Tenstorrent-Tensix/bfp4-packed "What causes tides?"
 ```
+
+### Agent-assisted setup
+
+If you want a coding agent to handle setup, give it:
+
+```text
+Set up https://github.com/XylolabsInc/tensix-runner by following its docs/agent-quickstart.md
+```
+
+To have the agent run and verify every prerequisite and host check explicitly, point it at **Step-by-step setup and verification** above instead.
+
+### Hardware & Sim notes
 
 On hardware, `run`, `chat`, `bench`, `serve`, `transcribe`, `speak`, `act`, and `batch_bench` use traced decode by default where the export and chip count support it (`--no-trace` turns it off; `--trace` requires it). `run` and `chat` stop at the end token, up to 2,048 new tokens by default (8,192 when the chat template opens a thinking block), bounded by the context left in `--max-seq` (default 2,048). TT-Metal and TT-NN info and warning logs are hidden unless `--verbose` is given or `TT_METAL_LOGGER_LEVEL` or `TT_LOGGER_LEVEL` is set. On a cold cache, the runner prints one line when the first kernel compilation takes longer than five seconds.
 
